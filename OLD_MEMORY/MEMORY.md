@@ -1,0 +1,15 @@
+- [User profile](user.md) — Advanced dev building Infernix, RTX 4060 8GB, NVMe SSD, wants dynamic models
+
+- [API must be OpenAI-compatible only](feedback-api-design.md) — Skills/memory/websearch internal via tool_calls, model mgmt CLI-only
+- [No hardcoded model lists](feedback-dynamic-models.md) — Support ANY HuggingFace model dynamically, new models come constantly
+- [Security - no model mgmt via API](feedback-security.md) — All model pull/remove is CLI-only to prevent malicious injection
+- [Video/music need own endpoints](feedback-video-api.md) — /v1/videos/generations, /v1/music/generations for different I/O shapes
+- [Infernix project status](project-infernix.md) — 6 backends, 118 tests, no GUI/skills/agents, CLI-only, CUDA torch installed
+- [External tool references](reference-external-tools.md) — SearXNG (192.168.0.107:8081), MCP client code, A2A/ACP code exists
+- [Never delete content when rewriting](feedback-rewriting.md) — Preserve all sections when rewriting files
+- [User audits code against README](feedback-audit.md) — User verifies every README claim is implemented in code
+- [Fix engine before testing](feedback-engine-first.md) — Fix core bugs before model tests, use infernix pull not pip
+- [Follow skill instructions exactly](feedback-follow-skill-instructions.md) — When a skill has step-by-step instructions, follow them verbatim
+- [Graphify knowledge graph exists](project-graphify-graph.md) — 1106 nodes, 62 communities at graphify-out/
+- [No GUI - CLI only](feedback-no-gui.md) — User removed PySide6 GUI, everything CLI-based
+- [Model testing plan](project-model-testing.md) — 8GB VRAM sequential testing, embedding model confirmed working

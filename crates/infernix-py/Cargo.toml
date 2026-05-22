@@ -1,0 +1,18 @@
+[package]
+name = "infernix-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+infernix-core = { path = "../infernix-core" }
+infernix-tensor = { path = "../infernix-tensor" }
+infernix-model = { path = "../infernix-model" }
+infernix-engine = { path = "../infernix-engine" }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

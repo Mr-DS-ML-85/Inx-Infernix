@@ -1,0 +1,21 @@
+[package]
+name = "infernix-tensor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+infernix-core = { path = "../infernix-core" }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+half = { workspace = true }
+rand = { workspace = true }
+rayon = { workspace = true }
+
+# CUDA (optional, not via workspace since it needs optional flag)
+cudarc = { version = "0.19", features = ["driver", "nvrtc", "cuda-13010"], optional = true }
+libloading = { version = "0.8", optional = true }
+
+[features]
+default = ["cpu"]
+cpu = []
+cuda = ["dep:cudarc", "dep:libloading"]

@@ -1,0 +1,19 @@
+[package]
+name = "infernix-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+infernix-core = { path = "../infernix-core" }
+infernix-tensor = { path = "../infernix-tensor" }
+tokenizers = { workspace = true }
+memmap2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+half = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

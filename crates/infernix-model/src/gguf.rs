@@ -1,0 +1,619 @@
+//! GGUF binary file format reader with memory-mapped tensor loading.
+//!
+//! GGUF layout:
+//!   magic:        4 bytes "GGUF"
+//!   version:      u32
+//!   n_tensors:    u64
+//!   n_kv:         u64
+//!   metadata:     key-value pairs
+//!   tensor_info:  name, n_dims, shape[], dtype, offset
+//!   tensor_data:  raw bytes (mmap-friendly)
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use memmap2::Mmap;
+
+use infernix_core::{DType, InfernixError, Result};
+
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+
+// GGUF metadata value types
+const GGUF_TYPE_UINT8: u32 = 0;
+const GGUF_TYPE_INT8: u32 = 1;
+const GGUF_TYPE_UINT16: u32 = 2;
+const GGUF_TYPE_INT16: u32 = 3;
+const GGUF_TYPE_UINT32: u32 = 4;
+const GGUF_TYPE_INT32: u32 = 5;
+const GGUF_TYPE_FLOAT32: u32 = 6;
+const GGUF_TYPE_BOOL: u32 = 7;
+const GGUF_TYPE_STRING: u32 = 8;
+const GGUF_TYPE_ARRAY: u32 = 9;
+const GGUF_TYPE_UINT64: u32 = 10;
+const GGUF_TYPE_INT64: u32 = 11;
+const GGUF_TYPE_FLOAT64: u32 = 12;
+
+// GGUF tensor types
+const GGML_TYPE_F32: u32 = 0;
+const GGML_TYPE_F16: u32 = 1;
+const GGML_TYPE_Q4_0: u32 = 2;
+const GGML_TYPE_Q4_1: u32 = 3;
+const GGML_TYPE_Q5_0: u32 = 6;
+const GGML_TYPE_Q5_1: u32 = 7;
+const GGML_TYPE_Q8_0: u32 = 8;
+const GGML_TYPE_Q8_1: u32 = 9;
+const GGML_TYPE_Q2_K: u32 = 10;
+const GGML_TYPE_Q3_K: u32 = 11;
+const GGML_TYPE_Q4_K: u32 = 12;
+const GGML_TYPE_Q5_K: u32 = 13;
+const GGML_TYPE_Q6_K: u32 = 14;
+const GGML_TYPE_Q8_K: u32 = 15;
+const GGML_TYPE_IQ2_XXS: u32 = 16;
+const GGML_TYPE_IQ2_XS: u32 = 17;
+const GGML_TYPE_IQ3_XXS: u32 = 18;
+const GGML_TYPE_IQ1_S: u32 = 19;
+const GGML_TYPE_IQ4_NL: u32 = 20;
+const GGML_TYPE_IQ3_S: u32 = 21;
+const GGML_TYPE_IQ2_S: u32 = 22;
+const GGML_TYPE_IQ4_XS: u32 = 23;
+const GGML_TYPE_BF16: u32 = 30;
+
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub offset: u64,
+    pub n_elements: usize,
+    pub n_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum MetadataValue {
+    Uint8(u8),
+    Int8(i8),
+    Uint16(u16),
+    Int16(i16),
+    Uint32(u32),
+    Int32(i32),
+    Float32(f32),
+    Bool(bool),
+    String(String),
+    Array(Vec<MetadataValue>),
+    Uint64(u64),
+    Int64(i64),
+    Float64(f64),
+}
+
+impl MetadataValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            MetadataValue::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            MetadataValue::Uint64(v) => Some(*v),
+            MetadataValue::Uint32(v) => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match self {
+            MetadataValue::Float32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        match self {
+            MetadataValue::Uint8(v) => Some(*v as usize),
+            MetadataValue::Int8(v) => Some(*v as usize),
+            MetadataValue::Uint16(v) => Some(*v as usize),
+            MetadataValue::Int16(v) => Some(*v as usize),
+            MetadataValue::Uint32(v) => Some(*v as usize),
+            MetadataValue::Int32(v) => Some(*v as usize),
+            MetadataValue::Uint64(v) => Some(*v as usize),
+            MetadataValue::Int64(v) => Some(*v as usize),
+            _ => None,
+        }
+    }
+}
+
+/// GGUF file reader with memory-mapped tensor access.
+pub struct GgufReader {
+    pub path: String,
+    pub version: u32,
+    pub n_tensors: u64,
+    pub n_kv: u64,
+    pub metadata: HashMap<String, MetadataValue>,
+    pub tensors: HashMap<String, TensorInfo>,
+    mmap: Mmap,
+    data_offset: usize,
+}
+
+impl GgufReader {
+    /// Open and parse a GGUF file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| InfernixError::GgufParseError(
+            format!("Cannot open {}: {}", path.display(), e)
+        ))?;
+
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?;
+
+        let mut reader = std::io::Cursor::new(&mmap[..]);
+
+        // Read header
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+        if &magic != GGUF_MAGIC {
+            return Err(InfernixError::GgufParseError(format!(
+                "Not a GGUF file: magic={:?}",
+                magic
+            )));
+        }
+
+        let version = read_u32(&mut reader)?;
+
+        // GGUF v1 uses u32 for n_tensors/n_kv, v2+ uses u64
+        let (n_tensors, n_kv) = if version == 1 {
+            (read_u32(&mut reader)? as u64, read_u32(&mut reader)? as u64)
+        } else {
+            (read_u64(&mut reader)?, read_u64(&mut reader)?)
+        };
+
+        // Sanity check: metadata and tensor counts should be reasonable
+        const MAX_METADATA_ENTRIES: u64 = 100_000;
+        const MAX_TENSOR_COUNT: u64 = 100_000;
+
+        if n_kv > MAX_METADATA_ENTRIES {
+            return Err(InfernixError::GgufParseError(
+                format!("GGUF metadata count too large: {} (version={}). File may be corrupted or use a newer GGUF version.", n_kv, version)
+            ));
+        }
+        if n_tensors > MAX_TENSOR_COUNT {
+            return Err(InfernixError::GgufParseError(
+                format!("GGUF tensor count too large: {} (version={}). File may be corrupted or use a newer GGUF version.", n_tensors, version)
+            ));
+        }
+
+        tracing::info!("GGUF v{}: {} tensors, {} metadata entries", version, n_tensors, n_kv);
+
+        // Read metadata (skip corrupted entries gracefully)
+        let mut metadata = HashMap::new();
+        for i in 0..n_kv {
+            let pos = reader.position();
+            let key = match read_string(&mut reader) {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!("Failed to read metadata key {} at pos {}: {}", i, pos, e);
+                    break;
+                }
+            };
+            let vtype = read_u32(&mut reader)?;
+            tracing::debug!("metadata[{}]: key='{}' type={} pos={}", i, key, vtype, reader.position());
+            match read_metadata_value(&mut reader, vtype) {
+                Ok(value) => { metadata.insert(key, value); }
+                Err(e) => {
+                    tracing::warn!("Skipping corrupted metadata entry {} (key='{}', type={}): {}", i, key, vtype, e);
+                    break;
+                }
+            }
+        }
+
+        // Read tensor info
+        let mut tensors = HashMap::new();
+        for _ in 0..n_tensors {
+            let name = read_string(&mut reader)?;
+            let n_dims = read_u32(&mut reader)? as usize;
+            let mut shape = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                shape.push(read_u64(&mut reader)? as usize);
+            }
+            let ggml_dtype = read_u32(&mut reader)?;
+            let offset = read_u64(&mut reader)?;
+
+            let dtype = ggml_to_dtype(ggml_dtype)
+                .ok_or_else(|| InfernixError::GgufParseError(
+                    format!("Unknown GGML dtype: {ggml_dtype}")
+                ))?;
+
+            let n_elements: usize = shape.iter().product();
+            let n_bytes = tensor_byte_size(ggml_dtype, n_elements)
+                .ok_or_else(|| InfernixError::GgufParseError(
+                    format!("Tensor '{}': unsupported dtype {} or size overflow", name, ggml_dtype)
+                ))?;
+
+            tensors.insert(name, TensorInfo {
+                name: String::new(), // filled below
+                shape,
+                dtype,
+                offset,
+                n_elements,
+                n_bytes,
+            });
+        }
+
+        // Current position, aligned to 32 bytes
+        let pos = reader.position() as usize;
+        let data_offset = (pos + 31) & !31;
+
+        // Fix tensor names
+        let mut named_tensors = HashMap::new();
+        for (name, mut info) in tensors {
+            info.name = name.clone();
+            named_tensors.insert(name, info);
+        }
+
+        Ok(Self {
+            path: path.to_string_lossy().to_string(),
+            version,
+            n_tensors,
+            n_kv,
+            metadata,
+            tensors: named_tensors,
+            mmap,
+            data_offset,
+        })
+    }
+
+    /// Get a metadata string value.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).and_then(|v| v.as_str())
+    }
+
+    /// Get a metadata usize value.
+    pub fn get_usize(&self, key: &str) -> Option<usize> {
+        self.metadata.get(key).and_then(|v| v.as_usize())
+    }
+
+    /// Get raw tensor bytes (mmap'd, zero-copy).
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let info = self.tensors.get(name)
+            .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
+        let start = self.data_offset + info.offset as usize;
+        let end = start + info.n_bytes;
+        if end > self.mmap.len() {
+            return Err(InfernixError::GgufParseError(
+                format!("Tensor {name} extends beyond file")
+            ));
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    /// Load a tensor as f32 (dequantized if needed).
+    /// Uses checked arithmetic to prevent capacity overflow on large tensors.
+    pub fn load_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let info = self.tensors.get(name)
+            .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?
+            .clone();
+        let raw = self.tensor_bytes(name)?;
+
+        // Check that raw buffer has enough data for this tensor
+        if raw.len() < info.n_bytes {
+            return Err(InfernixError::GgufParseError(
+                format!("Tensor '{}': expected {} bytes, got {} bytes in file", name, info.n_bytes, raw.len())
+            ));
+        }
+
+        use infernix_tensor::cpu::CpuStorage;
+
+        let storage = match info.dtype {
+            DType::F32 => {
+                // Use checked allocation
+                let mut v = Vec::new();
+                v.try_reserve(info.n_elements)
+                    .map_err(|_| InfernixError::GgufParseError(
+                        format!("Tensor '{}': failed to allocate {} f32 elements ({} MB)",
+                            name, info.n_elements, info.n_elements * 4 / 1024 / 1024)
+                    ))?;
+                v.resize(info.n_elements, 0.0f32);
+                for i in 0..info.n_elements {
+                    let byte_offset = i.checked_mul(4)
+                        .ok_or_else(|| InfernixError::GgufParseError(
+                            format!("Tensor '{}': byte offset overflow at element {}", name, i)
+                        ))?;
+                    if byte_offset + 4 > raw.len() {
+                        return Err(InfernixError::GgufParseError(
+                            format!("Tensor '{}': data truncated at element {}", name, i)
+                        ));
+                    }
+                    v[i] = f32::from_le_bytes([
+                        raw[byte_offset], raw[byte_offset + 1], raw[byte_offset + 2], raw[byte_offset + 3]
+                    ]);
+                }
+                CpuStorage::from_vec(v)
+            }
+            DType::F16 => CpuStorage::from_f16_bytes(raw),
+            DType::Bf16 => CpuStorage::from_bf16_bytes(raw),
+            DType::Q4_0 => CpuStorage::from_q4_0(raw, info.n_elements),
+            DType::Q4_1 => CpuStorage::from_q4_1(raw, info.n_elements),
+            DType::Q5_0 => CpuStorage::from_q5_0(raw, info.n_elements),
+            DType::Q5_1 => CpuStorage::from_q5_1(raw, info.n_elements),
+            DType::Q8_0 => CpuStorage::from_q8_0(raw, info.n_elements),
+            DType::Q8_1 => CpuStorage::from_q8_1(raw, info.n_elements),
+            DType::Q2_K => CpuStorage::from_q2_k(raw, info.n_elements),
+            DType::Q3_K => CpuStorage::from_q3_k(raw, info.n_elements),
+            DType::Q4_K | DType::Q4_K_M | DType::Q4_K_S => CpuStorage::from_q4_km(raw, info.n_elements),
+            DType::Q5_K => CpuStorage::from_q5_k(raw, info.n_elements),
+            DType::Q6_K => CpuStorage::from_q6_k(raw, info.n_elements),
+            DType::Q8_K => CpuStorage::from_q8_k(raw, info.n_elements),
+            DType::IQ2_XXS | DType::IQ2_XS | DType::IQ2_S => CpuStorage::from_iq2(raw, info.n_elements),
+            DType::IQ3_XXS | DType::IQ3_S => CpuStorage::from_iq3(raw, info.n_elements),
+            DType::IQ1_S => CpuStorage::from_iq1(raw, info.n_elements),
+            DType::IQ4_NL | DType::IQ4_XS => CpuStorage::from_iq4(raw, info.n_elements),
+            _ => {
+                return Err(InfernixError::GgufParseError(
+                    format!("Unsupported dtype for tensor {name}: {:?}", info.dtype)
+                ));
+            }
+        };
+
+        Ok(storage.as_slice().to_vec())
+    }
+
+    /// Get all tensor names.
+    pub fn tensor_names(&self) -> Vec<&str> {
+        self.tensors.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// Check if a tensor exists.
+    pub fn tensor_exists(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Get the DType of a tensor.
+    pub fn tensor_dtype(&self, name: &str) -> Option<DType> {
+        self.tensors.get(name).map(|t| t.dtype)
+    }
+
+    /// Get architecture string from metadata.
+    pub fn architecture(&self) -> &str {
+        self.get_str("general.architecture").unwrap_or("unknown")
+    }
+
+    /// Get context length from metadata.
+    pub fn context_length(&self) -> usize {
+        // Try architecture-specific key first
+        let arch = self.architecture();
+        self.get_usize(&format!("{arch}.context_length"))
+            .or_else(|| self.get_usize("general.context_length"))
+            .unwrap_or(4096)
+    }
+
+    /// Get vocab size from metadata or tensor shape.
+    pub fn vocab_size(&self) -> usize {
+        // First try to derive from actual tensor shape
+        let arch = self.architecture();
+        let embed_name = format!("{arch}.token_embd.weight");
+        let embed_name_alt = "token_embd.weight";
+        if let Some(info) = self.tensors.get(&embed_name).or_else(|| self.tensors.get(embed_name_alt)) {
+            if info.shape.len() >= 2 {
+                // GGUF stores token_embd as [hidden_size, vocab_size] (transposed)
+                return info.shape[1];
+            }
+        }
+        // Fallback to metadata
+        self.get_usize(&format!("{arch}.vocab_size"))
+            .or_else(|| self.get_usize("general.vocab_size"))
+            .or_else(|| {
+                if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.tokens") {
+                    Some(arr.len())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(32000)
+    }
+
+    /// Read the EOS token ID from GGUF metadata.
+    /// Tries "tokenizer.ggml.eos_token_id" then "tokenizer.ggml.eos_id".
+    pub fn eos_token_id(&self) -> u32 {
+        self.get_usize("tokenizer.ggml.eos_token_id")
+            .or_else(|| self.get_usize("tokenizer.ggml.eos_id"))
+            .map(|v| v as u32)
+            .unwrap_or(2) // Default to </s>
+    }
+
+    /// Read the BOS token ID from GGUF metadata.
+    pub fn bos_token_id(&self) -> u32 {
+        self.get_usize("tokenizer.ggml.bos_token_id")
+            .map(|v| v as u32)
+            .unwrap_or(1) // Default to <s>
+    }
+}
+
+impl std::fmt::Debug for GgufReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GgufReader")
+            .field("path", &self.path)
+            .field("version", &self.version)
+            .field("n_tensors", &self.n_tensors)
+            .field("n_kv", &self.n_kv)
+            .field("architecture", &self.architecture())
+            .finish()
+    }
+}
+
+// ── Helper functions ─────────────────────────────────────────────────────
+
+fn read_u32(reader: &mut impl Read) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(reader: &mut impl Read) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_f32(reader: &mut impl Read) -> Result<f32> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+    Ok(f32::from_le_bytes(buf))
+}
+
+fn read_f64(reader: &mut impl Read) -> Result<f64> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+    Ok(f64::from_le_bytes(buf))
+}
+
+fn read_string(reader: &mut impl Read) -> Result<String> {
+    // GGUF uses u64 for string length
+    let len = read_u64(reader)? as usize;
+
+    // Sanity check: string length should be reasonable
+    const MAX_STRING_LEN: usize = 1_000_000;
+    if len > MAX_STRING_LEN {
+        return Err(InfernixError::GgufParseError(
+            format!("GGUF string length {} exceeds maximum {}", len, MAX_STRING_LEN)
+        ));
+    }
+
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+    String::from_utf8(buf).map_err(|e| InfernixError::GgufParseError(format!("Invalid UTF-8: {e}")))
+}
+
+fn read_metadata_value(reader: &mut impl Read, vtype: u32) -> Result<MetadataValue> {
+    match vtype {
+        GGUF_TYPE_UINT8 => {
+            let mut buf = [0u8; 1];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Uint8(buf[0]))
+        }
+        GGUF_TYPE_INT8 => {
+            let mut buf = [0u8; 1];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Int8(buf[0] as i8))
+        }
+        GGUF_TYPE_UINT16 => {
+            let mut buf = [0u8; 2];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Uint16(u16::from_le_bytes(buf)))
+        }
+        GGUF_TYPE_INT16 => {
+            let mut buf = [0u8; 2];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Int16(i16::from_le_bytes(buf)))
+        }
+        GGUF_TYPE_UINT32 => Ok(MetadataValue::Uint32(read_u32(reader)?)),
+        GGUF_TYPE_INT32 => Ok(MetadataValue::Int32(read_u32(reader)? as i32)),
+        GGUF_TYPE_FLOAT32 => Ok(MetadataValue::Float32(read_f32(reader)?)),
+        GGUF_TYPE_BOOL => {
+            let mut buf = [0u8; 1];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Bool(buf[0] != 0))
+        }
+        GGUF_TYPE_STRING => Ok(MetadataValue::String(read_string(reader)?)),
+        GGUF_TYPE_UINT64 => Ok(MetadataValue::Uint64(read_u64(reader)?)),
+        GGUF_TYPE_INT64 => {
+            let mut buf = [0u8; 8];
+            reader.read_exact(&mut buf).map_err(|e| InfernixError::GgufParseError(e.to_string()))?;
+            Ok(MetadataValue::Int64(i64::from_le_bytes(buf)))
+        }
+        GGUF_TYPE_FLOAT64 => Ok(MetadataValue::Float64(read_f64(reader)?)),
+        GGUF_TYPE_ARRAY => {
+            let elem_type = read_u32(reader)?;
+            let len = read_u64(reader)? as usize;
+
+            // Sanity check: metadata arrays should never be unreasonably large
+            // Max reasonable size: 1M elements (e.g., vocab tokens)
+            const MAX_METADATA_ARRAY_LEN: usize = 1_000_000;
+            if len > MAX_METADATA_ARRAY_LEN {
+                return Err(InfernixError::GgufParseError(
+                    format!("Metadata array length {} exceeds maximum {}", len, MAX_METADATA_ARRAY_LEN)
+                ));
+            }
+
+            let mut arr = Vec::new();
+            arr.try_reserve(len)
+                .map_err(|_| InfernixError::GgufParseError(
+                    format!("Failed to allocate metadata array with {} elements", len)
+                ))?;
+
+            for _ in 0..len {
+                arr.push(read_metadata_value(reader, elem_type)?);
+            }
+            Ok(MetadataValue::Array(arr))
+        }
+        _ => Err(InfernixError::GgufParseError(
+            format!("Unknown metadata type: {vtype}")
+        )),
+    }
+}
+
+fn ggml_to_dtype(ggml_type: u32) -> Option<DType> {
+    match ggml_type {
+        GGML_TYPE_F32 => Some(DType::F32),
+        GGML_TYPE_F16 => Some(DType::F16),
+        GGML_TYPE_BF16 => Some(DType::Bf16),
+        GGML_TYPE_Q4_0 => Some(DType::Q4_0),
+        GGML_TYPE_Q4_1 => Some(DType::Q4_1),
+        GGML_TYPE_Q5_0 => Some(DType::Q5_0),
+        GGML_TYPE_Q5_1 => Some(DType::Q5_1),
+        GGML_TYPE_Q8_0 => Some(DType::Q8_0),
+        GGML_TYPE_Q8_1 => Some(DType::Q8_1),
+        GGML_TYPE_Q2_K => Some(DType::Q2_K),
+        GGML_TYPE_Q3_K => Some(DType::Q3_K),
+        GGML_TYPE_Q4_K => Some(DType::Q4_K),
+        GGML_TYPE_Q5_K => Some(DType::Q5_K),
+        GGML_TYPE_Q6_K => Some(DType::Q6_K),
+        GGML_TYPE_Q8_K => Some(DType::Q8_K),
+        GGML_TYPE_IQ2_XXS => Some(DType::IQ2_XXS),
+        GGML_TYPE_IQ2_XS => Some(DType::IQ2_XS),
+        GGML_TYPE_IQ3_XXS => Some(DType::IQ3_XXS),
+        GGML_TYPE_IQ1_S => Some(DType::IQ1_S),
+        GGML_TYPE_IQ4_NL => Some(DType::IQ4_NL),
+        GGML_TYPE_IQ3_S => Some(DType::IQ3_S),
+        GGML_TYPE_IQ2_S => Some(DType::IQ2_S),
+        GGML_TYPE_IQ4_XS => Some(DType::IQ4_XS),
+        _ => None,
+    }
+}
+
+/// Calculate the total byte size of a tensor given its GGML dtype and element count.
+/// For quantized types, this accounts for block structure.
+fn tensor_byte_size(ggml_type: u32, n_elements: usize) -> Option<usize> {
+    let (block_elements, block_bytes) = match ggml_type {
+        // Unpacked types: 1 element = N bytes
+        GGML_TYPE_F32 => return n_elements.checked_mul(4),
+        GGML_TYPE_F16 | GGML_TYPE_BF16 => return n_elements.checked_mul(2),
+
+        // Quantized types: block_elements elements per block, block_bytes bytes per block
+        GGML_TYPE_Q4_0 => (32, 18),
+        GGML_TYPE_Q4_1 => (32, 20),
+        GGML_TYPE_Q5_0 => (32, 22),
+        GGML_TYPE_Q5_1 => (32, 24),
+        GGML_TYPE_Q8_0 => (32, 34),
+        GGML_TYPE_Q8_1 => (32, 40),
+        GGML_TYPE_Q2_K => (256, 84),
+        GGML_TYPE_Q3_K => (256, 110),
+        GGML_TYPE_Q4_K => (256, 144),
+        GGML_TYPE_Q5_K => (256, 176),
+        GGML_TYPE_Q6_K => (256, 210),
+        GGML_TYPE_Q8_K => (256, 352),
+        GGML_TYPE_IQ2_XXS => (256, 56),
+        GGML_TYPE_IQ2_XS => (256, 64),
+        GGML_TYPE_IQ3_XXS => (256, 72),
+        GGML_TYPE_IQ1_S => (256, 56),
+        GGML_TYPE_IQ4_NL => (32, 32),
+        GGML_TYPE_IQ3_S => (256, 80),
+        GGML_TYPE_IQ2_S => (256, 64),
+        GGML_TYPE_IQ4_XS => (256, 68),
+        _ => return None,
+    };
+
+    let n_blocks = (n_elements + block_elements - 1) / block_elements;
+    n_blocks.checked_mul(block_bytes)
+}

@@ -1,0 +1,13 @@
+//! Infernix Model — GGUF reader, SafeTensors loader, tokenizer wrapper, model registry.
+
+pub mod gguf;
+pub mod safetensors;
+pub mod registry;
+pub mod tokenizer;
+pub mod chat_template;
+pub mod synthetic_gguf;
+
+pub use gguf::GgufReader;
+pub use safetensors::{SafeTensorsFile, SafeTensorsLoader};
+pub use registry::{ModelArch, ModelType, ModelConfig, ModelRegistry};
+pub use tokenizer::TokenizerWrapper;

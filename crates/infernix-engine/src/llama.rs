@@ -1,0 +1,390 @@
+//! Llama model forward pass — from-scratch implementation.
+//!
+//! Loads weights from GGUF, runs the full transformer:
+//! RMSNorm → Attention → RMSNorm → FFN (SiLU gated)
+//! Supports GQA (grouped query attention), RoPE, and paged KV cache.
+
+use infernix_core::{ModelSpec, Result};
+use infernix_model::GgufReader;
+use infernix_tensor::ops;
+
+/// A single transformer layer's weights.
+struct LayerWeights {
+    // Attention
+    q_proj: Vec<f32>,      // (hidden, hidden)
+    k_proj: Vec<f32>,      // (hidden, num_kv_heads * head_dim)
+    v_proj: Vec<f32>,
+    o_proj: Vec<f32>,      // (hidden, hidden)
+    attn_norm: Vec<f32>,   // (hidden,)
+
+    // FFN
+    gate_proj: Vec<f32>,   // (hidden, intermediate)
+    up_proj: Vec<f32>,
+    down_proj: Vec<f32>,   // (intermediate, hidden)
+    ffn_norm: Vec<f32>,    // (hidden,)
+}
+
+/// Per-layer KV cache for incremental generation.
+struct KvLayerCache {
+    k: Vec<f32>,  // (num_kv_heads * head_dim) accumulated over sequence
+    v: Vec<f32>,
+}
+
+/// Full Llama model with all weights loaded into memory.
+pub struct LlamaModel {
+    // Embedding / output
+    embed_tokens: Vec<f32>,     // (vocab_size, hidden)
+    lm_head: Vec<f32>,          // (vocab_size, hidden) — often tied to embed
+    norm: Vec<f32>,             // (hidden,)
+
+    layers: Vec<LayerWeights>,
+
+    pub spec: ModelSpec,
+
+    // KV cache for incremental generation
+    kv_cache: Vec<KvLayerCache>,
+    kv_seq_len: usize,
+}
+
+impl LlamaModel {
+    /// Load a Llama model from a GGUF file.
+    pub fn from_gguf(gguf: &GgufReader) -> Result<Self> {
+        let arch = gguf.architecture();
+
+        // Read model dimensions from metadata
+        let num_layers = gguf.get_usize(&format!("{arch}.block_count"))
+            .or_else(|| gguf.get_usize(&format!("{arch}.n_layer")))
+            .unwrap_or(32);
+        let num_heads = gguf.get_usize(&format!("{arch}.attention.head_count"))
+            .unwrap_or(32);
+        let num_kv_heads = gguf.get_usize(&format!("{arch}.attention.head_count_kv"))
+            .unwrap_or(num_heads);
+        let hidden_size = gguf.get_usize(&format!("{arch}.embedding_length"))
+            .unwrap_or(4096);
+        let intermediate_size = gguf.get_usize(&format!("{arch}.feed_forward_length"))
+            .unwrap_or(11008);
+        let head_dim = hidden_size / num_heads;
+        let vocab_size = gguf.vocab_size();
+        let context_length = gguf.context_length();
+        let rms_norm_eps = gguf.metadata.get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1e-5);
+        let rope_theta = gguf.metadata.get(&format!("{arch}.rope.freq_base"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(10000.0);
+
+        tracing::info!(
+            "Loading Llama: {num_layers} layers, {num_heads} heads, {num_kv_heads} KV heads, \
+             {hidden_size} hidden, {intermediate_size} intermediate, {vocab_size} vocab"
+        );
+
+        // Load embedding — try with arch prefix first, then without
+        let embed_tokens = gguf.load_tensor_f32(&format!("{arch}.token_embd.weight"))
+            .or_else(|_| gguf.load_tensor_f32("token_embd.weight"))?;
+
+        // Load final norm
+        let norm = gguf.load_tensor_f32(&format!("{arch}.output_norm.weight"))
+            .or_else(|_| gguf.load_tensor_f32("output_norm.weight"))?;
+
+        // Load lm_head (may be tied to embedding)
+        let lm_head = gguf.load_tensor_f32(&format!("{arch}.output.weight"))
+            .or_else(|_| gguf.load_tensor_f32("output.weight"))
+            .unwrap_or(embed_tokens.clone());
+
+        // Detect prefix: some models use "arch.blk.N." others use just "blk.N."
+        let test_name = format!("{arch}.blk.0.attn_q.weight");
+        let use_arch_prefix = gguf.tensor_exists(&test_name);
+        let layer_prefix = if use_arch_prefix {
+            format!("{arch}.blk")
+        } else {
+            "blk".to_string()
+        };
+
+        tracing::info!("Tensor prefix: {}", if use_arch_prefix { arch } else { "none" });
+
+        // Load layers
+        let mut layers = Vec::with_capacity(num_layers);
+        for i in 0..num_layers {
+            let prefix = format!("{layer_prefix}.{i}");
+
+            let q_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_q.weight"))?;
+            let k_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_k.weight"))?;
+            let v_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_v.weight"))?;
+            let o_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_output.weight"))?;
+            let attn_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_norm.weight"))?;
+
+            let gate_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_gate.weight"))?;
+            let up_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_up.weight"))?;
+            let down_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_down.weight"))?;
+            let ffn_norm = gguf.load_tensor_f32(&format!("{prefix}.ffn_norm.weight"))?;
+
+            layers.push(LayerWeights {
+                q_proj, k_proj, v_proj, o_proj, attn_norm,
+                gate_proj, up_proj, down_proj, ffn_norm,
+            });
+        }
+
+        let spec = ModelSpec {
+            model_id: arch.to_string(),
+            architecture: arch.to_string(),
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            hidden_size,
+            intermediate_size,
+            vocab_size,
+            context_length,
+            rms_norm_eps,
+            rope_theta,
+            eos_token_id: gguf.eos_token_id(),
+            ..Default::default()
+        };
+
+        // Initialize empty KV cache for each layer
+        let kv_cache: Vec<KvLayerCache> = (0..num_layers).map(|_| KvLayerCache {
+            k: Vec::new(),
+            v: Vec::new(),
+        }).collect();
+
+        Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0 })
+    }
+
+    /// Forward pass: given token IDs, return logits for the last position.
+    /// This is the full autoregressive prefill + decode in one call.
+    /// Uses checked arithmetic to prevent capacity overflow on large models.
+    pub fn forward(&self, token_ids: &[u32]) -> Vec<f32> {
+        let hidden = self.spec.hidden_size;
+        let num_heads = self.spec.num_heads;
+        let seq_len = token_ids.len();
+
+        // Check for overflow before allocation
+        let _hidden_size = seq_len.checked_mul(hidden)
+            .expect("Forward pass overflow: seq_len * hidden_size exceeds usize::MAX");
+        let _vocab_size = seq_len.checked_mul(self.spec.vocab_size)
+            .expect("Forward pass overflow: seq_len * vocab_size exceeds usize::MAX");
+        let num_kv_heads = self.spec.num_kv_heads;
+        let head_dim = self.spec.head_dim;
+        let seq_len = token_ids.len();
+        let _head_ratio = num_heads / num_kv_heads;
+
+        // Embedding lookup
+        let mut h = vec![0.0f32; seq_len * hidden];
+        for (pos, &tok) in token_ids.iter().enumerate() {
+            let tok_idx = tok as usize;
+            if tok_idx < self.spec.vocab_size {
+                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
+                h[pos * hidden..(pos + 1) * hidden].copy_from_slice(src);
+            }
+        }
+
+        // Process through transformer layers
+        for layer in &self.layers {
+            // RMSNorm before attention
+            let normed = ops::rms_norm(&h, &layer.attn_norm, self.spec.rms_norm_eps);
+            let normed = normed.as_slice();
+
+            // Q, K, V projections
+            // GGUF weights are stored as [out_features, in_features], need transposed matmul
+            // C = A @ B^T where B is [out, in], so we do matmul_transb
+            let q = ops::matmul_transb(normed, &layer.q_proj, seq_len, hidden, hidden);
+            let k = ops::matmul_transb(normed, &layer.k_proj, seq_len, hidden, num_kv_heads * head_dim);
+            let v = ops::matmul_transb(normed, &layer.v_proj, seq_len, hidden, num_kv_heads * head_dim);
+
+            let mut q_data = q.as_slice().to_vec();
+            let mut k_data = k.as_slice().to_vec();
+
+            // Apply RoPE to each position
+            for pos in 0..seq_len {
+                let q_start = pos * hidden;
+                let k_start = pos * num_kv_heads * head_dim;
+                ops::rope_inplace(&mut q_data[q_start..q_start + hidden], head_dim, pos, self.spec.rope_theta);
+                ops::rope_inplace(&mut k_data[k_start..k_start + num_kv_heads * head_dim], head_dim, pos, self.spec.rope_theta);
+            }
+
+            // Scaled dot-product attention
+            let attn_out = ops::scaled_dot_product_attention(
+                &q_data, &k_data, v.as_slice(),
+                1, num_heads, num_kv_heads, seq_len, seq_len, head_dim,
+            );
+
+            // Output projection (GGUF weights are [out, in])
+            let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
+
+            // Residual connection
+            let h_attn = ops::add(&h, attn_proj.as_slice());
+            let h_attn_vec = h_attn.as_slice().to_vec();
+
+            // RMSNorm before FFN
+            let normed2 = ops::rms_norm(&h_attn_vec, &layer.ffn_norm, self.spec.rms_norm_eps);
+            let normed2 = normed2.as_slice();
+
+            // FFN: SiLU gated (GGUF weights are [out, in])
+            let gate = ops::matmul_transb(normed2, &layer.gate_proj, seq_len, hidden, self.spec.intermediate_size);
+            let up = ops::matmul_transb(normed2, &layer.up_proj, seq_len, hidden, self.spec.intermediate_size);
+            let silu_gate = ops::silu(gate.as_slice());
+            let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
+            let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
+
+            // Residual
+            h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
+        }
+
+        // Final RMSNorm
+        let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
+
+        // Get logits for the last token only (GGUF lm_head is [vocab, hidden])
+        let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
+        let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
+
+        logits.as_slice().to_vec()
+    }
+
+    /// Incremental forward pass with KV cache.
+    /// During prefill: processes all tokens, stores K/V in cache.
+    /// During decode: processes only the new token, appends K/V to cache.
+    /// Returns logits for the last token only.
+    pub fn forward_incremental(&mut self, token_ids: &[u32], is_prefill: bool) -> Vec<f32> {
+        let hidden = self.spec.hidden_size;
+        let num_heads = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let head_dim = self.spec.head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let seq_len = token_ids.len();
+        let start_pos = if is_prefill { 0 } else { self.kv_seq_len };
+
+        // Embedding lookup
+        let mut h = vec![0.0f32; seq_len * hidden];
+        for (i, &tok) in token_ids.iter().enumerate() {
+            let tok_idx = tok as usize;
+            if tok_idx < self.spec.vocab_size {
+                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
+                h[i * hidden..(i + 1) * hidden].copy_from_slice(src);
+            }
+        }
+
+        // Process through transformer layers
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // RMSNorm before attention
+            let normed = ops::rms_norm(&h, &layer.attn_norm, self.spec.rms_norm_eps);
+            let normed = normed.as_slice();
+
+            // Q, K, V projections (only for new tokens)
+            let q = ops::matmul_transb(normed, &layer.q_proj, seq_len, hidden, hidden);
+            let k = ops::matmul_transb(normed, &layer.k_proj, seq_len, hidden, kv_dim);
+            let v = ops::matmul_transb(normed, &layer.v_proj, seq_len, hidden, kv_dim);
+
+            let mut q_data = q.as_slice().to_vec();
+            let mut k_data = k.as_slice().to_vec();
+            let v_data = v.as_slice().to_vec();
+
+            // Apply RoPE to each position
+            for i in 0..seq_len {
+                let pos = start_pos + i;
+                let q_start = i * hidden;
+                let k_start = i * kv_dim;
+                ops::rope_inplace(&mut q_data[q_start..q_start + hidden], head_dim, pos, self.spec.rope_theta);
+                ops::rope_inplace(&mut k_data[k_start..k_start + kv_dim], head_dim, pos, self.spec.rope_theta);
+            }
+
+            // Store K/V in cache
+            let cache = &mut self.kv_cache[layer_idx];
+            if is_prefill {
+                cache.k = k_data.clone();
+                cache.v = v_data.clone();
+            } else {
+                cache.k.extend_from_slice(&k_data);
+                cache.v.extend_from_slice(&v_data);
+            }
+
+            // Attention: Q attends to all cached K/V
+            let total_len = start_pos + seq_len;
+            let attn_out = ops::scaled_dot_product_attention(
+                &q_data, &cache.k, &cache.v,
+                seq_len, num_heads, num_kv_heads, total_len, seq_len, head_dim,
+            );
+
+            // Output projection
+            let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
+
+            // Residual connection
+            let h_attn = ops::add(&h, attn_proj.as_slice());
+            let h_attn_vec = h_attn.as_slice().to_vec();
+
+            // RMSNorm before FFN
+            let normed2 = ops::rms_norm(&h_attn_vec, &layer.ffn_norm, self.spec.rms_norm_eps);
+            let normed2 = normed2.as_slice();
+
+            // FFN: SiLU gated
+            let gate = ops::matmul_transb(normed2, &layer.gate_proj, seq_len, hidden, self.spec.intermediate_size);
+            let up = ops::matmul_transb(normed2, &layer.up_proj, seq_len, hidden, self.spec.intermediate_size);
+            let silu_gate = ops::silu(gate.as_slice());
+            let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
+            let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
+
+            // Residual
+            h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
+        }
+
+        // Update sequence length
+        self.kv_seq_len = start_pos + seq_len;
+
+        // Final RMSNorm
+        let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
+
+        // Get logits for the last token only
+        let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
+        let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
+
+        logits.as_slice().to_vec()
+    }
+
+    /// Generate tokens with KV cache — incremental forward pass.
+    /// Processes prompt tokens first (prefill), then generates one token at a time
+    /// using the cached K/V from previous tokens.
+    pub fn generate(&mut self, prompt_ids: &[u32], max_new_tokens: usize) -> Vec<u32> {
+        let vocab_size = self.spec.vocab_size;
+
+        // Prefill: process all prompt tokens at once, populate KV cache
+        let prefill_logits = self.forward_incremental(prompt_ids, true);
+
+        // Initialize output with prompt IDs
+        let mut all_ids = prompt_ids.to_vec();
+
+        // Sample first token from prefill logits
+        let mut best_id = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &val) in prefill_logits.iter().take(vocab_size).enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_id = i as u32;
+            }
+        }
+        all_ids.push(best_id);
+
+        // Generate remaining tokens one at a time using incremental forward
+        for _ in 1..max_new_tokens {
+            // Decode: process only the new token
+            let logits = self.forward_incremental(&[best_id], false);
+
+            let mut best_id_new = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &val) in logits.iter().take(vocab_size).enumerate() {
+                if val > best_val {
+                    best_val = val;
+                    best_id_new = i as u32;
+                }
+            }
+
+            // Check for EOS token
+            if best_id_new == self.spec.eos_token_id {
+                break;
+            }
+
+            best_id = best_id_new;
+            all_ids.push(best_id);
+        }
+
+        all_ids
+    }
+}

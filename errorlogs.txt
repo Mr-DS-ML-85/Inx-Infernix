@@ -1,0 +1,756 @@
+warning: variant `Q6_K` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:65:5
+   |
+65 |     Q6_K,
+   |     ^^^^ help: convert the identifier to upper camel case: `Q6K`
+   |
+   = note: `#[warn(non_camel_case_types)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variant `Q4_K` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:70:5
+   |
+70 |     Q4_K,
+   |     ^^^^ help: convert the identifier to upper camel case: `Q4K`
+
+warning: variant `Q4_K_M` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:71:5
+   |
+71 |     Q4_K_M,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Q4KM`
+
+warning: variant `Q4_K_S` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:72:5
+   |
+72 |     Q4_K_S,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Q4KS`
+
+warning: variant `Q3_K` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:73:5
+   |
+73 |     Q3_K,
+   |     ^^^^ help: convert the identifier to upper camel case: `Q3K`
+
+warning: variant `Q3_K_M` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:74:5
+   |
+74 |     Q3_K_M,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Q3KM`
+
+warning: variant `Q3_K_S` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:75:5
+   |
+75 |     Q3_K_S,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Q3KS`
+
+warning: variant `Q2_K` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:76:5
+   |
+76 |     Q2_K,
+   |     ^^^^ help: convert the identifier to upper camel case: `Q2K`
+
+warning: variant `IQ4_XS` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:77:5
+   |
+77 |     IQ4_XS,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Iq4Xs`
+
+warning: variant `IQ3_XS` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:78:5
+   |
+78 |     IQ3_XS,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Iq3Xs`
+
+warning: variant `IQ2_XS` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:79:5
+   |
+79 |     IQ2_XS,
+   |     ^^^^^^ help: convert the identifier to upper camel case: `Iq2Xs`
+
+warning: variant `IQ1_S` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:80:5
+   |
+80 |     IQ1_S,
+   |     ^^^^^ help: convert the identifier to upper camel case: `Iq1S`
+
+warning: variant `IQ1_M` should have an upper camel case name
+  --> crates/infernix-tensor/src/quant.rs:81:5
+   |
+81 |     IQ1_M,
+   |     ^^^^^ help: convert the identifier to upper camel case: `Iq1M`
+
+warning: unused import: `LaunchConfig`
+ --> crates/infernix-tensor/src/cuda.rs:4:64
+  |
+4 | use cudarc::driver::safe::{CudaContext, CudaStream, CudaSlice, LaunchConfig};
+  |                                                                ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling axum v0.8.9
+warning: `infernix-tensor` (lib) generated 14 warnings (run `cargo fix --lib -p infernix-tensor` to apply 1 suggestion)
+   Compiling infernix-model v0.1.0 (/home/irfanmahir/Documents/infernix/infernix-rs/crates/infernix-model)
+warning: unused import: `Seek`
+  --> crates/infernix-model/src/safetensors.rs:22:21
+   |
+22 | use std::io::{Read, Seek};
+   |                     ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling infernix-engine v0.1.0 (/home/irfanmahir/Documents/infernix/infernix-rs/crates/infernix-engine)
+warning: unused import: `crate::sampler::Sampler`
+  --> crates/infernix-engine/src/backends/turbo.rs:21:5
+   |
+21 | use crate::sampler::Sampler;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Path`
+  --> crates/infernix-engine/src/ollm.rs:14:17
+   |
+14 | use std::path::{Path, PathBuf};
+   |                 ^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> crates/infernix-engine/src/ollm.rs:15:5
+   |
+15 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `SafeTensorsFile`
+  --> crates/infernix-engine/src/ollm.rs:18:54
+   |
+18 | use infernix_model::safetensors::{SafeTensorsLoader, SafeTensorsFile};
+   |                                                      ^^^^^^^^^^^^^^^
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:148:18
+    |
+148 |         hidden = rms_norm(&residual_block(&attn, &residual), &layer.self_attn_layer_norm_weight, d, config.layer_norm_eps);
+    |                  ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+    = note: `#[warn(ambiguous_glob_imports)]` (part of `#[warn(future_incompatible)]`) on by default
+
+warning: `silu` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:156:35
+    |
+156 |             let gated: Vec<f32> = silu(&gate).iter().zip(up.iter()).map(|(&g, &u)| g * u).collect();
+    |                                   ^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `silu` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `silu` to disambiguate
+note: `silu` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `silu` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:163:18
+    |
+163 |         hidden = rms_norm(&residual_block(&ffn_out, &residual), &layer.ffn_layer_norm_weight, d, config.layer_norm_eps);
+    |                  ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:167:5
+    |
+167 |     rms_norm(&hidden, &weights.enc_final_layer_norm_weight, d, config.layer_norm_eps)
+    |     ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:198:18
+    |
+198 |         hidden = rms_norm(&residual_block(&attn, &residual), &layer.self_attn_layer_norm_weight, d, config.layer_norm_eps);
+    |                  ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:212:22
+    |
+212 |             hidden = rms_norm(&residual_block(&attn, &residual), cn, d, config.layer_norm_eps);
+    |                      ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: `silu` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:220:35
+    |
+220 |             let gated: Vec<f32> = silu(&gate).iter().zip(up.iter()).map(|(&g, &u)| g * u).collect();
+    |                                   ^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `silu` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `silu` to disambiguate
+note: `silu` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `silu` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:226:18
+    |
+226 |         hidden = rms_norm(&residual_block(&ffn_out, &residual), &layer.ffn_layer_norm_weight, d, config.layer_norm_eps);
+    |                  ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: `rms_norm` is ambiguous
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:230:5
+    |
+230 |     rms_norm(&hidden, &weights.dec_final_layer_norm_weight, d, config.layer_norm_eps)
+    |     ^^^^^^^^ ambiguous name
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #114095 <https://github.com/rust-lang/rust/issues/114095>
+    = note: ambiguous because of multiple glob imports of a name in the same module
+note: `rms_norm` could refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:9:5
+    |
+  9 | use infernix_tensor::nn_ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+note: `rms_norm` could also refer to the function imported here
+   --> crates/infernix-engine/src/models/encoder_decoder.rs:10:5
+    |
+ 10 | use infernix_tensor::ops::*;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    = help: consider adding an explicit import of `rms_norm` to disambiguate
+
+warning: unused import: `self`
+  --> crates/infernix-engine/src/models/diffusion.rs:13:31
+   |
+13 | use infernix_tensor::nn_ops::{self, *};
+   |                               ^^^^
+
+warning: variant `Q4_K` should have an upper camel case name
+  --> crates/infernix-engine/src/llama_cuda.rs:43:5
+   |
+43 |     Q4_K,   // 144 bytes / 256 weights
+   |     ^^^^ help: convert the identifier to upper camel case: `Q4K`
+   |
+   = note: `#[warn(non_camel_case_types)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variant `Q5_K` should have an upper camel case name
+  --> crates/infernix-engine/src/llama_cuda.rs:44:5
+   |
+44 |     Q5_K,   // 176 bytes / 256 weights
+   |     ^^^^ help: convert the identifier to upper camel case: `Q5K`
+
+warning: variant `Q6_K` should have an upper camel case name
+  --> crates/infernix-engine/src/llama_cuda.rs:45:5
+   |
+45 |     Q6_K,   // 210 bytes / 256 weights
+   |     ^^^^ help: convert the identifier to upper camel case: `Q6K`
+
+warning: variant `Q2_K` should have an upper camel case name
+  --> crates/infernix-engine/src/llama_cuda.rs:46:5
+   |
+46 |     Q2_K,   // 84 bytes / 256 weights
+   |     ^^^^ help: convert the identifier to upper camel case: `Q2K`
+
+warning: variant `Q3_K` should have an upper camel case name
+  --> crates/infernix-engine/src/llama_cuda.rs:47:5
+   |
+47 |     Q3_K,   // 110 bytes / 256 weights
+   |     ^^^^ help: convert the identifier to upper camel case: `Q3K`
+
+warning: unused variable: `start`
+  --> crates/infernix-engine/src/backends/turbo.rs:77:13
+   |
+77 |         let start = std::time::Instant::now();
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_start`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `model`
+  --> crates/infernix-engine/src/backends/turbo.rs:78:13
+   |
+78 |         let model = self.model.as_ref()
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_model`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/turbo.rs:76:30
+   |
+76 |     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+   |                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `model`
+  --> crates/infernix-engine/src/backends/hybrid.rs:76:13
+   |
+76 |         let model = self.model.as_ref()
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_model`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/hybrid.rs:74:30
+   |
+74 |     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+   |                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `spec`
+  --> crates/infernix-engine/src/backends/openvino.rs:41:36
+   |
+41 |     async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
+   |                                    ^^^^ help: if this is intentional, prefix it with an underscore: `_spec`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/openvino.rs:56:30
+   |
+56 |     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+   |                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/openvino.rs:60:35
+   |
+60 |     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+   |                                   ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `spec`
+  --> crates/infernix-engine/src/backends/distributed.rs:39:36
+   |
+39 |     async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
+   |                                    ^^^^ help: if this is intentional, prefix it with an underscore: `_spec`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/distributed.rs:54:30
+   |
+54 |     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+   |                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/distributed.rs:58:35
+   |
+58 |     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+   |                                   ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `spec`
+  --> crates/infernix-engine/src/backends/mlx_backend.rs:41:36
+   |
+41 |     async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
+   |                                    ^^^^ help: if this is intentional, prefix it with an underscore: `_spec`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/mlx_backend.rs:56:30
+   |
+56 |     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+   |                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `request`
+  --> crates/infernix-engine/src/backends/mlx_backend.rs:60:35
+   |
+60 |     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+   |                                   ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_request`
+
+warning: unused variable: `seq_len`
+   --> crates/infernix-engine/src/ollm.rs:459:5
+    |
+459 |     seq_len: usize,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_seq_len`
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/lite.rs:23:5
+   |
+20 | pub struct LiteBackend {
+   |            ----------- field in this struct
+...
+23 |     config: InfernixConfig,
+   |     ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/turbo.rs:27:5
+   |
+25 | pub struct TurboBackend {
+   |            ------------ field in this struct
+26 |     model: Option<LlamaGpuModel>,
+27 |     config: InfernixConfig,
+   |     ^^^^^^
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/hybrid.rs:22:5
+   |
+20 | pub struct HybridBackend {
+   |            ------------- field in this struct
+21 |     model: Option<LlamaModel>,
+22 |     config: InfernixConfig,
+   |     ^^^^^^
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/openvino.rs:16:5
+   |
+15 | pub struct OpenVinoBackend {
+   |            --------------- field in this struct
+16 |     config: InfernixConfig,
+   |     ^^^^^^
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/distributed.rs:15:5
+   |
+14 | pub struct DistributedBackend {
+   |            ------------------ field in this struct
+15 |     config: InfernixConfig,
+   |     ^^^^^^
+
+warning: field `config` is never read
+  --> crates/infernix-engine/src/backends/mlx_backend.rs:16:5
+   |
+15 | pub struct MlxBackend {
+   |            ---------- field in this struct
+16 |     config: InfernixConfig,
+   |     ^^^^^^
+
+warning: field `token_count` is never read
+  --> crates/infernix-engine/src/kv_cache.rs:11:5
+   |
+ 8 | struct PrefixNode {
+   |        ---------- field in this struct
+...
+11 |     token_count: usize,
+   |     ^^^^^^^^^^^
+
+warning: fields `betas` and `alphas` are never read
+  --> crates/infernix-engine/src/dflash.rs:64:5
+   |
+62 | pub struct NoiseSchedule {
+   |            ------------- fields in this struct
+63 |     /// Betas for each diffusion step
+64 |     betas: Vec<f32>,
+   |     ^^^^^
+65 |     /// Alphas (1 - beta)
+66 |     alphas: Vec<f32>,
+   |     ^^^^^^
+   |
+   = note: `NoiseSchedule` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: multiple fields are never read
+   --> crates/infernix-engine/src/dflash.rs:145:5
+    |
+143 | struct DraftWeights {
+    |        ------------ fields in this struct
+144 |     /// Embedding for draft tokens
+145 |     embed: Vec<f32>,
+    |     ^^^^^
+146 |     /// Cross-attention projection (target features → draft features)
+147 |     cross_attn_q: Vec<f32>,
+    |     ^^^^^^^^^^^^
+148 |     cross_attn_k: Vec<f32>,
+    |     ^^^^^^^^^^^^
+149 |     cross_attn_v: Vec<f32>,
+    |     ^^^^^^^^^^^^
+150 |     cross_attn_o: Vec<f32>,
+    |     ^^^^^^^^^^^^
+151 |     /// Self-attention for draft tokens
+152 |     self_attn_q: Vec<f32>,
+    |     ^^^^^^^^^^^
+153 |     self_attn_k: Vec<f32>,
+    |     ^^^^^^^^^^^
+154 |     self_attn_v: Vec<f32>,
+    |     ^^^^^^^^^^^
+155 |     self_attn_o: Vec<f32>,
+    |     ^^^^^^^^^^^
+156 |     /// FFN layers
+157 |     ffn_gate: Vec<f32>,
+    |     ^^^^^^^^
+158 |     ffn_up: Vec<f32>,
+    |     ^^^^^^
+159 |     ffn_down: Vec<f32>,
+    |     ^^^^^^^^
+160 |     /// Layer norms
+161 |     norm1: Vec<f32>,
+    |     ^^^^^
+162 |     norm2: Vec<f32>,
+    |     ^^^^^
+...
+167 |     num_heads: usize,
+    |     ^^^^^^^^^
+168 |     head_dim: usize,
+    |     ^^^^^^^^
+
+warning: fields `local_node_id` and `pending_results` are never read
+   --> crates/infernix-engine/src/distributed.rs:158:5
+    |
+152 | pub struct DistributedCoordinator {
+    |            ---------------------- fields in this struct
+...
+158 |     local_node_id: String,
+    |     ^^^^^^^^^^^^^
+...
+162 |     pending_results: Arc<Mutex<HashMap<String, mpsc::Receiver<Vec<f32>>>>>,
+    |     ^^^^^^^^^^^^^^^
+
+warning: fields `local_node_id`, `listen_addr`, and `heartbeat_interval_ms` are never read
+   --> crates/infernix-engine/src/distributed.rs:457:5
+    |
+456 | pub struct PeerDiscovery {
+    |            ------------- fields in this struct
+457 |     local_node_id: String,
+    |     ^^^^^^^^^^^^^
+458 |     listen_addr: SocketAddr,
+    |     ^^^^^^^^^^^
+459 |     discovered_peers: RwLock<HashMap<String, ClusterPeer>>,
+460 |     heartbeat_interval_ms: u64,
+    |     ^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `connections` is never read
+   --> crates/infernix-engine/src/distributed.rs:500:5
+    |
+492 | pub struct RdmaManager {
+    |            ----------- field in this struct
+...
+500 |     connections: HashMap<String, RdmaConnection>,
+    |     ^^^^^^^^^^^
+
+warning: function `resnet_basic_block` is never used
+   --> crates/infernix-engine/src/models/vision.rs:100:4
+    |
+100 | fn resnet_basic_block(
+    |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `unet_resnet_block` is never used
+  --> crates/infernix-engine/src/models/diffusion.rs:70:4
+   |
+70 | fn unet_resnet_block(
+   |    ^^^^^^^^^^^^^^^^^
+
+warning: function `unet_cross_attention` is never used
+   --> crates/infernix-engine/src/models/diffusion.rs:112:4
+    |
+112 | fn unet_cross_attention(
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `backend` and `model_dir` are never read
+  --> crates/infernix-engine/src/pipeline.rs:35:5
+   |
+25 | pub struct InferencePipeline {
+   |            ----------------- fields in this struct
+...
+35 |     backend: Box<dyn Backend>,
+   |     ^^^^^^^
+...
+41 |     model_dir: PathBuf,
+   |     ^^^^^^^^^
+
+warning: fields `gate_proj_f32`, `up_proj_f32`, and `down_proj_f32` are never read
+  --> crates/infernix-engine/src/llama_cuda.rs:69:5
+   |
+57 | struct GpuLayerWeights {
+   |        --------------- fields in this struct
+...
+69 |     gate_proj_f32: CudaSlice<f32>,
+   |     ^^^^^^^^^^^^^
+70 |     up_proj_f32: CudaSlice<f32>,
+   |     ^^^^^^^^^^^
+71 |     down_proj_f32: CudaSlice<f32>,
+   |     ^^^^^^^^^^^^^
+
+warning: multiple methods are never used
+   --> crates/infernix-engine/src/llama_cuda.rs:443:8
+    |
+ 89 | impl LlamaGpuModel {
+    | ------------------ methods in this implementation
+...
+443 |     fn gpu_rms_norm(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^^^^^^
+...
+478 |     fn gpu_gemv_f32(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, rows: usize, cols: usize) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^^^^^^
+...
+507 |     fn gpu_gemv_quantized(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, rows: usize, cols: usize, num_blocks: usize) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^^^^^^^^^^^^
+...
+582 |     fn gpu_gemv_quantized_with_residual(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+591 |     fn gpu_rope(&self, data: &CudaSlice<f32>, num_heads: usize, head_dim: usize, pos: usize) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^^
+...
+632 |     fn gpu_attention(
+    |        ^^^^^^^^^^^^^
+...
+681 |     fn gpu_add(&self, a: &CudaSlice<f32>, b: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^
+...
+705 |     fn gpu_add_inplace(&self, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>) -> Result<()> {
+    |        ^^^^^^^^^^^^^^^
+...
+730 |     fn gpu_fused_silu_mul(&self, gate: &CudaSlice<f32>, up: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    |        ^^^^^^^^^^^^^^^^^^
+...
+811 |     fn gpu_gemv_quantized_into(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize) -> Result<()> {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+...
+884 |     fn gpu_add_into(&self, a: &CudaSlice<f32>, b: &CudaSlice<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
+    |        ^^^^^^^^^^^^
+...
+918 |     fn gpu_fused_silu_mul_into(&self, gate: &CudaSlice<f32>, up: &CudaSlice<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `infernix-model` (lib) generated 1 warning (run `cargo fix --lib -p infernix-model` to apply 1 suggestion)
+warning: `infernix-engine` (lib) generated 52 warnings (run `cargo fix --lib -p infernix-engine` to apply 20 suggestions)
+   Compiling infernix-api v0.1.0 (/home/irfanmahir/Documents/infernix/infernix-rs/crates/infernix-api)
+   Compiling infernix-py v0.1.0 (/home/irfanmahir/Documents/infernix/infernix-rs/crates/infernix-py)
+warning: unused import: `pyo3::types::PyDict`
+ --> crates/infernix-py/src/lib.rs:4:5
+  |
+4 | use pyo3::types::PyDict;
+  |     ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `TokenOutput`
+ --> crates/infernix-py/src/lib.rs:6:53
+  |
+6 | use infernix_core::{InfernixConfig, RequestContext, TokenOutput};
+  |                                                     ^^^^^^^^^^^
+
+warning: unused import: `futures::stream::Stream`
+  --> crates/infernix-api/src/server.rs:13:5
+   |
+13 | use futures::stream::Stream;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `text`
+  --> crates/infernix-py/src/lib.rs:72:24
+   |
+72 |     fn tokenize(&self, text: &str) -> PyResult<Vec<u32>> {
+   |                        ^^^^ help: if this is intentional, prefix it with an underscore: `_text`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `model`
+   --> crates/infernix-api/src/main.rs:159:26
+    |
+159 |         Commands::Pull { model } => {
+    |                          ^^^^^ help: try ignoring the field: `model: _`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `tools` and `n` are never read
+  --> crates/infernix-api/src/server.rs:46:5
+   |
+28 | struct ChatCompletionRequest {
+   |        --------------------- fields in this struct
+...
+46 |     tools: Option<Vec<serde_json::Value>>,
+   |     ^^^^^
+47 |     #[serde(default = "default_n")]
+48 |     n: usize,
+   |     ^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `infernix-py` (lib) generated 3 warnings (run `cargo fix --lib -p infernix-py` to apply 3 suggestions)
+warning: `infernix-api` (bin "infernix") generated 3 warnings (run `cargo fix --bin "infernix" -p infernix-api` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 16.50s
+warning: the following packages contain code that will be rejected by a future version of Rust: infernix-engine v0.1.0 (/home/irfanmahir/Documents/infernix/infernix-rs/crates/infernix-engine)
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+irfanmahir@pop-os:~/Documents/infernix/infernix-rs$

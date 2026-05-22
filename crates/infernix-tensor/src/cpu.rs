@@ -1,0 +1,550 @@
+//! CPU tensor storage — f32-based with dequantization support.
+
+use std::alloc::{Layout, alloc, dealloc};
+
+/// CPU tensor storage backed by a heap-allocated f32 buffer.
+#[derive(Debug)]
+pub struct CpuStorage {
+    ptr: *mut f32,
+    len: usize,
+    capacity: usize,
+}
+
+unsafe impl Send for CpuStorage {}
+unsafe impl Sync for CpuStorage {}
+
+impl CpuStorage {
+    /// Allocate a zeroed f32 buffer of `len` elements.
+    pub fn zeros(len: usize) -> Self {
+        let layout = Layout::array::<f32>(len).expect("invalid layout");
+        let ptr = unsafe { alloc(layout) as *mut f32 };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        Self { ptr, len, capacity: len }
+    }
+
+    /// Allocate uninitialized f32 buffer.
+    pub fn uninit(len: usize) -> Self {
+        let layout = Layout::array::<f32>(len).expect("invalid layout");
+        let ptr = unsafe { alloc(layout) as *mut f32 };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Self { ptr, len, capacity: len }
+    }
+
+    /// Create from a Vec<f32>.
+    pub fn from_vec(mut v: Vec<f32>) -> Self {
+        let ptr = v.as_mut_ptr();
+        let len = v.len();
+        let capacity = v.capacity();
+        std::mem::forget(v);
+        Self { ptr, len, capacity }
+    }
+
+    /// Create from a slice.
+    pub fn from_slice(data: &[f32]) -> Self {
+        let s = Self::zeros(data.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), s.ptr, data.len());
+        }
+        s
+    }
+
+    /// View as a slice.
+    pub fn as_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// View as a mutable slice.
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Convert to Vec<f32>.
+    pub fn to_vec(&self) -> Vec<f32> {
+        self.as_slice().to_vec()
+    }
+
+    /// Get element at index.
+    pub fn get(&self, idx: usize) -> f32 {
+        assert!(idx < self.len, "index {idx} out of bounds (len={})", self.len);
+        unsafe { *self.ptr.add(idx) }
+    }
+
+    /// Set element at index.
+    pub fn set(&mut self, idx: usize, val: f32) {
+        assert!(idx < self.len, "index {idx} out of bounds (len={})", self.len);
+        unsafe { *self.ptr.add(idx) = val; }
+    }
+
+    /// Convert f16 bytes to f32 storage.
+    pub fn from_f16_bytes(data: &[u8]) -> Self {
+        assert!(data.len() % 2 == 0, "f16 data must be even length");
+        let n = data.len() / 2;
+        let mut out = Self::zeros(n);
+        for i in 0..n {
+            let bits = u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
+            let val = half::f16::from_bits(bits);
+            out.set(i, val.to_f32());
+        }
+        out
+    }
+
+    /// Convert bf16 bytes to f32 storage.
+    pub fn from_bf16_bytes(data: &[u8]) -> Self {
+        assert!(data.len() % 2 == 0, "bf16 data must be even length");
+        let n = data.len() / 2;
+        let mut out = Self::zeros(n);
+        for i in 0..n {
+            let bits = u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
+            // bf16: shift left 16 bits to get f32
+            let f32_bits = (bits as u32) << 16;
+            let val = f32::from_bits(f32_bits);
+            out.set(i, val);
+        }
+        out
+    }
+
+    /// Dequantize Q4_0 block to f32.
+    /// Block format: [scale: f16 (2 bytes), weights: 16 nibbles (8 bytes)] = 10 bytes per block
+    pub fn from_q4_0(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 32;
+        let block_bytes = 18; // 2 (scale) + 16 (packed 4-bit)
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let offset = b * block_bytes;
+            if offset + block_bytes > data.len() { break; }
+
+            let scale = half::f16::from_bits(u16::from_le_bytes([data[offset], data[offset + 1]])).to_f32();
+
+            for i in 0..16 {
+                let byte_idx = offset + 2 + i;
+                if byte_idx >= data.len() { break; }
+                let packed = data[byte_idx];
+                let lo = (packed & 0x0F) as i8 - 8;
+                let hi = ((packed >> 4) & 0x0F) as i8 - 8;
+
+                let idx_lo = b * block_size + i * 2;
+                let idx_hi = b * block_size + i * 2 + 1;
+
+                if idx_lo < num_elements {
+                    out.set(idx_lo, scale * lo as f32);
+                }
+                if idx_hi < num_elements {
+                    out.set(idx_hi, scale * hi as f32);
+                }
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q4_1 block to f32.
+    /// Block format: [scale: f16, offset: f16, weights: 16 nibbles] = 20 bytes per block
+    pub fn from_q4_1(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 32;
+        let block_bytes = 20;
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            let m = half::f16::from_bits(u16::from_le_bytes([data[off+2], data[off+3]])).to_f32();
+            for i in 0..16 {
+                let packed = data[off + 4 + i];
+                let lo = (packed & 0x0F) as f32;
+                let hi = ((packed >> 4) & 0x0F) as f32;
+                let idx_lo = b * block_size + i * 2;
+                let idx_hi = b * block_size + i * 2 + 1;
+                if idx_lo < num_elements { out.set(idx_lo, d * lo + m); }
+                if idx_hi < num_elements { out.set(idx_hi, d * hi + m); }
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q5_1 block to f32.
+    /// Block format: [scale: f16, offset: f16, qh: 4 bytes, qs: 16 bytes] = 24 bytes per block
+    pub fn from_q5_1(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 32;
+        let block_bytes = 24;
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            let m = half::f16::from_bits(u16::from_le_bytes([data[off+2], data[off+3]])).to_f32();
+            let qh = u32::from_le_bytes([data[off+4], data[off+5], data[off+6], data[off+7]]);
+            let qs = &data[off+8..off+24];
+            for i in 0..32 {
+                let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
+                let hi = ((qh >> i) & 1) as u8;
+                let q = lo | (hi << 4);
+                let base = b * block_size + i;
+                if base < num_elements { out.set(base, d * q as f32 + m); }
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q8_0 block to f32.
+    /// Block format: [scale: f16 (2 bytes), weights: 32 x i8 (32 bytes)] = 34 bytes per block
+    pub fn from_q8_0(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 32;
+        let block_bytes = 34;
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let offset = b * block_bytes;
+            if offset + block_bytes > data.len() { break; }
+
+            let scale = half::f16::from_bits(u16::from_le_bytes([data[offset], data[offset + 1]])).to_f32();
+
+            for i in 0..block_size {
+                let byte_idx = offset + 2 + i;
+                let elem_idx = b * block_size + i;
+                if byte_idx >= data.len() || elem_idx >= num_elements { break; }
+                let q = data[byte_idx] as i8;
+                out.set(elem_idx, scale * q as f32);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q8_1 block to f32.
+    /// Block format: [d: f16, s: f16, qs: 32 xi8] = 36 bytes per block
+    /// Formula: d * q + s  (s = d * sum(qs[i]) per llama.cpp)
+    pub fn from_q8_1(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 32;
+        let block_bytes = 36;
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            let m = half::f16::from_bits(u16::from_le_bytes([data[off+2], data[off+3]])).to_f32();
+
+            for i in 0..block_size {
+                let elem_idx = b * block_size + i;
+                if elem_idx >= num_elements { break; }
+                let q = data[off + 4 + i] as i8;
+                out.set(elem_idx, d * q as f32 + m);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q4_K_M block to f32.
+    /// Super-block: 256 weights, with 2x6-bit scales + 2x6-bit mins per 16-weight sub-block
+    pub fn from_q4_km(data: &[u8], num_elements: usize) -> Self {
+        let block_size = 256;
+        let block_bytes = 144;
+        let num_blocks = (num_elements + block_size - 1) / block_size;
+        let mut out = Self::zeros(num_elements);
+
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off + 1]])).to_f32();
+            let dmin = half::f16::from_bits(u16::from_le_bytes([data[off + 2], data[off + 3]])).to_f32();
+            let scales = &data[off + 4..off + 16];
+            let qs = &data[off + 16..off + 144];
+
+            // 8 sub-groups of 32 weights, using get_scale_min_k4
+            for is in (0..8).step_by(2) {
+                let (sc0, m0) = get_scale_min_k4(is, scales);
+                let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+                let d1 = d * sc0 as f32;
+                let m1v = dmin * m0 as f32;
+                let d2 = d * sc1 as f32;
+                let m2v = dmin * m1 as f32;
+
+                let base = b * block_size + (is / 2) * 64;
+                let q_off = (is / 2) * 32;
+
+                for l in 0..32 {
+                    let idx0 = base + l;
+                    let idx1 = base + 32 + l;
+                    if idx0 < num_elements {
+                        out.set(idx0, d1 * (qs[q_off + l] & 0x0F) as f32 - m1v);
+                    }
+                    if idx1 < num_elements {
+                        out.set(idx1, d2 * (qs[q_off + l] >> 4) as f32 - m2v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q5_0: block = [d: f16, qh: 4 bytes (high bits), qs: 16 bytes (low 4 bits)]
+    pub fn from_q5_0(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 22; // 2 + 4 + 16
+        let num_blocks = (num_elements + 31) / 32;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            let qh = u32::from_le_bytes([data[off+2], data[off+3], data[off+4], data[off+5]]);
+            let qs = &data[off+6..off+22];
+            for i in 0..32 {
+                let base = b * 32 + i;
+                if base >= num_elements { break; }
+                let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
+                let hi = ((qh >> i) & 1) as u8;
+                let q = lo | (hi << 4);
+                out.set(base, d * (q as i8 - 16) as f32);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q2_K: block = [scales: 16 bytes (4-bit), qs: 64 bytes (2-bit), d: f16, dmin: f16]
+    pub fn from_q2_k(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 84;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let scales = &data[off..off+16];
+            let qs = &data[off+16..off+80];
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off+80], data[off+81]])).to_f32();
+            let dmin = half::f16::from_bits(u16::from_le_bytes([data[off+82], data[off+83]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let sub = i / 16;
+                let sc = scales[sub] as f32;
+                let q = (qs[i/4] >> ((i%4)*2)) & 0x03;
+                out.set(base, d * sc * q as f32 - dmin * sc);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q3_K: block = [hmask: 32 bytes, qs: 64 bytes, scales: 12 bytes, d: f16]
+    pub fn from_q3_k(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 110;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let hmask = &data[off..off+32];
+            let qs = &data[off+32..off+96];
+            let scales_raw = &data[off+96..off+108];
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off+108], data[off+109]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let sub = i / 16;
+                // 6-bit scales packed into 12 bytes
+                let sc_byte = scales_raw[sub/2];
+                let sc = if sub % 2 == 0 { (sc_byte & 0x3F) as f32 - 32.0 } else { ((sc_byte >> 2) & 0x3F) as f32 - 32.0 };
+                let lo = (qs[i/4] >> ((i%4)*2)) & 0x03;
+                let hi = ((hmask[i/8] >> (i%8)) & 1) as u8;
+                let q = lo | (hi << 2);
+                out.set(base, d * sc * (q as i8 - 4) as f32);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q5_K: block = [d: f16, dmin: f16, scales: 12 bytes, qh: 32 bytes, qs: 128 bytes]
+    pub fn from_q5_k(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 176;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            let dmin = half::f16::from_bits(u16::from_le_bytes([data[off+2], data[off+3]])).to_f32();
+            let scales = &data[off+4..off+16];
+            let qh = &data[off+16..off+48];
+            let qs = &data[off+48..off+176];
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let sub = i / 16;
+                let sc = scales[sub] as f32;
+                let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
+                let hi = ((qh[i/8] >> (i%8)) & 1) as u8;
+                let q = lo | (hi << 4);
+                out.set(base, d * sc * q as f32 - dmin * sc);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q6_K: block = [ql: 128 bytes, qh: 64 bytes, scales: 16 bytes, d: f16]
+    pub fn from_q6_k(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 210;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let ql = &data[off..off+128];
+            let qh = &data[off+128..off+192];
+            let scales_raw = &data[off+192..off+208];
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off+208], data[off+209]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let sub = i / 16;
+                let sc = scales_raw[sub] as i8 as f32;
+                let lo = (ql[i/2] >> ((i%2)*4)) & 0x0F;
+                let hi = (qh[i/4] >> ((i%4)*2)) & 0x03;
+                let q = lo | (hi << 4);
+                out.set(base, d * sc * (q as i8 - 32) as f32);
+            }
+        }
+        out
+    }
+
+    /// Dequantize Q8_K: block = [d: f32, qs: 256 bytes, bsums: 32 bytes]
+    pub fn from_q8_k(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 352;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = f32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]);
+            let qs = &data[off+4..off+260];
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                out.set(base, d * qs[i] as i8 as f32);
+            }
+        }
+        out
+    }
+
+    /// Dequantize IQ2 (2-bit importance quantization).
+    pub fn from_iq2(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 64;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let byte_idx = off + 2 + i/4;
+                let bit_offset = (i%4)*2;
+                let q = (data[byte_idx] >> bit_offset) & 0x03;
+                out.set(base, d * (q as f32 - 1.5));
+            }
+        }
+        out
+    }
+
+    /// Dequantize IQ3 (3-bit importance quantization).
+    pub fn from_iq3(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 72;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let byte_idx = off + 2 + i*3/8;
+                let bit_offset = (i%8)*3;
+                if byte_idx + 1 >= data.len() { continue; }
+                let mut q = ((data[byte_idx] >> (bit_offset % 8)) & 0x07) as u16;
+                if bit_offset + 3 > 8 && byte_idx + 1 < data.len() {
+                    q |= ((data[byte_idx+1] << (8 - bit_offset%8)) as u16) & 0x07;
+                }
+                out.set(base, d * (q as f32 - 3.5));
+            }
+        }
+        out
+    }
+
+    /// Dequantize IQ1 (1-bit importance quantization).
+    pub fn from_iq1(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 56;
+        let num_blocks = (num_elements + 255) / 256;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            for i in 0..256 {
+                let base = b * 256 + i;
+                if base >= num_elements { break; }
+                let bit = (data[off + 2 + i/8] >> (i%8)) & 1;
+                out.set(base, d * if bit == 1 { 1.0 } else { -1.0 });
+            }
+        }
+        out
+    }
+
+    /// Dequantize IQ4 (4-bit importance quantization).
+    pub fn from_iq4(data: &[u8], num_elements: usize) -> Self {
+        let block_bytes = 32;
+        let num_blocks = (num_elements + 31) / 32;
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * block_bytes;
+            if off + block_bytes > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
+            for i in 0..32 {
+                let base = b * 32 + i;
+                if base >= num_elements { break; }
+                let q = (data[off + 2 + i/2] >> ((i%2)*4)) & 0x0F;
+                out.set(base, d * (q as i8 - 8) as f32);
+            }
+        }
+        out
+    }
+}
+
+/// get_scale_min_k4 from llama.cpp — extracts 6-bit scale and min from packed scales.
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+         (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+impl Drop for CpuStorage {
+    fn drop(&mut self) {
+        if self.capacity > 0 && !self.ptr.is_null() {
+            let layout = Layout::array::<f32>(self.capacity).expect("invalid layout");
+            unsafe { dealloc(self.ptr as *mut u8, layout) };
+        }
+    }
+}

@@ -1,0 +1,344 @@
+//! Infernix Engine — central orchestrator.
+//!
+//! Wires together: Backend, Scheduler, KV Cache, Sampler, DFlash, MoE Stackable.
+
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+use infernix_core::*;
+use infernix_core::error::Result;
+use infernix_model::TokenizerWrapper;
+
+use crate::backend::{Backend, TokenStream};
+use crate::backends::CpuBackend;
+#[cfg(feature = "cuda")]
+use crate::backends::TurboBackend;
+use crate::block_allocator::BlockAllocator;
+use crate::dflash::{DFlashEngine, DFlashConfig};
+use crate::flags::{EngineFlags, FlagOverrides};
+use crate::kv_cache::KvCacheManager;
+use crate::mla::{MlaAttention, MlaConfig, MlaKvCache};
+use crate::moe_stackable::MoeStackableCache;
+use crate::scheduler::{Scheduler, SchedulerStats};
+
+pub struct InfernixEngine {
+    pub config: InfernixConfig,
+    pub flags: EngineFlags,
+    backend: Box<dyn Backend>,
+    tokenizer: Option<TokenizerWrapper>,
+    scheduler: Arc<Mutex<Scheduler>>,
+    kv_cache: Option<KvCacheManager>,
+    dflash: Option<DFlashEngine>,
+    moe_cache: Option<MoeStackableCache>,
+    mla_attention: Option<MlaAttention>,
+    mla_kv_cache: Option<MlaKvCache>,
+    backend_name: String,
+    start_time: std::time::Instant,
+}
+
+impl InfernixEngine {
+    pub fn new(config: InfernixConfig) -> Self {
+        let mode = match config.scheduler.mode.as_str() {
+            "interactive" => SchedulerMode::Interactive,
+            "throughput" => SchedulerMode::Throughput,
+            _ => SchedulerMode::Balanced,
+        };
+        let scheduler = Scheduler::new(
+            mode,
+            config.scheduler.max_batch_size,
+            config.scheduler.max_queue_size,
+        );
+
+        // Auto-detect CUDA and use TurboBackend if available
+        #[cfg(feature = "cuda")]
+        let (backend, backend_name): (Box<dyn Backend>, String) = if infernix_tensor::cuda::is_cuda_available() {
+            tracing::info!("CUDA detected — using TurboBackend (GPU)");
+            (Box::new(TurboBackend::new(config.clone())), "turbo".to_string())
+        } else {
+            tracing::info!("CUDA not available — using CpuBackend");
+            (Box::new(CpuBackend::new(config.clone())), "cpu".to_string())
+        };
+
+        #[cfg(not(feature = "cuda"))]
+        let (backend, backend_name): (Box<dyn Backend>, String) = {
+            (Box::new(CpuBackend::new(config.clone())), "cpu".to_string())
+        };
+
+        Self {
+            config,
+            flags: EngineFlags::default(),
+            backend,
+            tokenizer: None,
+            scheduler: Arc::new(Mutex::new(scheduler)),
+            kv_cache: None,
+            dflash: None,
+            moe_cache: None,
+            mla_attention: None,
+            mla_kv_cache: None,
+            backend_name,
+            start_time: std::time::Instant::now(),
+        }
+    }
+
+    /// Create engine with a specific backend.
+    pub fn with_backend(config: InfernixConfig, backend: Box<dyn Backend>, name: String) -> Self {
+        let mode = match config.scheduler.mode.as_str() {
+            "interactive" => SchedulerMode::Interactive,
+            "throughput" => SchedulerMode::Throughput,
+            _ => SchedulerMode::Balanced,
+        };
+        let scheduler = Scheduler::new(
+            mode,
+            config.scheduler.max_batch_size,
+            config.scheduler.max_queue_size,
+        );
+
+        Self {
+            config,
+            flags: EngineFlags::default(),
+            backend,
+            tokenizer: None,
+            scheduler: Arc::new(Mutex::new(scheduler)),
+            kv_cache: None,
+            dflash: None,
+            moe_cache: None,
+            mla_attention: None,
+            mla_kv_cache: None,
+            backend_name: name,
+            start_time: std::time::Instant::now(),
+        }
+    }
+
+    /// Load a model via the backend.
+    ///
+    /// Auto-detects engine flags from model metadata, then initializes
+    /// DFlash, MoE Stackable, and MLA based on those flags.
+    pub async fn load_model(&mut self, model_path: &str, tokenizer_path: &str) -> Result<()> {
+        tracing::info!("Loading model from: {model_path}");
+
+        // Load tokenizer
+        let tokenizer = TokenizerWrapper::from_file(tokenizer_path)?;
+        self.tokenizer = Some(tokenizer);
+
+        // Create model spec
+        let spec = ModelSpec {
+            path: model_path.to_string(),
+            tokenizer_path: tokenizer_path.to_string(),
+            ..Default::default()
+        };
+
+        // Load via backend
+        self.backend.load_model(&spec).await?;
+
+        // Auto-detect engine flags from model metadata.
+        // VRAM budget: use config value if set, otherwise assume 8GB for RTX 4060.
+        let vram_mb = if self.config.memory.max_gpu_memory_mb > 0 {
+            self.config.memory.max_gpu_memory_mb
+        } else {
+            8192
+        };
+        self.flags = EngineFlags::auto_detect(&spec, vram_mb);
+
+        tracing::info!("Engine flags: {}", self.flags.summary());
+
+        // Initialize KV cache
+        let block_size = self.config.cache.block_size;
+        let num_blocks = 256; // Default, configurable via scheduler.max_batch_size
+        let num_layers = spec.num_layers;
+        let num_heads = spec.num_kv_heads;
+        let head_dim = spec.head_dim;
+
+        let allocator = BlockAllocator::new(num_blocks, block_size, num_layers, num_heads, head_dim);
+        let kv_cache = KvCacheManager::new(allocator);
+        self.kv_cache = Some(kv_cache);
+
+        // Initialize DFlash if enabled via flags or config
+        if self.flags.dflash || self.config.experimental.dflash_enabled {
+            let dflash_config = DFlashConfig::default();
+            let mut dflash = DFlashEngine::new(dflash_config);
+            dflash.load_draft_model(model_path, spec.vocab_size, spec.hidden_size)?;
+            self.dflash = Some(dflash);
+            tracing::info!("DFlash speculative decoding enabled");
+        }
+
+        // Initialize MoE Stackable if flag is active and model is MoE
+        if self.flags.moe_stackable && (spec.is_moe || spec.num_experts > 1) {
+            let moe_cache = MoeStackableCache::new(
+                spec.num_experts,
+                spec.num_active_experts,
+                1, // shared experts
+                spec.num_layers,
+                spec.num_kv_heads,
+                spec.head_dim,
+                self.flags.kv_quant_bits as usize,
+            );
+            self.moe_cache = Some(moe_cache);
+            tracing::info!("MoE Stackable compression enabled for {} experts ({} active)",
+                spec.num_experts, spec.num_active_experts);
+        }
+
+        // Initialize MLA if flag is active and model supports it
+        if self.flags.mla && (spec.supports_mla || spec.architecture.to_lowercase().contains("deepseek")) {
+            let d_c = if spec.d_c > 0 { spec.d_c } else { 512 };
+            let d_rope = if spec.d_rope > 0 { spec.d_rope } else { 64 };
+            let d_content = spec.head_dim.saturating_sub(d_rope);
+
+            let mla_config = MlaConfig {
+                d_model: spec.hidden_size,
+                num_heads: spec.num_heads,
+                num_kv_heads: spec.num_kv_heads,
+                head_dim: spec.head_dim,
+                d_c,
+                d_rope,
+                d_content,
+                num_layers: spec.num_layers,
+                use_absorption: true,
+            };
+
+            let mla_attention = MlaAttention::new(mla_config.clone());
+            let mla_kv_cache = MlaKvCache::new(d_c, d_rope, spec.num_kv_heads, spec.num_layers);
+
+            self.mla_attention = Some(mla_attention);
+            self.mla_kv_cache = Some(mla_kv_cache);
+
+            let compression = (2.0 * spec.head_dim as f64 * spec.num_kv_heads as f64)
+                / (d_c as f64 + spec.num_kv_heads as f64 * d_rope as f64);
+            tracing::info!(
+                "MLA enabled: d_c={}, d_rope={}, d_content={}, {:.1}x KV compression",
+                d_c, d_rope, d_content, compression
+            );
+        }
+
+        tracing::info!("Model loaded via {} backend", self.backend_name);
+        Ok(())
+    }
+
+    /// Apply CLI flag overrides after construction.
+    pub fn apply_flag_overrides(&mut self, overrides: &FlagOverrides) {
+        self.flags.apply_overrides(overrides);
+        tracing::info!("Flags after overrides: {}", self.flags.summary());
+    }
+
+    /// Get current engine flags (read-only).
+    pub fn flags(&self) -> &EngineFlags {
+        &self.flags
+    }
+
+    /// Generate tokens (non-streaming).
+    pub async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+        self.backend.generate(request).await
+    }
+
+    /// Stream tokens.
+    pub async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+        self.backend.stream_tokens(request).await
+    }
+
+    /// Generate with continuous batching via the scheduler.
+    ///
+    /// This is the high-throughput path:
+    /// 1. Submit request to scheduler
+    /// 2. Scheduler batches with other requests
+    /// 3. Execute batch via backend
+    /// 4. Return stream of tokens
+    pub async fn generate_batched(&self, request: RequestContext) -> Result<TokenStream> {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+        // Create sequence group for the scheduler
+        let seq = SequenceGroup::new(request.clone());
+        let group_id = seq.group_id.clone();
+
+        // Submit to scheduler
+        let mut scheduler = self.scheduler.lock().await;
+        scheduler.submit(seq)
+            .map_err(|e| InfernixError::SchedulerError(e))?;
+        drop(scheduler);
+
+        // Generate via backend using the scheduled request
+        let result = self.backend.generate(&request).await?;
+
+        // Mark sequence as finished in scheduler
+        let mut scheduler = self.scheduler.lock().await;
+        for seq in scheduler.get_running_mut() {
+            if seq.group_id == group_id {
+                seq.is_finished = true;
+                break;
+            }
+        }
+        drop(scheduler);
+
+        // Stream tokens
+        tokio::spawn(async move {
+            for tok in result.tokens {
+                if tx.send(Ok(tok)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+
+    /// Run one scheduler step — for use in a continuous batching loop.
+    pub async fn scheduler_step(&mut self, now: f64) -> Result<SchedulerOutput> {
+        let mut scheduler = self.scheduler.lock().await;
+        match self.kv_cache {
+            Some(ref mut kv) => Ok(scheduler.step(&mut kv.allocator, now)),
+            None => Err(InfernixError::BackendError("No KV cache initialized".into())),
+        }
+    }
+
+    /// Get scheduler statistics.
+    pub async fn scheduler_stats(&self) -> SchedulerStats {
+        let scheduler = self.scheduler.lock().await;
+        scheduler.stats()
+    }
+
+    /// Get MoE Stackable statistics (if enabled).
+    pub fn moe_stats(&self) -> Option<crate::moe_stackable::MoeStackableStats> {
+        self.moe_cache.as_ref().map(|c| c.stats())
+    }
+
+    /// Get DFlash statistics (if enabled).
+    pub fn dflash_stats(&self) -> Option<crate::dflash::DFlashStats> {
+        self.dflash.as_ref().map(|d| d.stats.clone())
+    }
+
+    /// Get MLA statistics (if enabled).
+    pub fn mla_stats(&self) -> Option<crate::mla::MlaStats> {
+        match (&self.mla_attention, &self.mla_kv_cache) {
+            (Some(attn), Some(cache)) => Some(attn.stats(cache)),
+            _ => None,
+        }
+    }
+
+    /// Get the MLA attention module (if enabled).
+    pub fn mla_attention(&self) -> Option<&MlaAttention> {
+        self.mla_attention.as_ref()
+    }
+
+    /// Get the MLA KV cache (if enabled).
+    pub fn mla_kv_cache(&self) -> Option<&MlaKvCache> {
+        self.mla_kv_cache.as_ref()
+    }
+
+    /// Get mutable MLA KV cache (if enabled).
+    pub fn mla_kv_cache_mut(&mut self) -> Option<&mut MlaKvCache> {
+        self.mla_kv_cache.as_mut()
+    }
+
+    /// Get backend name.
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    /// Is a model loaded?
+    pub fn is_loaded(&self) -> bool {
+        self.backend.is_loaded()
+    }
+
+    /// Engine uptime.
+    pub fn uptime(&self) -> std::time::Duration {
+        self.start_time.elapsed()
+    }
+}

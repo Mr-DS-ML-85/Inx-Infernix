@@ -1,0 +1,555 @@
+//! Core data types for Infernix — enums, structs, all shared types.
+
+use serde::{Deserialize, Serialize};
+
+// ── Enums ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceType {
+    Cpu,
+    Cuda,
+    Rocm,
+    Vulkan,
+    Metal,
+    OpenVino,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BackendType {
+    Cpu,
+    Nvidia,
+    OpenVino,
+    Distributed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WeightQuant {
+    None,
+    Fp16,
+    Bf16,
+    Fp8,
+    Fp4,
+    Int8,
+    Int4,
+    Awq,
+    Gptq,
+    Exl2,
+    Nf4,
+    Q4KM,
+    Q5KM,
+    Q8_0,
+    Q4_0,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KvCacheQuant {
+    None,
+    Int8,
+    Fp8,
+    Tq3,
+    Tq4,
+    Mla,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SchedulerMode {
+    Interactive,
+    Throughput,
+    Balanced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SequenceState {
+    Waiting,
+    Running,
+    Swapped,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelFormat {
+    Gguf,
+    Safetensors,
+    Pytorch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParallelismType {
+    None,
+    Tensor,
+    Pipeline,
+    Expert,
+    Data,
+    TensorPipeline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClusterTopology {
+    SingleGpu,
+    SameGpuMultiProc,
+    MultiGpuSame,
+    MultiGpuMixed,
+    MultiNodeHomogeneous,
+    MultiNodeMixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(non_camel_case_types)]
+pub enum DType {
+    F32,
+    F16,
+    Bf16,
+    F8E4M3,
+    I32,
+    I16,
+    I8,
+    U8,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q8_1,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q4_K_M,
+    Q4_K_S,
+    Q5_K,
+    Q6_K,
+    Q8_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ1_S,
+    IQ4_NL,
+    IQ3_S,
+    IQ2_S,
+    IQ4_XS,
+    Q4_0X86,
+    Q4KM,
+    Q5KM,
+}
+
+impl DType {
+    pub fn size_bytes(&self) -> usize {
+        match self {
+            DType::F32 | DType::I32 => 4,
+            DType::F16 | DType::Bf16 | DType::I16 => 2,
+            DType::F8E4M3 | DType::I8 | DType::U8 => 1,
+            // All quantized types are packed — element size depends on block format
+            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 => 1,
+            DType::Q8_0 | DType::Q8_1 => 1,
+            DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q8_K => 1,
+            DType::IQ2_XXS | DType::IQ2_XS | DType::IQ3_XXS | DType::IQ1_S => 1,
+            DType::IQ4_NL | DType::IQ3_S | DType::IQ2_S | DType::IQ4_XS => 1,
+            DType::Q4_0X86 | DType::Q4KM | DType::Q5KM => 1,
+            DType::Q4_K_M | DType::Q4_K_S => 1, // Same block format as Q4_K
+        }
+    }
+
+    pub fn is_quantized(&self) -> bool {
+        matches!(
+            self,
+            DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::Q8_0
+                | DType::Q8_1
+                | DType::Q2_K
+                | DType::Q3_K
+                | DType::Q4_K
+                | DType::Q4_K_M
+                | DType::Q4_K_S
+                | DType::Q5_K
+                | DType::Q6_K
+                | DType::Q8_K
+                | DType::IQ2_XXS
+                | DType::IQ2_XS
+                | DType::IQ3_XXS
+                | DType::IQ1_S
+                | DType::IQ4_NL
+                | DType::IQ3_S
+                | DType::IQ2_S
+                | DType::IQ4_XS
+                | DType::Q4_0X86
+                | DType::Q4KM
+                | DType::Q5KM
+        )
+    }
+}
+
+// ── GPU Info ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub gpu_id: usize,
+    pub name: String,
+    pub vram_total_mb: usize,
+    pub vram_free_mb: usize,
+    pub compute_cap: (u32, u32),
+    pub is_nvidia: bool,
+    pub nvlink_peer_ids: Vec<usize>,
+    pub pcie_gen: u32,
+    pub pcie_width: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemInfo {
+    pub os_name: String,
+    pub arch: String,
+    pub cpu_count: usize,
+    pub ram_total_mb: usize,
+    pub ram_available_mb: usize,
+    pub gpus: Vec<GpuInfo>,
+    pub cuda_available: bool,
+    pub cuda_version: String,
+    pub rocm_available: bool,
+    pub vulkan_available: bool,
+    pub metal_available: bool,
+    pub openvino_available: bool,
+    pub rdma_available: bool,
+    pub nvlink_detected: bool,
+    pub ib_detected: bool,
+}
+
+impl Default for SystemInfo {
+    fn default() -> Self {
+        Self {
+            os_name: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_count: std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1),
+            ram_total_mb: 0,
+            ram_available_mb: 0,
+            gpus: Vec::new(),
+            cuda_available: false,
+            cuda_version: String::new(),
+            rocm_available: false,
+            vulkan_available: false,
+            metal_available: false,
+            openvino_available: false,
+            rdma_available: false,
+            nvlink_detected: false,
+            ib_detected: false,
+        }
+    }
+}
+
+// ── Model Spec ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub model_id: String,
+    pub name: String,
+    pub path: String,
+    pub model_format: ModelFormat,
+    pub architecture: String,
+    pub parameter_count: u64,
+    pub context_length: usize,
+    pub vocab_size: usize,
+    pub weight_quant: WeightQuant,
+    pub kv_cache_quant: KvCacheQuant,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub is_moe: bool,
+    pub num_experts: usize,
+    pub num_active_experts: usize,
+    pub supports_mla: bool,
+    pub d_c: usize,
+    pub d_rope: usize,
+    pub tokenizer_path: String,
+    pub chat_template: String,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub eos_token_id: u32,
+}
+
+impl Default for ModelSpec {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            name: String::new(),
+            path: String::new(),
+            model_format: ModelFormat::Gguf,
+            architecture: String::new(),
+            parameter_count: 0,
+            context_length: 4096,
+            vocab_size: 0,
+            weight_quant: WeightQuant::Fp16,
+            kv_cache_quant: KvCacheQuant::None,
+            num_layers: 0,
+            num_heads: 0,
+            num_kv_heads: 0,
+            head_dim: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            is_moe: false,
+            num_experts: 0,
+            num_active_experts: 0,
+            supports_mla: false,
+            d_c: 0,
+            d_rope: 0,
+            tokenizer_path: String::new(),
+            chat_template: String::new(),
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            eos_token_id: 2, // Default to common EOS token (</s>)
+        }
+    }
+}
+
+// ── Request / Response ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub model_id: String,
+    pub messages: Vec<ChatMessage>,
+    pub prompt: String,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub stop: Option<Vec<String>>,
+    pub stream: bool,
+    pub lora_adapter: Option<String>,
+}
+
+impl Default for RequestContext {
+    fn default() -> Self {
+        Self {
+            request_id: uuid::Uuid::new_v4().to_string()[..12].to_string(),
+            model_id: String::new(),
+            messages: Vec::new(),
+            prompt: String::new(),
+            max_tokens: 2048,
+            temperature: 0.7,
+            top_p: 1.0,
+            top_k: -1,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            stop: None,
+            stream: false,
+            lora_adapter: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenOutput {
+    pub token_id: u32,
+    pub text: String,
+    pub finished: bool,
+    pub finish_reason: Option<String>,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationResult {
+    pub request_id: String,
+    pub model_id: String,
+    pub tokens: Vec<TokenOutput>,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+    pub time_to_first_token_ms: f64,
+    pub total_time_ms: f64,
+    pub tokens_per_second: f64,
+    pub backend_used: String,
+    pub quant_used: String,
+    pub finish_reason: String,
+}
+
+impl GenerationResult {
+    pub fn text(&self) -> String {
+        self.tokens.iter().map(|t| t.text.as_str()).collect()
+    }
+}
+
+// ── Execution Plan ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub backend: BackendType,
+    pub devices: Vec<DeviceType>,
+    pub gpu_ids: Vec<usize>,
+    pub weight_quant: WeightQuant,
+    pub kv_cache_quant: KvCacheQuant,
+    pub scheduler_mode: SchedulerMode,
+    pub parallelism: ParallelismType,
+    pub tensor_parallel_size: usize,
+    pub pipeline_parallel_size: usize,
+    pub expert_parallel_size: usize,
+    pub max_batch_size: usize,
+    pub block_size: usize,
+    pub num_blocks: usize,
+    pub enable_prefix_cache: bool,
+    pub enable_turboquant: bool,
+    pub turboquant_bits: usize,
+    pub enable_mla: bool,
+    pub enable_flash_attention: bool,
+    pub enable_cudagraph: bool,
+    pub lora_adapters: Vec<String>,
+    pub speculative_enabled: bool,
+    pub memory_budget_mb: usize,
+}
+
+impl Default for ExecutionPlan {
+    fn default() -> Self {
+        Self {
+            backend: BackendType::Cpu,
+            devices: vec![DeviceType::Cpu],
+            gpu_ids: Vec::new(),
+            weight_quant: WeightQuant::Fp16,
+            kv_cache_quant: KvCacheQuant::None,
+            scheduler_mode: SchedulerMode::Balanced,
+            parallelism: ParallelismType::None,
+            tensor_parallel_size: 1,
+            pipeline_parallel_size: 1,
+            expert_parallel_size: 1,
+            max_batch_size: 8,
+            block_size: 16,
+            num_blocks: 0,
+            enable_prefix_cache: true,
+            enable_turboquant: false,
+            turboquant_bits: 4,
+            enable_mla: false,
+            enable_flash_attention: true,
+            enable_cudagraph: false,
+            lora_adapters: Vec::new(),
+            speculative_enabled: false,
+            memory_budget_mb: 0,
+        }
+    }
+}
+
+// ── Sequence / Batch ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct SequenceGroup {
+    pub group_id: String,
+    pub request: RequestContext,
+    pub state: SequenceState,
+    pub block_table: Vec<usize>,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub token_ids: Vec<u32>,
+    pub generated_text: String,
+    pub is_finished: bool,
+    pub finish_reason: String,
+    pub logprobs: Vec<f32>,
+    pub arrival_time: std::time::Instant,
+}
+
+impl SequenceGroup {
+    pub fn new(request: RequestContext) -> Self {
+        Self {
+            group_id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
+            request,
+            state: SequenceState::Waiting,
+            block_table: Vec::new(),
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            token_ids: Vec::new(),
+            generated_text: String::new(),
+            is_finished: false,
+            finish_reason: String::new(),
+            logprobs: Vec::new(),
+            arrival_time: std::time::Instant::now(),
+        }
+    }
+
+    pub fn blocks_needed(&self, block_size: usize) -> usize {
+        let total_tokens = self.prompt_tokens + self.generated_tokens + 1;
+        (total_tokens + block_size - 1) / block_size
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SchedulerOutput {
+    pub running: Vec<usize>,   // indices into the sequence list
+    pub swapped_in: Vec<usize>,
+    pub swapped_out: Vec<usize>,
+    pub num_running: usize,
+    pub num_waiting: usize,
+    pub num_swapped: usize,
+}
+
+// ── Cluster ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterNode {
+    pub node_id: String,
+    pub host: String,
+    pub port: u16,
+    pub gpu_memory_mb: usize,
+    pub ram_mb: usize,
+    pub layers_available: usize,
+    pub model_shards: Vec<String>,
+    pub status: String,
+    pub last_heartbeat: f64,
+    pub gpus: Vec<GpuInfo>,
+    pub rdma_capable: bool,
+}
+
+// ── Quant Stack Validation ───────────────────────────────────────────────
+
+pub fn validate_quant_stack(weight: WeightQuant, kv: KvCacheQuant) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let combo = (weight, kv);
+    let known_good = [
+        (WeightQuant::Fp16, KvCacheQuant::None),
+        (WeightQuant::Fp16, KvCacheQuant::Int8),
+        (WeightQuant::Fp16, KvCacheQuant::Tq4),
+        (WeightQuant::Fp16, KvCacheQuant::Tq3),
+        (WeightQuant::Bf16, KvCacheQuant::None),
+        (WeightQuant::Bf16, KvCacheQuant::Int8),
+        (WeightQuant::Fp8, KvCacheQuant::Fp8),
+        (WeightQuant::Fp8, KvCacheQuant::None),
+        (WeightQuant::Int4, KvCacheQuant::Tq4),
+        (WeightQuant::Int4, KvCacheQuant::Tq3),
+        (WeightQuant::Int4, KvCacheQuant::Int8),
+        (WeightQuant::Int4, KvCacheQuant::Mla),
+        (WeightQuant::Int8, KvCacheQuant::None),
+        (WeightQuant::Int8, KvCacheQuant::Int8),
+        (WeightQuant::Awq, KvCacheQuant::Int8),
+        (WeightQuant::Awq, KvCacheQuant::Tq4),
+        (WeightQuant::Gptq, KvCacheQuant::None),
+        (WeightQuant::Fp4, KvCacheQuant::Tq4),
+        (WeightQuant::Fp4, KvCacheQuant::Fp8),
+        (WeightQuant::Exl2, KvCacheQuant::Tq4),
+        (WeightQuant::Q4KM, KvCacheQuant::None),
+        (WeightQuant::Q4KM, KvCacheQuant::Tq4),
+        (WeightQuant::Q8_0, KvCacheQuant::None),
+        (WeightQuant::Q8_0, KvCacheQuant::Int8),
+        (WeightQuant::Q4_0, KvCacheQuant::None),
+    ];
+    if !known_good.contains(&combo) {
+        warnings.push(format!(
+            "Untested quantization stack: weight={:?} + kv={:?}. Proceeding with caution.",
+            weight, kv
+        ));
+    }
+    warnings
+}

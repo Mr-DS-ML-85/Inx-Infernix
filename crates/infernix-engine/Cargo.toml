@@ -1,0 +1,27 @@
+[package]
+name = "infernix-engine"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+cuda = ["infernix-tensor/cuda", "dep:cudarc"]
+
+[dependencies]
+infernix-core = { path = "../infernix-core" }
+infernix-tensor = { path = "../infernix-tensor" }
+infernix-model = { path = "../infernix-model" }
+cudarc = { version = "0.19", features = ["driver", "nvrtc", "cuda-13010"], optional = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+half = { workspace = true }
+async-trait = "0.1"
+async-stream = { workspace = true }
+tokio-stream = { workspace = true }

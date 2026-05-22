@@ -1,0 +1,177 @@
+//! Turbo Backend — GPU inference with custom quantized GEMV kernels.
+//!
+//! Features:
+//! - Custom Q4_K GEMV kernels (no cuBLAS — direct quantized multiplication)
+//! - f32 GEMV for Q/K/V/O projections
+//! - CUDA RMSNorm, RoPE, FlashAttention, SiLU/add/mul kernels (all GPU)
+//! - No CPU roundtrips — all operations stay on GPU
+//! - Supports FP16, FP8, INT4, Q4_K_M weights
+//! - RTX 4060 (Ada Lovelace) compatible
+
+use infernix_core::InfernixConfig;
+#[cfg(feature = "cuda")]
+use async_trait::async_trait;
+#[cfg(feature = "cuda")]
+use infernix_core::*;
+#[cfg(feature = "cuda")]
+use infernix_core::error::Result;
+#[cfg(feature = "cuda")]
+use infernix_model::{GgufReader, TokenizerWrapper};
+
+#[cfg(feature = "cuda")]
+use crate::backend::{Backend, TokenStream};
+#[cfg(feature = "cuda")]
+use crate::llama_cuda::LlamaGpuModel;
+
+/// GPU backend with custom quantized GEMV kernels (no cuBLAS).
+#[cfg(feature = "cuda")]
+pub struct TurboBackend {
+    model: std::sync::Mutex<Option<LlamaGpuModel>>,
+    config: InfernixConfig,
+    tokenizer: std::sync::Mutex<Option<TokenizerWrapper>>,
+    loaded: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "cuda")]
+impl TurboBackend {
+    pub fn new(config: InfernixConfig) -> Self {
+        Self {
+            model: std::sync::Mutex::new(None),
+            config,
+            tokenizer: std::sync::Mutex::new(None),
+            loaded: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[async_trait]
+impl Backend for TurboBackend {
+    fn name(&self) -> &str {
+        "turbo"
+    }
+
+    async fn initialize(&mut self, _plan: &ExecutionPlan) -> Result<()> {
+        if !infernix_tensor::cuda::is_cuda_available() {
+            return Err(InfernixError::BackendError("CUDA not available".into()));
+        }
+        Ok(())
+    }
+
+    async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
+        let gguf = GgufReader::open(&spec.path)?;
+        let model = LlamaGpuModel::from_gguf(&gguf, 0)?;
+
+        // Load tokenizer
+        let tokenizer = TokenizerWrapper::from_file(&spec.tokenizer_path)?;
+
+        *self.model.lock().unwrap() = Some(model);
+        *self.tokenizer.lock().unwrap() = Some(tokenizer);
+        self.loaded.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        tracing::info!("Turbo backend loaded: {} layers, {} hidden, CUDA",
+            spec.num_layers, spec.hidden_size);
+        Ok(())
+    }
+
+    async fn unload_model(&mut self) -> Result<()> {
+        *self.model.lock().unwrap() = None;
+        *self.tokenizer.lock().unwrap() = None;
+        self.loaded.store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+        let start = std::time::Instant::now();
+
+        let tokenizer = self.tokenizer.lock().unwrap();
+        let tokenizer = tokenizer.as_ref()
+            .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
+
+        let mut model = self.model.lock().unwrap();
+        let model = model.as_mut()
+            .ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
+
+        // Tokenize prompt
+        let prompt_ids = tokenizer.encode(&request.prompt, true)?;
+        let prompt_tokens = prompt_ids.len();
+
+        // Generate tokens via GPU forward pass
+        let all_token_ids = model.generate(&prompt_ids, request.max_tokens)?;
+
+        // Detokenize generated tokens (skip prompt tokens)
+        let generated_ids = &all_token_ids[prompt_tokens..];
+        let text = tokenizer.decode(generated_ids)?;
+
+        let completion_tokens = generated_ids.len();
+        let total_tokens = prompt_tokens + completion_tokens;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let tokens_per_second = if elapsed_ms > 0.0 {
+            completion_tokens as f64 / (elapsed_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        // Build token outputs
+        let tokens: Vec<TokenOutput> = generated_ids.iter().map(|&id| {
+            let tok_text = tokenizer.decode(&[id]).unwrap_or_default();
+            TokenOutput {
+                token_id: id,
+                text: tok_text,
+                finished: false,
+                finish_reason: None,
+                logprob: 0.0,
+            }
+        }).collect();
+
+        Ok(GenerationResult {
+            request_id: request.request_id.clone(),
+            model_id: request.model_id.clone(),
+            tokens,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            time_to_first_token_ms: 0.0,
+            total_time_ms: elapsed_ms,
+            tokens_per_second,
+            backend_used: "turbo".to_string(),
+            quant_used: "none".to_string(),
+            finish_reason: "stop".to_string(),
+        })
+    }
+
+    async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let result = self.generate(request).await?;
+        tokio::spawn(async move {
+            for tok in result.tokens {
+                if tx.send(Ok(tok)).await.is_err() { break; }
+            }
+        });
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+
+    fn memory_usage_mb(&self) -> (usize, usize) {
+        let model = self.model.lock().unwrap();
+        if let Some(model) = model.as_ref() {
+            let vram_mb = (model.spec.num_layers as f64 * model.spec.hidden_size as f64 *
+                model.spec.hidden_size as f64 * 4.0 / 1024.0 / 1024.0) as usize;
+            (vram_mb, 0)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Stub when CUDA not available.
+#[cfg(not(feature = "cuda"))]
+pub struct TurboBackend;
+
+#[cfg(not(feature = "cuda"))]
+impl TurboBackend {
+    pub fn new(_config: InfernixConfig) -> Self { Self }
+}

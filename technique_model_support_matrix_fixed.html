@@ -1,0 +1,224 @@
+
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.root{padding:1rem 0;font-family:var(--font-sans)}
+h2{font-size:16px;font-weight:500;color:var(--color-text-primary);margin-bottom:4px}
+.sub{font-size:12px;color:var(--color-text-secondary);margin-bottom:1rem}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:1rem}
+.leg{font-size:11px;color:var(--color-text-secondary);display:flex;align-items:center;gap:5px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.d-yes{background:#3B6D11}.d-partial{background:#854F0B}.d-no{background:#A32D2D}.d-research{background:#3C3489}
+.tab-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:1rem}
+.tab{padding:4px 10px;font-size:11px;font-weight:500;border:0.5px solid var(--color-border-secondary);border-radius:var(--border-radius-md);background:var(--color-background-primary);color:var(--color-text-secondary);cursor:pointer}
+.tab.on{background:var(--color-background-info);color:var(--color-text-info);border-color:var(--color-border-info)}
+.fix-note{font-size:11px;padding:6px 10px;background:var(--color-background-success);color:var(--color-text-success);border-radius:var(--border-radius-md);margin-bottom:1rem;border:0.5px solid var(--color-border-success)}
+table{width:100%;border-collapse:collapse;font-size:12px}
+thead th{text-align:left;padding:6px 8px;background:var(--color-background-secondary);color:var(--color-text-secondary);font-weight:500;border-bottom:0.5px solid var(--color-border-secondary);white-space:nowrap}
+thead th:first-child{min-width:140px}
+thead th:not(:first-child){text-align:center;min-width:90px}
+td{padding:5px 8px;border-bottom:0.5px solid var(--color-border-tertiary);color:var(--color-text-primary);vertical-align:middle}
+td:not(:first-child){text-align:center}
+tr:last-child td{border-bottom:none}
+.group-row td{background:var(--color-background-secondary);font-size:10px;font-weight:500;color:var(--color-text-secondary);text-transform:uppercase;letter-spacing:.04em;padding:4px 8px}
+.model-name{font-weight:500;font-size:12px}
+.model-eg{font-size:10px;color:var(--color-text-secondary);margin-top:1px}
+.pill{display:inline-flex;align-items:center;justify-content:center;padding:2px 7px;border-radius:10px;font-size:10px;font-weight:500;white-space:nowrap}
+.p-yes{background:#EAF3DE;color:#3B6D11}
+.p-no{background:#FCEBEB;color:#A32D2D}
+.p-partial{background:#FAEEDA;color:#854F0B}
+.p-research{background:#EEEDFE;color:#3C3489}
+.new-badge{font-size:9px;padding:1px 5px;border-radius:4px;background:var(--color-background-warning);color:var(--color-text-warning);margin-left:4px;vertical-align:middle}
+.footer{margin-top:1rem;padding:8px 12px;background:var(--color-background-secondary);border-radius:var(--border-radius-md);font-size:11px;color:var(--color-text-secondary);line-height:1.7}
+</style>
+<div class="root">
+<h2>Technique × model support matrix</h2>
+<div class="sub">TurboQuant · MoE Stackable · DFlash · Flash Attention — verified 2026-05-18</div>
+<div class="fix-note">Fixes applied: TurboQuant now shows vector DB support for embeddings (Google paper confirms). New rows added: HQQ, EETQ, Quanto formats noted in footer.</div>
+<div class="legend">
+<span class="leg"><span class="dot d-yes"></span>Works today</span>
+<span class="leg"><span class="dot d-partial"></span>Partial / AR-only</span>
+<span class="leg"><span class="dot d-research"></span>Research / needs fine-tune</span>
+<span class="leg"><span class="dot d-no"></span>Does not apply</span>
+</div>
+<div class="tab-row">
+<button class="tab on" onclick="showMode('all',this)">All</button>
+<button class="tab" onclick="showMode('turbo',this)">TurboQuant</button>
+<button class="tab" onclick="showMode('mla',this)">MLA</button>
+<button class="tab" onclick="showMode('moe',this)">MoE Stackable</button>
+<button class="tab" onclick="showMode('dflash',this)">DFlash</button>
+<button class="tab" onclick="showMode('fa',this)">Flash Attn</button>
+</div>
+<table>
+<thead>
+<tr>
+<th>Model type</th>
+<th class="col-turbo">TurboQuant<br><span style="font-weight:400;font-size:9px">KV + vector quant</span></th>
+<th class="col-mla">MLA<br><span style="font-weight:400;font-size:9px">low-rank KV compress</span></th>
+<th class="col-moe">MoE Stackable<br><span style="font-weight:400;font-size:9px">sparse FFN routing</span></th>
+<th class="col-dflash">DFlash<br><span style="font-weight:400;font-size:9px">spec. decoding</span></th>
+<th class="col-fa">Flash Attention<br><span style="font-weight:400;font-size:9px">attention kernel</span></th>
+</tr>
+</thead>
+<tbody>
+<tr class="group-row"><td colspan="5">Language / decoder models</td></tr>
+<tr>
+<td><div class="model-name">Text LLMs</div><div class="model-eg">Llama, Qwen, Mistral</div></td>
+<td class="col-turbo"><span class="pill p-yes">Full</span></td>
+<td class="col-mla"><span class="pill p-yes">MHA2MLA</span></td>
+<td class="col-moe"><span class="pill p-yes">Full</span></td>
+<td class="col-dflash"><span class="pill p-yes">Full</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr>
+<td><div class="model-name">MoE LLMs</div><div class="model-eg">DeepSeek-V3, Mixtral, Kimi K2</div></td>
+<td class="col-turbo"><span class="pill p-yes">Full</span></td>
+<td class="col-mla"><span class="pill p-yes">Native</span></td>
+<td class="col-moe"><span class="pill p-yes">Native</span></td>
+<td class="col-dflash"><span class="pill p-yes">Full</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr class="group-row"><td colspan="5">Vision + multimodal</td></tr>
+<tr>
+<td><div class="model-name">Vision LLMs (VLMs)</div><div class="model-eg">LLaVA, Qwen-VL, InternVL</div></td>
+<td class="col-turbo"><span class="pill p-yes">KV path</span></td>
+<td class="col-mla"><span class="pill p-yes">LLM part</span></td>
+<td class="col-moe"><span class="pill p-yes">LLM part</span></td>
+<td class="col-dflash"><span class="pill p-yes">Full</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr>
+<td><div class="model-name">OCR models</div><div class="model-eg">TrOCR, Nougat, GOT</div></td>
+<td class="col-turbo"><span class="pill p-research">Enc+Dec only</span></td>
+<td class="col-mla"><span class="pill p-research">Decoder part</span></td>
+<td class="col-moe"><span class="pill p-research">Decoder part</span></td>
+<td class="col-dflash"><span class="pill p-research">AR-decoder only</span></td>
+<td class="col-fa"><span class="pill p-yes">Transformer OCR</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Vision encoders</div><div class="model-eg">CLIP, SigLIP, DINO, SAM</div></td>
+<td class="col-turbo"><span class="pill p-partial">Vector DB</span></td>
+<td class="col-mla"><span class="pill p-no">No decoder</span></td>
+<td class="col-moe"><span class="pill p-no">No decoder</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr class="group-row"><td colspan="5">Image / video generation</td></tr>
+<tr>
+<td><div class="model-name">Image gen (diffusion)</div><div class="model-eg">SDXL, FLUX, SD</div></td>
+<td class="col-turbo"><span class="pill p-no">No KV loop</span></td>
+<td class="col-mla"><span class="pill p-no">Not AR</span></td>
+<td class="col-moe"><span class="pill p-no">Not standard</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">DiT cross-attn</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Video gen (DiT)</div><div class="model-eg">CogVideoX, Wan, Hunyuan</div></td>
+<td class="col-turbo"><span class="pill p-no">No KV loop</span></td>
+<td class="col-mla"><span class="pill p-no">Not AR</span></td>
+<td class="col-moe"><span class="pill p-no">Not standard</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">1.5x speedup</span></td>
+</tr>
+<tr class="group-row"><td colspan="5">Audio models</td></tr>
+<tr>
+<td><div class="model-name">TTS — AR codec</div><div class="model-eg">XTTS, CosyVoice</div></td>
+<td class="col-turbo"><span class="pill p-partial">AR stage KV</span></td>
+<td class="col-mla"><span class="pill p-partial">AR stage</span></td>
+<td class="col-moe"><span class="pill p-research">Decoder part</span></td>
+<td class="col-dflash"><span class="pill p-partial">AR stage only</span></td>
+<td class="col-fa"><span class="pill p-yes">Attn layers</span></td>
+</tr>
+<tr>
+<td><div class="model-name">TTS — non-AR</div><div class="model-eg">Kokoro, StyleTTS2</div></td>
+<td class="col-turbo"><span class="pill p-no">No KV loop</span></td>
+<td class="col-mla"><span class="pill p-no">No KV loop</span></td>
+<td class="col-moe"><span class="pill p-no">No FFN router</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-partial">If has attn</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Music generation</div><div class="model-eg">MusicGen, AudioCraft</div></td>
+<td class="col-turbo"><span class="pill p-partial">AR decoder KV</span></td>
+<td class="col-mla"><span class="pill p-partial">AR decoder</span></td>
+<td class="col-moe"><span class="pill p-research">AR decoder part</span></td>
+<td class="col-dflash"><span class="pill p-partial">AR codec tokens</span></td>
+<td class="col-fa"><span class="pill p-yes">Transformer</span></td>
+</tr>
+<tr>
+<td><div class="model-name">STT / ASR</div><div class="model-eg">Whisper, Conformer</div></td>
+<td class="col-turbo"><span class="pill p-partial">Embed index</span></td>
+<td class="col-mla"><span class="pill p-research">Decoder part</span></td>
+<td class="col-moe"><span class="pill p-research">Decoder part</span></td>
+<td class="col-dflash"><span class="pill p-research">Decoder part</span></td>
+<td class="col-fa"><span class="pill p-yes">Enc + dec</span></td>
+</tr>
+<tr class="group-row"><td colspan="5">Embeddings & retrieval</td></tr>
+<tr>
+<td><div class="model-name">Text embeddings</div><div class="model-eg">Jina-v3, E5, BGE, Nomic</div></td>
+<td class="col-turbo"><span class="pill p-yes">Vector DB ✓</span></td>
+<td class="col-mla"><span class="pill p-no">Encoder-only</span></td>
+<td class="col-moe"><span class="pill p-research">Encoder MoE</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Multimodal embeddings</div><div class="model-eg">ImageBind, JinaCLIP</div></td>
+<td class="col-turbo"><span class="pill p-yes">Vector DB ✓</span></td>
+<td class="col-mla"><span class="pill p-no">Encoder-only</span></td>
+<td class="col-moe"><span class="pill p-no">Encoder only</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">Full</span></td>
+</tr>
+<tr class="group-row"><td colspan="5">Classical ML / CV</td></tr>
+<tr>
+<td><div class="model-name">CNN models</div><div class="model-eg">ResNet, YOLO, MobileNet</div></td>
+<td class="col-turbo"><span class="pill p-no">No KV</span></td>
+<td class="col-mla"><span class="pill p-no">No attn</span></td>
+<td class="col-moe"><span class="pill p-no">No attention</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-no">No attention</span></td>
+</tr>
+<tr>
+<td><div class="model-name">ViT / Swin</div><div class="model-eg">ViT-B/L, DeiT, Swin-T</div></td>
+<td class="col-turbo"><span class="pill p-no">No KV loop</span></td>
+<td class="col-mla"><span class="pill p-no">Encoder-only</span></td>
+<td class="col-moe"><span class="pill p-research">FFN→MoE swap</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">1.5–2.7x</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Detection / seg</div><div class="model-eg">DETR, SAM, GroundingDINO</div></td>
+<td class="col-turbo"><span class="pill p-no">No</span></td>
+<td class="col-mla"><span class="pill p-no">Not AR</span></td>
+<td class="col-moe"><span class="pill p-no">No</span></td>
+<td class="col-dflash"><span class="pill p-no">Not AR</span></td>
+<td class="col-fa"><span class="pill p-yes">Transformer parts</span></td>
+</tr>
+<tr>
+<td><div class="model-name">Graph neural nets</div><div class="model-eg">GCN, GAT, GraphSAGE</div></td>
+<td class="col-turbo"><span class="pill p-no">No</span></td>
+<td class="col-mla"><span class="pill p-no">No attn</span></td>
+<td class="col-moe"><span class="pill p-no">No</span></td>
+<td class="col-dflash"><span class="pill p-no">No</span></td>
+<td class="col-fa"><span class="pill p-no">No std. attn</span></td>
+</tr>
+</tbody>
+</table>
+<div class="footer">
+<b style="color:var(--color-text-primary)">Why the pattern?</b> TurboQuant + DFlash + MoE Stackable + MLA all need an autoregressive KV-cache loop. Flash Attention only needs an attention matrix — works on almost everything with transformers. <b>MLA</b> (Multi-head Latent Attention) compresses KV cache into a latent vector via low-rank joint decomposition — 92% KV reduction with 0.5% quality loss (ACL 2025). DeepSeek-V2/V3 use MLA natively. MHA2MLA retrofit works on Llama/Qwen with 0.3-0.6% data fine-tuning. TurboQuant vector DB use (embeddings) is confirmed by Google's ICLR 2026 paper. Missing formats to add: HQQ 2/3/4-bit, EETQ INT8, Quanto INT2/4/8/FP8, ZeroQuant INT4/INT8.
+</div>
+</div>
+<script>
+function showMode(mode,btn){
+document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));
+btn.classList.add('on');
+var cols=['col-turbo','col-mla','col-moe','col-dflash','col-fa'];
+var map={turbo:['col-turbo'],mla:['col-mla'],moe:['col-moe'],dflash:['col-dflash'],fa:['col-fa'],all:cols};
+var show=map[mode];
+cols.forEach(c=>{
+document.querySelectorAll('.'+c).forEach(el=>{
+el.style.display=show.indexOf(c)>=0?'':'none';
+});
+});
+}
+</script>
