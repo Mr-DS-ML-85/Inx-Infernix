@@ -1282,6 +1282,45 @@ extern "C" __global__ void store_to_cache_pos_f32(
 }
 "#;
 
+/// Fused RoPE + KV Cache Store — applies RoPE to K in-place, then stores to cache.
+/// Eliminates 1 kernel launch per layer (RoPE_K + store_K → 1 fused kernel).
+/// Graph-compatible: reads pos from pos_buf, uses freq_base as kernel arg.
+/// Grid: (ceil(num_heads * head_dim/2 / 256), 1, 1), Block: (256, 1, 1)
+#[cfg(feature = "cuda")]
+pub const FUSED_ROPE_STORE_KERNEL: &str = r#"
+extern "C" __global__ void rope_and_store_cache_f32(
+    float* __restrict__ cache,
+    const float* __restrict__ src,
+    const int* __restrict__ pos_buf,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+    int pos = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = src[base];
+    float x1 = src[base + half_dim];
+    float r0 = x0 * cos_val - x1 * sin_val;
+    float r1 = x0 * sin_val + x1 * cos_val;
+
+    int offset = pos * kv_dim;
+    cache[offset + base] = r0;
+    cache[offset + base + half_dim] = r1;
+}
+"#;
+
 /// Fused QKV GEMV — single kernel writes Q, K, V to three separate output buffers.
 /// Replaces 3 separate gemv_f32 launches with 1. Reads input once instead of 3 times.
 /// Grid: (ceil(total_rows / rows_per_block), 1, 1), Block: (256, 1, 1)
@@ -1954,20 +1993,66 @@ pub const GEMV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q5_0.cu");
 pub const GEMV_Q6K_KERNEL: &str = include_str!("cuda/kernels/gemv_q6k.cu");
 
 /// Model quantization format — used to select which GEMV kernels to load.
+/// Covers ALL formats from the compatibility list.
+/// Formats with `has_dedicated_kernel() == true` get custom CUDA GEMV.
+/// Others fall through to f32 dequant at load time.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuantFormat {
-    Q4_K,
-    Q5_K,
-    Q6_K,
-    Q2_K,
-    Q3_K,
-    Q8_0,
-    Q4_0,
-    Q4_1,
-    Q5_0,
-    Q5_1,
+    // ── GGUF K-quants (dp4a kernels, 256-weight blocks) ──
+    Q4_K,   // 144 bytes / 256 weights — gemv_q4k_f32
+    Q5_K,   // 176 bytes / 256 weights — gemv_q4k_f32 (same layout family)
+    Q6_K,   // 210 bytes / 256 weights — gemv_q6k_f32
+    Q2_K,   // 84 bytes / 256 weights  — gemv_q4k_f32 (same layout family)
+    Q3_K,   // 110 bytes / 256 weights — gemv_q4k_f32 (same layout family)
+    // ── GGUF legacy quants (32-weight blocks) ──
+    Q8_0,   // 34 bytes / 32 weights — gemv_q8_0_f32
+    Q4_0,   // 18 bytes / 32 weights — gemv_q4k_f32 (same nibble layout)
+    Q4_1,   // 20 bytes / 32 weights — gemv_q4k_f32 (similar layout)
+    Q5_0,   // 22 bytes / 32 weights — gemv_q5_0_f32
+    Q5_1,   // 24 bytes / 32 weights — gemv_q4k_f32 (similar layout)
+    Q8_1,   // 36 bytes / 32 weights — gemv_q8_0_f32 (similar to Q8_0)
+    Q8_K,   // No dedicated kernel — dequant to f32
+    // ── IQ types (importance quantization) — no dedicated kernel, dequant to f32 ──
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ1_S,
+    IQ4_NL,
+    IQ3_S,
+    IQ2_S,
+    IQ4_XS,
+    // ── Float types — dequant to f32 ──
     F32,
+    F16,
+    BF16,
+    FP8_E4M3,
+    // ── Integer types — dequant to f32 ──
+    I8,
+    I16,
+    I32,
+    // ── GGUF-specific variants — dequant to f32 ──
+    Q4_0X86,
+    Q4KM,
+    Q5KM,
+    // ── Non-GGUF formats (GPTQ/AWQ/EXL2/NF4) — dequant to f32 ──
+    GPTQ4,
+    AWQ4,
+    NF4,
+    EXL2,
+}
+
+impl QuantFormat {
+    /// Returns true if this format has a dedicated CUDA GEMV kernel.
+    /// Formats without a kernel fall through to f32 dequant at load time.
+    pub fn has_dedicated_kernel(&self) -> bool {
+        matches!(self,
+            QuantFormat::Q4_K | QuantFormat::Q5_K | QuantFormat::Q6_K |
+            QuantFormat::Q2_K | QuantFormat::Q3_K |
+            QuantFormat::Q8_0 | QuantFormat::Q4_0 | QuantFormat::Q4_1 |
+            QuantFormat::Q5_0 | QuantFormat::Q5_1
+        )
+    }
 }
 
 /// Load all standard kernels — prefer pre-compiled PTX, fall back to NVRTC.
@@ -2031,11 +2116,19 @@ pub fn load_standard_kernels_for_formats(
     if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
     if !ctx.has_module("graph_kv_cache") { ctx.load_ptx("graph_kv_cache", GRAPH_STORE_CACHE_KERNEL)?; }
 
-    // Fused ops — always needed
-    if !ctx.has_module("fused_qkv_gemv") { ctx.load_ptx("fused_qkv_gemv", FUSED_QKV_GEMV_KERNEL)?; }
-    if !ctx.has_module("fused_gate_up_gemv") { ctx.load_ptx("fused_gate_up_gemv", FUSED_GATE_UP_GEMV_KERNEL)?; }
+    // Fused RoPE + cache store — always needed (saves 1 launch/layer)
+    if !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
+
+    // Fused residual+RMSNorm — always needed (used in forward pass)
     if !ctx.has_module("fused_residual_norm") { ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?; }
+    // Fused SiLU+mul — always needed (used in FFN SwiGLU path)
     if !ctx.has_module("fused_silu_mul_mod") { ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?; }
+
+    // Fused QKV/GateUp GEMV — only needed for f32 weights (quant models use separate launches)
+    if formats.contains(&QuantFormat::F32) || formats.contains(&QuantFormat::F16) || formats.contains(&QuantFormat::BF16) {
+        if !ctx.has_module("fused_qkv_gemv") { ctx.load_ptx("fused_qkv_gemv", FUSED_QKV_GEMV_KERNEL)?; }
+        if !ctx.has_module("fused_gate_up_gemv") { ctx.load_ptx("fused_gate_up_gemv", FUSED_GATE_UP_GEMV_KERNEL)?; }
+    }
 
     // Graph-compatible decode attention
     if !ctx.has_module("graph_attn") {
@@ -2044,6 +2137,14 @@ pub fn load_standard_kernels_for_formats(
     }
 
     // ── Format-dependent GEMV kernels ──
+    // Only compile quant kernels if the model actually uses quantized formats
+    let any_quant = formats.iter().any(|f| f.has_dedicated_kernel());
+    if !any_quant {
+        eprintln!("DEBUG: No quantized formats detected — skipping quant GEMV kernels");
+        eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", ctx.loaded_modules());
+        return Ok(());
+    }
+
     let need_k_quant = formats.contains(&QuantFormat::Q4_K)
         || formats.contains(&QuantFormat::Q5_K)
         || formats.contains(&QuantFormat::Q2_K)
@@ -2069,21 +2170,15 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_q6k", GEMV_Q6K_KERNEL)?;
     }
 
-    // Fallback gemv_quant module — only needed for Q4_0/Q4_1/Q5_1/F32
-    // These use the gemv_f32 function which is in gemv_f32_base
-    // If model has ONLY f32-compatible formats, we already have gemv_f32_base
-    let need_gemv_quant = formats.contains(&QuantFormat::Q4_0)
+    // Fallback gemv_quant module — loaded when model has formats that dispatch through it
+    // (Q4_0, Q4_1, Q5_1, Q5_K, Q2_K, Q3_K use "gemv_quant" module as primary or fallback)
+    let need_gemv_quant_fallback = formats.contains(&QuantFormat::Q4_0)
         || formats.contains(&QuantFormat::Q4_1)
-        || formats.contains(&QuantFormat::Q5_0)
         || formats.contains(&QuantFormat::Q5_1)
-        || formats.contains(&QuantFormat::Q8_0)
-        || formats.contains(&QuantFormat::Q6_K)
-        || formats.contains(&QuantFormat::F32);
-    // Also load gemv_quant if we have Q5_K/Q2_K/Q3_K (gpu_gemv_quantized_format uses it)
-    // or any format that dispatches through the "gemv_quant" module
-    if (need_gemv_quant || formats.contains(&QuantFormat::Q5_K)
-        || formats.contains(&QuantFormat::Q2_K) || formats.contains(&QuantFormat::Q3_K))
-        && !ctx.has_module("gemv_quant")
+        || formats.contains(&QuantFormat::Q5_K)
+        || formats.contains(&QuantFormat::Q2_K)
+        || formats.contains(&QuantFormat::Q3_K);
+    if need_gemv_quant_fallback && !ctx.has_module("gemv_quant")
     {
         eprintln!("DEBUG: Loading gemv_quant module (NVRTC, full)");
         ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;

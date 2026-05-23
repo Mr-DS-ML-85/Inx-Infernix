@@ -208,11 +208,30 @@ impl LlamaGpuModel {
                     infernix_core::DType::Q2_K => QuantFormat::Q2_K,
                     infernix_core::DType::Q3_K => QuantFormat::Q3_K,
                     infernix_core::DType::Q8_0 => QuantFormat::Q8_0,
+                    infernix_core::DType::Q8_1 => QuantFormat::Q8_1,
+                    infernix_core::DType::Q8_K => QuantFormat::Q8_K,
                     infernix_core::DType::Q4_0 => QuantFormat::Q4_0,
                     infernix_core::DType::Q4_1 => QuantFormat::Q4_1,
                     infernix_core::DType::Q5_0 => QuantFormat::Q5_0,
                     infernix_core::DType::Q5_1 => QuantFormat::Q5_1,
-                    _ => QuantFormat::F32,
+                    infernix_core::DType::IQ2_XXS => QuantFormat::IQ2_XXS,
+                    infernix_core::DType::IQ2_XS => QuantFormat::IQ2_XS,
+                    infernix_core::DType::IQ3_XXS => QuantFormat::IQ3_XXS,
+                    infernix_core::DType::IQ1_S => QuantFormat::IQ1_S,
+                    infernix_core::DType::IQ4_NL => QuantFormat::IQ4_NL,
+                    infernix_core::DType::IQ3_S => QuantFormat::IQ3_S,
+                    infernix_core::DType::IQ2_S => QuantFormat::IQ2_S,
+                    infernix_core::DType::IQ4_XS => QuantFormat::IQ4_XS,
+                    infernix_core::DType::F32 => QuantFormat::F32,
+                    infernix_core::DType::F16 => QuantFormat::F16,
+                    infernix_core::DType::Bf16 => QuantFormat::BF16,
+                    infernix_core::DType::F8E4M3 => QuantFormat::FP8_E4M3,
+                    infernix_core::DType::I8 | infernix_core::DType::U8 => QuantFormat::I8,
+                    infernix_core::DType::I16 => QuantFormat::I16,
+                    infernix_core::DType::I32 => QuantFormat::I32,
+                    infernix_core::DType::Q4_0X86 => QuantFormat::Q4_0X86,
+                    infernix_core::DType::Q4KM => QuantFormat::Q4KM,
+                    infernix_core::DType::Q5KM => QuantFormat::Q5KM,
                 };
                 needed_formats.insert(fmt);
                 *format_counts.entry(format!("{:?}", fmt)).or_insert(0) += 1;
@@ -1153,14 +1172,15 @@ impl LlamaGpuModel {
                 self.gpu_gemv_quantized_into(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
                 self.gpu_gemv_quantized_into(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
 
-                // [3-4] RoPE — already reads pos from pos_buf (graph-compatible)
+                // [3] RoPE on Q (in-place, graph-compatible)
                 self.gpu_rope_inplace(q, &self.pos_buf, self.spec.num_heads, self.spec.head_dim)?;
-                self.gpu_rope_inplace(k, &self.pos_buf, self.spec.num_kv_heads, self.spec.head_dim)?;
 
-                // [5-6] Store K/V to cache — GRAPH-COMPATIBLE (reads pos from pos_buf)
+                // [4-5] Fused RoPE(K) + store K to cache — 1 launch instead of 2
                 let k_cache = &mut *k_cache_ptr;
                 let v_cache = &mut *v_cache_ptr;
-                self.gpu_store_to_cache_graph(&mut k_cache[layer_idx], k, &self.pos_buf, kv_dim)?;
+                self.gpu_rope_and_store_cache_graph(&mut k_cache[layer_idx], k, &self.pos_buf, self.spec.num_kv_heads, kv_dim)?;
+
+                // [6] Store V to cache (no RoPE on V)
                 self.gpu_store_to_cache_graph(&mut v_cache[layer_idx], v, &self.pos_buf, kv_dim)?;
 
                 // [7] Attention decode — GRAPH-COMPATIBLE (reads kv_len from pos_buf)
@@ -1916,6 +1936,33 @@ impl LlamaGpuModel {
                 .arg(&scale)
                 .launch(cfg)
         }.map_err(|e| InfernixError::BackendError(format!("flash_attn_decode_pos launch: {}", e)))?;
+        Ok(())
+    }
+
+    /// Fused RoPE + KV cache store — applies RoPE to K in-place, then stores to cache.
+    /// Graph-compatible: reads pos from pos_buf. Saves 1 launch per layer vs separate RoPE + store.
+    fn gpu_rope_and_store_cache_graph(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>, pos_buf: &CudaSlice<i32>, num_kv_heads: usize, kv_dim: usize) -> Result<()> {
+        let module = self.ctx.get_module("fused_rope_store")
+            .ok_or_else(|| InfernixError::BackendError("fused_rope_store module not loaded".into()))?;
+        let func = module.load_function("rope_and_store_cache_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_and_store_cache_f32: {}", e)))?;
+        let head_dim = self.spec.head_dim;
+        let freq_base = self.spec.rope_theta;
+        let total = num_kv_heads * (head_dim / 2);
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(pos_buf)
+                .arg(&(num_kv_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&(kv_dim as i32))
+                .arg(&freq_base)
+                .launch(cfg)
+        }.map_err(|e| InfernixError::BackendError(format!("rope_and_store_cache launch: {}", e)))?;
         Ok(())
     }
 
