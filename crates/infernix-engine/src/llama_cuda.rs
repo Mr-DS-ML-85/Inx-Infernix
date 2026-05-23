@@ -1089,17 +1089,30 @@ impl LlamaGpuModel {
                     let h_in_moe = hidden as *const CudaSlice<f32>;
                     self.gpu_add_into_raw(&mut *h_out_moe, moe_accum, &*h_in_moe)?;
                 } else {
-                    // [10] Dense FFN SwiGLU
-                    self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
-                    {
-                        let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
-                        self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
-                    }
-                    // In-place SiLU+mul (gate = silu(gate) * up) — use raw pointers to avoid borrow conflict
-                    {
-                        let gate_ptr = gate as *mut CudaSlice<f32>;
-                        let gate_const = gate as *const CudaSlice<f32>;
-                        self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr)?;
+                    // [10] Dense FFN SwiGLU — try fused gate+up (1 launch instead of 3)
+                    let can_fuse = layer.gate_fmt == layer.up_fmt
+                        && layer.gate_rows == layer.up_rows
+                        && layer.gate_cols == layer.up_cols
+                        && layer.gate_blocks == layer.up_blocks
+                        && matches!(layer.gate_fmt, FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K);
+                    if can_fuse {
+                        self.gpu_gemv_fused_gate_up(
+                            scratch, &layer.gate_proj, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt,
+                            &layer.up_proj, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt,
+                            gate,
+                        )?;
+                    } else {
+                        self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
+                        {
+                            let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
+                            self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                        }
+                        // In-place SiLU+mul (gate = silu(gate) * up) — use raw pointers to avoid borrow conflict
+                        {
+                            let gate_ptr = gate as *mut CudaSlice<f32>;
+                            let gate_const = gate as *const CudaSlice<f32>;
+                            self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr)?;
+                        }
                     }
                     self.gpu_gemv_quantized_into(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
                     // Residual add: hidden += scratch
@@ -1192,16 +1205,29 @@ impl LlamaGpuModel {
                 // [9] Fused residual + FFN norm
                 self.gpu_fused_residual_rmsnorm_into(hidden, q, &layer.ffn_norm, scratch)?;
 
-                // Dense FFN
-                self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
-                {
-                    let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
-                    self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
-                }
-                {
-                    let gate_ptr2 = gate as *mut CudaSlice<f32>;
-                    let gate_const = gate as *const CudaSlice<f32>;
-                    self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr2)?;
+                // Dense FFN — try fused gate+up (1 launch instead of 3)
+                let can_fuse = layer.gate_fmt == layer.up_fmt
+                    && layer.gate_rows == layer.up_rows
+                    && layer.gate_cols == layer.up_cols
+                    && layer.gate_blocks == layer.up_blocks
+                    && matches!(layer.gate_fmt, FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K);
+                if can_fuse {
+                    self.gpu_gemv_fused_gate_up(
+                        scratch, &layer.gate_proj, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt,
+                        &layer.up_proj, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt,
+                        gate,
+                    )?;
+                } else {
+                    self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
+                    {
+                        let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
+                        self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                    }
+                    {
+                        let gate_ptr2 = gate as *mut CudaSlice<f32>;
+                        let gate_const = gate as *const CudaSlice<f32>;
+                        self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr2)?;
+                    }
                 }
                 self.gpu_gemv_quantized_into(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
                 {
@@ -1457,6 +1483,86 @@ impl LlamaGpuModel {
                 .arg(&(rows as i32))
                 .arg(&(cols as i32))
                 .arg(&(num_blocks as i32))
+                .launch(cfg)
+        }.map_err(|e| InfernixError::BackendError(format!("{} launch: {}", func_name, e)))?;
+        Ok(())
+    }
+
+    /// Fused gate+up GEMV with inline SiLU*mul — single kernel replaces 3 launches.
+    /// Computes: output[row] = SiLU(input · gate_weights[row]) * (input · up_weights[row])
+    /// Q8 input quantization is done ONCE and shared across both gate and up dp4a.
+    fn gpu_gemv_fused_gate_up(
+        &self, input: &CudaSlice<f32>,
+        gate_data: &CudaSlice<u8>, gate_rows: usize, gate_cols: usize, gate_blocks: usize, gate_fmt: FfnFormat,
+        up_data: &CudaSlice<u8>, up_rows: usize, up_cols: usize, up_blocks: usize, up_fmt: FfnFormat,
+        output: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        // Both must be the same format and have the same dimensions
+        if gate_fmt != up_fmt || gate_rows != up_rows || gate_cols != up_cols || gate_blocks != up_blocks {
+            return Err(InfernixError::BackendError(
+                format!("Fused gate+up requires matching formats and dims: gate {:?} {}x{} up {:?} {}x{}",
+                    gate_fmt, gate_rows, gate_cols, up_fmt, up_rows, up_cols)));
+        }
+
+        let (module_name, func_name) = match gate_fmt {
+            FfnFormat::Q5_0 => ("gemv_fused_gate_up_q5_0", "gemv_fused_gate_up_q5_0"),
+            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => {
+                ("gemv_fused_gate_up_q4k", "gemv_fused_gate_up_q4k")
+            },
+            _ => return Err(InfernixError::BackendError(
+                format!("Fused gate+up not supported for {:?}", gate_fmt))),
+        };
+
+        let module = self.ctx.get_module(module_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{} module not loaded", module_name)))?;
+        let func = module.load_function(func_name)
+            .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
+
+        let blocks_per_row = match gate_fmt {
+            FfnFormat::Q5_0 => gate_cols / 32,
+            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => gate_cols / 256,
+            _ => unreachable!(),
+        };
+
+        let rows = gate_rows;
+        let cols = gate_cols;
+
+        // Q4_K needs chunking like the regular Q4_K kernel
+        let chunks_per_row: u32 = match gate_fmt {
+            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => {
+                let num_warps = 8u32;
+                let min_chunks = (num_warps + blocks_per_row as u32 - 1) / blocks_per_row as u32;
+                let target_blocks = 96u32;
+                let sm_chunks = ((target_blocks + rows as u32 - 1) / rows as u32).max(1);
+                min_chunks.max(sm_chunks)
+            },
+            _ => 1,
+        };
+
+        // Zero output for atomicAdd (multi-block path)
+        if chunks_per_row > 1 {
+            let zeros = vec![0.0f32; rows];
+            let zero_buf = self.ctx.host_to_device(&zeros)
+                .map_err(|e| InfernixError::BackendError(format!("{}", e)))?;
+            self.ctx.stream.memcpy_dtod(&zero_buf, output)
+                .map_err(|e| InfernixError::BackendError(format!("zero init: {}", e)))?;
+        }
+
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32 * chunks_per_row, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output)
+                .arg(input)
+                .arg(gate_data)
+                .arg(up_data)
+                .arg(&(rows as i32))
+                .arg(&(cols as i32))
+                .arg(&(blocks_per_row as i32))
                 .launch(cfg)
         }.map_err(|e| InfernixError::BackendError(format!("{} launch: {}", func_name, e)))?;
         Ok(())

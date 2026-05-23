@@ -1991,6 +1991,10 @@ pub const GEMV_Q8_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q8_0.cu");
 pub const GEMV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q5_0.cu");
 #[cfg(feature = "cuda")]
 pub const GEMV_Q6K_KERNEL: &str = include_str!("cuda/kernels/gemv_q6k.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_FUSED_GATE_UP_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_gate_up_q5_0.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_FUSED_GATE_UP_Q4K_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_gate_up_q4k.cu");
 
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
@@ -2154,6 +2158,10 @@ pub fn load_standard_kernels_for_formats(
     if need_k_quant && !ctx.has_module("gemv_q4k") {
         eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
+        // Fused gate+up variant for Q4_K (saves 2 launches/layer in FFN)
+        if !ctx.has_module("gemv_fused_gate_up_q4k") {
+            ctx.load_ptx("gemv_fused_gate_up_q4k", GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
+        }
     }
 
     // Per-format NVRTC kernels — only compile what the model needs
@@ -2164,6 +2172,10 @@ pub fn load_standard_kernels_for_formats(
     if formats.contains(&QuantFormat::Q5_0) && !ctx.has_module("gemv_q5_0") {
         eprintln!("DEBUG: Loading Q5_0 GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
+        // Fused gate+up variant for Q5_0 (saves 2 launches/layer in FFN)
+        if !ctx.has_module("gemv_fused_gate_up_q5_0") {
+            ctx.load_ptx("gemv_fused_gate_up_q5_0", GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
+        }
     }
     if formats.contains(&QuantFormat::Q6_K) && !ctx.has_module("gemv_q6k") {
         eprintln!("DEBUG: Loading Q6_K GEMV kernel (NVRTC)");
