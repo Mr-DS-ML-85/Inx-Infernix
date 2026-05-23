@@ -325,21 +325,60 @@ async fn main() -> Result<()> {
                     let token_ids = tokenizer.encode(&prompt, false)?;
                     if token_ids.is_empty() { continue; }
 
-                    // Generate tokens
+                    // Generate tokens — proper prefill + autoregressive decode
                     let mut tokens = token_ids.clone();
                     let eos_id = tokenizer.eos_token_id().unwrap_or(2);
                     let start = std::time::Instant::now();
-                    for i in 0..max_tokens {
-                        let hidden = gpu_model.gpu_embedding(*tokens.last().unwrap(), hidden_dim)?;
+                    eprintln!("  [DEBUG] Prefill: {} tokens, eos_id={}", tokens.len(), eos_id);
+                    eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(10)]);
+
+                    // Prefill: process all input tokens (forward without argmax)
+                    for i in 0..tokens.len() {
+                        let hidden = gpu_model.gpu_embedding(tokens[i], hidden_dim)?;
                         gpu_model.forward(&hidden, i)?;
+
+                        // Check logits after first token to detect NaN early
+                        if i == 0 {
+                            let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
+                            let has_nan = logits.iter().any(|v| v.is_nan());
+                            let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            eprintln!("  [DEBUG] After pos=0: logits nan={}, max={:.4}", has_nan, max_val);
+                        }
+                    }
+                    eprintln!("  [DEBUG] Prefill complete");
+
+                    // Download logits to check if they're valid
+                    let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf)
+                        .unwrap_or_default();
+                    let has_nan = logits.iter().any(|v| v.is_nan());
+                    let has_inf = logits.iter().any(|v| v.is_infinite());
+                    let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let min_val = logits.iter().cloned().fold(f32::INFINITY, f32::min);
+                    let nonzero = logits.iter().filter(|&&v| v != 0.0 && !v.is_nan()).count();
+                    eprintln!("  [DEBUG] Logits: len={}, min={:.4}, max={:.4}, nonzero={}, nan={}, inf={}",
+                        logits.len(), min_val, max_val, nonzero, has_nan, has_inf);
+
+                    // First token: argmax after prefill
+                    let first = gpu_model.gpu_argmax()?;
+                    eprintln!("  [DEBUG] First token: {}", first);
+                    eprintln!("  [TTFT: {:.1}ms]", start.elapsed().as_secs_f64() * 1000.0);
+                    if first != eos_id && first != 0 {
+                        tokens.push(first);
+                        let new_text = tokenizer.decode(&[first]).unwrap_or_default();
+                        print!("{}", new_text);
+                        stdout.flush()?;
+                    }
+
+                    // Decode loop: embed + forward + argmax for each new token
+                    for pos in tokens.len()..token_ids.len() + max_tokens {
+                        let hidden = gpu_model.gpu_embedding(*tokens.last().unwrap(), hidden_dim)?;
+                        gpu_model.forward(&hidden, pos)?;
                         let next = gpu_model.gpu_argmax()?;
+                        eprintln!("  [DEBUG] pos={} next={}", pos, next);
 
-                        // Stop on EOS
                         if next == eos_id || next == 0 { break; }
-
                         tokens.push(next);
 
-                        // Decode and print the new token
                         let new_text = tokenizer.decode(&[next]).unwrap_or_default();
                         print!("{}", new_text);
                         stdout.flush()?;
@@ -513,6 +552,7 @@ fn argmax(v: &[f32]) -> u32 {
 #[cfg(feature = "cuda")]
 fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f64)> {
     let mut model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(gguf, 0)?;
+    model.debug = true;
     let hidden_dim = model.spec.hidden_size;
     let mut tokens = vec![1u32];
     let start = std::time::Instant::now();
@@ -521,6 +561,7 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f
     // Timing accumulators (skip token 0 for warmup)
     let mut t_embed = 0.0f64;
     let mut t_forward = 0.0f64;
+    let mut t_sync = 0.0f64;
     let mut t_argmax = 0.0f64;
 
     for i in 0..n {
@@ -530,23 +571,36 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f
         model.forward(&hidden, i)?;
         let t2 = std::time::Instant::now();
         if i == 0 { ttft = start.elapsed().as_secs_f64() * 1000.0; }
+        // Sync GPU after forward — this is where kernels actually execute
+        model.sync_gpu()?;
+        let t2b = std::time::Instant::now();
         let next = model.gpu_argmax()?;
         let t3 = std::time::Instant::now();
 
         if i > 0 { // skip warmup
             t_embed += (t1 - t0).as_secs_f64() * 1000.0;
             t_forward += (t2 - t1).as_secs_f64() * 1000.0;
-            t_argmax += (t3 - t2).as_secs_f64() * 1000.0;
+            t_sync += (t2b - t2).as_secs_f64() * 1000.0;
+            t_argmax += (t3 - t2b).as_secs_f64() * 1000.0;
         }
         tokens.push(next);
+
+        // DEBUG: Print per-token breakdown for first 3 decode tokens
+        if i >= 1 && i <= 5 {
+            eprintln!("  [DBG] token {} embed={:.3}ms fwd_queue={:.3}ms gpu_sync={:.3}ms argmax={:.3}ms total={:.3}ms",
+                i, (t1-t0).as_secs_f64()*1000.0, (t2-t1).as_secs_f64()*1000.0,
+                (t2b-t2).as_secs_f64()*1000.0, (t3-t2b).as_secs_f64()*1000.0,
+                (t3-t0).as_secs_f64()*1000.0);
+        }
     }
     let total = start.elapsed().as_secs_f64() * 1000.0;
     let count = (n - 1).max(1) as f64;
     eprintln!("  ─── Timing breakdown (avg per token, excl warmup) ───");
-    eprintln!("  Embed:  {:.3} ms", t_embed / count);
-    eprintln!("  Forward: {:.3} ms", t_forward / count);
-    eprintln!("  Argmax:  {:.3} ms", t_argmax / count);
-    eprintln!("  Total:   {:.3} ms", total / n as f64);
+    eprintln!("  Embed:       {:.3} ms", t_embed / count);
+    eprintln!("  Forward queue: {:.3} ms", t_forward / count);
+    eprintln!("  GPU sync:    {:.3} ms", t_sync / count);
+    eprintln!("  Argmax:      {:.3} ms", t_argmax / count);
+    eprintln!("  Total:       {:.3} ms", total / n as f64);
     Ok((n as f64 / (total / 1000.0), total / n as f64, ttft))
 }
 

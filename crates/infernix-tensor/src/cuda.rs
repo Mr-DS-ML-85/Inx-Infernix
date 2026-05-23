@@ -20,8 +20,15 @@ impl CudaContextWrapper {
     pub fn new(device_ordinal: usize) -> Result<Self, String> {
         let ctx = CudaContext::new(device_ordinal)
             .map_err(|e| format!("CUDA device {} failed: {}", device_ordinal, e))?;
+        // Use default stream. cudarc's memcpy operations always go through the context's
+        // stream, so using a different stream would cause synchronization issues.
         let stream = ctx.default_stream();
         Ok(Self { ctx, stream, modules: std::sync::RwLock::new(std::collections::HashMap::new()) })
+    }
+
+    /// Create a blocking CUDA stream suitable for graph capture.
+    pub fn new_blocking_stream(&self) -> Result<Arc<CudaStream>, String> {
+        self.ctx.new_stream().map_err(|e| format!("Stream creation failed: {}", e))
     }
 
     pub fn load_ptx(&self, name: &str, ptx_source: &str) -> Result<(), String> {
@@ -56,6 +63,10 @@ impl CudaContextWrapper {
 
     pub fn get_module(&self, name: &str) -> Option<Arc<cudarc::driver::safe::CudaModule>> {
         self.modules.read().unwrap().get(name).cloned()
+    }
+
+    pub fn loaded_modules(&self) -> Vec<String> {
+        self.modules.read().unwrap().keys().cloned().collect()
     }
 
     pub fn alloc_f32(&self, len: usize) -> Result<CudaSlice<f32>, String> {
@@ -590,8 +601,8 @@ extern "C" __global__ void flash_attn_decode_f32(
     int d_start = warp_id * dims_per_warp;
     int d_end   = min(d_start + dims_per_warp, head_dim);
 
-    float O_reg[16];
-    for (int i = 0; i < 16; i++) O_reg[i] = 0.0f;
+    float O_reg[64];
+    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
 
     const int kv_seq_stride = num_kv_heads * head_dim;
     const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
@@ -701,8 +712,8 @@ extern "C" __global__ void flash_attn_decode_paged_f32(
     int d_start = warp_id * dims_per_warp;
     int d_end   = min(d_start + dims_per_warp, head_dim);
 
-    float O_reg[16];
-    for (int i = 0; i < 16; i++) O_reg[i] = 0.0f;
+    float O_reg[64];
+    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
 
     const int kv_dim = num_kv_heads * head_dim;
     const int block_stride = block_size * kv_dim;
@@ -1484,8 +1495,8 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
     int d_start = warp_id * dims_per_warp;
     int d_end   = min(d_start + dims_per_warp, head_dim);
 
-    float O_reg[16];
-    for (int i = 0; i < 16; i++) O_reg[i] = 0.0f;
+    float O_reg[64];
+    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
 
     const int kv_seq_stride = num_kv_heads * head_dim;
     const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
@@ -1538,7 +1549,7 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
 
 /// Dynamic loading for CUDA graph APIs (not exposed by cudarc 0.19 safe wrappers).
 #[cfg(feature = "cuda")]
-mod cuda_graph_sys {
+pub mod cuda_graph_sys {
     use std::os::raw::{c_char, c_uint};
 
     pub type CUgraph = *mut core::ffi::c_void;
@@ -1548,6 +1559,8 @@ mod cuda_graph_sys {
 
     pub const CUDA_SUCCESS: c_uint = 0;
     pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_uint = 0;
+    pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 1;
+    pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 2;
 
     static mut LIB: Option<libloading::Library> = None;
     static mut FN_BEGIN: Option<unsafe extern "C" fn(CUstream, c_uint) -> c_uint> = None;
@@ -1556,6 +1569,14 @@ mod cuda_graph_sys {
     static mut FN_LAUNCH: Option<unsafe extern "C" fn(CUgraphExec, CUstream) -> c_uint> = None;
     static mut FN_EXEC_DESTROY: Option<unsafe extern "C" fn(CUgraphExec) -> c_uint> = None;
     static mut FN_GRAPH_DESTROY: Option<unsafe extern "C" fn(CUgraph) -> c_uint> = None;
+    static mut FN_STREAM_CREATE: Option<unsafe extern "C" fn(*mut CUstream, c_uint) -> c_uint> = None;
+    static mut FN_STREAM_DESTROY: Option<unsafe extern "C" fn(CUstream) -> c_uint> = None;
+    static mut FN_EVENT_CREATE: Option<unsafe extern "C" fn(*mut CUevent, c_uint) -> c_uint> = None;
+    static mut FN_EVENT_DESTROY: Option<unsafe extern "C" fn(CUevent) -> c_uint> = None;
+    static mut FN_EVENT_RECORD: Option<unsafe extern "C" fn(CUevent, CUstream) -> c_uint> = None;
+    static mut FN_EVENT_SYNC: Option<unsafe extern "C" fn(CUevent) -> c_uint> = None;
+    static mut FN_EVENT_ELAPSED: Option<unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> c_uint> = None;
+    pub type CUevent = *mut core::ffi::c_void;
     static mut LOADED: bool = false;
 
     unsafe fn ensure_loaded() {
@@ -1569,6 +1590,13 @@ mod cuda_graph_sys {
             FN_LAUNCH = lib.get::<unsafe extern "C" fn(CUgraphExec, CUstream) -> c_uint>(b"cuGraphLaunch").ok().map(|s| *s);
             FN_EXEC_DESTROY = lib.get::<unsafe extern "C" fn(CUgraphExec) -> c_uint>(b"cuGraphExecDestroy").ok().map(|s| *s);
             FN_GRAPH_DESTROY = lib.get::<unsafe extern "C" fn(CUgraph) -> c_uint>(b"cuGraphDestroy").ok().map(|s| *s);
+            FN_STREAM_CREATE = lib.get::<unsafe extern "C" fn(*mut CUstream, c_uint) -> c_uint>(b"cuStreamCreate").ok().map(|s| *s);
+            FN_STREAM_DESTROY = lib.get::<unsafe extern "C" fn(CUstream) -> c_uint>(b"cuStreamDestroy").ok().map(|s| *s);
+            FN_EVENT_CREATE = lib.get::<unsafe extern "C" fn(*mut CUevent, c_uint) -> c_uint>(b"cuEventCreate").ok().map(|s| *s);
+            FN_EVENT_DESTROY = lib.get::<unsafe extern "C" fn(CUevent) -> c_uint>(b"cuEventDestroy").ok().map(|s| *s);
+            FN_EVENT_RECORD = lib.get::<unsafe extern "C" fn(CUevent, CUstream) -> c_uint>(b"cuEventRecord").ok().map(|s| *s);
+            FN_EVENT_SYNC = lib.get::<unsafe extern "C" fn(CUevent) -> c_uint>(b"cuEventSynchronize").ok().map(|s| *s);
+            FN_EVENT_ELAPSED = lib.get::<unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> c_uint>(b"cuEventElapsedTime").ok().map(|s| *s);
             LIB = Some(lib);
         }
         LOADED = true;
@@ -1606,6 +1634,46 @@ mod cuda_graph_sys {
         ensure_loaded();
         if let Some(f) = FN_GRAPH_DESTROY { f(graph); }
     }
+    /// Create a blocking stream (CU_STREAM_DEFAULT=0) — required for CUDA graph capture.
+    pub unsafe fn stream_create(stream: *mut CUstream) -> Result<(), String> {
+        ensure_loaded();
+        let f = FN_STREAM_CREATE.as_ref().ok_or("cuStreamCreate not available")?;
+        let res = f(stream, 0); // CU_STREAM_DEFAULT = 0 (blocking)
+        if res != CUDA_SUCCESS { Err(format!("cuStreamCreate: CUDA {}", res)) } else { Ok(()) }
+    }
+    pub unsafe fn stream_destroy(stream: CUstream) {
+        ensure_loaded();
+        if let Some(f) = FN_STREAM_DESTROY { f(stream); }
+    }
+    pub unsafe fn event_create(event: *mut CUevent) -> Result<(), String> {
+        ensure_loaded();
+        let f = FN_EVENT_CREATE.as_ref().ok_or("cuEventCreate not available")?;
+        let res = f(event, 0); // CU_EVENT_DEFAULT
+        if res != CUDA_SUCCESS { Err(format!("cuEventCreate: CUDA {}", res)) } else { Ok(()) }
+    }
+    pub unsafe fn event_destroy(event: CUevent) {
+        ensure_loaded();
+        if let Some(f) = FN_EVENT_DESTROY { f(event); }
+    }
+    pub unsafe fn event_record(event: CUevent, stream: CUstream) -> Result<(), String> {
+        ensure_loaded();
+        let f = FN_EVENT_RECORD.as_ref().ok_or("cuEventRecord not available")?;
+        let res = f(event, stream);
+        if res != CUDA_SUCCESS { Err(format!("cuEventRecord: CUDA {}", res)) } else { Ok(()) }
+    }
+    pub unsafe fn event_synchronize(event: CUevent) -> Result<(), String> {
+        ensure_loaded();
+        let f = FN_EVENT_SYNC.as_ref().ok_or("cuEventSynchronize not available")?;
+        let res = f(event);
+        if res != CUDA_SUCCESS { Err(format!("cuEventSynchronize: CUDA {}", res)) } else { Ok(()) }
+    }
+    pub unsafe fn event_elapsed(start: CUevent, end: CUevent) -> Result<f32, String> {
+        ensure_loaded();
+        let f = FN_EVENT_ELAPSED.as_ref().ok_or("cuEventElapsedTime not available")?;
+        let mut ms: f32 = 0.0;
+        let res = f(&mut ms, start, end);
+        if res != CUDA_SUCCESS { Err(format!("cuEventElapsedTime: CUDA {}", res)) } else { Ok(ms) }
+    }
 }
 
 /// CUDA graph capture and replay — eliminates kernel launch overhead.
@@ -1622,11 +1690,10 @@ unsafe impl Sync for CudaGraph {}
 
 #[cfg(feature = "cuda")]
 impl CudaGraph {
-    /// Capture all kernel launches on the default stream into a CUDA graph.
-    pub fn capture<F: FnOnce()>(f: F) -> Result<Self, String> {
-        let stream: cuda_graph_sys::CUstream = std::ptr::null_mut();
+    /// Capture all kernel launches on the given stream into a CUDA graph.
+    pub fn capture<F: FnOnce()>(stream: cuda_graph_sys::CUstream, f: F) -> Result<Self, String> {
         unsafe {
-            cuda_graph_sys::begin_capture(stream, cuda_graph_sys::CU_STREAM_CAPTURE_MODE_GLOBAL)?;
+            cuda_graph_sys::begin_capture(stream, cuda_graph_sys::CU_STREAM_CAPTURE_MODE_RELAXED)?;
             f();
             let mut graph: cuda_graph_sys::CUgraph = std::ptr::null_mut();
             cuda_graph_sys::end_capture(stream, &mut graph)?;
@@ -1636,13 +1703,17 @@ impl CudaGraph {
         }
     }
 
-    /// Replay the captured graph on the default stream.
-    pub fn replay(&self, ctx: &CudaContextWrapper) -> Result<(), String> {
-        let stream: cuda_graph_sys::CUstream = std::ptr::null_mut();
+    /// Replay the captured graph on the given stream.
+    pub fn replay(&self, stream: cuda_graph_sys::CUstream) -> Result<(), String> {
         unsafe { cuda_graph_sys::launch(self.exec, stream)?; }
-        ctx.stream.synchronize().map_err(|e| format!("Graph sync: {}", e))?;
         Ok(())
     }
+}
+
+/// Get the raw CUstream handle from an Arc<CudaStream>.
+#[cfg(feature = "cuda")]
+pub fn raw_stream_handle(stream: &Arc<CudaStream>) -> cuda_graph_sys::CUstream {
+    stream.cu_stream() as *mut core::ffi::c_void
 }
 
 #[cfg(feature = "cuda")]
@@ -1797,8 +1868,8 @@ extern "C" __global__ void turboquant_fused_attn_decode(
     int d_start = warp_id * dims_per_warp;
     int d_end = min(d_start + dims_per_warp, head_dim);
 
-    float O_reg[16];
-    for (int i = 0; i < 16; i++) O_reg[i] = 0.0f;
+    float O_reg[64];
+    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
 
     float* warp_smem = smem + head_dim + n_levels;
 
@@ -1870,20 +1941,62 @@ extern "C" __global__ void turboquant_fused_attn_decode(
 #[cfg(feature = "cuda")]
 pub const GEMV_QUANT_KERNEL: &str = include_str!("cuda/kernels/gemv_quant.cu");
 
+/// F32 GEMV + Argmax — always needed regardless of model quant format.
+#[cfg(feature = "cuda")]
+pub const GEMV_F32_BASE_KERNEL: &str = include_str!("cuda/kernels/gemv_f32_argmax.cu");
+
+/// Per-format GEMV kernels — compiled only when model uses that format.
+#[cfg(feature = "cuda")]
+pub const GEMV_Q8_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q8_0.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q5_0.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_Q6K_KERNEL: &str = include_str!("cuda/kernels/gemv_q6k.cu");
+
+/// Model quantization format — used to select which GEMV kernels to load.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantFormat {
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    Q2_K,
+    Q3_K,
+    Q8_0,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    F32,
+}
+
 /// Load all standard kernels — prefer pre-compiled PTX, fall back to NVRTC.
 #[cfg(feature = "cuda")]
 pub fn load_standard_kernels(ctx: &CudaContextWrapper) -> Result<(), String> {
+    // Legacy entry: load all kernels (backward compat).
+    let all_formats = std::collections::HashSet::from([
+        QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K,
+        QuantFormat::Q2_K, QuantFormat::Q3_K, QuantFormat::Q8_0,
+        QuantFormat::Q4_0, QuantFormat::Q4_1, QuantFormat::Q5_0,
+        QuantFormat::Q5_1, QuantFormat::F32,
+    ]);
+    load_standard_kernels_for_formats(ctx, &all_formats)
+}
+
+/// Load only the kernels needed for the given model formats.
+/// This avoids compiling unnecessary quant GEMV kernels via NVRTC.
+#[cfg(feature = "cuda")]
+pub fn load_standard_kernels_for_formats(
+    ctx: &CudaContextWrapper,
+    formats: &std::collections::HashSet<QuantFormat>,
+) -> Result<(), String> {
     let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
-    // Try pre-compiled PTX files first (avoids PTX version mismatch).
-    // NOTE: gemv_q4k.ptx and gemv_quant.ptx are SKIPPED — they contain stale
-    // kernels with correctness bugs (32x scaling error). The NVRTC-compiled
-    // inline sources below have the fixed, optimized versions.
+    // ── Model-agnostic kernels (always loaded) ──
     let ptx_files = [
         ("softmax", "softmax.ptx"),
         ("rms_norm", "rms_norm.ptx"),
         ("rope", "rope.ptx"),
-        ("dequant_q4_k", "dequant_q4_k.ptx"),
         ("elementwise", "elementwise.ptx"),
         ("flash_attn", "flash_attn.ptx"),
         ("fused_ops", "fused_ops.ptx"),
@@ -1893,83 +2006,90 @@ pub fn load_standard_kernels(ctx: &CudaContextWrapper) -> Result<(), String> {
     for (name, filename) in &ptx_files {
         let path = format!("{}/{}", kernel_dir, filename);
         if std::path::Path::new(&path).exists() {
-            eprintln!("DEBUG: Loading PTX file: {} from {}", name, path);
             match ctx.load_ptx_file(name, &path) {
                 Ok(_) => eprintln!("DEBUG: Loaded PTX: {}", name),
                 Err(e) => eprintln!("DEBUG: Failed to load PTX {}: {}", name, e),
             }
-        } else {
-            eprintln!("DEBUG: PTX file not found: {}", path);
         }
     }
 
-    // Fill in any missing kernels with NVRTC (inline source)
-    if !ctx.has_module("softmax") {
-        ctx.load_ptx("softmax", SOFTMAX_KERNEL)?;
+    // Fill missing with NVRTC inline sources
+    if !ctx.has_module("softmax") { ctx.load_ptx("softmax", SOFTMAX_KERNEL)?; }
+    if !ctx.has_module("rms_norm") { ctx.load_ptx("rms_norm", RMS_NORM_KERNEL)?; }
+    if !ctx.has_module("rope") { ctx.load_ptx("rope", ROPE_KERNEL)?; }
+    if !ctx.has_module("elementwise") { ctx.load_ptx("elementwise", ELEMENTWISE_KERNEL)?; }
+    if !ctx.has_module("flash_attn") { ctx.load_ptx("flash_attn", FLASH_ATTN_KERNEL)?; }
+    if !ctx.has_module("fused_ops") { ctx.load_ptx("fused_ops", FUSED_OPS_KERNEL)?; }
+    if !ctx.has_module("persistent_ffn") { ctx.load_ptx("persistent_ffn", PERSISTENT_FFN_KERNEL)?; }
+
+    // F32 GEMV + Argmax — always needed (embedding, lm_head, fallback)
+    if !ctx.has_module("gemv_f32_base") {
+        ctx.load_ptx("gemv_f32_base", GEMV_F32_BASE_KERNEL)?;
     }
-    if !ctx.has_module("rms_norm") {
-        ctx.load_ptx("rms_norm", RMS_NORM_KERNEL)?;
-    }
-    if !ctx.has_module("rope") {
-        ctx.load_ptx("rope", ROPE_KERNEL)?;
-    }
-    if !ctx.has_module("dequant_q4_k") {
-        ctx.load_ptx("dequant_q4_k", DEQUANT_Q4_K_KERNEL)?;
-    }
-    if !ctx.has_module("elementwise") {
-        ctx.load_ptx("elementwise", ELEMENTWISE_KERNEL)?;
-    }
-    if !ctx.has_module("flash_attn") {
-        ctx.load_ptx("flash_attn", FLASH_ATTN_KERNEL)?;
-    }
-    if !ctx.has_module("fused_ops") {
-        ctx.load_ptx("fused_ops", FUSED_OPS_KERNEL)?;
-    }
-    if !ctx.has_module("persistent_ffn") {
-        ctx.load_ptx("persistent_ffn", PERSISTENT_FFN_KERNEL)?;
-    }
-    if !ctx.has_module("gemv_q4k") {
-        ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
-    }
-    if !ctx.has_module("gemv_f32") {
-        ctx.load_ptx("gemv_f32", GEMV_F32_KERNEL)?;
-    }
-    // Unified quantized GEMV: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K
-    if !ctx.has_module("gemv_quant") {
-        ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;
-    }
-    // KV cache store kernel — always NVRTC (not in any .ptx file)
-    if !ctx.has_module("kv_cache") {
-        ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?;
-    }
-    // Graph-compatible KV cache store (reads pos from GPU-side pos_buf)
-    if !ctx.has_module("graph_kv_cache") {
-        ctx.load_ptx("graph_kv_cache", GRAPH_STORE_CACHE_KERNEL)?;
-    }
-    // Fused QKV GEMV — single kernel for Q+K+V projection
-    if !ctx.has_module("fused_qkv_gemv") {
-        ctx.load_ptx("fused_qkv_gemv", FUSED_QKV_GEMV_KERNEL)?;
-    }
-    // Fused Gate+Up GEMV — single kernel for gate+up FFN projection
-    if !ctx.has_module("fused_gate_up_gemv") {
-        ctx.load_ptx("fused_gate_up_gemv", FUSED_GATE_UP_GEMV_KERNEL)?;
-    }
-    // Fused Residual+RMSNorm — single kernel for residual add + normalization
-    if !ctx.has_module("fused_residual_norm") {
-        ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?;
-    }
-    // Fused SiLU+Mul — single kernel for SwiGLU activation
-    if !ctx.has_module("fused_silu_mul_mod") {
-        ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?;
-    }
-    // Graph-compatible decode attention (reads kv_len from pos_buf)
+
+    // KV cache kernels — always needed
+    if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
+    if !ctx.has_module("graph_kv_cache") { ctx.load_ptx("graph_kv_cache", GRAPH_STORE_CACHE_KERNEL)?; }
+
+    // Fused ops — always needed
+    if !ctx.has_module("fused_qkv_gemv") { ctx.load_ptx("fused_qkv_gemv", FUSED_QKV_GEMV_KERNEL)?; }
+    if !ctx.has_module("fused_gate_up_gemv") { ctx.load_ptx("fused_gate_up_gemv", FUSED_GATE_UP_GEMV_KERNEL)?; }
+    if !ctx.has_module("fused_residual_norm") { ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?; }
+    if !ctx.has_module("fused_silu_mul_mod") { ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?; }
+
+    // Graph-compatible decode attention
     if !ctx.has_module("graph_attn") {
         ctx.load_ptx("graph_attn", GRAPH_ATTN_DECODE_KERNEL)?;
-
-        // TurboQuant CUDA kernels — fused WHT+quantize and fused dequant+attention
         ctx.load_ptx("turboquant", &format!("{}\n{}", TURBOQUANT_ROTATE_QUANTIZE_KERNEL, TURBOQUANT_FUSED_ATTN_KERNEL))?;
     }
 
+    // ── Format-dependent GEMV kernels ──
+    let need_k_quant = formats.contains(&QuantFormat::Q4_K)
+        || formats.contains(&QuantFormat::Q5_K)
+        || formats.contains(&QuantFormat::Q2_K)
+        || formats.contains(&QuantFormat::Q3_K);
+
+    // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family)
+    if need_k_quant && !ctx.has_module("gemv_q4k") {
+        eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
+        ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
+    }
+
+    // Per-format NVRTC kernels — only compile what the model needs
+    if formats.contains(&QuantFormat::Q8_0) && !ctx.has_module("gemv_q8_0") {
+        eprintln!("DEBUG: Loading Q8_0 GEMV kernel (NVRTC)");
+        ctx.load_ptx("gemv_q8_0", GEMV_Q8_0_KERNEL)?;
+    }
+    if formats.contains(&QuantFormat::Q5_0) && !ctx.has_module("gemv_q5_0") {
+        eprintln!("DEBUG: Loading Q5_0 GEMV kernel (NVRTC)");
+        ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
+    }
+    if formats.contains(&QuantFormat::Q6_K) && !ctx.has_module("gemv_q6k") {
+        eprintln!("DEBUG: Loading Q6_K GEMV kernel (NVRTC)");
+        ctx.load_ptx("gemv_q6k", GEMV_Q6K_KERNEL)?;
+    }
+
+    // Fallback gemv_quant module — only needed for Q4_0/Q4_1/Q5_1/F32
+    // These use the gemv_f32 function which is in gemv_f32_base
+    // If model has ONLY f32-compatible formats, we already have gemv_f32_base
+    let need_gemv_quant = formats.contains(&QuantFormat::Q4_0)
+        || formats.contains(&QuantFormat::Q4_1)
+        || formats.contains(&QuantFormat::Q5_0)
+        || formats.contains(&QuantFormat::Q5_1)
+        || formats.contains(&QuantFormat::Q8_0)
+        || formats.contains(&QuantFormat::Q6_K)
+        || formats.contains(&QuantFormat::F32);
+    // Also load gemv_quant if we have Q5_K/Q2_K/Q3_K (gpu_gemv_quantized_format uses it)
+    // or any format that dispatches through the "gemv_quant" module
+    if (need_gemv_quant || formats.contains(&QuantFormat::Q5_K)
+        || formats.contains(&QuantFormat::Q2_K) || formats.contains(&QuantFormat::Q3_K))
+        && !ctx.has_module("gemv_quant")
+    {
+        eprintln!("DEBUG: Loading gemv_quant module (NVRTC, full)");
+        ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;
+    }
+
+    eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", ctx.loaded_modules());
     Ok(())
 }
 

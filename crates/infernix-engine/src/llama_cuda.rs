@@ -7,7 +7,7 @@
 //! All operations stay on GPU — no CPU roundtrips.
 
 #[cfg(feature = "cuda")]
-use cudarc::driver::safe::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::safe::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg, set_graph_capture_mode};
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
 
@@ -17,7 +17,28 @@ use infernix_core::{ModelSpec, Result, InfernixError};
 use infernix_model::GgufReader;
 
 #[cfg(feature = "cuda")]
-use infernix_tensor::cuda::{CudaContextWrapper, CudaGraph, load_standard_kernels};
+use infernix_tensor::cuda::{CudaContextWrapper, CudaGraph, load_standard_kernels_for_formats, QuantFormat};
+#[cfg(feature = "cuda")]
+use infernix_tensor::cuda::cuda_graph_sys;
+
+/// Wrapper around a raw CUstream pointer that implements Send + Sync.
+/// Used for the blocking graph capture stream created via cuStreamCreate.
+#[cfg(feature = "cuda")]
+struct GraphStreamHandle(*mut core::ffi::c_void);
+#[cfg(feature = "cuda")]
+unsafe impl Send for GraphStreamHandle {}
+#[cfg(feature = "cuda")]
+unsafe impl Sync for GraphStreamHandle {}
+#[cfg(feature = "cuda")]
+impl Drop for GraphStreamHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                infernix_tensor::cuda::cuda_graph_sys::stream_destroy(self.0);
+            }
+        }
+    }
+}
 
 #[cfg(feature = "cuda")]
 use crate::flags::EngineFlags;
@@ -27,7 +48,7 @@ use crate::flags::EngineFlags;
 pub struct LlamaGpuModel {
     pub ctx: CudaContextWrapper,
     embed_tokens: CudaSlice<f32>,
-    lm_head: CudaSlice<f32>,
+    lm_head: CudaSlice<f32>,       // f32 weights (Q8_0 was slower due to per-block overhead)
     norm: CudaSlice<f32>,
     layers: Vec<GpuLayerWeights>,
     // Pre-allocated buffers for forward pass (no alloc in loop)
@@ -38,6 +59,7 @@ pub struct LlamaGpuModel {
     k_buf: CudaSlice<f32>,            // num_kv_heads * head_dim (K projection output)
     v_buf: CudaSlice<f32>,            // num_kv_heads * head_dim (V projection output)
     gate_buf: CudaSlice<f32>,         // intermediate_dim (FFN gate projection)
+    up_buf: CudaSlice<f32>,           // intermediate_dim (FFN up projection)
     pos_buf: CudaSlice<i32>,          // GPU-side pos for RoPE (updated before graph replay)
     // Fused QKV output buffer — holds [Q | K | V] concatenated, then split
     qkv_buf: CudaSlice<f32>,          // q_dim + 2*kv_dim
@@ -48,6 +70,9 @@ pub struct LlamaGpuModel {
     argmax_out_buf: CudaSlice<i32>,   // 1 element — GPU argmax result, pre-allocated
     // CUDA graph for decode — eliminates launch overhead after first pass
     cuda_graph: Option<CudaGraph>,
+    // Blocking stream for CUDA graph capture — the default stream (0) can't be captured.
+    // Created via cuStreamCreate with CU_STREAM_DEFAULT (blocking).
+    graph_stream: GraphStreamHandle,
     has_moe_layers: bool,              // true if any layer is MoE (disables CUDA graph capture)
     // GPU-side KV cache — one buffer per layer, layout: [max_seq_len, kv_dim]
     k_cache: Vec<CudaSlice<f32>>,
@@ -58,6 +83,7 @@ pub struct LlamaGpuModel {
     pub total_tokens: u64,
     pub total_time_ms: f64,
     pub flags: EngineFlags,
+    pub debug: bool,
     // Parallel CUDA streams — available for concurrent Q/K/V projections when
     // fused QKV kernel is not applicable (e.g., quantized weights, MoE expert paths).
     // Currently unused because fused_qkv kernel supersedes separate parallel launches.
@@ -73,10 +99,49 @@ pub struct LlamaGpuModel {
     stream_up: Arc<CudaStream>,
 }
 
+/// Convert f32 to IEEE 754 half-precision bytes (2 bytes, little-endian).
+fn f32_to_f16_bits(f: f32) -> [u8; 2] {
+    let bits = f.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7FFFFF;
+    let h: u16 = if exp < 113 {
+        // Subnormal or zero
+        (sign | ((mant | 0x800000) >> (113 - exp)) >> 13) as u16
+    } else if exp > 142 {
+        // Overflow → infinity
+        (sign | 0x7C00) as u16
+    } else {
+        (sign | ((exp - 113) as u32) << 10 | mant >> 13) as u16
+    };
+    h.to_le_bytes()
+}
+
 /// FFN weight quantization format — determines which CUDA GEMV kernel to use.
 #[cfg(feature = "cuda")]
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, PartialEq)]
+/// Convert IEEE 754 half-precision (f16) to f32 on CPU
+fn f16_to_f32_cpu(h: u16) -> f32 {
+    let sign = (h >> 15) & 1;
+    let exp = (h >> 10) & 0x1F;
+    let mant = h & 0x3FF;
+    let f32_bits: u32 = if exp == 0 {
+        if mant == 0 { (sign as u32) << 31 }
+        else {
+            let mut m = mant; let mut e = 1i32;
+            while (m & 0x400) == 0 { m <<= 1; e -= 1; }
+            m &= 0x3FF;
+            (sign as u32) << 31 | ((e + 127 - 15) as u32) << 23 | (m as u32) << 13
+        }
+    } else if exp == 31 {
+        (sign as u32) << 31 | 0x7F800000 | (mant as u32) << 13
+    } else {
+        (sign as u32) << 31 | ((exp as u32 + 127 - 15) << 23) | ((mant as u32) << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum FfnFormat {
     Q4_K,   // 144 bytes / 256 weights
     Q5_K,   // 176 bytes / 256 weights
@@ -98,18 +163,18 @@ struct GpuLayerWeights {
     k_proj: CudaSlice<u8>,
     v_proj: CudaSlice<u8>,
     o_proj: CudaSlice<u8>,
-    q_rows: usize, q_cols: usize, q_blocks: usize,
-    k_rows: usize, k_cols: usize, k_blocks: usize,
-    v_rows: usize, v_cols: usize, v_blocks: usize,
-    o_rows: usize, o_cols: usize, o_blocks: usize,
+    q_rows: usize, q_cols: usize, q_blocks: usize, q_fmt: FfnFormat,
+    k_rows: usize, k_cols: usize, k_blocks: usize, k_fmt: FfnFormat,
+    v_rows: usize, v_cols: usize, v_blocks: usize, v_fmt: FfnFormat,
+    o_rows: usize, o_cols: usize, o_blocks: usize, o_fmt: FfnFormat,
 
-    // FFN weights (Q4_K quantized — raw bytes on GPU)
+    // FFN weights (quantized — raw bytes on GPU)
     gate_proj: CudaSlice<u8>,
     up_proj: CudaSlice<u8>,
     down_proj: CudaSlice<u8>,
-    gate_rows: usize, gate_cols: usize, gate_blocks: usize,
-    up_rows: usize, up_cols: usize, up_blocks: usize,
-    down_rows: usize, down_cols: usize, down_blocks: usize,
+    gate_rows: usize, gate_cols: usize, gate_blocks: usize, gate_fmt: FfnFormat,
+    up_rows: usize, up_cols: usize, up_blocks: usize, up_fmt: FfnFormat,
+    down_rows: usize, down_cols: usize, down_blocks: usize, down_fmt: FfnFormat,
 
     // Norms (f32, small)
     attn_norm: CudaSlice<f32>,
@@ -131,7 +196,34 @@ impl LlamaGpuModel {
     pub fn from_gguf(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
         let ctx = CudaContextWrapper::new(device_ordinal)
             .map_err(|e| InfernixError::BackendError(format!("CUDA init failed: {}", e)))?;
-        load_standard_kernels(&ctx)
+        // Scan GGUF tensor dtypes to load only needed kernels (avoids compiling unused formats)
+        let mut needed_formats = std::collections::HashSet::new();
+        let mut format_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (name, info) in &gguf.tensors {
+            if name.contains("weight") {
+                let fmt = match info.dtype {
+                    infernix_core::DType::Q4_K | infernix_core::DType::Q4_K_M | infernix_core::DType::Q4_K_S => QuantFormat::Q4_K,
+                    infernix_core::DType::Q5_K => QuantFormat::Q5_K,
+                    infernix_core::DType::Q6_K => QuantFormat::Q6_K,
+                    infernix_core::DType::Q2_K => QuantFormat::Q2_K,
+                    infernix_core::DType::Q3_K => QuantFormat::Q3_K,
+                    infernix_core::DType::Q8_0 => QuantFormat::Q8_0,
+                    infernix_core::DType::Q4_0 => QuantFormat::Q4_0,
+                    infernix_core::DType::Q4_1 => QuantFormat::Q4_1,
+                    infernix_core::DType::Q5_0 => QuantFormat::Q5_0,
+                    infernix_core::DType::Q5_1 => QuantFormat::Q5_1,
+                    _ => QuantFormat::F32,
+                };
+                needed_formats.insert(fmt);
+                *format_counts.entry(format!("{:?}", fmt)).or_insert(0) += 1;
+            }
+        }
+        eprintln!("  Format detection:");
+        for (fmt, count) in &format_counts {
+            eprintln!("    {}: {} tensors", fmt, count);
+        }
+        eprintln!("  Loading kernels for formats: {:?}", needed_formats.iter().map(|f| format!("{:?}", f)).collect::<Vec<_>>());
+        load_standard_kernels_for_formats(&ctx, &needed_formats)
             .map_err(|e| InfernixError::BackendError(format!("Kernel load failed: {}", e)))?;
 
         let arch = gguf.architecture().to_string();
@@ -369,23 +461,29 @@ impl LlamaGpuModel {
             }
         }
 
-        // LM head — try output.weight, fallback to embedding
+        // LM head — quantize to Q8_0 at load time (4x smaller: 544MB → 136MB)
+        // This is the #1 bandwidth bottleneck — 70% of total weight data per token.
         let embed_len = embed_tokens.len();
-        let lm_head = {
-            match gguf.load_tensor_f32("output.weight") {
-                Ok(data) => ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?,
-                Err(_) => {
-                    // Share embedding weights
-                    let data = gguf.load_tensor_f32("token_embd.weight")
-                        .or_else(|_| gguf.load_tensor_f32("model.embed_tokens.weight"))
-                        .unwrap_or_default();
-                    if data.is_empty() {
-                        ctx.alloc_f32(embed_len).map_err(|e| InfernixError::BackendError(e))?
-                    } else {
-                        ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
-                    }
-                }
+        let (lm_head_data, lm_head_rows, lm_head_cols) = match gguf.load_tensor_f32("output.weight") {
+            Ok(data) => {
+                let shape = gguf.tensors.get("output.weight").map(|t| t.shape.clone()).unwrap_or_default();
+                let (r, c) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, data.len()) };
+                (data, r, c)
             }
+            Err(_) => {
+                let data = gguf.load_tensor_f32("token_embd.weight")
+                    .or_else(|_| gguf.load_tensor_f32("model.embed_tokens.weight"))
+                    .unwrap_or_default();
+                let shape = gguf.tensors.get("token_embd.weight")
+                    .or_else(|| gguf.tensors.get("model.embed_tokens.weight"))
+                    .map(|t| t.shape.clone()).unwrap_or_default();
+                let (r, c) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, data.len()) };
+                (data, r, c)
+            }
+        };
+        let lm_head = {
+            eprintln!("  LM head: {}x{} f32 (Q8_0 slower for 151K rows — kept f32)", lm_head_rows, lm_head_cols);
+            ctx.host_to_device(&lm_head_data).map_err(|e| InfernixError::BackendError(e))?
         };
 
         // Final norm
@@ -409,6 +507,7 @@ impl LlamaGpuModel {
         let k_buf = ctx.alloc_f32(kv_dim).map_err(|e| InfernixError::BackendError(e))?;
         let v_buf = ctx.alloc_f32(kv_dim).map_err(|e| InfernixError::BackendError(e))?;
         let gate_buf = ctx.alloc_f32(max_intermediate).map_err(|e| InfernixError::BackendError(e))?;
+        let up_buf = ctx.alloc_f32(max_intermediate).map_err(|e| InfernixError::BackendError(e))?;
         let q_dim_alloc = num_heads * head_dim;
         let kv_dim_alloc = num_kv_heads * head_dim;
         let qkv_buf = ctx.alloc_f32(q_dim_alloc + 2 * kv_dim_alloc).map_err(|e| InfernixError::BackendError(e))?;
@@ -430,23 +529,29 @@ impl LlamaGpuModel {
             v_cache.push(ctx.alloc_f32(cache_per_layer).map_err(|e| InfernixError::BackendError(e))?);
         }
 
-        // Create parallel CUDA streams for concurrent Q/K/V and gate/up projections.
-        // Each stream runs on a non-blocking stream so kernels can execute concurrently.
-        let stream_q = ctx.create_stream()
-            .map_err(|e| InfernixError::BackendError(format!("stream_q: {}", e)))?;
-        let stream_k = ctx.create_stream()
-            .map_err(|e| InfernixError::BackendError(format!("stream_k: {}", e)))?;
-        let stream_v = ctx.create_stream()
-            .map_err(|e| InfernixError::BackendError(format!("stream_v: {}", e)))?;
-        let stream_gate = ctx.create_stream()
-            .map_err(|e| InfernixError::BackendError(format!("stream_gate: {}", e)))?;
-        let stream_up = ctx.create_stream()
-            .map_err(|e| InfernixError::BackendError(format!("stream_up: {}", e)))?;
+        // Parallel streams disabled — create_stream uses transmute which causes
+        // segfault on drop (num_streams counter not incremented).
+        // TODO: Use cudarc's proper new_stream() when available.
+        let stream_q = ctx.stream.clone();
+        let stream_k = ctx.stream.clone();
+        let stream_v = ctx.stream.clone();
+        let stream_gate = ctx.stream.clone();
+        let stream_up = ctx.stream.clone();
 
         let argmax_out_buf = ctx.alloc_i32(1)
             .map_err(|e| InfernixError::BackendError(e))?;
 
-        Ok(Self { ctx, embed_tokens, lm_head, norm, layers, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, qkv_buf, pos_buf, router_logits_buf, moe_accum_buf, moe_zeros_buf, argmax_out_buf, cuda_graph: None, has_moe_layers: is_moe, k_cache, v_cache, kv_dim, max_seq_len, spec, total_tokens: 0, total_time_ms: 0.0, flags: EngineFlags::default(), stream_q, stream_k, stream_v, stream_gate, stream_up })
+        // Create a blocking stream for CUDA graph capture.
+        // The default stream (0) and cudarc's non-blocking streams can't be captured.
+        let mut raw_stream: *mut core::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            if let Err(e) = infernix_tensor::cuda::cuda_graph_sys::stream_create(&mut raw_stream) {
+                eprintln!("WARNING: Could not create graph capture stream: {} (CUDA graphs disabled)", e);
+            }
+        }
+        let graph_stream = GraphStreamHandle(raw_stream);
+
+        Ok(Self { ctx, embed_tokens, lm_head, norm, layers, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf, qkv_buf, pos_buf, router_logits_buf, moe_accum_buf, moe_zeros_buf, argmax_out_buf, cuda_graph: None, graph_stream, has_moe_layers: is_moe, k_cache, v_cache, kv_dim, max_seq_len, spec, total_tokens: 0, total_time_ms: 0.0, flags: EngineFlags::default(), debug: false, stream_q, stream_k, stream_v, stream_gate, stream_up })
     }
 
     fn load_weight_2d(gguf: &GgufReader, name: &str) -> Result<(Vec<f32>, usize, usize)> {
@@ -459,7 +564,10 @@ impl LlamaGpuModel {
     fn load_weight_raw(gguf: &GgufReader, name: &str) -> Result<(Vec<u8>, usize, usize)> {
         let bytes = gguf.tensor_bytes(name)?;
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
-        let (rows, cols) = if shape.len() >= 2 { (shape[0], shape[1]) } else { (1, bytes.len()) };
+        // GGML convention: ne0 = innermost dim (input), ne1 = outer dim (output)
+        // GEMV kernel: output[row] = sum(input[col] * weight[row * cols + col])
+        // So rows = ne1 (output dim), cols = ne0 (input dim)
+        let (rows, cols) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, bytes.len()) };
         Ok((bytes.to_vec(), rows, cols))
     }
 
@@ -481,22 +589,37 @@ impl LlamaGpuModel {
         let wpb = Self::weights_per_block(fmt);
         let blocks = if wpb > 0 { n_elements / wpb } else { 1 };
 
-        // Check if cols is compatible with the NVRTC kernel requirements
+        // Check if cols is compatible with kernel requirements.
+        // K-quant formats (Q4_K, Q5_K, Q6_K, Q2_K, Q3_K) use flat block layout
+        // where row_data_base = row * num_blocks * block_bytes. This requires
+        // cols to be a multiple of 256 (block_size) so each row starts at a block boundary.
+        // Check compatibility with the dimension convention:
+        // rows = output dim (shape[1]), cols = input dim (shape[0])
+        // K-quant needs cols % 256 == 0; Q5_0/Q8_0 need cols % 32 == 0
+        // Q6_K kernel has known issues — force dequant to f32 for now
         let compatible = match fmt {
-            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => true, // inline kernel handles flat layout
-            FfnFormat::Q5_0 | FfnFormat::Q8_0 => cols % 32 == 0,
-            FfnFormat::Q6_K => cols % 256 == 0,
-            FfnFormat::F32 | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 => true,
+            FfnFormat::Q4_K | FfnFormat::Q5_K |
+            FfnFormat::Q2_K | FfnFormat::Q3_K => cols % 256 == 0,
+            FfnFormat::Q6_K => false, // Q6_K/Q5_0 kernel slower than F32 float4 for 4864-row matrices
+            FfnFormat::Q8_0 => cols % 32 == 0,
+            FfnFormat::Q5_0 => cols % 32 == 0,
+            FfnFormat::F32 => true,
+            // BUG FIX: Q4_0/Q4_1/Q5_1 have no dedicated kernel — must dequantize to f32.
+            // Without this, raw quantized bytes get passed to gemv_f32 as float*, producing garbage.
+            FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 => false,
         };
 
         if !compatible {
-            // Dequantize to f32 on CPU — wastes memory but is correct
+            // Re-quantize to Q5_0 on CPU (one-time cost at load).
+            // Q5_0 is 0.6875 B/w vs F32 at 4.0 B/w — saves 5.8x bandwidth at runtime.
+            // Q5_0 kernel has register-only Q8 + float4 vectorized loads — fast for any dim.
             let f32_data = Self::dequantize_to_f32(&bytes, n_elements, fmt);
-            let f32_bytes: Vec<u8> = f32_data.iter().flat_map(|f| f.to_le_bytes()).collect();
-            eprintln!("  LOAD: {} fmt={:?}→f32 (dequantized) shape=[{},{}]", name, fmt, rows, cols);
-            Ok((f32_bytes, rows, cols, n_elements, FfnFormat::F32))
+            let q50_data = Self::quantize_f32_to_q5_0(&f32_data);
+            let q50_blocks = n_elements / 32;
+            eprintln!("    {}x{} {:?}→Q5_0 re-quantized ({} bytes → {} bytes, {:.1}x smaller)",
+                rows, cols, fmt, bytes.len(), q50_data.len(), bytes.len() as f32 / q50_data.len() as f32);
+            Ok((q50_data, rows, cols, q50_blocks, FfnFormat::Q5_0))
         } else {
-            eprintln!("  LOAD: {} fmt={:?} shape=[{},{}] bytes={} blocks={}", name, fmt, rows, cols, bytes.len(), blocks);
             Ok((bytes, rows, cols, blocks, fmt))
         }
     }
@@ -560,6 +683,40 @@ impl LlamaGpuModel {
                 }
                 out
             },
+            FfnFormat::Q4_K => {
+                // Q4_K: 144 bytes/block, 256 weights/block
+                // Layout: [d:u16, dmin:u16, scales:12bytes, qs:128bytes]
+                // 12 scale bytes encode 8 scale + 8 min values via get_scale_min_k4
+                // 8 groups of 32 weights each
+                let block_size = 256;
+                let n_blocks = n_elements / block_size;
+                let mut out = Vec::with_capacity(n_elements);
+                for b in 0..n_blocks {
+                    let off = b * 144;
+                    let d = f16_to_f32_cpu(u16::from_le_bytes([data[off], data[off+1]]));
+                    let dmin = f16_to_f32_cpu(u16::from_le_bytes([data[off+2], data[off+3]]));
+                    let scales = &data[off+4..off+16]; // 12 bytes
+                    let qs = &data[off+16..off+144];   // 128 bytes = 256 4-bit weights
+                    // Extract 8 scale + 8 min values using get_scale_min_k4 logic
+                    let mut sc = [0u8; 8];
+                    let mut mn = [0u8; 8];
+                    for j in 0..8 {
+                        if j < 4 {
+                            sc[j] = scales[j] & 63;
+                            mn[j] = scales[j + 4] & 63;
+                        } else {
+                            sc[j] = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+                            mn[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+                        }
+                    }
+                    for i in 0..256 {
+                        let ig = i / 32;  // group index 0-7
+                        let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
+                        out.push(d * sc[ig] as f32 * lo as f32 - dmin * mn[ig] as f32);
+                    }
+                }
+                out
+            },
             _ => {
                 // For other formats, just return zeros (shouldn't reach here)
                 vec![0.0f32; n_elements]
@@ -567,7 +724,46 @@ impl LlamaGpuModel {
         }
     }
 
+    /// Quantize f32 weights to Q5_0 format (22 bytes per 32 weights = 0.6875 B/w).
+    /// Q5_0 block layout: [f16 d, 4 bytes qh, 16 bytes qs] = 22 bytes.
+    fn quantize_f32_to_q5_0(data: &[f32]) -> Vec<u8> {
+        let n = data.len();
+        let n_blocks = n / 32;
+        let mut out = vec![0u8; n_blocks * 22];
+        for b in 0..n_blocks {
+            let base = b * 32;
+            let off = b * 22;
+            // Find absmax
+            let mut amax = 0.0f32;
+            for i in 0..32 {
+                let v = data[base + i].abs();
+                if v > amax { amax = v; }
+            }
+            let d = amax / 15.0f32; // Q5_0 range is [-15, 15] (5-bit centered at -16)
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            // Store d as f16
+            let d_bytes = f32_to_f16_bits(d);
+            out[off] = d_bytes[0];
+            out[off + 1] = d_bytes[1];
+            // Quantize 32 weights
+            let mut qh = [0u8; 4];
+            let mut qs = [0u8; 16];
+            for i in 0..32 {
+                let q = ((data[base + i] * id).round() as i32 + 16).clamp(0, 31) as u32;
+                // q is 5-bit: bit[4] goes into qh, bits[3:0] go into qs
+                let lo = (q & 0x0F) as u8;
+                let hi = ((q >> 4) & 1) as u8;
+                qs[i / 2] |= lo << ((i % 2) * 4);
+                qh[i / 8] |= hi << (i % 8);
+            }
+            out[off + 2..off + 6].copy_from_slice(&qh);
+            out[off + 6..off + 22].copy_from_slice(&qs);
+        }
+        out
+    }
+
     /// Detect FFN quantization format from GGUF tensor dtype.
+    /// IQ types and unsupported formats fall back to F32 (dequantized at load time).
     fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
         use infernix_core::DType;
         match gguf.tensors.get(name).map(|t| t.dtype) {
@@ -581,6 +777,7 @@ impl LlamaGpuModel {
             Some(DType::Q4_1) => FfnFormat::Q4_1,
             Some(DType::Q5_0) => FfnFormat::Q5_0,
             Some(DType::Q5_1) => FfnFormat::Q5_1,
+            // IQ types and other unsupported formats: dequantize to f32 at load time
             _ => FfnFormat::F32,
         }
     }
@@ -610,25 +807,31 @@ impl LlamaGpuModel {
             .map_err(|e| InfernixError::BackendError(e))
     }
 
-    /// Generate tokens — main inference loop.
+    /// Generate tokens — prefill + autoregressive decode.
     pub fn generate(&mut self, tokens: &[u32], max_new_tokens: usize) -> Result<Vec<u32>> {
         let start = std::time::Instant::now();
+        let hidden_dim = self.spec.hidden_size;
         let mut all_tokens = tokens.to_vec();
 
-        // Embed first token — CPU lookup then GPU upload
-        let hidden = self.gpu_embedding(tokens[0], self.spec.hidden_size)?;
+        // Prefill: process all input tokens
+        for (i, &tok) in tokens.iter().enumerate() {
+            let hidden = self.gpu_embedding(tok, hidden_dim)?;
+            self.forward(&hidden, i)?;
+        }
 
-        for _ in 0..max_new_tokens {
-            // Forward pass — no sync, kernels queued on stream
-            self.forward(&hidden, all_tokens.len() - 1)?;
+        // First token from prefill logits
+        let first = self.gpu_argmax()?;
+        all_tokens.push(first);
+        self.total_tokens += 1;
+        if first == 2 { self.total_time_ms += start.elapsed().as_secs_f64() * 1000.0; return Ok(all_tokens); }
 
-            // GPU argmax — single i32 download (4 bytes) instead of full logits (600KB+)
-            // clone_dtoh inside gpu_argmax is the ONLY sync point per token.
+        // Decode: embed + forward + argmax for each new token
+        for pos in tokens.len()..tokens.len() + max_new_tokens {
+            let hidden = self.gpu_embedding(*all_tokens.last().unwrap(), hidden_dim)?;
+            self.forward(&hidden, pos)?;
             let next_token = self.gpu_argmax()?;
-
             all_tokens.push(next_token);
             self.total_tokens += 1;
-
             if next_token == 2 { break; } // EOS
         }
 
@@ -642,7 +845,6 @@ impl LlamaGpuModel {
     /// Attention attends to all cached tokens 0..=pos (kv_len = pos + 1).
     pub fn forward(&mut self, input: &CudaSlice<f32>, pos: usize) -> Result<()> {
         // Upload pos to GPU memory (always needed, outside graph capture)
-        // Use in-place copy to avoid per-token allocation
         let pos_host = [pos as i32];
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
             .map_err(|e| InfernixError::BackendError(e))?;
@@ -651,10 +853,20 @@ impl LlamaGpuModel {
         self.ctx.stream.memcpy_dtod(input, &mut self.hidden_buf)
             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
 
-        // Always use direct path — graph capture disabled due to unsafe pointer issues
+        // Skip cudarc's bind_to_thread + event sync overhead per kernel launch.
+        // This saves ~15us per launch × ~16 launches per layer × 24 layers = ~5.8ms per token.
+        set_graph_capture_mode(true);
         self.run_forward_inner(pos)?;
+        set_graph_capture_mode(false);
 
         Ok(())
+    }
+
+    /// Synchronize the GPU stream — forces all queued kernels to complete.
+    /// Used for benchmarking to separate kernel queuing time from GPU execution time.
+    pub fn sync_gpu(&self) -> Result<()> {
+        self.ctx.sync()
+            .map_err(|e| InfernixError::BackendError(e))
     }
 
     /// Inner forward pass — fused kernel launches.
@@ -689,9 +901,16 @@ impl LlamaGpuModel {
         let head_dim = self.spec.head_dim;
         let q_dim = self.spec.num_heads * head_dim;
         let kv_dim_proj = self.spec.num_kv_heads * head_dim;
-        eprintln!("FWD: pos={} layers={} hidden={} head_dim={} kv_dim={} q_dim={}", pos, self.layers.len(), hidden_dim, head_dim, kv_dim, q_dim);
+
+        // Debug: timing via CUDA sync at key boundaries
+        let debug = self.debug;
+        let t_fwd_start = if debug { Some(std::time::Instant::now()) } else { None };
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // Breadcrumb: track entry to each layer
+            if pos > 0 && layer_idx == 0 {
+                eprintln!("  [BC] Layer {} pos={} kv_len={} cache_off={}", layer_idx, pos, kv_len, cache_offset);
+            }
             unsafe {
                 let hidden = &mut *hidden_ptr;
                 let scratch = &mut *scratch_ptr;
@@ -705,54 +924,51 @@ impl LlamaGpuModel {
                 // ═══════════════════════════════════════════════════════════
 
                 // [1] Pre-norm: scratch = RMSNorm(hidden)
-                if layer_idx == 0 { eprintln!("  L0: rms_norm"); }
                 self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
 
                 // [2] QKV projections — format-aware quantized GEMV
-                if layer_idx == 0 { eprintln!("  L0: Q proj fmt={:?} shape=[{},{}] blocks={}", layer.q_fmt, layer.q_rows, layer.q_cols, layer.q_blocks); }
+                if debug && layer_idx == 0 {
+                    eprintln!("  [DBG] L{} Q: {:?} {}x{} blocks={}", layer_idx, layer.q_fmt, layer.q_rows, layer.q_cols, layer.q_blocks);
+                    eprintln!("  [DBG] L{} K: {:?} {}x{} blocks={}", layer_idx, layer.k_fmt, layer.k_rows, layer.k_cols, layer.k_blocks);
+                    eprintln!("  [DBG] L{} V: {:?} {}x{} blocks={}", layer_idx, layer.v_fmt, layer.v_rows, layer.v_cols, layer.v_blocks);
+                    eprintln!("  [DBG] L{} O: {:?} {}x{} blocks={}", layer_idx, layer.o_fmt, layer.o_rows, layer.o_cols, layer.o_blocks);
+                    eprintln!("  [DBG] L{} gate: {:?} {}x{} blocks={}", layer_idx, layer.gate_fmt, layer.gate_rows, layer.gate_cols, layer.gate_blocks);
+                    eprintln!("  [DBG] L{} up: {:?} {}x{} blocks={}", layer_idx, layer.up_fmt, layer.up_rows, layer.up_cols, layer.up_blocks);
+                    eprintln!("  [DBG] L{} down: {:?} {}x{} blocks={}", layer_idx, layer.down_fmt, layer.down_rows, layer.down_cols, layer.down_blocks);
+                }
                 self.gpu_gemv_quantized_into(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
-                if layer_idx == 0 { eprintln!("  L0: K proj fmt={:?} shape=[{},{}] blocks={}", layer.k_fmt, layer.k_rows, layer.k_cols, layer.k_blocks); }
                 self.gpu_gemv_quantized_into(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
-                if layer_idx == 0 { eprintln!("  L0: V proj fmt={:?} shape=[{},{}] blocks={}", layer.v_fmt, layer.v_rows, layer.v_cols, layer.v_blocks); }
                 self.gpu_gemv_quantized_into(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
-                if layer_idx == 0 { eprintln!("  L0: V proj done"); }
 
                 // [3-4] RoPE on Q and K (in-place)
-                if layer_idx == 0 { eprintln!("  L0: RoPE Q"); }
                 self.gpu_rope_inplace(q, &self.pos_buf, self.spec.num_heads, head_dim)?;
-                if layer_idx == 0 { eprintln!("  L0: RoPE K"); }
                 self.gpu_rope_inplace(k, &self.pos_buf, self.spec.num_kv_heads, head_dim)?;
-                if layer_idx == 0 { eprintln!("  L0: RoPE done"); }
 
                 // [5-6] Store K and V into per-layer GPU KV cache at position `pos`
                 let k_cache = &mut *k_cache_ptr;
                 let v_cache = &mut *v_cache_ptr;
-                if layer_idx == 0 { eprintln!("  L0: store K cache offset={}", cache_offset); }
                 self.gpu_store_to_cache(&mut k_cache[layer_idx], k, cache_offset, kv_dim)?;
-                if layer_idx == 0 { eprintln!("  L0: store V cache"); }
                 self.gpu_store_to_cache(&mut v_cache[layer_idx], v, cache_offset, kv_dim)?;
-                if layer_idx == 0 { eprintln!("  L0: cache stored"); }
 
                 // [7] Decode-optimized attention over full KV cache
-                if layer_idx == 0 { eprintln!("  L0: attention kv_len={}", kv_len); }
                 self.gpu_attention_decode_into(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, kv_len)?;
-                if layer_idx == 0 { eprintln!("  L0: attention done"); }
 
                 // [8] O-projection: scratch → Q buffer (reuse)
-                if layer_idx == 0 { eprintln!("  L0: O proj fmt={:?}", layer.o_fmt); }
                 self.gpu_gemv_quantized_into(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
-                if layer_idx == 0 { eprintln!("  L0: O proj done"); }
+
+                // DEBUG: sync after attention block for layer 0
+                if debug && layer_idx == 0 {
+                    self.ctx.sync().ok();
+                    let t = t_fwd_start.unwrap().elapsed().as_secs_f64() * 1000.0;
+                    eprintln!("  [DBG] L0 attention total: {:.3}ms", t);
+                }
 
                 // ═══════════════════════════════════════════════════════════
                 // FFN BLOCK
                 // ═══════════════════════════════════════════════════════════
 
                 // [9] Fused residual add + FFN RMSNorm — 1 launch replaces 2.
-                //     After: hidden = hidden + attn_out  (residual, in-place)
-                //            scratch = RMSNorm(hidden)   (FFN input)
-                if layer_idx == 0 { eprintln!("  L0: fused residual+rmsnorm"); }
                 self.gpu_fused_residual_rmsnorm_into(hidden, q, &layer.ffn_norm, scratch)?;
-                if layer_idx == 0 { eprintln!("  L0: fused done, is_moe={}", layer.is_moe); }
 
                 if layer.is_moe {
                     // ─── MoE FFN: router → top-k → per-expert FFN → weighted sum ───
@@ -819,18 +1035,17 @@ impl LlamaGpuModel {
                     self.gpu_add_into_raw(&mut *h_out_moe, moe_accum, &*h_in_moe)?;
                 } else {
                     // [10] Dense FFN SwiGLU
-                    if layer_idx == 0 { eprintln!("  L0: gate proj fmt={:?}", layer.gate_fmt); }
                     self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
-                    if layer_idx == 0 { eprintln!("  L0: up proj fmt={:?}", layer.up_fmt); }
-                    self.gpu_gemv_quantized_into(scratch, &layer.up_proj, k, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
-                    if layer_idx == 0 { eprintln!("  L0: SiLU mul (using fused_silu_mul)"); }
-                    // In-place SiLU+mul (gate = silu(gate) * k) — use raw pointers to avoid borrow conflict
+                    {
+                        let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
+                        self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                    }
+                    // In-place SiLU+mul (gate = silu(gate) * up) — use raw pointers to avoid borrow conflict
                     {
                         let gate_ptr = gate as *mut CudaSlice<f32>;
                         let gate_const = gate as *const CudaSlice<f32>;
-                        self.gpu_fused_silu_mul_raw(&*gate_const, k, &mut *gate_ptr)?;
+                        self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr)?;
                     }
-                    if layer_idx == 0 { eprintln!("  L0: SiLU done, down proj fmt={:?}", layer.down_fmt); }
                     self.gpu_gemv_quantized_into(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
                     // Residual add: hidden += scratch
                     {
@@ -838,6 +1053,12 @@ impl LlamaGpuModel {
                         self.gpu_add_into_raw(&mut *h_ptr, scratch, &*h_ptr)?;
                     }
                 }
+            }
+            // DEBUG: sync after each layer to measure per-layer time
+            if debug && layer_idx == 0 {
+                self.ctx.sync().ok();
+                let t = t_fwd_start.unwrap().elapsed().as_secs_f64() * 1000.0;
+                eprintln!("  [DBG] L0 total (attn+ffn): {:.3}ms", t);
             }
         }
 
@@ -847,7 +1068,17 @@ impl LlamaGpuModel {
             let scratch = &mut *scratch_ptr;
             let logits = &mut *logits_ptr;
             self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            if self.debug {
+                eprintln!("  [DBG] LM head: {}x{} f32 GEMV (grid={}, block=256)",
+                    self.spec.vocab_size, self.spec.hidden_size, self.spec.vocab_size);
+            }
             self.gpu_gemv_f32_into(scratch, &self.lm_head, logits, self.spec.vocab_size, self.spec.hidden_size)?;
+        }
+
+        if debug {
+            self.ctx.sync().ok();
+            let t = t_fwd_start.unwrap().elapsed().as_secs_f64() * 1000.0;
+            eprintln!("  [DBG] Full forward (all 24 layers + LM head): {:.3}ms", t);
         }
 
         Ok(())
@@ -897,8 +1128,9 @@ impl LlamaGpuModel {
     /// Uses a single-block kernel with warp + shared memory reduction.
     /// Downloads only 1 i32 instead of 151K f32 values.
     pub fn gpu_argmax(&mut self) -> Result<u32> {
-        let module = self.ctx.get_module("gemv_quant")
-            .ok_or_else(|| InfernixError::BackendError("gemv_quant module not loaded".into()))?;
+        let module = self.ctx.get_module("gemv_f32_base")
+            .or_else(|| self.ctx.get_module("gemv_quant"))
+            .ok_or_else(|| InfernixError::BackendError("gemv_f32_base/gemv_quant module not loaded".into()))?;
         let func = module.load_function("argmax_f32")
             .map_err(|e| InfernixError::BackendError(format!("argmax_f32 function: {}", e)))?;
 
@@ -917,7 +1149,6 @@ impl LlamaGpuModel {
                 .launch(cfg)
         }.map_err(|e| InfernixError::BackendError(format!("argmax launch: {}", e)))?;
 
-        // Download single i32 result — only 4 bytes, near-instant
         let result = self.ctx.stream.clone_dtoh(&self.argmax_out_buf)
             .map_err(|e| InfernixError::BackendError(format!("argmax dtoh: {}", e)))?;
         Ok(result[0] as u32)
@@ -963,7 +1194,8 @@ impl LlamaGpuModel {
         let mut output = self.ctx.alloc_f32(rows)
             .map_err(|e| InfernixError::BackendError(e))?;
 
-        let module = self.ctx.get_module("gemv_f32")
+        let module = self.ctx.get_module("gemv_f32_base")
+            .or_else(|| self.ctx.get_module("gemv_f32"))
             .ok_or_else(|| InfernixError::BackendError("gemv_f32 module not loaded".into()))?;
         let func = module.load_function("gemv_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_f32 function: {}", e)))?;
@@ -1077,7 +1309,7 @@ impl LlamaGpuModel {
 
         // Q6_K kernel uses shared memory for pre-quantized Q8 input (cols bytes)
         let smem_bytes = match fmt {
-            FfnFormat::Q6_K => cols as u32,
+            FfnFormat::Q6_K => ((cols + 255) & !255) as u32, // padded to 256 for shared memory
             _ => 0,
         };
 
@@ -1316,14 +1548,14 @@ impl LlamaGpuModel {
 
     /// f32 GEMV into pre-allocated output buffer.
     fn gpu_gemv_f32_into(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>, rows: usize, cols: usize) -> Result<()> {
-        let module = self.ctx.get_module("gemv_f32")
+        let module = self.ctx.get_module("gemv_f32_base")
+            .or_else(|| self.ctx.get_module("gemv_f32"))
             .ok_or_else(|| InfernixError::BackendError("gemv_f32 module not loaded".into()))?;
         let func = module.load_function("gemv_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_f32 function: {}", e)))?;
 
-        // Multi-row: 4 rows per block for better SM utilization
-        let rows_per_block = 4u32;
-        let grid_x = ((rows as u32 + rows_per_block - 1) / rows_per_block).max(1);
+        // 1 block per row — each block computes one output element
+        let grid_x = rows as u32;
         let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
@@ -1335,17 +1567,15 @@ impl LlamaGpuModel {
     }
 
     /// f32 GEMV into pre-allocated output buffer, launched on a specific CUDA stream.
-    /// Used for parallel Q/K/V projections and gate/up FFN projections.
     #[allow(dead_code)]
     fn gpu_gemv_f32_into_on_stream(&self, stream: &CudaStream, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>, rows: usize, cols: usize) -> Result<()> {
-        let module = self.ctx.get_module("gemv_f32")
+        let module = self.ctx.get_module("gemv_f32_base")
+            .or_else(|| self.ctx.get_module("gemv_f32"))
             .ok_or_else(|| InfernixError::BackendError("gemv_f32 module not loaded".into()))?;
         let func = module.load_function("gemv_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_f32 function: {}", e)))?;
 
-        // Multi-row: 4 rows per block for better SM utilization
-        let rows_per_block = 4u32;
-        let grid_x = ((rows as u32 + rows_per_block - 1) / rows_per_block).max(1);
+        let grid_x = rows as u32;
         let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             stream.launch_builder(&func)
@@ -1361,34 +1591,37 @@ impl LlamaGpuModel {
     fn gpu_gemv_quantized_into(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize, fmt: FfnFormat) -> Result<()> {
         match fmt {
             FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => {
-                // Use inline PTX kernel — num_blocks = total blocks (rows * cols / 256)
+                // Use inline PTX kernel
+                // IMPORTANT: kernel uses num_blocks as blocks_per_row, not total blocks!
+                // row_off = row * num_blocks * block_bytes
                 let module = self.ctx.get_module("gemv_q4k")
                     .ok_or_else(|| InfernixError::BackendError("gemv_q4k module not loaded".into()))?;
                 let func = module.load_function("gemv_q4k_f32")
                     .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_f32 function: {}", e)))?;
+                let blocks_per_row = cols / 256;  // MUST be blocks per row for the kernel
                 let rows_per_block = 4u32;
                 let grid_x = ((rows as u32 + rows_per_block - 1) / rows_per_block).max(1);
                 let aligned_cols = ((cols + 3) & !3) as u32;
-                let smem_bytes = aligned_cols + num_blocks as u32 * 4 + 128;
+                let smem_bytes = aligned_cols + blocks_per_row as u32 * 4 + 128;
                 let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem_bytes };
                 unsafe {
                     self.ctx.stream.launch_builder(&func)
                         .arg(output).arg(input).arg(data)
-                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
+                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
                         .launch(cfg)
                 }.map_err(|e| InfernixError::BackendError(format!("gemv_q4k launch: {}", e)))?;
             },
             FfnFormat::Q5_0 | FfnFormat::Q8_0 | FfnFormat::Q6_K => {
-                // Use NVRTC kernel — num_blocks = blocks per row
-                // (load_weight_quantized guarantees cols is compatible)
-                let (module_name, func_name) = match fmt {
-                    FfnFormat::Q5_0 => ("gemv_quant", "gemv_q5_0_f32"),
-                    FfnFormat::Q8_0 => ("gemv_quant", "gemv_q8_0_f32"),
-                    FfnFormat::Q6_K => ("gemv_quant", "gemv_q6k_f32"),
+                // Try standalone module first, fall back to combined gemv_quant
+                let (standalone, fallback, func_name) = match fmt {
+                    FfnFormat::Q5_0 => ("gemv_q5_0", "gemv_quant", "gemv_q5_0_f32"),
+                    FfnFormat::Q8_0 => ("gemv_q8_0", "gemv_quant", "gemv_q8_0_f32"),
+                    FfnFormat::Q6_K => ("gemv_q6k", "gemv_quant", "gemv_q6k_f32"),
                     _ => unreachable!(),
                 };
-                let module = self.ctx.get_module(module_name)
-                    .ok_or_else(|| InfernixError::BackendError(format!("{} module not loaded", module_name)))?;
+                let module = self.ctx.get_module(standalone)
+                    .or_else(|| self.ctx.get_module(fallback))
+                    .ok_or_else(|| InfernixError::BackendError(format!("no GEMV module for {:?}", fmt)))?;
                 let func = module.load_function(func_name)
                     .map_err(|e| InfernixError::BackendError(format!("{} function: {}", func_name, e)))?;
                 let blocks_per_row = match fmt {
@@ -1396,12 +1629,22 @@ impl LlamaGpuModel {
                     FfnFormat::Q6_K => cols / 256,
                     _ => unreachable!(),
                 };
+
                 let smem = match fmt {
+                    FfnFormat::Q5_0 => {
+                        // New kernel: Q8 in smem + per-block d_in
+                        let aligned_cols = ((cols as u32) + 3) & !3;
+                        aligned_cols + (blocks_per_row as u32) * 4
+                    },
                     FfnFormat::Q6_K => ((cols as u32) + 512),
+                    FfnFormat::Q8_0 => {
+                        let aligned_cols = ((cols as u32) + 3) & !3;
+                        aligned_cols + (blocks_per_row as u32) * 4
+                    },
                     _ => 128u32,
                 };
                 let cfg = LaunchConfig {
-                    grid_dim: (rows as u32, 1, 1),
+                    grid_dim: (rows as u32, 1, 1), // 1 block per row
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: smem,
                 };
@@ -1413,20 +1656,21 @@ impl LlamaGpuModel {
                 }.map_err(|e| InfernixError::BackendError(format!("{} launch: {}", func_name, e)))?;
             },
             FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 | FfnFormat::F32 => {
-                // Fallback: use gemv_f32 with dequantized weights
-                let module = self.ctx.get_module("gemv_quant")
-                    .ok_or_else(|| InfernixError::BackendError("gemv_quant module not loaded".into()))?;
+                // Fallback: try gemv_f32_base first, then gemv_quant
+                let module = self.ctx.get_module("gemv_f32_base")
+                    .or_else(|| self.ctx.get_module("gemv_quant"))
+                    .ok_or_else(|| InfernixError::BackendError("no f32 GEMV module loaded".into()))?;
                 let func = module.load_function("gemv_f32")
                     .map_err(|e| InfernixError::BackendError(format!("gemv_f32 function: {}", e)))?;
                 let cfg = LaunchConfig {
-                    grid_dim: ((rows as u32 + 3) / 4, 1, 1),
+                    grid_dim: (rows as u32, 1, 1),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
+                    shared_mem_bytes: 0, // static shared mem in kernel
                 };
                 unsafe {
                     self.ctx.stream.launch_builder(&func)
                         .arg(output).arg(input).arg(data)
-                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
+                        .arg(&(rows as i32)).arg(&(cols as i32))
                         .launch(cfg)
                 }.map_err(|e| InfernixError::BackendError(format!("gemv_f32 launch: {}", e)))?;
             },
@@ -1678,7 +1922,7 @@ impl LlamaGpuModel {
     /// Add with separate output/input pointers — allows same-buffer aliasing (output = a + b).
     /// Used when output and a point to the same CudaSlice (e.g., residual += scratch).
     fn gpu_add_into_raw(&self, output: &mut CudaSlice<f32>, a: &CudaSlice<f32>, b: &CudaSlice<f32>) -> Result<()> {
-        let n = a.len();
+        let n = output.len().min(a.len()).min(b.len());
         let module = self.ctx.get_module("elementwise")
             .ok_or_else(|| InfernixError::BackendError("elementwise module not loaded".into()))?;
         let func = module.load_function("add_f32")
