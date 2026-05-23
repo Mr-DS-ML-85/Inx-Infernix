@@ -853,11 +853,47 @@ impl LlamaGpuModel {
         self.ctx.stream.memcpy_dtod(input, &mut self.hidden_buf)
             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
 
-        // Skip cudarc's bind_to_thread + event sync overhead per kernel launch.
-        // This saves ~15us per launch × ~16 launches per layer × 24 layers = ~5.8ms per token.
-        set_graph_capture_mode(true);
-        self.run_forward_inner(pos)?;
-        set_graph_capture_mode(false);
+        // CUDA graph capture/replay for decode phase.
+        // Default stream (0) can't be captured — must use a non-default stream.
+        // Temporarily swap self.ctx.stream during capture, then swap back.
+        if self.has_moe_layers {
+            // MoE has D2H sync (router download) — can't be captured
+            set_graph_capture_mode(true);
+            self.run_forward_inner(pos)?;
+            set_graph_capture_mode(false);
+        } else if let Some(ref graph) = self.cuda_graph {
+            // Replay captured graph — pos_buf already updated above
+            let stream = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+            graph.replay(stream)
+                .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
+        } else if pos >= 2 {
+            // Swap to non-default stream for graph capture
+            let capture_stream = self.ctx.new_blocking_stream()
+                .map_err(|e| InfernixError::BackendError(format!("capture stream: {}", e)))?;
+            let default_stream = std::mem::replace(&mut self.ctx.stream, capture_stream);
+            let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+
+            set_graph_capture_mode(true);
+            let self_ptr = self as *mut Self;
+            let graph = CudaGraph::capture(stream_handle, || {
+                let slf = unsafe { &mut *self_ptr };
+                let _ = slf.run_forward_inner_graph();
+            }).map_err(|e| InfernixError::BackendError(format!("graph capture: {}", e)))?;
+            set_graph_capture_mode(false);
+
+            // Restore default stream — future replays happen on default stream
+            self.ctx.stream = default_stream;
+            let replay_stream = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+            // Replay the just-captured graph for this token on default stream
+            graph.replay(replay_stream)
+                .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
+            self.cuda_graph = Some(graph);
+        } else {
+            // pos=0,1: normal path (not enough state for stable graph capture)
+            set_graph_capture_mode(true);
+            self.run_forward_inner(pos)?;
+            set_graph_capture_mode(false);
+        }
 
         Ok(())
     }
@@ -1084,11 +1120,85 @@ impl LlamaGpuModel {
         Ok(())
     }
 
-    // Graph-compatible forward pass removed — CUDA graphs disabled for now.
-    // TODO: Re-implement with Q4_K kernels once the basic path is fast.
-    fn _run_forward_inner_graph_disabled(&mut self) -> Result<()> {
-        // This method is intentionally disabled.
-        // The graph path used f32 fused kernels which were 8x slower than Q4_K.
+    /// Graph-compatible forward pass — reads pos/kv_len from pos_buf device memory.
+    /// Identical to run_forward_inner but uses graph-compatible kernel variants
+    /// for store_to_cache and attention_decode so the graph can be replayed with
+    /// different pos values without re-capture.
+    fn run_forward_inner_graph(&mut self) -> Result<()> {
+        let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let q_ptr = &mut self.q_buf as *mut CudaSlice<f32>;
+        let k_ptr = &mut self.k_buf as *mut CudaSlice<f32>;
+        let v_ptr = &mut self.v_buf as *mut CudaSlice<f32>;
+        let gate_ptr = &mut self.gate_buf as *mut CudaSlice<f32>;
+        let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
+        let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
+        let kv_dim = self.kv_dim;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe {
+                let hidden = &mut *hidden_ptr;
+                let scratch = &mut *scratch_ptr;
+                let q = &mut *q_ptr;
+                let k = &mut *k_ptr;
+                let v = &mut *v_ptr;
+                let gate = &mut *gate_ptr;
+
+                // [1] Pre-norm
+                self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+
+                // [2] QKV projections
+                self.gpu_gemv_quantized_into(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
+                self.gpu_gemv_quantized_into(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
+                self.gpu_gemv_quantized_into(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+
+                // [3-4] RoPE — already reads pos from pos_buf (graph-compatible)
+                self.gpu_rope_inplace(q, &self.pos_buf, self.spec.num_heads, self.spec.head_dim)?;
+                self.gpu_rope_inplace(k, &self.pos_buf, self.spec.num_kv_heads, self.spec.head_dim)?;
+
+                // [5-6] Store K/V to cache — GRAPH-COMPATIBLE (reads pos from pos_buf)
+                let k_cache = &mut *k_cache_ptr;
+                let v_cache = &mut *v_cache_ptr;
+                self.gpu_store_to_cache_graph(&mut k_cache[layer_idx], k, &self.pos_buf, kv_dim)?;
+                self.gpu_store_to_cache_graph(&mut v_cache[layer_idx], v, &self.pos_buf, kv_dim)?;
+
+                // [7] Attention decode — GRAPH-COMPATIBLE (reads kv_len from pos_buf)
+                self.gpu_attention_decode_graph(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, &self.pos_buf)?;
+
+                // [8] O-projection
+                self.gpu_gemv_quantized_into(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
+
+                // [9] Fused residual + FFN norm
+                self.gpu_fused_residual_rmsnorm_into(hidden, q, &layer.ffn_norm, scratch)?;
+
+                // Dense FFN
+                self.gpu_gemv_quantized_into(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
+                {
+                    let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
+                    self.gpu_gemv_quantized_into(scratch, &layer.up_proj, &mut *up_ptr, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                }
+                {
+                    let gate_ptr2 = gate as *mut CudaSlice<f32>;
+                    let gate_const = gate as *const CudaSlice<f32>;
+                    self.gpu_fused_silu_mul_raw(&*gate_const, &self.up_buf, &mut *gate_ptr2)?;
+                }
+                self.gpu_gemv_quantized_into(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
+                {
+                    let h_ptr = hidden as *mut CudaSlice<f32>;
+                    self.gpu_add_into_raw(&mut *h_ptr, scratch, &*h_ptr)?;
+                }
+            }
+        }
+
+        // Final norm + LM head
+        unsafe {
+            let hidden = &mut *hidden_ptr;
+            let scratch = &mut *scratch_ptr;
+            let logits = &mut *logits_ptr;
+            self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            self.gpu_gemv_f32_into(scratch, &self.lm_head, logits, self.spec.vocab_size, self.spec.hidden_size)?;
+        }
         Ok(())
     }
 
