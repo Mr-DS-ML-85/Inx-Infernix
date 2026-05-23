@@ -400,11 +400,6 @@ impl LlamaGpuModel {
         let wpb = weights_per_block(fmt);
         // blocks PER ROW, not total — kernel uses row_off = row * blocks * block_size
         let blocks = if wpb > 0 { cols / wpb } else { 1 };
-        eprintln!("  [LOAD] {}: shape={:?} → rows={} cols={} blocks/row={} n_elements={} wpb={} fmt={:?} bytes={} compat={}",
-                  name, shape, rows, cols, blocks, n_elements, wpb, fmt, bytes.len(),
-                  matches!(fmt, FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K if cols % 256 == 0)
-                  || matches!(fmt, FfnFormat::Q5_0 | FfnFormat::Q8_0 if cols % 32 == 0)
-                  || fmt == FfnFormat::F32);
 
         // Check kernel compatibility
         let compatible = match fmt {
@@ -896,12 +891,17 @@ impl LlamaGpuModel {
                 out
             },
             FfnFormat::Q6_K => {
-                // ggml block_q6_K layout:
-                //   ql[128] at off+0    — low 4 bits, byte k: lo nibble=weight[2k], hi nibble=weight[2k+1]
-                //   qh[64]  at off+128  — high 2 bits, byte k: bits[1:0]=weight[4k], [3:2]=weight[4k+1], [5:4]=weight[4k+2], [7:6]=weight[4k+3]
-                //   scales[16] at off+192 — int8, one scale per 16 weights
+                // Q6_K block layout (210 bytes per 256 weights) — verified against llama.cpp convert.cu
+                //   ql[128] at off+0    — lower 4 bits
+                //   qh[64]  at off+128  — upper 2 bits
+                //   scales[16] at off+192 — int8 scales
                 //   d (f16) at off+208  — super-block scale
-                // Total: 210 bytes per 256 weights
+                //
+                // Weight layout: 2 halves (ip=0,1) x 4 groups (k=0..3) x 32 elements (j=0..31)
+                //   k=0: ql[64*ip + 0..31] lo nibble, qh[32*ip + 0..31] bits[1:0]
+                //   k=1: ql[64*ip + 32..63] lo nibble, qh[32*ip + 0..31] bits[3:2]
+                //   k=2: ql[64*ip + 0..31] hi nibble, qh[32*ip + 0..31] bits[5:4]
+                //   k=3: ql[64*ip + 32..63] hi nibble, qh[32*ip + 0..31] bits[7:6]
                 let nb = n / 256;
                 let mut out = Vec::with_capacity(n);
                 for b in 0..nb {
@@ -911,11 +911,17 @@ impl LlamaGpuModel {
                     let scales = &data[off+192..off+208];
                     let d = Self::f16_to_f32(u16::from_le_bytes([data[off+208], data[off+209]]));
                     for i in 0..256 {
-                        let is = i / 16;
-                        let sc = scales[is] as i8 as f32;
-                        let lo = ((ql[i/2] >> ((i%2)*4)) & 0x0F) as u32;
-                        let hi = ((qh[i/4] >> ((i%4)*2)) & 0x03) as u32;
+                        let ip = i / 128;       // 0 or 1
+                        let k = (i % 128) / 32; // 0..3
+                        let j = i % 32;         // 0..31
+                        let ql_idx = ip * 64 + (k % 2) * 32 + j;
+                        let nibble = k / 2; // 0 for k=0,1; 1 for k=2,3
+                        let lo = ((ql[ql_idx] >> (nibble * 4)) & 0x0F) as u32;
+                        let qh_idx = ip * 32 + j;
+                        let hi = ((qh[qh_idx] >> (k * 2)) & 0x03) as u32;
                         let q = (lo | (hi << 4)) as f32 - 32.0;
+                        let sc_idx = ip * 8 + j / 16 + k * 2;
+                        let sc = scales[sc_idx] as i8 as f32;
                         out.push(d * sc * q);
                     }
                 }
