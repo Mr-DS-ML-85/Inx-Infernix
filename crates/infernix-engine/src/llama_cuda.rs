@@ -876,10 +876,8 @@ impl LlamaGpuModel {
         // Default stream (0) can't be captured — must use a non-default stream.
         // Temporarily swap self.ctx.stream during capture, then swap back.
         if self.has_moe_layers {
-            // MoE has D2H sync (router download) — can't be captured
-            set_graph_capture_mode(true);
+            // MoE has D2H sync (router download) — can't be captured, just run normally
             self.run_forward_inner(pos)?;
-            set_graph_capture_mode(false);
         } else if let Some(ref graph) = self.cuda_graph {
             // Replay captured graph — pos_buf already updated above
             let stream = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
@@ -908,10 +906,8 @@ impl LlamaGpuModel {
                 .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
             self.cuda_graph = Some(graph);
         } else {
-            // pos=0,1: normal path (not enough state for stable graph capture)
-            set_graph_capture_mode(true);
+            // pos=0,1: normal execution (not enough state for graph capture yet)
             self.run_forward_inner(pos)?;
-            set_graph_capture_mode(false);
         }
 
         Ok(())
