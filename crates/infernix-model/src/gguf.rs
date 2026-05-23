@@ -274,6 +274,11 @@ impl GgufReader {
         self.metadata.get(key).and_then(|v| v.as_usize())
     }
 
+    /// Get a metadata f32 value.
+    pub fn get_f32(&self, key: &str) -> Option<f32> {
+        self.metadata.get(key).and_then(|v| v.as_f32())
+    }
+
     /// Get raw tensor bytes (mmap'd, zero-copy).
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let info = self.tensors.get(name)
