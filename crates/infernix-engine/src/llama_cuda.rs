@@ -400,6 +400,11 @@ impl LlamaGpuModel {
         let wpb = weights_per_block(fmt);
         // blocks PER ROW, not total — kernel uses row_off = row * blocks * block_size
         let blocks = if wpb > 0 { cols / wpb } else { 1 };
+        eprintln!("  [LOAD] {}: shape={:?} → rows={} cols={} blocks/row={} n_elements={} wpb={} fmt={:?} bytes={} compat={}",
+                  name, shape, rows, cols, blocks, n_elements, wpb, fmt, bytes.len(),
+                  matches!(fmt, FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K if cols % 256 == 0)
+                  || matches!(fmt, FfnFormat::Q5_0 | FfnFormat::Q8_0 if cols % 32 == 0)
+                  || fmt == FfnFormat::F32);
 
         // Check kernel compatibility
         let compatible = match fmt {
@@ -415,7 +420,7 @@ impl LlamaGpuModel {
             // Re-quantize to Q5_0 (fast register-only kernel)
             let f32_data = Self::dequant_to_f32(&bytes, n_elements, fmt);
             let q50_data = Self::quantize_f32_to_q5_0(&f32_data);
-            let q50_blocks = n_elements / 32;
+            let q50_blocks = cols / 32; // blocks per row, NOT total blocks
             eprintln!("    {}x{} {:?}→Q5_0 re-quantized", rows, cols, fmt);
             let dev = ctx.host_to_device_u8(&q50_data).map_err(|e| InfernixError::BackendError(e))?;
             Ok((dev, rows, cols, q50_blocks, FfnFormat::Q5_0))
