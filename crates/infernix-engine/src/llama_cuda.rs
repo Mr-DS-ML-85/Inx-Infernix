@@ -1072,10 +1072,8 @@ impl LlamaGpuModel {
             }
         }
 
-        // Sync GPU after prefill before argmax
-        self.sync_gpu()?;
-
         // First token from prefill logits
+        // (gpu_argmax calls clone_dtoh which syncs the stream — no explicit sync needed)
         let first = self.gpu_argmax()?;
         all_tokens.push(first);
         self.total_tokens += 1;
@@ -1090,8 +1088,7 @@ impl LlamaGpuModel {
             let t0 = std::time::Instant::now();
             let hidden = self.gpu_embedding(*all_tokens.last().unwrap(), hidden_dim)?;
             self.forward(&hidden, pos)?;
-            self.sync_gpu()?;
-            let next_token = self.gpu_argmax()?;
+            let next_token = self.gpu_argmax()?; // clone_dtoh in gpu_argmax syncs stream
             let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
             all_tokens.push(next_token);
             self.total_tokens += 1;
