@@ -1,28 +1,36 @@
-# infernix-rs Local Memory — RECOVERY POINT 2026-05-24 13:30 (v15)
+# infernix-rs Local Memory — RECOVERY POINT 2026-05-24 14:00 (v17)
 
-## Current Status: 55.4 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ZERO CORRUPTION
+## Current Status: 55.4 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — +68% from baseline
 
 ### CRASH RECOVERY STATE
 - **Branch:** master (5 commits)
-- **Latest:** `047e293` — fused RoPE K + cache store · 54.5→55.4 tok/s
-- **Status:** All MITM verified clean
+- **Latest:** `047e293` — fused RoPE K + cache store
+- **Status:** All MITM verified, zero corruption
 
 ### Progress
 | Step | Change | Before | After | Delta |
 |------|--------|--------|-------|-------|
-| Rewrite | Clean rewrite + Q6_K fix | 33.0 | 42.8 | +30% |
+| Rewrite | Clean rewrite + Q6_K fix + MITM | 33.0 | 42.8 | +30% |
 | Fused gate+up | gemv_fused_gate_up_q5_0 | 42.8 | 54.5 | +27% |
 | Fused rope+store | rope_and_store_cache_f32 | 54.5 | 55.4 | +2% |
 | **Total** | | **33.0** | **55.4** | **+68%** |
 
-### Bottleneck Analysis
-- fwd_queue: 0.502ms (launch overhead, ~312 launches)
-- gpu_sync: 18.5ms (kernel execution, 97% of time)
-- argmax: 0.165ms
-- Total: ~19.2ms → 55.4 tok/s
-- **Real bottleneck is kernel execution, not launch overhead**
+### Bottleneck Breakdown (per token)
+- **LM head:** 519 MB f32, 24% of total time. Q8_0 was 43% slower. Stays f32.
+- **FFN GEMVs:** 6.9 MB/layer × 24 = 166 MB (gate+up fused, down separate)
+- **QKV proj:** 0.69 MB/layer × 24 = 16.6 MB (separate launches)
+- **fwd_queue:** 0.49ms (312 launches × ~1.6µs CPU submission)
+- **gpu_sync:** 16.7ms (actual kernel execution)
+- **argmax:** 0.15ms
 
-### Per-Layer Flow (13 launches × 24 layers = ~312)
+### Next Optimization Opportunities (diminishing returns)
+1. **Fused Q5_0 QKV kernel** — 3 GEMVs → 1, saves 48 launches (~77µs). Need new .cu file.
+2. **Register-only GEMV** — eliminate smem round-trip in Q5_0 kernel
+3. **CUDA Graphs** — only 0.5ms savings (not bottleneck)
+4. **Fused residual+norm+RoPE** — 3 launches → 1 per layer
+5. **Quantize LM head** — Q8_0 was 43% slower, need different approach (Q4_K with 256-row tiling?)
+
+### Per-Layer Flow (13 launches × 24 = 312)
 1. attn_norm (RMSNorm)
 2. Q proj GEMV (Q5_0, 896×896)
 3. K proj GEMV (Q5_0, 128×896)
@@ -37,17 +45,17 @@
 12. Down proj GEMV (Q5_0, 896×4864)
 13. Add residual
 
-### Weight Formats (measured)
-| Weight | Format | Rows×Cols | Blocks/Row |
-|--------|--------|-----------|------------|
-| Q proj | Q5_0 | 896×896 | 28 |
-| K proj | Q5_0 | 128×896 | 28 |
-| V proj | Q8_0 | 128×896 | 28 |
-| O proj | Q5_0 | 896×896 | 28 |
-| gate | Q5_0 | 4864×896 | 28 |
-| up | Q5_0 | 4864×896 | 28 |
-| down | Q6_K→Q5_0 | 896×4864 | 152 |
-| LM head | F32 | 151936×896 | — |
+### Weight Formats
+| Weight | Format | Rows×Cols | Weight MB |
+|--------|--------|-----------|-----------|
+| Q proj | Q5_0 | 896×896 | 0.53 |
+| K proj | Q5_0 | 128×896 | 0.08 |
+| V proj | Q8_0 | 128×896 | 0.08 |
+| O proj | Q5_0 | 896×896 | 0.53 |
+| gate | Q5_0 | 4864×896 | 2.86 |
+| up | Q5_0 | 4864×896 | 2.86 |
+| down | Q6_K→Q5_0 | 896×4864 | 2.86 |
+| LM head | F32 | 151936×896 | 519.3 |
 
 ### Build & Test
 ```bash
