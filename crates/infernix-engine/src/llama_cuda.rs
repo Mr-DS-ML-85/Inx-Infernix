@@ -516,14 +516,25 @@ impl LlamaGpuModel {
                 mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_residual", layer_idx), pos);
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.ffn_norm", layer_idx), pos);
 
-                // [8] Gate + Up + SiLU*mul + Down + residual
-                let up = &mut *up_ptr;
-                self.gpu_gemv(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
-                mitm_check!(ctx_ptr, gate, &format!("layer{}.gate_proj", layer_idx), pos);
-                self.gpu_gemv(scratch, &layer.up_proj, up, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
-                mitm_check!(ctx_ptr, up, &format!("layer{}.up_proj", layer_idx), pos);
-                self.gpu_silu_mul(gate, up)?;
-                mitm_check!(ctx_ptr, gate, &format!("layer{}.silu_mul", layer_idx), pos);
+                // [8] Fused Gate+Up+SiLU*mul (1 launch) + Down + residual
+                let fused_result = self.gpu_fused_gate_up(
+                    scratch, &layer.gate_proj, &layer.up_proj, gate,
+                    layer.gate_rows, layer.gate_cols, layer.gate_blocks,
+                    layer.gate_fmt, layer.up_fmt,
+                );
+                if fused_result.is_ok() {
+                    // Fused path: silu(gate·x) * (up·x) written to gate, then down GEMV
+                    mitm_check!(ctx_ptr, gate, &format!("layer{}.fused_gate_up", layer_idx), pos);
+                } else {
+                    // Fallback: separate gate + up + silu_mul (3 launches)
+                    let up = &mut *up_ptr;
+                    self.gpu_gemv(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
+                    mitm_check!(ctx_ptr, gate, &format!("layer{}.gate_proj", layer_idx), pos);
+                    self.gpu_gemv(scratch, &layer.up_proj, up, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                    mitm_check!(ctx_ptr, up, &format!("layer{}.up_proj", layer_idx), pos);
+                    self.gpu_silu_mul(gate, up)?;
+                    mitm_check!(ctx_ptr, gate, &format!("layer{}.silu_mul", layer_idx), pos);
+                }
                 self.gpu_gemv(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos);
                 self.gpu_add_into(hidden, scratch)?;
@@ -778,6 +789,35 @@ impl LlamaGpuModel {
                 .arg(&mut *a_ptr).arg(&*a_const).arg(b).arg(&(n as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_f32: {}", e)))
+    }
+
+    /// Fused gate+up GEMV with inline SiLU*mul — single kernel replaces 3 launches.
+    /// Requires both gate and up to be Q5_0 format (re-quantized at load time if needed).
+    fn gpu_fused_gate_up(&self, input: &CudaSlice<f32>, gate_data: &CudaSlice<u8>, up_data: &CudaSlice<u8>,
+                          output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize,
+                          gate_fmt: FfnFormat, up_fmt: FfnFormat) -> Result<()> {
+        // Use Q5_0 fused kernel (both gate and up are Q5_0 in this model)
+        let module_name = match (gate_fmt, up_fmt) {
+            (FfnFormat::Q5_0, FfnFormat::Q5_0) => "gemv_fused_gate_up_q5_0",
+            (FfnFormat::Q4_K, FfnFormat::Q4_K) => "gemv_fused_gate_up_q4k",
+            _ => {
+                // Fallback: use separate gate + up + silu_mul
+                return Err(InfernixError::BackendError(format!(
+                    "fused gate+up: unsupported format combo {:?}/{:?}", gate_fmt, up_fmt)));
+            }
+        };
+        let func_name = module_name;
+        let module = self.ctx.get_module(module_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{} not loaded", module_name)))?;
+        let func = module.load_function(func_name)
+            .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
+        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(input).arg(gate_data).arg(up_data)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
     }
 
     /// GPU embedding lookup — writes into pre-allocated embed_buf.

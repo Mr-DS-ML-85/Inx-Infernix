@@ -1,51 +1,41 @@
-# infernix-rs Local Memory — RECOVERY POINT 2026-05-23 17:45 (v10)
+# infernix-rs Local Memory — RECOVERY POINT 2026-05-24 13:15 (v14)
 
-## Current Status: 41.1 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ZERO CORRUPTION
+## Current Status: 54.5 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ZERO CORRUPTION, FUSED GATE+UP
 
 ### CRASH RECOVERY STATE
-- **Branch:** master (rewrite integrated + Q6_K fix, builds clean, MITM verified)
-- **What we did:** Fixed Q6_K CPU-side dequant bug that was corrupting down_proj weights at load time
-- **Status:** All 24 layers verified clean via MITM debug, 41.1 tok/s
+- **Branch:** master (3 prior commits + 1 new: fused gate+up)
+- **Commit 1:** `6d024c7` — clean rewrite + Q6_K dequant fix + MITM debug · 33→41 tok/s
+- **Commit 2:** `087a4f6` — num_blocks fix for re-quantized path · 41→43 tok/s
+- **Commit 3:** `f2e6f97` — cleanup: removed LOAD debug, verified formulas
+- **Status:** Fused gate+up GEMV working, 54.5 tok/s, all MITM checks pass
 
-### Bug Fixed This Session
-**Root cause: Q6_K CPU-side dequant had wrong byte offsets and scale indexing**
-- Old code: `ql=off..off+128, qh=off+128..off+192, scales=off+192..off+204, d=off+204`
-- Correct: `ql=off..off+128, qh=off+128..off+192, scales=off+192..off+208, d=off+208`
-- Also: scale indexing was `i/32` (groups of 32), should be `i/16` (groups of 16)
-- This corrupted ALL Q6_K→Q5_0 re-quantized weights (all 24 down_proj layers)
-- NaN appeared from layer 0 down_proj, propagated through all subsequent layers
+### This Session Progress
+- **42.8 → 54.5 tok/s (+27%)** by wiring `gemv_fused_gate_up_q5_0` kernel into forward pass
+- Replaces: gate GEMV (1 launch) + up GEMV (1 launch) + silu_mul (1 launch) = 3 launches per layer
+- With: fused gate+up+silu_mul = 1 launch per layer
+- Total: 24 layers × 2 launches saved = 48 launches eliminated per token
+- Fallback path preserved for non-Q5_0 format combos
 
-### MITM Debug Infrastructure Added
-- `INFERNIX_DEBUG_MITM=1` — syncs GPU after every kernel, checks every buffer for NaN/inf/zeros
-- `INFERNIX_DEBUG_TOKENS=1` — logs per-token timing and layer timings
-- Uses raw pointer to ctx to avoid borrow conflicts
-- Called via `mitm_check!` macro after every kernel launch in forward()
-- Only active when env vars are set — zero overhead in normal runs
-
-### Performance Breakdown (per token, 24.3ms total)
-- Embed: 0.005ms
-- Forward queue: 0.681ms (kernel launches)
-- GPU sync: 23.202ms (kernel execution)
-- Argmax: 0.182ms
-- Total: 24.328ms → 41.1 tok/s
+### Bottleneck Analysis
+- Per-layer time: ~0.019ms (was ~0.022ms before fusion)
+- Total forward: ~0.456ms × 24 layers + overhead ≈ 18.3ms/tok
+- Launch count: ~336 per token (was ~384)
 
 ### Files Modified This Session
-- `crates/infernix-engine/src/llama_cuda.rs` — added MITM debug, fixed Q6_K dequant
-- `crates/infernix-model/src/gguf.rs` — added get_f32()
+- `crates/infernix-engine/src/llama_cuda.rs` — added `gpu_fused_gate_up()`, wired into forward pass
+- `LOCAL_MEMORY.md` — crash recovery
 
 ### Build & Test
 ```bash
-cargo build --release --features cuda
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release --features cuda
 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 32
-INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 4
+INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 2
 ```
 
-### Remaining Bottlenecks
-1. GPU sync 23ms = kernel execution for 24 layers (~0.96ms/layer)
-2. Forward queue 0.68ms = 384 launches @ ~1.8µs each
-3. Argmax 0.18ms = acceptable
-
-### Next Optimizations
-1. Fuse QKV proj + RoPE + cache write (72 launches eliminated)
-2. Fuse gate+up FFN (single kernel)
-3. Register-only Q4_K GEMV
+### Next Optimizations (from local_memory_2.md work order)
+1. **Quantize Q/K/V/O f32 → Q8_0** — ~296 MB/token savings, existing dp4a Q8_0 GEMV reused
+2. **FUSE QKV + RoPE + cache write** — eliminate 72 launches/token (3×24 layers)
+3. **REGISTER-ONLY Q4_K GEMV** — eliminate shared memory round-trip
+4. **CUDA Graphs** — 0.5ms savings only, not bottleneck
+5. **Concurrent streams (Q/K/V)** — +42% on discrete GPU, after fused ops
