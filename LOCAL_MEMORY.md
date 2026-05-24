@@ -1,65 +1,52 @@
 # infernix-rs Local Memory — RECOVERY POINT 2026-05-24 14:00 (v17)
 
-## Current Status: 55.4 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — +68% from baseline
+## Current Status: 55.4 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ZERO CORRUPTION
 
 ### CRASH RECOVERY STATE
-- **Branch:** master (5 commits)
-- **Latest:** `047e293` — fused RoPE K + cache store
-- **Status:** All MITM verified, zero corruption
+- **Branch:** master (6 commits)
+- **Latest:** `b1f425b` — bottleneck analysis docs
+- **Status:** All MITM verified clean, all formulas verified, 55.4 tok/s (+68%)
 
-### Progress
+### Progress This Session
 | Step | Change | Before | After | Delta |
 |------|--------|--------|-------|-------|
 | Rewrite | Clean rewrite + Q6_K fix + MITM | 33.0 | 42.8 | +30% |
-| Fused gate+up | gemv_fused_gate_up_q5_0 | 42.8 | 54.5 | +27% |
-| Fused rope+store | rope_and_store_cache_f32 | 54.5 | 55.4 | +2% |
+| Fused gate+up | 3 launches → 1 per layer | 42.8 | 54.5 | +27% |
+| Fused rope+store | RoPE K + cache store fused | 54.5 | 55.4 | +2% |
+| Format-aware | 23 → 14 modules loaded | — | — | — |
 | **Total** | | **33.0** | **55.4** | **+68%** |
 
-### Bottleneck Breakdown (per token)
-- **LM head:** 519 MB f32, 24% of total time. Q8_0 was 43% slower. Stays f32.
-- **FFN GEMVs:** 6.9 MB/layer × 24 = 166 MB (gate+up fused, down separate)
-- **QKV proj:** 0.69 MB/layer × 24 = 16.6 MB (separate launches)
-- **fwd_queue:** 0.49ms (312 launches × ~1.6µs CPU submission)
-- **gpu_sync:** 16.7ms (actual kernel execution)
-- **argmax:** 0.15ms
+### Per-Token Breakdown (18.5ms GPU, 0.5ms launch)
+- fwd_queue: 0.502ms (312 launches × ~1.6µs)
+- gpu_sync: 18.504ms (kernel execution)
+- argmax: 0.15ms
+- Per-layer: ~0.77ms (13 launches)
+- LM head: ~2ms (519 MB f32, 24% of total)
 
-### Next Optimization Opportunities (diminishing returns)
-1. **Fused Q5_0 QKV kernel** — 3 GEMVs → 1, saves 48 launches (~77µs). Need new .cu file.
-2. **Register-only GEMV** — eliminate smem round-trip in Q5_0 kernel
-3. **CUDA Graphs** — only 0.5ms savings (not bottleneck)
-4. **Fused residual+norm+RoPE** — 3 launches → 1 per layer
-5. **Quantize LM head** — Q8_0 was 43% slower, need different approach (Q4_K with 256-row tiling?)
+### GEMV Kernel Analysis (Q5_0)
+- Already register-only for Q8 quantization (my_q8[8] in registers)
+- Shared memory: only 128 bytes for warp reduction (not a bottleneck)
+- Block pattern: 8 warps, each iterates num_blocks/8 times
+- Per-iteration: 8 float4 loads + 1 __ldg + amax + 8 dp4a ops
+- Weight reads dominate: gate+up 2.93 MB, down 2.87 MB per layer
 
-### Per-Layer Flow (13 launches × 24 = 312)
-1. attn_norm (RMSNorm)
-2. Q proj GEMV (Q5_0, 896×896)
-3. K proj GEMV (Q5_0, 128×896)
-4. V proj GEMV (Q8_0, 128×896)
-5. RoPE Q (in-place)
-6. RoPE K + store K (fused)
-7. Store V
-8. Attention decode
-9. O proj GEMV (Q5_0, 896×896)
-10. FFN residual+norm (fused)
-11. Gate+Up fused GEMV (Q5_0, 4864×896)
-12. Down proj GEMV (Q5_0, 896×4864)
-13. Add residual
+### Key Finding: LM Head is 24% of Total Time
+- 151936×896 f32 = 519 MB
+- At 50% BW: 4.0 ms per token
+- Q8_0 was 43% slower (rejected earlier)
+- Could try Q5_0 for LM head — per-block overhead might be less for 151936 rows
 
-### Weight Formats
-| Weight | Format | Rows×Cols | Weight MB |
-|--------|--------|-----------|-----------|
-| Q proj | Q5_0 | 896×896 | 0.53 |
-| K proj | Q5_0 | 128×896 | 0.08 |
-| V proj | Q8_0 | 128×896 | 0.08 |
-| O proj | Q5_0 | 896×896 | 0.53 |
-| gate | Q5_0 | 4864×896 | 2.86 |
-| up | Q5_0 | 4864×896 | 2.86 |
-| down | Q6_K→Q5_0 | 896×4864 | 2.86 |
-| LM head | F32 | 151936×896 | 519.3 |
+### Next Optimizations (by impact)
+1. **Concurrent streams Q/K/V** — research shows +42% on discrete GPU
+2. **Fused QKV kernel Q5_0** — save 2 input quantizations per layer (~10%)
+3. **LM head Q5_0** — test if Q5_0 is faster than f32 for 151936 rows
+4. **Fuse V store into V GEMV** — save 24 launches
+5. **Register-only GEMV** — already done in Q5_0 kernel
 
 ### Build & Test
 ```bash
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release --features cuda
 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 32
+INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 2
 ```
