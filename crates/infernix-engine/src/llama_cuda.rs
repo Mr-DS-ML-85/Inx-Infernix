@@ -487,17 +487,17 @@ impl LlamaGpuModel {
                 self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
                 mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
 
-                // [3] RoPE on Q and K (in-place)
+                // [3] RoPE on Q (in-place)
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
                 mitm_check!(ctx_ptr, q, &format!("layer{}.rope_q", layer_idx), pos);
-                self.gpu_rope(k, num_kv_heads, head_dim, freq_base)?;
-                mitm_check!(ctx_ptr, k, &format!("layer{}.rope_k", layer_idx), pos);
 
-                // [4] Store K and V to cache
+                // [4] Fused RoPE K + store K to cache (1 launch instead of 2)
                 let k_cache = &mut *k_cache_ptr;
                 let v_cache = &mut *v_cache_ptr;
+                self.gpu_rope_and_store(&mut k_cache[layer_idx], k, num_kv_heads, head_dim, kv_dim, freq_base)?;
+
+                // [5] Store V to cache (no RoPE for V)
                 let offset = pos * kv_dim;
-                self.gpu_store_cache(&mut k_cache[layer_idx], k, offset, kv_dim)?;
                 self.gpu_store_cache(&mut v_cache[layer_idx], v, offset, kv_dim)?;
 
                 // [5] Attention decode
@@ -696,6 +696,24 @@ impl LlamaGpuModel {
                 .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&freq_base)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope: {}", e)))
+    }
+
+    /// Fused RoPE + cache store — applies RoPE on src and writes directly to cache.
+    /// Replaces `gpu_rope(k) + gpu_store_cache(k_cache, k)` (2 launches → 1).
+    fn gpu_rope_and_store(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>,
+                           num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
+        let total = num_kv_heads * (head_dim / 2);
+        let module = self.ctx.get_module("fused_rope_store")
+            .ok_or_else(|| InfernixError::BackendError("fused_rope_store not loaded".into()))?;
+        let func = module.load_function("rope_and_store_cache_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_and_store_cache: {}", e)))?;
+        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(&self.pos_buf)
+                .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_and_store: {}", e)))
     }
 
     /// Store to KV cache.
