@@ -541,7 +541,7 @@ impl LlamaGpuModel {
                 mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
 
                 let layer_ms = layer_start.elapsed().as_secs_f64() * 1000.0;
-                if DEBUG_TOKENS.load(Ordering::Relaxed) || pos <= 1 {
+                if DEBUG_TOKENS.load(Ordering::Relaxed) || pos == 0 {
                     eprintln!("  [FWD] layer {}/{} done in {:.3}ms", layer_idx, self.layers.len(), layer_ms);
                 }
             }
