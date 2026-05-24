@@ -2081,15 +2081,12 @@ pub fn load_standard_kernels_for_formats(
 ) -> Result<(), String> {
     let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
-    // ── Model-agnostic kernels (always loaded) ──
+    // ── Model-agnostic kernels (always loaded — only what the forward pass actually calls) ──
     let ptx_files = [
-        ("softmax", "softmax.ptx"),
         ("rms_norm", "rms_norm.ptx"),
         ("rope", "rope.ptx"),
         ("elementwise", "elementwise.ptx"),
         ("flash_attn", "flash_attn.ptx"),
-        ("fused_ops", "fused_ops.ptx"),
-        ("persistent_ffn", "persistent_ffn.ptx"),
     ];
 
     for (name, filename) in &ptx_files {
@@ -2102,23 +2099,19 @@ pub fn load_standard_kernels_for_formats(
         }
     }
 
-    // Fill missing with NVRTC inline sources
-    if !ctx.has_module("softmax") { ctx.load_ptx("softmax", SOFTMAX_KERNEL)?; }
+    // Fill missing with NVRTC inline sources (only for actually-used modules)
     if !ctx.has_module("rms_norm") { ctx.load_ptx("rms_norm", RMS_NORM_KERNEL)?; }
     if !ctx.has_module("rope") { ctx.load_ptx("rope", ROPE_KERNEL)?; }
     if !ctx.has_module("elementwise") { ctx.load_ptx("elementwise", ELEMENTWISE_KERNEL)?; }
     if !ctx.has_module("flash_attn") { ctx.load_ptx("flash_attn", FLASH_ATTN_KERNEL)?; }
-    if !ctx.has_module("fused_ops") { ctx.load_ptx("fused_ops", FUSED_OPS_KERNEL)?; }
-    if !ctx.has_module("persistent_ffn") { ctx.load_ptx("persistent_ffn", PERSISTENT_FFN_KERNEL)?; }
 
     // F32 GEMV + Argmax — always needed (embedding, lm_head, fallback)
     if !ctx.has_module("gemv_f32_base") {
         ctx.load_ptx("gemv_f32_base", GEMV_F32_BASE_KERNEL)?;
     }
 
-    // KV cache kernels — always needed
+    // KV cache kernel — always needed
     if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
-    if !ctx.has_module("graph_kv_cache") { ctx.load_ptx("graph_kv_cache", GRAPH_STORE_CACHE_KERNEL)?; }
 
     // Fused RoPE + cache store — always needed (saves 1 launch/layer)
     if !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
@@ -2127,18 +2120,6 @@ pub fn load_standard_kernels_for_formats(
     if !ctx.has_module("fused_residual_norm") { ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?; }
     // Fused SiLU+mul — always needed (used in FFN SwiGLU path)
     if !ctx.has_module("fused_silu_mul_mod") { ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?; }
-
-    // Fused QKV/GateUp GEMV — only needed for f32 weights (quant models use separate launches)
-    if formats.contains(&QuantFormat::F32) || formats.contains(&QuantFormat::F16) || formats.contains(&QuantFormat::BF16) {
-        if !ctx.has_module("fused_qkv_gemv") { ctx.load_ptx("fused_qkv_gemv", FUSED_QKV_GEMV_KERNEL)?; }
-        if !ctx.has_module("fused_gate_up_gemv") { ctx.load_ptx("fused_gate_up_gemv", FUSED_GATE_UP_GEMV_KERNEL)?; }
-    }
-
-    // Graph-compatible decode attention
-    if !ctx.has_module("graph_attn") {
-        ctx.load_ptx("graph_attn", GRAPH_ATTN_DECODE_KERNEL)?;
-        ctx.load_ptx("turboquant", &format!("{}\n{}", TURBOQUANT_ROTATE_QUANTIZE_KERNEL, TURBOQUANT_FUSED_ATTN_KERNEL))?;
-    }
 
     // ── Format-dependent GEMV kernels ──
     // Only compile quant kernels if the model actually uses quantized formats
@@ -2177,10 +2158,7 @@ pub fn load_standard_kernels_for_formats(
             ctx.load_ptx("gemv_fused_gate_up_q5_0", GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
         }
     }
-    if formats.contains(&QuantFormat::Q6_K) && !ctx.has_module("gemv_q6k") {
-        eprintln!("DEBUG: Loading Q6_K GEMV kernel (NVRTC)");
-        ctx.load_ptx("gemv_q6k", GEMV_Q6K_KERNEL)?;
-    }
+    // Q6_K kernel NOT loaded — Q6_K tensors are re-quantized to Q5_0 at load time
 
     // Fallback gemv_quant module — loaded when model has formats that dispatch through it
     // (Q4_0, Q4_1, Q5_1, Q5_K, Q2_K, Q3_K use "gemv_quant" module as primary or fallback)
