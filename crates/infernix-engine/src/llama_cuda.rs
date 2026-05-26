@@ -18,7 +18,7 @@ use infernix_core::{ModelSpec, Result, InfernixError};
 use infernix_model::GgufReader;
 
 #[cfg(feature = "cuda")]
-use infernix_tensor::cuda::{CudaContextWrapper, load_standard_kernels_for_formats, QuantFormat};
+use infernix_tensor::cuda::{CudaContextWrapper, CudaGraph, load_standard_kernels_for_formats, QuantFormat};
 
 #[cfg(feature = "cuda")]
 use crate::flags::EngineFlags;
@@ -153,14 +153,15 @@ pub struct LlamaGpuModel {
     pub ctx: CudaContextWrapper,
 
     // Global weights
-    embed_tokens: CudaSlice<f32>,
-    lm_head: CudaSlice<f32>,
+    embed_tokens: CudaSlice<half::f16>,  // F16: 272MB vs 544MB f32
+    lm_head: CudaSlice<half::f16>,      // F16: 272MB vs 544MB f32 (for tied: same buffer)
     norm: CudaSlice<f32>,
 
     // Per-layer weights
     layers: Vec<LayerWeights>,
 
     // Pre-allocated scratch buffers (no alloc in forward loop)
+    embed_buf: CudaSlice<f32>,
     hidden_buf: CudaSlice<f32>,
     scratch: CudaSlice<f32>,
     pub logits_buf: CudaSlice<f32>,
@@ -183,6 +184,43 @@ pub struct LlamaGpuModel {
     pub total_time_ms: f64,
     pub flags: EngineFlags,
     pub debug: bool,
+
+    // CUDA Graphs — capture decode forward pass, replay with single CPU call
+    decode_graph: Option<CudaGraph>,
+    graph_captured: bool,
+}
+
+// ═══════════════════════════════════════════════════════════
+// STANDALONE HELPERS (avoid &self + &mut self.field borrow conflicts)
+// ═══════════════════════════════════════════════════════════
+
+/// GPU embedding lookup — standalone function to avoid borrow checker conflicts.
+/// Copies embedding for `token` into `out` buffer on GPU.
+/// Reads from F16 embedding table, outputs F32.
+fn run_gpu_embedding(
+    ctx: &CudaContextWrapper,
+    embed_tokens: &CudaSlice<half::f16>,
+    token: u32,
+    out: &mut CudaSlice<f32>,
+    hidden_size: usize,
+) -> Result<()> {
+    let module = ctx.get_module("copy_embedding_f16")
+        .or_else(|| ctx.get_module("elementwise"))  // fallback to elementwise if it has the kernel
+        .ok_or_else(|| InfernixError::BackendError("copy_embedding_f16 not loaded".into()))?;
+    let func = module.load_function("copy_embedding_f16")
+        .map_err(|e| InfernixError::BackendError(format!("copy_embedding_f16: {}", e)))?;
+    let cfg = LaunchConfig {
+        grid_dim: ((hidden_size as u32 + 255) / 256, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        ctx.stream.launch_builder(&func)
+            .arg(out).arg(embed_tokens).arg(&(token as i32)).arg(&(hidden_size as i32))
+            .launch(cfg)
+    }
+    .map(|_| ())
+    .map_err(|e| InfernixError::BackendError(format!("copy_embedding_f16: {}", e)))
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -290,29 +328,38 @@ impl LlamaGpuModel {
         };
 
         // ── Load global weights ──
+        // Convert f32 → f16 for 2x VRAM savings (544MB → 272MB each)
         let embed_tokens = {
             let data = gguf.load_tensor_f32("token_embd.weight")
                 .or_else(|_| gguf.load_tensor_f32("model.embed_tokens.weight"))
                 .map_err(|e| InfernixError::BackendError(format!("No embedding: {}", e)))?;
-            ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+            let data_f16: Vec<half::f16> = data.iter().map(|&x| half::f16::from_f32(x)).collect();
+            ctx.host_to_device_f16(&data_f16).map_err(|e| InfernixError::BackendError(e))?
         };
 
-        let lm_head = {
-            let data = match gguf.load_tensor_f32("output.weight") {
-                Ok(d) => d,
-                Err(_) => {
-                    // Tied embeddings — use embedding weights transposed
-                    let data = gguf.load_tensor_f32("token_embd.weight")
-                        .or_else(|_| gguf.load_tensor_f32("model.embed_tokens.weight"))
-                        .unwrap_or_default();
-                    // For tied embeddings, lm_head = embedding^T
-                    // But we store it flat and use the same kernel
-                    data
+        let (lm_head, is_tied) = {
+            match gguf.load_tensor_f32("output.weight") {
+                Ok(data) => {
+                    let data_f16: Vec<half::f16> = data.iter().map(|&x| half::f16::from_f32(x)).collect();
+                    let buf = ctx.host_to_device_f16(&data_f16).map_err(|e| InfernixError::BackendError(e))?;
+                    (buf, false)
                 }
-            };
-            eprintln!("  LM head: {}x{} f32", vocab, hidden_dim);
-            ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                Err(_) => {
+                    // Tied embeddings — lm_head shares the SAME buffer as embed_tokens
+                    // (for tied models, output.weight doesn't exist; lm_head = embed^T)
+                    // We use embed_tokens directly as lm_head to save 272MB VRAM
+                    (embed_tokens.clone(), true)
+                }
+            }
         };
+        eprintln!("  LM head: {}x{} f16{}", vocab, hidden_dim, if is_tied { " (tied)" } else { "" });
+
+        // ── MITM: VRAM Budget Tracking ──
+        let embed_vram = vocab * hidden_dim * 2;  // f16 = 2 bytes/element
+        let lm_head_vram = if is_tied { 0 } else { vocab * hidden_dim * 2 };
+        let mut total_weight_vram = embed_vram + lm_head_vram;
+        eprintln!("  [VRAM] Embed: {:.1} MB (f16)", embed_vram as f64 / 1e6);
+        eprintln!("  [VRAM] LM head: {:.1} MB (f16{})", lm_head_vram as f64 / 1e6, if is_tied { ", tied=shared" } else { "" });
 
         let norm = match gguf.load_tensor_f32("output_norm.weight") {
             Ok(data) => ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?,
@@ -360,6 +407,7 @@ impl LlamaGpuModel {
         let max_inter = intermediate_dim;
         let max_seq_len = gguf.context_length().max(4096);
 
+        let embed_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let hidden_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let scratch = ctx.alloc_f32(hidden_dim.max(max_inter)).map_err(|e| InfernixError::BackendError(e))?;
         let logits_buf = ctx.alloc_f32(vocab).map_err(|e| InfernixError::BackendError(e))?;
@@ -380,13 +428,29 @@ impl LlamaGpuModel {
             v_cache.push(ctx.alloc_f32(cache_per_layer).map_err(|e| InfernixError::BackendError(e))?);
         }
 
+        // ── MITM: Total VRAM Budget ──
+        let kv_vram = 2 * num_layers * cache_per_layer * 4; // 2 caches * layers * elements * f32
+        let scratch_vram = (hidden_dim + hidden_dim + hidden_dim.max(max_inter) + vocab + hidden_dim + kv_dim + kv_dim + max_inter + max_inter + 1 + 1) * 4;
+        let layer_norms_vram = num_layers * hidden_dim * 4 * 2; // attn_norm + ffn_norm per layer
+
+        eprintln!("  [VRAM] ════════════════════════════════════════");
+        eprintln!("  [VRAM] EMBEDDINGS (f16):    {:.1} MB", embed_vram as f64 / 1e6);
+        eprintln!("  [VRAM] LM HEAD (f16):       {:.1} MB{}", lm_head_vram as f64 / 1e6, if is_tied { " (tied)" } else { "" });
+        eprintln!("  [VRAM] Layer norms:         {:.1} MB", layer_norms_vram as f64 / 1e6);
+        eprintln!("  [VRAM] KV cache (f32):      {:.1} MB", kv_vram as f64 / 1e6);
+        eprintln!("  [VRAM] Scratch bufs:        {:.1} MB", scratch_vram as f64 / 1e6);
+        eprintln!("  [VRAM] ────────────────────────────────────");
+        eprintln!("  [VRAM] TOTAL (no weights):  {:.1} MB", (embed_vram + lm_head_vram + layer_norms_vram + kv_vram + scratch_vram) as f64 / 1e6);
+        eprintln!("  [VRAM] ════════════════════════════════════════");
+
         Ok(Self {
             ctx, embed_tokens, lm_head, norm, layers,
-            hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
+            embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             pos_buf, argmax_out_buf,
             k_cache, v_cache, kv_dim, max_seq_len,
             spec, total_tokens: 0, total_time_ms: 0.0,
             flags: EngineFlags::default(), debug: false,
+            decode_graph: None, graph_captured: false,
         })
     }
 
@@ -431,7 +495,7 @@ impl LlamaGpuModel {
 
     /// Forward pass — simple sequential kernel launches on default stream.
     /// No graph capture, no stream swaps, no inline debug syncs.
-    pub fn forward(&mut self, input: &CudaSlice<f32>, pos: usize) -> Result<()> {
+    pub fn forward(&mut self, pos: usize) -> Result<()> {
         let fwd_start = std::time::Instant::now();
 
         // Upload pos to GPU
@@ -439,8 +503,8 @@ impl LlamaGpuModel {
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
             .map_err(|e| InfernixError::BackendError(e))?;
 
-        // Copy input to hidden_buf
-        self.ctx.stream.memcpy_dtod(input, &mut self.hidden_buf)
+        // Copy embed_buf to hidden_buf (caller must set embed_buf before calling)
+        self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut self.hidden_buf)
             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
 
         let ctx_ptr = &self.ctx as *const CudaContextWrapper;
@@ -452,7 +516,7 @@ impl LlamaGpuModel {
         let gate_ptr = &mut self.gate_buf as *mut CudaSlice<f32>;
         let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
         let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
-        let lm_head_ptr = &self.lm_head as *const CudaSlice<f32>;
+        let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
         let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
         let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
 
@@ -628,10 +692,16 @@ impl LlamaGpuModel {
                     _ => unreachable!(),
                 };
                 let smem = match fmt {
+                    FfnFormat::Q5_0 => (cols as u32) * 4,  // shared memory for input vector
                     FfnFormat::Q6_K => ((cols + 255) & !255) as u32,
                     _ => 0,
                 };
-                let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+                // Multi-row: 4 rows per block for Q5_0 (128 threads = 4 warps × 32)
+                let (grid_x, block_x) = match fmt {
+                    FfnFormat::Q5_0 => (((rows as u32 + 3) / 4).max(1), 128u32),
+                    _ => (rows as u32, 256u32),
+                };
+                let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
                 unsafe {
                     self.ctx.stream.launch_builder(&func)
                         .arg(output).arg(input).arg(data)
@@ -663,23 +733,22 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_f32: {}", e)))
     }
 
-    /// LM head GEMV — f32 weights, special-cased since lm_head stays f32 (Q8_0 was 43% slower).
-    fn gpu_lm_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>,
+    /// LM head GEMV — f16 weights, 2x VRAM savings vs f32.
+    fn gpu_lm_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<half::f16>, output: &mut CudaSlice<f32>,
                    rows: usize, cols: usize) -> Result<()> {
-        let module = self.ctx.get_module("gemv_f32_base")
-            .or_else(|| self.ctx.get_module("gemv_f32"))
-            .ok_or_else(|| InfernixError::BackendError("gemv_f32 not loaded".into()))?;
-        let func = module.load_function("gemv_f32")
-            .map_err(|e| InfernixError::BackendError(format!("gemv_f32: {}", e)))?;
+        let module = self.ctx.get_module("gemv_f16")
+            .ok_or_else(|| InfernixError::BackendError("gemv_f16 not loaded".into()))?;
+        let func = module.load_function("gemv_f16")
+            .map_err(|e| InfernixError::BackendError(format!("gemv_f16: {}", e)))?;
         let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        // cudarc f32 kernel: output, input, weight_f32, rows, cols — passes raw f32 pointer
-        let weight_bytes: &CudaSlice<u8> = unsafe { &*(weight as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        // Pass f16 weight as raw bytes — kernel reads f16, outputs f32
+        let weight_bytes: &CudaSlice<u8> = unsafe { &*(weight as *const CudaSlice<half::f16> as *const CudaSlice<u8>) };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(input).arg(weight_bytes)
                 .arg(&(rows as i32)).arg(&(cols as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("lm_head gemv: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("lm_head gemv_f16: {}", e)))
     }
 
     /// RoPE in-place.
@@ -840,9 +909,7 @@ impl LlamaGpuModel {
 
     /// GPU embedding lookup — writes into pre-allocated embed_buf.
     /// After this call, embed_buf contains the embedding for `token`.
-    pub fn gpu_embedding(&self, token: u32, hidden_size: usize) -> Result<CudaSlice<f32>> {
-        let mut out = self.ctx.alloc_f32(hidden_size)
-            .map_err(|e| InfernixError::BackendError(e))?;
+    fn gpu_embedding_into(&self, token: u32, out: &mut CudaSlice<f32>, hidden_size: usize) -> Result<()> {
         let module = self.ctx.get_module("elementwise")
             .ok_or_else(|| InfernixError::BackendError("elementwise not loaded".into()))?;
         let func = module.load_function("copy_embedding")
@@ -850,10 +917,9 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((hidden_size as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(&mut out).arg(&self.embed_tokens).arg(&(token as i32)).arg(&(hidden_size as i32))
+                .arg(out).arg(&self.embed_tokens).arg(&(token as i32)).arg(&(hidden_size as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("copy_embedding: {}", e)))?;
-        Ok(out)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("copy_embedding: {}", e)))
     }
 
     /// GPU argmax — downloads 1 i32 instead of 151K f32.
@@ -1045,12 +1111,240 @@ impl LlamaGpuModel {
         self.flags = flags;
     }
 
+    // ═══════════════════════════════════════════════════════════
+    // CUDA GRAPH DECODE — capture decode forward, replay with 1 CPU call
+    // ═══════════════════════════════════════════════════════════
+
+    /// Graph-compatible attention decode — reads kv_len from GPU pos_buf.
+    fn gpu_attn_decode_graph(&self, q: &CudaSlice<f32>, k: &CudaSlice<f32>, v: &CudaSlice<f32>,
+                              output: &mut CudaSlice<f32>) -> Result<()> {
+        let module = self.ctx.get_module("graph_attn")
+            .ok_or_else(|| InfernixError::BackendError("graph_attn not loaded".into()))?;
+        let func = module.load_function("flash_attn_decode_pos_f32")
+            .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos: {}", e)))?;
+        let head_dim = self.spec.head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let smem = (head_dim as u32 + 32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: (self.spec.num_heads as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(q).arg(k).arg(v)
+                .arg(&self.pos_buf)  // kv_len read from GPU pos_buf
+                .arg(&(self.spec.num_heads as i32))
+                .arg(&(self.spec.num_kv_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&scale)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("attn_decode_pos: {}", e)))
+    }
+
+    /// Graph-compatible V cache store — offset computed from pos_buf on GPU.
+    fn gpu_store_cache_graph(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("graph_cache")
+            .ok_or_else(|| InfernixError::BackendError("graph_cache not loaded".into()))?;
+        let func = module.load_function("store_to_cache_pos_f32")
+            .map_err(|e| InfernixError::BackendError(format!("store_cache_pos: {}", e)))?;
+        let cfg = LaunchConfig { grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(&self.pos_buf).arg(&(self.kv_dim as i32)).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("store_cache_pos: {}", e)))
+    }
+
+    /// Graph-compatible forward decode — no MITM, no timing, reads pos from GPU.
+    fn forward_decode(&mut self) -> Result<()> {
+        self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut self.hidden_buf)
+            .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
+
+        let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
+        let q_ptr = &mut self.q_buf as *mut CudaSlice<f32>;
+        let k_ptr = &mut self.k_buf as *mut CudaSlice<f32>;
+        let v_ptr = &mut self.v_buf as *mut CudaSlice<f32>;
+        let gate_ptr = &mut self.gate_buf as *mut CudaSlice<f32>;
+        let up_ptr = &mut self.up_buf as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
+        let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
+        let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
+
+        let kv_dim = self.kv_dim;
+        let head_dim = self.spec.head_dim;
+        let num_heads = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let freq_base = self.spec.rope_theta;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe {
+                let hidden = &mut *hidden_ptr;
+                let scratch = &mut *scratch_ptr;
+                let q = &mut *q_ptr;
+                let k = &mut *k_ptr;
+                let v = &mut *v_ptr;
+                let gate = &mut *gate_ptr;
+                let k_cache = &mut *k_cache_ptr;
+                let v_cache = &mut *v_cache_ptr;
+
+                // [1] Pre-norm
+                self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+
+                // [2] QKV projections
+                self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
+                self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
+                self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+
+                // [3] RoPE on Q
+                self.gpu_rope(q, num_heads, head_dim, freq_base)?;
+
+                // [4] Fused RoPE K + store K to cache
+                self.gpu_rope_and_store(&mut k_cache[layer_idx], k, num_kv_heads, head_dim, kv_dim, freq_base)?;
+
+                // [5] Store V to cache (graph-compatible: reads pos from pos_buf)
+                self.gpu_store_cache_graph(&mut v_cache[layer_idx], v, kv_dim)?;
+
+                // [6] Attention decode (graph-compatible: reads kv_len from pos_buf)
+                self.gpu_attn_decode_graph(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch)?;
+
+                // [7] O-projection
+                self.gpu_gemv(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
+
+                // [8] Fused residual + FFN norm
+                self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
+
+                // [9] Fused Gate+Up+SiLU*mul
+                let fused_result = self.gpu_fused_gate_up(
+                    scratch, &layer.gate_proj, &layer.up_proj, gate,
+                    layer.gate_rows, layer.gate_cols, layer.gate_blocks,
+                    layer.gate_fmt, layer.up_fmt,
+                );
+                if fused_result.is_err() {
+                    let up = &mut *up_ptr;
+                    self.gpu_gemv(scratch, &layer.gate_proj, gate, layer.gate_rows, layer.gate_cols, layer.gate_blocks, layer.gate_fmt)?;
+                    self.gpu_gemv(scratch, &layer.up_proj, up, layer.up_rows, layer.up_cols, layer.up_blocks, layer.up_fmt)?;
+                    self.gpu_silu_mul(gate, up)?;
+                }
+
+                // [10] Down projection + residual
+                let scratch2 = &mut *scratch_ptr;
+                self.gpu_gemv(gate, &layer.down_proj, scratch2, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
+                self.gpu_add_into(hidden, scratch2)?;
+            }
+        }
+
+        // Final RMSNorm + LM head
+        unsafe {
+            let hidden = &mut *hidden_ptr;
+            let scratch = &mut *scratch_ptr;
+            self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            self.gpu_lm_head(scratch, &*lm_head_ptr, &mut *logits_ptr, self.spec.vocab_size, self.spec.hidden_size)?;
+        }
+
+        Ok(())
+    }
+
+    /// Capture CUDA graph for decode path on the MAIN compute stream.
+    /// Uses RELAXED capture mode (llama.cpp pattern) — no separate stream needed.
+    /// The graph captures forward_decode() kernels which all read pos from GPU pos_buf,
+    /// making them graph-safe (pos changes between replays via H2D update before replay).
+    pub fn capture_decode_graph(&mut self) -> Result<()> {
+        if self.graph_captured { return Ok(()); }
+
+        // CRITICAL: Sync stream before capture to ensure no pending work.
+        // Without this, cuStreamBeginCapture returns Error 900 (UNJOINED)
+        // because pending async operations create implicit stream dependencies.
+        self.ctx.sync().map_err(|e| InfernixError::BackendError(e))?;
+
+        // Capture on the MAIN stream — no separate stream swap needed.
+        // RELAXED mode captures only ops on this stream, avoiding Error 900.
+        let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+
+        let self_ptr = self as *mut LlamaGpuModel;
+        let graph = unsafe {
+            CudaGraph::capture(stream_handle, || {
+                let model = &mut *self_ptr;
+                if let Err(e) = model.forward_decode() {
+                    eprintln!("  [GRAPH] ERROR during capture: {}", e);
+                }
+            }).map_err(|e| InfernixError::BackendError(format!("graph capture: {}", e)))?
+        };
+
+        self.decode_graph = Some(graph);
+        self.graph_captured = true;
+        eprintln!("  [GRAPH] CUDA graph captured on main stream (RELAXED mode)");
+        Ok(())
+    }
+
+    /// Forward with CUDA graph replay. Falls back to forward_decode if graph not captured.
+    /// Note: caller must upload pos to pos_buf before calling this.
+    pub fn forward_with_graph(&mut self, pos: usize) -> Result<()> {
+        // Upload pos to GPU (always needed, even for graph replay)
+        let pos_host = [pos as i32];
+        self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
+            .map_err(|e| InfernixError::BackendError(e))?;
+
+        if let Some(ref graph) = self.decode_graph {
+            // Replay graph — single CPU call for entire forward pass
+            let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+            graph.replay(stream_handle)
+                .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
+            Ok(())
+        } else {
+            // No graph yet — use graph-compatible forward_decode
+            self.forward_decode()
+        }
+    }
+
     /// Forward pass for a single token — returns logits from GPU.
     pub fn forward_gpu(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let hidden = self.gpu_embedding(tokens[0], self.spec.hidden_size)?;
-        self.forward(&hidden, tokens.len() - 1)?;
+        let hidden_dim = self.spec.hidden_size;
+        let token = tokens[0];
+        // Standalone call to avoid &self + &mut self.embed_buf conflict
+        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, hidden_dim)?;
+        self.forward(tokens.len() - 1)?;
         self.ctx.device_to_host(&self.logits_buf)
             .map_err(|e| InfernixError::BackendError(e))
+    }
+
+    /// Embed a token into embed_buf and run forward pass.
+    pub fn embed_and_forward(&mut self, token: u32, pos: usize) -> Result<()> {
+        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
+        self.forward(pos)
+    }
+
+    /// Embed + forward with CUDA graph support.
+    /// Flow: embed → upload pos → (warmup: forward_decode | capture | replay)
+    /// Graph captures forward_decode() which reads pos from GPU pos_buf,
+    /// so pos can change between replays via H2D update.
+    pub fn embed_and_forward_graph(&mut self, token: u32, pos: usize) -> Result<()> {
+        // Step 1: Embed token into embed_buf
+        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
+
+        // Step 2: Upload pos to GPU pos_buf (always needed, NOT captured in graph)
+        let pos_host = [pos as i32];
+        self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
+            .map_err(|e| InfernixError::BackendError(e))?;
+
+        // Step 3: Forward — use graph if captured, otherwise warmup + capture
+        if self.graph_captured {
+            // Graph captured — replay (single CPU call for entire forward pass)
+            if let Some(ref graph) = self.decode_graph {
+                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+                graph.replay(stream_handle)
+                    .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
+            }
+        } else if pos >= 2 && !self.graph_captured {
+            // Warmup done (pos 0,1 are warmup) — capture graph on main stream
+            self.capture_decode_graph()?;
+        } else {
+            // Warmup phase — run forward_decode directly (no capture)
+            self.forward_decode()?;
+        }
+        Ok(())
     }
 
     /// Generate tokens — prefill + autoregressive decode.
@@ -1064,8 +1358,8 @@ impl LlamaGpuModel {
         // Prefill: process all input tokens
         for (i, &tok) in tokens.iter().enumerate() {
             let t0 = std::time::Instant::now();
-            let hidden = self.gpu_embedding(tok, hidden_dim)?;
-            self.forward(&hidden, i)?;
+            run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+            self.forward(i)?;
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 eprintln!("  [GEN] prefill[{}/{}] tok={} {:.3}ms", i, tokens.len(), tok, t_ms);
@@ -1084,16 +1378,17 @@ impl LlamaGpuModel {
         }
 
         // Decode: embed + forward + sync + argmax for each new token
+        // Uses CUDA Graphs: warmup on first 2 calls, then replay for remaining
         for pos in tokens.len()..tokens.len() + max_new_tokens {
             let t0 = std::time::Instant::now();
-            let hidden = self.gpu_embedding(*all_tokens.last().unwrap(), hidden_dim)?;
-            self.forward(&hidden, pos)?;
+            let tok = *all_tokens.last().unwrap();
+            self.embed_and_forward_graph(tok, pos)?;
             let next_token = self.gpu_argmax()?; // clone_dtoh in gpu_argmax syncs stream
             let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
             all_tokens.push(next_token);
             self.total_tokens += 1;
             if DEBUG_TOKENS.load(Ordering::Relaxed) || pos < tokens.len() + 3 {
-                eprintln!("  [GEN] decode[{}] pos={} tok={} {:.3}ms", pos - tokens.len(), pos, next_token, t_ms);
+                eprintln!("  [GEN] decode[{}] pos={} tok={} {:.3}ms graph={}", pos - tokens.len(), pos, next_token, t_ms, self.graph_captured);
             }
             if next_token == 2 {
                 eprintln!("  [GEN] EOS at pos={}", pos);

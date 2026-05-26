@@ -404,42 +404,49 @@ extern "C" __global__ void gemv_q8_0_f32(
 //   qs byte[k] → lo nibble = weight bits [3:0] for 2k, hi nibble = weight bits [3:0] for 2k+1
 //   qh bit[k]  → weight bit [4] for each of the 32 weights
 //   5-bit value = (qs_nibble) | (qh_bit << 4), then subtract 16 to center at 0
+// Multi-row Q5_0 GEMV: 4 rows per block, 1 warp per row (128 threads).
+// Each warp independently computes one full output row.
+// Input is shared across all rows via shared memory (loaded once).
+// Grid: (rows/4, 1, 1), Block: (128, 1, 1) = 4 warps × 32 threads.
 extern "C" __global__ void gemv_q5_0_f32(
     float * __restrict__ output,
     const float * __restrict__ input,
     const unsigned char * __restrict__ data,
     int rows, int cols, int num_blocks
 ) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
     int tid = threadIdx.x;
-    int warp_id = tid / 32;
+    int warp_id = tid / 32;  // 0..3 — one warp per output row
     int lane_id = tid % 32;
-    int num_warps = blockDim.x / 32;
+
+    // 4 rows per block
+    int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows) return;
+
+    // ── Phase 0: Load input vector into shared memory ONCE per block ──
+    // 128 threads cooperatively load cols floats — shared by all 4 warps
+    extern __shared__ float s_input[];
+    for (int i = tid; i < cols; i += blockDim.x) {
+        s_input[i] = input[i];
+    }
+    __syncthreads();
+
     float sum = 0.0f;
     const int row_off = row * num_blocks * 22;
 
-    for (int b = warp_id; b < num_blocks; b += num_warps) {
+    // Each warp iterates over ALL Q5_0 blocks for its row (no sub-splitting)
+    for (int b = 0; b < num_blocks; b++) {
         int off = row_off + b * 22;
         float d_w = f16_to_f32(__ldg((const unsigned short *)(data + off)));
         int base = b * 32;
 
-        // ── Phase 1: Vectorized input loads + amax + Q8 quantization ──
-        // Load 32 floats as 8 float4 loads (8 loads vs 32 scalar loads)
+        // ── Read input from shared memory (4× fewer smem reads vs old global reads) ──
         float inp[32];
-        {
-            float4 fv;
-            fv = __ldg((const float4 *)(input + base + 0));   inp[0]  = fv.x; inp[1]  = fv.y; inp[2]  = fv.z; inp[3]  = fv.w;
-            fv = __ldg((const float4 *)(input + base + 4));   inp[4]  = fv.x; inp[5]  = fv.y; inp[6]  = fv.z; inp[7]  = fv.w;
-            fv = __ldg((const float4 *)(input + base + 8));   inp[8]  = fv.x; inp[9]  = fv.y; inp[10] = fv.z; inp[11] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 12));  inp[12] = fv.x; inp[13] = fv.y; inp[14] = fv.z; inp[15] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 16));  inp[16] = fv.x; inp[17] = fv.y; inp[18] = fv.z; inp[19] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 20));  inp[20] = fv.x; inp[21] = fv.y; inp[22] = fv.z; inp[23] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 24));  inp[24] = fv.x; inp[25] = fv.y; inp[26] = fv.z; inp[27] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 28));  inp[28] = fv.x; inp[29] = fv.y; inp[30] = fv.z; inp[31] = fv.w;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {
+            inp[i] = s_input[base + i];
         }
 
-        // amax via tree reduction — no dependency chain
+        // amax via sequential reduction (each warp processes full block)
         float amax = 0.0f;
         #pragma unroll
         for (int i = 0; i < 32; i++) {
@@ -450,9 +457,7 @@ extern "C" __global__ void gemv_q5_0_f32(
         float d_in = amax / 127.0f;
         float id = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
 
-        // Quantize 32 floats to int8, pack 4 at a time into 8 int32 registers.
-        // my_q8[k] holds q8[k*4+0..3] packed as 4 int8 lanes.
-        // This is a register-only array — the compiler will keep it in registers.
+        // Quantize 32 floats to int8, pack into 8 int32 registers
         int my_q8[8];
         #pragma unroll
         for (int k = 0; k < 8; k++) {
@@ -463,17 +468,14 @@ extern "C" __global__ void gemv_q5_0_f32(
             my_q8[k] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
         }
 
-        // ── Phase 2: dp4a dot product with vectorized weight loads ──
-        // Load qh as a single int32 (4 bytes) via __ldg
+        // ── dp4a dot product with vectorized weight loads ──
         uint32_t qh_val = __ldg((const uint32_t *)(data + off + 2));
 
         int sumi = 0;
         #pragma unroll
         for (int l = 0; l < 4; l++) {
-            // Load 4 qs bytes as a single int32 via __ldg (texture cache)
             int packed = __ldg((const int *)(data + off + 6 + l * 4));
 
-            // First 4 weights (lo nibble + qh low bits)
             int vi0 = (packed & 0x0F0F0F0F);
             vi0 |= ((qh_val >> (l * 8 + 0)) << 4) & 0x00000010;
             vi0 |= ((qh_val >> (l * 8 + 1)) << 11) & 0x00001000;
@@ -482,7 +484,6 @@ extern "C" __global__ void gemv_q5_0_f32(
             vi0 -= 0x10101010;
             sumi = ggml_cuda_dp4a(vi0, my_q8[l * 2], sumi);
 
-            // Next 4 weights (hi nibble + qh high bits)
             int vi1 = (packed >> 4) & 0x0F0F0F0F;
             vi1 |= ((qh_val >> (l * 8 + 16 + 0)) << 4) & 0x00000010;
             vi1 |= ((qh_val >> (l * 8 + 16 + 1)) << 11) & 0x00001000;
@@ -494,22 +495,13 @@ extern "C" __global__ void gemv_q5_0_f32(
         sum += d_w * d_in * (float)sumi;
     }
 
-    // ── Warp reduction ──
+    // ── Warp reduction (all 32 lanes → lane 0) ──
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_down_sync(0xffffffff, sum, offset);
 
-    // ── Block reduction across warps ──
-    __shared__ float shared[32];
-    if (lane_id == 0) shared[warp_id] = sum;
-    __syncthreads();
-    if (warp_id == 0) {
-        sum = (lane_id < num_warps) ? shared[lane_id] : 0.0f;
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        if (lane_id == 0) output[row] = sum;
-    }
+    // Each warp writes its row independently — no block-level reduction needed
+    if (lane_id == 0) output[row] = sum;
 }
 
 // ─── Q6_K x Q8_1 GEMV ───

@@ -10,5 +10,8 @@ pub mod storage;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 
+#[cfg(feature = "cuda")]
+pub mod kernel_dispatch;
+
 pub use storage::Storage;
 pub use dtype::TensorDType;

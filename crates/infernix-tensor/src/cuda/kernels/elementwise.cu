@@ -46,6 +46,19 @@ copy_embedding(
     output[idx] = embed_table[token_id * hidden_size + idx];
 }
 
+// Copy one row from F16 embedding table: output (f32) = embed[token_id, :] (f16)
+// Grid: (hidden_size/256, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void
+copy_embedding_f16(
+    float* __restrict__ output,
+    const __half* __restrict__ embed_table,
+    int token_id, int hidden_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= hidden_size) return;
+    output[idx] = __half2float(embed_table[token_id * hidden_size + idx]);
+}
+
 // Store a vector into KV cache at a given offset.
 // cache: [max_seq_len * kv_dim], src: [kv_dim], offset = pos * kv_dim, n = kv_dim
 // Grid: ((n + 255) / 256, 1, 1), Block: (256, 1, 1)
