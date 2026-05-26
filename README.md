@@ -7,7 +7,7 @@
 - **6 Backends**: Lite (CPU), Turbo (GPU), Hybrid (CPU+GPU), OpenVINO (Intel), Distributed (multi-node), MLX (Apple Silicon)
 - **TurboQuant**: KV cache compression to 3.5 bits (4.5x reduction)
 - **MoE Stackable**: DeepSeek-style sparsity-aware compression for MoE models (20x+ combined with TurboQuant)
-- **DFlash Speculative Decoding**: Block diffusion acceleration (unstable flag required)
+- **DFlash Speculative Decoding** ⚠️ UNSTABLE: Block diffusion acceleration (experimental — use EAGLE-3 for production)
 - **OLLM SSD Offload**: Run models larger than VRAM by streaming from NVMe SSD
 - **Multimodal**: OCR, image gen, video gen, TTS, music gen, STT, embeddings, vision LMs
 - **Multi-GPU**: Same GPU type (NVLink/PCIe), different GPU types (disaggregated), RDMA clusters

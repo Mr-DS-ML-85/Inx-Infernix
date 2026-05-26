@@ -12,7 +12,7 @@ rand = { workspace = true }
 rayon = { workspace = true }
 
 # CUDA (optional, not via workspace since it needs optional flag)
-cudarc = { version = "0.19", features = ["driver", "nvrtc", "cuda-13010"], optional = true }
+cudarc = { version = "0.19", features = ["driver", "nvrtc", "cuda-13010", "f16"], optional = true }
 libloading = { version = "0.8", optional = true }
 
 [features]

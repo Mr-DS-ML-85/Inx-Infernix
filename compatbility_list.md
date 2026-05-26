@@ -123,7 +123,7 @@
 | **MoE Stackable** | VRAM compression | Tracks active experts, caches only active expert KV, stacks with TurboQuant |
 | **TurboQuant** | KV cache compression | Compresses KV cache to 3-4 bits (PolarQuant + QJL, ICLR 2026) |
 | **Flash Attention** | Attention speed | Online softmax, never materializes full attention matrix |
-| **DFlash** | Inference speed | Block diffusion speculative decoding, 6x acceleration (arXiv:2602.06036) |
+| **DFlash** ⚠️ UNSTABLE | Inference speed | Block diffusion speculative decoding, 6x acceleration (arXiv:2602.06036). EXPERIMENTAL — known instability issues. Use EAGLE-3 instead for production. |
 
 ### Stacking on MoE Models (DeepSeek-V3, Mixtral, etc.)
 

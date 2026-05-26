@@ -334,8 +334,7 @@ async fn main() -> Result<()> {
 
                     // Prefill: process all input tokens (forward without argmax)
                     for i in 0..tokens.len() {
-                        let hidden = gpu_model.gpu_embedding(tokens[i], hidden_dim)?;
-                        gpu_model.forward(&hidden, i)?;
+                        gpu_model.embed_and_forward(tokens[i], i)?;
 
                         // Check logits after first token to detect NaN early
                         if i == 0 {
@@ -371,8 +370,8 @@ async fn main() -> Result<()> {
 
                     // Decode loop: embed + forward + argmax for each new token
                     for pos in tokens.len()..token_ids.len() + max_tokens {
-                        let hidden = gpu_model.gpu_embedding(*tokens.last().unwrap(), hidden_dim)?;
-                        gpu_model.forward(&hidden, pos)?;
+                        let tok = *tokens.last().unwrap();
+                        gpu_model.embed_and_forward(tok, pos)?;
                         let next = gpu_model.gpu_argmax()?;
                         eprintln!("  [DEBUG] pos={} next={}", pos, next);
 
@@ -566,9 +565,13 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f
 
     for i in 0..n {
         let t0 = std::time::Instant::now();
-        let hidden = model.gpu_embedding(*tokens.last().unwrap(), hidden_dim)?;
+        // Use CUDA graph for decode (pos >= 2: after capture at pos=1)
+        if i == 0 {
+            model.embed_and_forward(*tokens.last().unwrap(), i)?;
+        } else {
+            model.embed_and_forward_graph(*tokens.last().unwrap(), i)?;
+        }
         let t1 = std::time::Instant::now();
-        model.forward(&hidden, i)?;
         let t2 = std::time::Instant::now();
         if i == 0 { ttft = start.elapsed().as_secs_f64() * 1000.0; }
         // Sync GPU after forward — this is where kernels actually execute

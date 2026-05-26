@@ -20,9 +20,16 @@ impl CudaContextWrapper {
     pub fn new(device_ordinal: usize) -> Result<Self, String> {
         let ctx = CudaContext::new(device_ordinal)
             .map_err(|e| format!("CUDA device {} failed: {}", device_ordinal, e))?;
-        // Use default stream. cudarc's memcpy operations always go through the context's
-        // stream, so using a different stream would cause synchronization issues.
-        let stream = ctx.default_stream();
+        // CRITICAL for CUDA graph capture:
+        // cudarc's event_tracking=true + new_stream() triggers is_managing_stream_synchronization(),
+        // which makes device_ptr()/device_ptr_mut() call stream.wait(read/write) events.
+        // During graph capture, these waits create dependencies on uncaptured work (Error 905),
+        // and record_err() swallows the error, silently invalidating the capture (Error 901).
+        // Since we only use ONE stream for everything, cross-stream sync is unnecessary.
+        unsafe { ctx.disable_event_tracking(); }
+        // Non-blocking stream — stream 0 is forbidden for graph capture (Error 900).
+        let stream = ctx.new_stream()
+            .map_err(|e| format!("Failed to create non-blocking CUDA stream: {}", e))?;
         Ok(Self { ctx, stream, modules: std::sync::RwLock::new(std::collections::HashMap::new()) })
     }
 
@@ -93,6 +100,11 @@ impl CudaContextWrapper {
     pub fn host_to_device(&self, data: &[f32]) -> Result<CudaSlice<f32>, String> {
         self.stream.clone_htod(data)
             .map_err(|e| format!("H2D copy failed: {}", e))
+    }
+
+    pub fn host_to_device_f16(&self, data: &[half::f16]) -> Result<CudaSlice<half::f16>, String> {
+        self.stream.clone_htod(data)
+            .map_err(|e| format!("H2D copy f16 failed: {}", e))
     }
 
     pub fn device_to_host(&self, slice: &CudaSlice<f32>) -> Result<Vec<f32>, String> {
@@ -334,7 +346,7 @@ extern "C" __global__ void dequant_q4_k_f32(
         float d1 = d_val * sc0;
         float m1v = dmin_val * m0;
         float d2 = d_val * sc1;
-        float m2v = dmin_val * m1v;
+        float m2v = dmin_val * m1;
 
         int q_off = (is / 2) * 32;
         int out0 = out_base + (is / 2) * 64;
@@ -1265,6 +1277,47 @@ extern "C" __global__ void store_to_cache_f32(float* __restrict__ cache, const f
 }
 "#;
 
+/// F16 embedding lookup kernel — reads f16 embedding table, outputs f32.
+/// Separate module so it's always available even when elementwise.ptx is stale.
+/// Uses manual f16→f32 conversion (no cuda_fp16.h needed for NVRTC).
+#[cfg(feature = "cuda")]
+pub const COPY_EMBEDDING_F16_KERNEL: &str = r#"
+typedef unsigned short ushort;
+
+__device__ __forceinline__ float f16_to_f32_emb(unsigned short h) {
+    unsigned int sign = (h >> 15) & 1;
+    unsigned int exp = (h >> 10) & 0x1F;
+    unsigned int mant = h & 0x3FF;
+    unsigned int f32_bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            f32_bits = sign << 31;
+        } else {
+            exp = 1;
+            while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3FF;
+            f32_bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f32_bits = (sign << 31) | 0x7F800000 | (mant << 13);
+    } else {
+        f32_bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    return __int_as_float(f32_bits);
+}
+
+extern "C" __global__ void
+copy_embedding_f16(
+    float* __restrict__ output,
+    const ushort* __restrict__ embed_table,
+    int token_id, int hidden_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= hidden_size) return;
+    output[idx] = f16_to_f32_emb(embed_table[token_id * hidden_size + idx]);
+}
+"#;
+
 /// Graph-compatible KV cache store — reads pos from GPU-side pos_buf.
 /// Eliminates the need to pass offset as a kernel argument (required for CUDA graph replay).
 #[cfg(feature = "cuda")]
@@ -1615,6 +1668,7 @@ pub mod cuda_graph_sys {
     static mut FN_EVENT_RECORD: Option<unsafe extern "C" fn(CUevent, CUstream) -> c_uint> = None;
     static mut FN_EVENT_SYNC: Option<unsafe extern "C" fn(CUevent) -> c_uint> = None;
     static mut FN_EVENT_ELAPSED: Option<unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> c_uint> = None;
+    static mut FN_DEVICE_SYNC: Option<unsafe extern "C" fn() -> c_uint> = None;
     pub type CUevent = *mut core::ffi::c_void;
     static mut LOADED: bool = false;
 
@@ -1636,6 +1690,7 @@ pub mod cuda_graph_sys {
             FN_EVENT_RECORD = lib.get::<unsafe extern "C" fn(CUevent, CUstream) -> c_uint>(b"cuEventRecord").ok().map(|s| *s);
             FN_EVENT_SYNC = lib.get::<unsafe extern "C" fn(CUevent) -> c_uint>(b"cuEventSynchronize").ok().map(|s| *s);
             FN_EVENT_ELAPSED = lib.get::<unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> c_uint>(b"cuEventElapsedTime").ok().map(|s| *s);
+            FN_DEVICE_SYNC = lib.get::<unsafe extern "C" fn() -> c_uint>(b"cuCtxSynchronize").ok().map(|s| *s);
             LIB = Some(lib);
         }
         LOADED = true;
@@ -1646,6 +1701,15 @@ pub mod cuda_graph_sys {
         let f = FN_BEGIN.as_ref().ok_or("cuStreamBeginCapture not available")?;
         let res = f(stream, mode);
         if res != CUDA_SUCCESS { Err(format!("cuStreamBeginCapture: CUDA {}", res)) } else { Ok(()) }
+    }
+
+    /// Synchronize ALL streams on the device — resolves cross-stream dependencies.
+    /// Must be called before cuStreamBeginCapture if any cross-stream work exists.
+    pub unsafe fn device_synchronize() -> Result<(), String> {
+        ensure_loaded();
+        let f = FN_DEVICE_SYNC.as_ref().ok_or("cuDeviceSynchronize not available")?;
+        let res = f();
+        if res != CUDA_SUCCESS { Err(format!("cuDeviceSynchronize: CUDA {}", res)) } else { Ok(()) }
     }
     pub unsafe fn end_capture(stream: CUstream, graph: *mut CUgraph) -> Result<(), String> {
         ensure_loaded();
@@ -1730,6 +1794,8 @@ unsafe impl Sync for CudaGraph {}
 #[cfg(feature = "cuda")]
 impl CudaGraph {
     /// Capture all kernel launches on the given stream into a CUDA graph.
+    /// Uses RELAXED mode (llama.cpp pattern) — captures only operations on the
+    /// specified stream, allows cross-stream dependencies to resolve naturally.
     pub fn capture<F: FnOnce()>(stream: cuda_graph_sys::CUstream, f: F) -> Result<Self, String> {
         unsafe {
             cuda_graph_sys::begin_capture(stream, cuda_graph_sys::CU_STREAM_CAPTURE_MODE_RELAXED)?;
@@ -1747,6 +1813,13 @@ impl CudaGraph {
         unsafe { cuda_graph_sys::launch(self.exec, stream)?; }
         Ok(())
     }
+}
+
+/// Synchronize ALL CUDA streams on the device. Resolves cross-stream dependencies.
+/// Call before cuStreamBeginCapture to avoid CUDA 900 errors.
+#[cfg(feature = "cuda")]
+pub fn cuda_device_synchronize() -> Result<(), String> {
+    unsafe { cuda_graph_sys::device_synchronize() }
 }
 
 /// Get the raw CUstream handle from an Arc<CudaStream>.
@@ -1984,6 +2057,10 @@ pub const GEMV_QUANT_KERNEL: &str = include_str!("cuda/kernels/gemv_quant.cu");
 #[cfg(feature = "cuda")]
 pub const GEMV_F32_BASE_KERNEL: &str = include_str!("cuda/kernels/gemv_f32_argmax.cu");
 
+/// F16 GEMV — for LM head (272MB f16 vs 544MB f32, 2x bandwidth savings).
+#[cfg(feature = "cuda")]
+pub const GEMV_F16_KERNEL: &str = include_str!("cuda/kernels/gemv_f16.cu");
+
 /// Per-format GEMV kernels — compiled only when model uses that format.
 #[cfg(feature = "cuda")]
 pub const GEMV_Q8_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q8_0.cu");
@@ -2110,8 +2187,16 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_f32_base", GEMV_F32_BASE_KERNEL)?;
     }
 
+    // F16 GEMV — for quantized LM head (272MB vs 544MB)
+    if !ctx.has_module("gemv_f16") {
+        ctx.load_ptx("gemv_f16", GEMV_F16_KERNEL)?;
+    }
+
     // KV cache kernel — always needed
     if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
+
+    // F16 embedding lookup — always needed (embedding table is f16)
+    if !ctx.has_module("copy_embedding_f16") { ctx.load_ptx("copy_embedding_f16", COPY_EMBEDDING_F16_KERNEL)?; }
 
     // Fused RoPE + cache store — always needed (saves 1 launch/layer)
     if !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
@@ -2120,6 +2205,10 @@ pub fn load_standard_kernels_for_formats(
     if !ctx.has_module("fused_residual_norm") { ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?; }
     // Fused SiLU+mul — always needed (used in FFN SwiGLU path)
     if !ctx.has_module("fused_silu_mul_mod") { ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?; }
+
+    // Graph-compatible kernels — read pos/kv_len from GPU pos_buf instead of CPU
+    if !ctx.has_module("graph_attn") { ctx.load_ptx("graph_attn", GRAPH_ATTN_DECODE_KERNEL)?; }
+    if !ctx.has_module("graph_cache") { ctx.load_ptx("graph_cache", GRAPH_STORE_CACHE_KERNEL)?; }
 
     // ── Format-dependent GEMV kernels ──
     // Only compile quant kernels if the model actually uses quantized formats

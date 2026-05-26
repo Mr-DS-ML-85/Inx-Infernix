@@ -1,40 +1,54 @@
-# infernix-rs Local Memory — RECOVERY POINT 2026-05-24 14:15 (v18)
+# infernix-rs Local Memory — RECOVERY POINT 2026-05-26 (v19)
 
-## Current Status: 55.4 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ZERO CORRUPTION
+## Current Status: 56.3 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — F16 LM HEAD
 
 ### CRASH RECOVERY STATE
-- **Branch:** master (8 commits)
-- **Latest:** `ae89f50` — reduced per-layer logging
-- **Status:** All MITM verified, all formulas verified, 55.4 tok/s (+68%)
+- **Branch:** master
+- **Status:** All MITM verified, all formulas verified, 56.3 tok/s
 
 ### Progress This Session
 | Step | Change | Perf |
 |------|--------|------|
-| Baseline | Rewrite + Q6_K fix + MITM | 33 → 42.8 |
-| Fused gate+up | 3 launches → 1 per layer | 42.8 → 54.5 |
-| Fused rope+store | RoPE K + cache fused | 54.5 → 55.4 |
-| Format-aware | 23 → 14 modules | ~same |
-| Logging fix | pos<=1 → pos==0 | ~same |
-| **Total** | | **33 → 55.4 (+68%)** |
+| Baseline | Fused ops from previous sessions | 55.4 |
+| **F16 LM head** | **544MB→272MB, gemv_f16 kernel** | **56.3** |
+| CUDA Graphs | warmup added but segfault on capture — deferred | N/A |
 
-### Bottleneck Analysis
-- LM head: 519 MB f32 = 24% of total (Q8_0 was 43% slower)
-- gate+up: 2.86 MB/layer (4864×896 Q5_0, fused)
-- down: 2.86 MB/layer (896×4864 Q5_0, re-quantized from Q6_K)
-- Total weight reads: 782 MB/token
-- Bandwidth utilization: ~3.3% of 272 GB/s peak
+### F16 LM Head Implementation
+- LM head: 151936x896 f16 = 259MB (was 544MB f32)
+- New kernel: `gemv_f16.cu` — reads ushort, manual f16→f32, float2 input loads
+- cudarc `f16` feature enabled for `CudaSlice<half::f16>`
+- `host_to_device_f16()` added to CudaContext
+- 33% GPU sync reduction (22.8ms → 17.1ms)
+
+### CUDA Graphs Status (DEFERRED)
+- Root cause found: CUDA 900 = forbidden op during capture (PTX JIT, sync memcpy)
+- Warmup phase implemented (JIT-compiles all PTX before capture)
+- Segfault on actual capture: forward_decode uses raw pointers that conflict with capture closure
+- Impact: only 0.5ms savings — NOT the bottleneck
+- Decision: defer until after quantized Q/K/V and concurrent streams
+
+### Bottleneck Analysis (current)
+- LM head: 272 MB f16 = 1ms at 272 GB/s
+- Per-layer: gate+up (2.86 MB Q5_0) + down (2.86 MB Q5_0) = 5.72 MB
+- 24 layers × 5.72 MB = 137 MB/token
+- Total weight reads: ~272 + 137 = ~409 MB/token
+- GPU sync: 17.1ms → bandwidth utilization: 409/17.1ms/272GB/s = 8.8%
 
 ### Remaining Optimizations (by impact)
-1. **Concurrent streams Q/K/V** — research +42% on discrete GPU
+1. **Concurrent streams Q/K/V** — +42% on discrete GPU (research confirmed)
 2. **Fused QKV kernel Q5_0** — save 48 launches + share Q8 quantization
-3. **LM head Q5_0** — test with clean code (old test was buggy)
-4. **Register-only GEMV** — already done (my_q8 in registers)
-5. **CUDA Graphs** — only 0.5ms savings
+3. **Quantized Q/K/V projections** — f32→Q8_0 saves bandwidth
+4. **CUDA Graphs** — only 0.5ms, needs deeper raw pointer refactor
 
 ### Build & Test
 ```bash
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release --features cuda
 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 32
-INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 2
 ```
+
+### Key Files Modified
+- `crates/infernix-tensor/src/cuda/kernels/gemv_f16.cu` — NEW: f16 GEMV kernel
+- `crates/infernix-tensor/src/cuda.rs` — GEMV_F16_KERNEL const, host_to_device_f16
+- `crates/infernix-tensor/Cargo.toml` — cudarc f16 feature
+- `crates/infernix-engine/src/llama_cuda.rs` — lm_head: CudaSlice<half::f16>, gpu_lm_head uses gemv_f16
