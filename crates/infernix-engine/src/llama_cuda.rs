@@ -543,13 +543,23 @@ impl LlamaGpuModel {
                 self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_norm", layer_idx), pos);
 
-                // [2] QKV projections
-                self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
-                mitm_check!(ctx_ptr, q, &format!("layer{}.q_proj", layer_idx), pos);
-                self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
-                mitm_check!(ctx_ptr, k, &format!("layer{}.k_proj", layer_idx), pos);
-                self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
-                mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
+                // [2] QKV projections — fused if all Q5_0 (saves 2 launches/layer)
+                if layer.q_fmt == FfnFormat::Q5_0 && layer.k_fmt == FfnFormat::Q5_0 && layer.v_fmt == FfnFormat::Q5_0
+                   && layer.k_rows == layer.v_rows && layer.k_cols == layer.q_cols && layer.k_blocks == layer.v_blocks {
+                    self.gpu_fused_qkv(scratch, &layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                       q, k, v, layer.q_rows, layer.k_rows, layer.q_cols,
+                                       layer.q_blocks, layer.k_blocks)?;
+                    mitm_check!(ctx_ptr, q, &format!("layer{}.q_proj", layer_idx), pos);
+                    mitm_check!(ctx_ptr, k, &format!("layer{}.k_proj", layer_idx), pos);
+                    mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
+                } else {
+                    self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
+                    mitm_check!(ctx_ptr, q, &format!("layer{}.q_proj", layer_idx), pos);
+                    self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
+                    mitm_check!(ctx_ptr, k, &format!("layer{}.k_proj", layer_idx), pos);
+                    self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+                    mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
+                }
 
                 // [3] RoPE on Q (in-place)
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
@@ -695,9 +705,9 @@ impl LlamaGpuModel {
                     FfnFormat::Q6_K => ((cols + 255) & !255) as u32,
                     _ => 0,
                 };
-                // Multi-row: 4 rows per block for Q5_0 (128 threads = 4 warps × 32)
+                // Multi-row: 8 rows per block for Q5_0 (256 threads = 8 warps × 32)
                 let (grid_x, block_x) = match fmt {
-                    FfnFormat::Q5_0 => (((rows as u32 + 3) / 4).max(1), 128u32),
+                    FfnFormat::Q5_0 => (((rows as u32 + 7) / 8).max(1), 256u32),
                     _ => (rows as u32, 256u32),
                 };
                 let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
@@ -733,16 +743,17 @@ impl LlamaGpuModel {
     }
 
     /// LM head GEMV — f16 weights, 2x VRAM savings vs f32.
+    /// v2: 8 rows/block, 256 threads, __half2 hardware intrinsics.
     fn gpu_lm_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<half::f16>, output: &mut CudaSlice<f32>,
                    rows: usize, cols: usize) -> Result<()> {
-        let module = self.ctx.get_module("gemv_f16")
-            .ok_or_else(|| InfernixError::BackendError("gemv_f16 not loaded".into()))?;
+        let module = self.ctx.get_module("gemv_f16_v2")
+            .ok_or_else(|| InfernixError::BackendError("gemv_f16_v2 not loaded".into()))?;
         let func = module.load_function("gemv_f16")
-            .map_err(|e| InfernixError::BackendError(format!("gemv_f16: {}", e)))?;
-        // Multi-row: 4 rows per block, 128 threads (4 warps × 32)
-        // Shared memory for input vector (loaded once, shared by all 4 warps)
+            .map_err(|e| InfernixError::BackendError(format!("gemv_f16_v2: {}", e)))?;
+        // v2: 8 rows per block, 256 threads (8 warps × 32)
+        // Shared memory for input vector (loaded once, shared by all 8 warps)
         let smem = (cols * 4) as u32;
-        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 3) / 4).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: smem };
+        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 7) / 8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
         // Pass f16 weight as raw bytes — kernel reads f16, outputs f32
         let weight_bytes: &CudaSlice<u8> = unsafe { &*(weight as *const CudaSlice<half::f16> as *const CudaSlice<u8>) };
         unsafe {
@@ -750,7 +761,7 @@ impl LlamaGpuModel {
                 .arg(output).arg(input).arg(weight_bytes)
                 .arg(&(rows as i32)).arg(&(cols as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("lm_head gemv_f16: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("lm_head gemv_f16_v2: {}", e)))
     }
 
     /// RoPE in-place.
@@ -907,6 +918,32 @@ impl LlamaGpuModel {
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
+    }
+
+    /// Fused Q+K+V projection — single kernel launch for all three attention projections.
+    /// Reads input ONCE from shared memory, processes Q, K, V rows in one grid.
+    /// Saves 2 kernel launches per layer and keeps input in L2/SMEM.
+    fn gpu_fused_qkv(&self, input: &CudaSlice<f32>,
+                     q_data: &CudaSlice<u8>, k_data: &CudaSlice<u8>, v_data: &CudaSlice<u8>,
+                     q_out: &mut CudaSlice<f32>, k_out: &mut CudaSlice<f32>, v_out: &mut CudaSlice<f32>,
+                     q_rows: usize, kv_rows: usize, cols: usize,
+                     q_blocks: usize, kv_blocks: usize) -> Result<()> {
+        let module = self.ctx.get_module("gemv_fused_qkv_q5_0")
+            .ok_or_else(|| InfernixError::BackendError("gemv_fused_qkv_q5_0 not loaded".into()))?;
+        let func = module.load_function("gemv_fused_qkv_q5_0")
+            .map_err(|e| InfernixError::BackendError(format!("gemv_fused_qkv_q5_0: {}", e)))?;
+        let total_rows = q_rows + 2 * kv_rows;
+        let smem = (cols * 4) as u32;  // input in shared memory
+        let cfg = LaunchConfig { grid_dim: (total_rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(q_out).arg(k_out).arg(v_out)
+                .arg(input)
+                .arg(q_data).arg(k_data).arg(v_data)
+                .arg(&(q_rows as i32)).arg(&(kv_rows as i32)).arg(&(cols as i32))
+                .arg(&(q_blocks as i32)).arg(&(kv_blocks as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_fused_qkv_q5_0: {}", e)))
     }
 
     /// GPU embedding lookup — writes into pre-allocated embed_buf.
@@ -1195,10 +1232,17 @@ impl LlamaGpuModel {
                 // [1] Pre-norm
                 self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
 
-                // [2] QKV projections
-                self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
-                self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
-                self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+                // [2] QKV projections — fused if all Q5_0
+                if layer.q_fmt == FfnFormat::Q5_0 && layer.k_fmt == FfnFormat::Q5_0 && layer.v_fmt == FfnFormat::Q5_0
+                   && layer.k_rows == layer.v_rows && layer.k_cols == layer.q_cols && layer.k_blocks == layer.v_blocks {
+                    self.gpu_fused_qkv(scratch, &layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                       q, k, v, layer.q_rows, layer.k_rows, layer.q_cols,
+                                       layer.q_blocks, layer.k_blocks)?;
+                } else {
+                    self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
+                    self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
+                    self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+                }
 
                 // [3] RoPE on Q
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
