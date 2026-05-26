@@ -2061,6 +2061,10 @@ pub const GEMV_F32_BASE_KERNEL: &str = include_str!("cuda/kernels/gemv_f32_argma
 #[cfg(feature = "cuda")]
 pub const GEMV_F16_KERNEL: &str = include_str!("cuda/kernels/gemv_f16.cu");
 
+/// F16 GEMV v2 — optimized for Ada Lovelace: __half2 intrinsics, 8 rows/block.
+#[cfg(feature = "cuda")]
+pub const GEMV_F16_V2_KERNEL: &str = include_str!("cuda/kernels/gemv_f16_v2.cu");
+
 /// Per-format GEMV kernels — compiled only when model uses that format.
 #[cfg(feature = "cuda")]
 pub const GEMV_Q8_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q8_0.cu");
@@ -2072,6 +2076,8 @@ pub const GEMV_Q6K_KERNEL: &str = include_str!("cuda/kernels/gemv_q6k.cu");
 pub const GEMV_FUSED_GATE_UP_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_gate_up_q5_0.cu");
 #[cfg(feature = "cuda")]
 pub const GEMV_FUSED_GATE_UP_Q4K_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_gate_up_q4k.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_FUSED_QKV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_qkv_q5_0.cu");
 
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
@@ -2192,6 +2198,11 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_f16", GEMV_F16_KERNEL)?;
     }
 
+    // F16 GEMV v2 — optimized: __half2 intrinsics, 8 rows/block
+    if !ctx.has_module("gemv_f16_v2") {
+        ctx.load_ptx("gemv_f16_v2", GEMV_F16_V2_KERNEL)?;
+    }
+
     // KV cache kernel — always needed
     if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
 
@@ -2245,6 +2256,10 @@ pub fn load_standard_kernels_for_formats(
         // Fused gate+up variant for Q5_0 (saves 2 launches/layer in FFN)
         if !ctx.has_module("gemv_fused_gate_up_q5_0") {
             ctx.load_ptx("gemv_fused_gate_up_q5_0", GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
+        }
+        // Fused QKV variant for Q5_0 (saves 2 launches/layer in attention)
+        if !ctx.has_module("gemv_fused_qkv_q5_0") {
+            ctx.load_ptx("gemv_fused_qkv_q5_0", GEMV_FUSED_QKV_Q5_0_KERNEL)?;
         }
     }
     // Q6_K kernel NOT loaded — Q6_K tensors are re-quantized to Q5_0 at load time
