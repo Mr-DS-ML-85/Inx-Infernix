@@ -739,7 +739,10 @@ impl LlamaGpuModel {
             .ok_or_else(|| InfernixError::BackendError("gemv_f16 not loaded".into()))?;
         let func = module.load_function("gemv_f16")
             .map_err(|e| InfernixError::BackendError(format!("gemv_f16: {}", e)))?;
-        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // Multi-row: 4 rows per block, 128 threads (4 warps × 32)
+        // Shared memory for input vector (loaded once, shared by all 4 warps)
+        let smem = (cols * 4) as u32;
+        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 3) / 4).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: smem };
         // Pass f16 weight as raw bytes — kernel reads f16, outputs f32
         let weight_bytes: &CudaSlice<u8> = unsafe { &*(weight as *const CudaSlice<half::f16> as *const CudaSlice<u8>) };
         unsafe {
