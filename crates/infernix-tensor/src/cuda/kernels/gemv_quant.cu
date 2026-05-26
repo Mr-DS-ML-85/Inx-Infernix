@@ -433,8 +433,9 @@ extern "C" __global__ void gemv_q5_0_f32(
     float sum = 0.0f;
     const int row_off = row * num_blocks * 22;
 
-    // Each warp iterates over ALL Q5_0 blocks for its row (no sub-splitting)
-    for (int b = 0; b < num_blocks; b++) {
+    // Each thread within the warp handles a subset of Q5_0 blocks
+    // (distribute blocks across 32 lanes, warp reduction combines partial sums)
+    for (int b = lane_id; b < num_blocks; b += 32) {
         int off = row_off + b * 22;
         float d_w = f16_to_f32(__ldg((const unsigned short *)(data + off)));
         int base = b * 32;
