@@ -663,10 +663,9 @@ impl LlamaGpuModel {
                 let func = module.load_function("gemv_q4k_f32")
                     .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_f32: {}", e)))?;
                 let blocks_per_row = cols / 256;
-                let grid_x = ((rows as u32 + 3) / 4).max(1);
                 let aligned_cols = ((cols + 3) & !3) as u32;
                 let smem = aligned_cols + blocks_per_row as u32 * 4 + 128;
-                let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+                let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
                 unsafe {
                     self.ctx.stream.launch_builder(&func)
                         .arg(output).arg(input).arg(data)
