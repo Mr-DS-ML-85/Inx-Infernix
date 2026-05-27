@@ -663,65 +663,105 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rms_norm: {}", e)))
     }
 
-    /// Format-aware quantized GEMV.
+    /// Format-aware quantized GEMV — unified kernel dispatch.
+    /// Uses gemv_unified module with format_id parameter.
     fn gpu_gemv(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                 rows: usize, cols: usize, num_blocks: usize, fmt: FfnFormat) -> Result<()> {
-        match fmt {
-            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => {
-                let module = self.ctx.get_module("gemv_q4k")
-                    .ok_or_else(|| InfernixError::BackendError("gemv_q4k not loaded".into()))?;
-                let func = module.load_function("gemv_q4k_f32")
-                    .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_f32: {}", e)))?;
-                let blocks_per_row = cols / 256;
-                let aligned_cols = ((cols + 3) & !3) as u32;
-                let smem = aligned_cols + blocks_per_row as u32 * 4 + 128;
-                let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
-                unsafe {
-                    self.ctx.stream.launch_builder(&func)
-                        .arg(output).arg(input).arg(data)
-                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
-                        .launch(cfg)
-                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k: {}", e)))
-            },
-            FfnFormat::Q5_0 | FfnFormat::Q8_0 | FfnFormat::Q6_K => {
-                let (standalone, fallback, func_name) = match fmt {
-                    FfnFormat::Q5_0 => ("gemv_q5_0", "gemv_quant", "gemv_q5_0_f32"),
-                    FfnFormat::Q8_0 => ("gemv_q8_0", "gemv_quant", "gemv_q8_0_f32"),
-                    FfnFormat::Q6_K => ("gemv_q6k", "gemv_quant", "gemv_q6k_f32"),
-                    _ => unreachable!(),
-                };
-                let module = self.ctx.get_module(standalone)
-                    .or_else(|| self.ctx.get_module(fallback))
-                    .ok_or_else(|| InfernixError::BackendError(format!("no GEMV for {:?}", fmt)))?;
-                let func = module.load_function(func_name)
-                    .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
-                let blocks_per_row = match fmt {
-                    FfnFormat::Q5_0 | FfnFormat::Q8_0 => cols / 32,
-                    FfnFormat::Q6_K => cols / 256,
-                    _ => unreachable!(),
-                };
-                let smem = match fmt {
-                    FfnFormat::Q5_0 => (cols as u32) * 4,  // shared memory for input vector
-                    FfnFormat::Q6_K => ((cols + 255) & !255) as u32,
-                    _ => 0,
-                };
-                // Multi-row: 8 rows per block for Q5_0 (256 threads = 8 warps × 32)
-                let (grid_x, block_x) = match fmt {
-                    FfnFormat::Q5_0 => (((rows as u32 + 7) / 8).max(1), 256u32),
-                    _ => (rows as u32, 256u32),
-                };
-                let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
-                unsafe {
-                    self.ctx.stream.launch_builder(&func)
-                        .arg(output).arg(input).arg(data)
-                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
-                        .launch(cfg)
-                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
-            },
+        // Map format to unified kernel format_id
+        // 0=Q4_K, 1=Q5_0, 2=Q8_0, 3=Q6_K, 4=F32
+        let (format_id, block_weights) = match fmt {
+            FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => (0i32, 256usize),
+            FfnFormat::Q5_0 => (1i32, 32usize),
+            FfnFormat::Q8_0 => (2i32, 32usize),
+            FfnFormat::Q6_K => (3i32, 256usize),
             FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 | FfnFormat::F32 => {
                 // Fallback to f32 GEMV (data was dequantized at load time)
-                self.gpu_gemv_f32(input, data, output, rows, cols)
+                return self.gpu_gemv_f32(input, data, output, rows, cols);
             },
+        };
+
+        let blocks_per_row = cols / block_weights;
+
+        // Try unified kernel first, fall back to per-format kernels
+        let unified_module = self.ctx.get_module("gemv_unified");
+
+        if let Some(module) = unified_module {
+            let func = module.load_function("gemv_unified_f32")
+                .map_err(|e| InfernixError::BackendError(format!("gemv_unified_f32: {}", e)))?;
+
+            // Launch config depends on format
+            let (grid_x, block_x, smem) = match format_id {
+                1 | 2 => {  // Q5_0, Q8_0: 4 rows per block, 128 threads
+                    (((rows as u32 + 3) / 4).max(1), 128u32, (cols as u32) * 4)
+                },
+                0 | 3 => {  // Q4_K, Q6_K: 1 row per block, 256 threads
+                    let smem = if format_id == 3 {  // Q6_K needs shared Q8
+                        ((cols + 255) & !255) as u32
+                    } else {
+                        0u32
+                    };
+                    (rows as u32, 256u32, smem)
+                },
+                _ => (rows as u32, 256u32, 0u32),
+            };
+
+            let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(output).arg(input).arg(data)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
+                    .arg(&format_id)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_unified_f32: {}", e)))
+        } else {
+            // Fallback to per-format kernels (legacy path)
+            match fmt {
+                FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => {
+                    let module = self.ctx.get_module("gemv_q4k")
+                        .ok_or_else(|| InfernixError::BackendError("gemv_q4k not loaded".into()))?;
+                    let func = module.load_function("gemv_q4k_f32")
+                        .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_f32: {}", e)))?;
+                    let aligned_cols = ((cols + 3) & !3) as u32;
+                    let smem = aligned_cols + blocks_per_row as u32 * 4 + 128;
+                    let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+                    unsafe {
+                        self.ctx.stream.launch_builder(&func)
+                            .arg(output).arg(input).arg(data)
+                            .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
+                            .launch(cfg)
+                    }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k: {}", e)))
+                },
+                FfnFormat::Q5_0 | FfnFormat::Q8_0 | FfnFormat::Q6_K => {
+                    let (standalone, fallback, func_name) = match fmt {
+                        FfnFormat::Q5_0 => ("gemv_q5_0", "gemv_quant", "gemv_q5_0_f32"),
+                        FfnFormat::Q8_0 => ("gemv_q8_0", "gemv_quant", "gemv_q8_0_f32"),
+                        FfnFormat::Q6_K => ("gemv_q6k", "gemv_quant", "gemv_q6k_f32"),
+                        _ => unreachable!(),
+                    };
+                    let module = self.ctx.get_module(standalone)
+                        .or_else(|| self.ctx.get_module(fallback))
+                        .ok_or_else(|| InfernixError::BackendError(format!("no GEMV for {:?}", fmt)))?;
+                    let func = module.load_function(func_name)
+                        .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
+                    let smem = match fmt {
+                        FfnFormat::Q5_0 => (cols as u32) * 4,
+                        FfnFormat::Q6_K => ((cols + 255) & !255) as u32,
+                        _ => 0,
+                    };
+                    let (grid_x, block_x) = match fmt {
+                        FfnFormat::Q5_0 => (((rows as u32 + 3) / 4).max(1), 128u32),
+                        _ => (rows as u32, 256u32),
+                    };
+                    let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
+                    unsafe {
+                        self.ctx.stream.launch_builder(&func)
+                            .arg(output).arg(input).arg(data)
+                            .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(blocks_per_row as i32))
+                            .launch(cfg)
+                    }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
+                },
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -892,32 +932,68 @@ impl LlamaGpuModel {
     }
 
     /// Fused gate+up GEMV with inline SiLU*mul — single kernel replaces 3 launches.
-    /// Requires both gate and up to be Q5_0 format (re-quantized at load time if needed).
+    /// Uses unified kernel with format_id parameter.
     fn gpu_fused_gate_up(&self, input: &CudaSlice<f32>, gate_data: &CudaSlice<u8>, up_data: &CudaSlice<u8>,
                           output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize,
                           gate_fmt: FfnFormat, up_fmt: FfnFormat) -> Result<()> {
-        // Use Q5_0 fused kernel (both gate and up are Q5_0 in this model)
-        let module_name = match (gate_fmt, up_fmt) {
-            (FfnFormat::Q5_0, FfnFormat::Q5_0) => "gemv_fused_gate_up_q5_0",
-            (FfnFormat::Q4_K, FfnFormat::Q4_K) => "gemv_fused_gate_up_q4k",
+        // Map format to unified kernel format_id
+        let format_id = match (gate_fmt, up_fmt) {
+            (FfnFormat::Q5_0, FfnFormat::Q5_0) => 1i32,
+            (FfnFormat::Q4_K, FfnFormat::Q4_K) => 0i32,
             _ => {
-                // Fallback: use separate gate + up + silu_mul
                 return Err(InfernixError::BackendError(format!(
                     "fused gate+up: unsupported format combo {:?}/{:?}", gate_fmt, up_fmt)));
             }
         };
-        let func_name = module_name;
-        let module = self.ctx.get_module(module_name)
-            .ok_or_else(|| InfernixError::BackendError(format!("{} not loaded", module_name)))?;
-        let func = module.load_function(func_name)
-            .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
-        let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        unsafe {
-            self.ctx.stream.launch_builder(&func)
-                .arg(output).arg(input).arg(gate_data).arg(up_data)
-                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
-                .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
+
+        // Try unified kernel first
+        let unified_module = self.ctx.get_module("gemv_unified");
+
+        if let Some(module) = unified_module {
+            let func = module.load_function("gemv_fused_gate_up_unified_f32")
+                .map_err(|e| InfernixError::BackendError(format!("gemv_fused_gate_up_unified_f32: {}", e)))?;
+
+            let (grid_x, block_x, smem) = match format_id {
+                1 => {  // Q5_0: 4 rows per block, 128 threads
+                    (((rows as u32 + 3) / 4).max(1), 128u32, (cols as u32) * 4)
+                },
+                0 => {  // Q4_K: 1 row per block, 256 threads, chunks
+                    (rows as u32, 256u32, 0u32)
+                },
+                _ => (rows as u32, 256u32, 0u32),
+            };
+
+            let cfg = LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (block_x, 1, 1), shared_mem_bytes: smem };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(output).arg(input).arg(gate_data).arg(up_data)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
+                    .arg(&format_id)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_fused_gate_up_unified: {}", e)))
+        } else {
+            // Fallback to per-format fused kernels
+            let module_name = match (gate_fmt, up_fmt) {
+                (FfnFormat::Q5_0, FfnFormat::Q5_0) => "gemv_fused_gate_up_q5_0",
+                (FfnFormat::Q4_K, FfnFormat::Q4_K) => "gemv_fused_gate_up_q4k",
+                _ => {
+                    return Err(InfernixError::BackendError(format!(
+                        "fused gate+up: unsupported format combo {:?}/{:?}", gate_fmt, up_fmt)));
+                }
+            };
+            let func_name = module_name;
+            let module = self.ctx.get_module(module_name)
+                .ok_or_else(|| InfernixError::BackendError(format!("{} not loaded", module_name)))?;
+            let func = module.load_function(func_name)
+                .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
+            let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(output).arg(input).arg(gate_data).arg(up_data)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(num_blocks as i32))
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
+        }
     }
 
     /// Fused Q+K+V projection — single kernel launch for all three attention projections.
