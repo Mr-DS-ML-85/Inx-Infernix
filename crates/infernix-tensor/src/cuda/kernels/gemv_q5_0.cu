@@ -1,4 +1,6 @@
-// gemv_q5_0_f32 — Q5_0 format GEMV
+// gemv_q5_0_f32 — Q5_0 format GEMV, multi-row (4 rows/block)
+// Input loaded to shared memory ONCE per block, shared by all 4 warps.
+// Each warp handles one row: loads blocks, quantizes input to Q8 in registers, dp4a.
 typedef signed char int8_t;
 typedef unsigned int uint32_t;
 
@@ -39,41 +41,57 @@ __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
 #endif
 }
 
-// Optimized Q5_0 GEMV — register-only Q8, float4 vectorized loads, dp4a.
-// 1 block per row, 8 warps × 32 threads = 256 threads.
+// Multi-row Q5_0 GEMV: 4 rows per block, 128 threads (4 warps × 32).
+// Input vector loaded to shared memory ONCE per block (shared by all 4 warps).
+// Each warp processes ALL blocks for its assigned row.
 extern "C" __global__ void gemv_q5_0_f32(
     float * __restrict__ output,
     const float * __restrict__ input,
     const unsigned char * __restrict__ data,
     int rows, int cols, int num_blocks
 ) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
     int tid = threadIdx.x;
-    int warp_id = tid / 32;
+    int warp_id = tid / 32;  // 0..3
     int lane_id = tid % 32;
-    int num_warps = blockDim.x / 32;
+
+    // 4 rows per block
+    int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows) return;
+
+    // Load input vector into shared memory ONCE per block
+    extern __shared__ float s_input[];
+    for (int i = tid; i < cols; i += blockDim.x) {
+        s_input[i] = input[i];
+    }
+    __syncthreads();
+
     float sum = 0.0f;
     const int row_off = row * num_blocks * 22;
 
-    for (int b = warp_id; b < num_blocks; b += num_warps) {
+    // Each warp processes ALL blocks for its row (no inter-warp cooperation)
+    for (int b = 0; b < num_blocks; b++) {
         int off = row_off + b * 22;
         float d_w = f16_to_f32(*(const unsigned short *)(data + off));
         int base = b * 32;
 
-        // Phase 1: Vectorized input loads + amax + Q8 quantization (register-only)
+        // Phase 1: Load input from shared memory + amax + Q8 quantization
         float inp[32];
-        {
-            float4 fv;
-            fv = __ldg((const float4 *)(input + base + 0));   inp[0]  = fv.x; inp[1]  = fv.y; inp[2]  = fv.z; inp[3]  = fv.w;
-            fv = __ldg((const float4 *)(input + base + 4));   inp[4]  = fv.x; inp[5]  = fv.y; inp[6]  = fv.z; inp[7]  = fv.w;
-            fv = __ldg((const float4 *)(input + base + 8));   inp[8]  = fv.x; inp[9]  = fv.y; inp[10] = fv.z; inp[11] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 12));  inp[12] = fv.x; inp[13] = fv.y; inp[14] = fv.z; inp[15] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 16));  inp[16] = fv.x; inp[17] = fv.y; inp[18] = fv.z; inp[19] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 20));  inp[20] = fv.x; inp[21] = fv.y; inp[22] = fv.z; inp[23] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 24));  inp[24] = fv.x; inp[25] = fv.y; inp[26] = fv.z; inp[27] = fv.w;
-            fv = __ldg((const float4 *)(input + base + 28));  inp[28] = fv.x; inp[29] = fv.y; inp[30] = fv.z; inp[31] = fv.w;
-        }
+        inp[0]  = s_input[base + 0];  inp[1]  = s_input[base + 1];
+        inp[2]  = s_input[base + 2];  inp[3]  = s_input[base + 3];
+        inp[4]  = s_input[base + 4];  inp[5]  = s_input[base + 5];
+        inp[6]  = s_input[base + 6];  inp[7]  = s_input[base + 7];
+        inp[8]  = s_input[base + 8];  inp[9]  = s_input[base + 9];
+        inp[10] = s_input[base + 10]; inp[11] = s_input[base + 11];
+        inp[12] = s_input[base + 12]; inp[13] = s_input[base + 13];
+        inp[14] = s_input[base + 14]; inp[15] = s_input[base + 15];
+        inp[16] = s_input[base + 16]; inp[17] = s_input[base + 17];
+        inp[18] = s_input[base + 18]; inp[19] = s_input[base + 19];
+        inp[20] = s_input[base + 20]; inp[21] = s_input[base + 21];
+        inp[22] = s_input[base + 22]; inp[23] = s_input[base + 23];
+        inp[24] = s_input[base + 24]; inp[25] = s_input[base + 25];
+        inp[26] = s_input[base + 26]; inp[27] = s_input[base + 27];
+        inp[28] = s_input[base + 28]; inp[29] = s_input[base + 29];
+        inp[30] = s_input[base + 30]; inp[31] = s_input[base + 31];
 
         float amax = 0.0f;
         #pragma unroll
@@ -123,17 +141,11 @@ extern "C" __global__ void gemv_q5_0_f32(
         sum += d_w * d_in * (float)sumi;
     }
 
-    // Warp reduction
+    // Warp reduction (all 32 lanes → lane 0)
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_down_sync(0xffffffff, sum, offset);
-    __shared__ float shared[32];
-    if (lane_id == 0) shared[warp_id] = sum;
-    __syncthreads();
-    if (warp_id == 0) {
-        sum = (lane_id < num_warps) ? shared[lane_id] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        if (lane_id == 0) output[row] = sum;
-    }
+
+    // Each warp writes its row independently — no block-level reduction needed
+    if (lane_id == 0) output[row] = sum;
 }

@@ -285,6 +285,16 @@ impl KernelDispatch {
             }
         }
 
+        // Unified GEMV kernel — handles ALL formats in one module
+        let has_unified = formats.contains(&QuantFormat::Q4_K)
+            || formats.contains(&QuantFormat::Q5_0)
+            || formats.contains(&QuantFormat::Q8_0)
+            || formats.contains(&QuantFormat::Q6_K);
+        if has_unified && !self.ctx.has_module("gemv_unified") {
+            eprintln!("DEBUG: Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
+            self.ctx.load_ptx("gemv_unified", super::cuda::GEMV_UNIFIED_KERNEL)?;
+        }
+
         // Q8_0
         if formats.contains(&QuantFormat::Q8_0) && !self.ctx.has_module("gemv_q8_0") {
             eprintln!("DEBUG: Loading Q8_0 GEMV kernel (NVRTC)");

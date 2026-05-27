@@ -2079,6 +2079,12 @@ pub const GEMV_FUSED_GATE_UP_Q4K_KERNEL: &str = include_str!("cuda/kernels/gemv_
 #[cfg(feature = "cuda")]
 pub const GEMV_FUSED_QKV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_qkv_q5_0.cu");
 
+/// Unified GEMV kernel — handles ALL quantization formats in a single module.
+/// One load, one entry point, format dispatched at runtime via format_id parameter.
+/// Also includes fused gate+up for Q4_K and Q5_0.
+#[cfg(feature = "cuda")]
+pub const GEMV_UNIFIED_KERNEL: &str = include_str!("cuda/kernels/gemv_unified.cu");
+
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
 /// Formats with `has_dedicated_kernel() == true` get custom CUDA GEMV.
@@ -2243,6 +2249,17 @@ pub fn load_standard_kernels_for_formats(
         if !ctx.has_module("gemv_fused_gate_up_q4k") {
             ctx.load_ptx("gemv_fused_gate_up_q4k", GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
         }
+    }
+
+    // Unified GEMV kernel — handles ALL formats in one module.
+    // Loaded when model has any quantized format that the unified kernel supports.
+    let has_unified_formats = formats.contains(&QuantFormat::Q4_K)
+        || formats.contains(&QuantFormat::Q5_0)
+        || formats.contains(&QuantFormat::Q8_0)
+        || formats.contains(&QuantFormat::Q6_K);
+    if has_unified_formats && !ctx.has_module("gemv_unified") {
+        eprintln!("DEBUG: Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
+        ctx.load_ptx("gemv_unified", GEMV_UNIFIED_KERNEL)?;
     }
 
     // Per-format NVRTC kernels — only compile what the model needs
