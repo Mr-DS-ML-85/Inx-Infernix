@@ -244,6 +244,11 @@ impl KernelDispatch {
             self.ctx.load_ptx("gemv_f16", super::cuda::GEMV_F16_KERNEL)?;
         }
 
+        // Persistent LM head kernel
+        if !self.ctx.has_module("lm_head_persistent") {
+            self.ctx.load_ptx("lm_head_persistent", super::cuda::LM_HEAD_PERSISTENT_KERNEL)?;
+        }
+
         // KV cache kernel
         if !self.ctx.has_module("kv_cache") { self.ctx.load_ptx("kv_cache", super::cuda::KV_CACHE_KERNEL)?; }
 

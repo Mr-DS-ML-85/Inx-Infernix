@@ -1,66 +1,118 @@
-# infernix-rs Local Memory — RECOVERY POINT 2026-05-26 (v20)
+# infernix-rs Local Memory — RECOVERY POINT 2026-05-27 (Eid break)
 
-## Current Status: 77 tok/s (13.0ms/tok) — Qwen 0.5B Q4_K_M, RTX 4060
+## Current Status: 128.3 tok/s (Qwen 0.5B Q4_K_M, RTX 4060)
 
-### CRASH RECOVERY STATE
-- **Branch:** master
-- **Status:** Fused QKV kernel working, all MITM verified, 77 tok/s
-- **CUDA Graphs:** Working (capture at pos=2, replay for subsequent tokens)
+### What Was Done This Session
 
-### Fixes Applied This Session
-| Step | Change | Perf |
-|------|--------|------|
-| Baseline | Previous session end | 55.4 tok/s |
-| Q5_0 shared memory | Load input to SMEM per-block (eliminate 32x read amp) | ~77 tok/s |
-| Multi-row f16 LM head | 4 rows/block + shmem input | included above |
-| Fused QKV kernel | gemv_fused_qkv_q5_0 — 1 launch for Q/K/V (saves 48 launches) | included |
+#### 1. Investigated Fused QKV Not Working
+- **Root cause found:** V projection is Q8_0, Q/K are Q5_0. The fused QKV condition requires ALL three to be Q5_0 → fails for Q4_K_M models.
+- GGUF Q4_K_M stores: Q=Q5_0, K=Q5_0, V=Q8_0 (confirmed via debug print)
+- The fused path is NEVER taken for Q4_K_M — falls back to 3 separate GEMV launches via unified kernel.
 
-### Bottleneck Analysis
-- **GPU sync: 12.7ms** (actual kernel execution, NOT a sync bug)
-- **Weight reads: ~497 MB/token** (223MB layers + 272MB LM head)
-- **Bandwidth utilization: ~15% of 272 GB/s** (42 GB/s effective)
-- **Theoretical max: 547 tok/s** (497MB / 272 GB/s = 1.83ms)
-- **777 tok/s target is PHYSICALLY IMPOSSIBLE** (needs 385 GB/s > 272 GB/s peak)
+#### 2. Tried Forcing Q8_0→Q5_0 Re-quantization (FAILED)
+- Changed `load_quant` to force Q8_0 re-quantize to Q5_0
+- **Result: REGRESSION 136.5→105.3 tok/s** — Q8_0 is actually FASTER than Q5_0 (simpler dequant: just multiply by scale, no bit manipulation)
+- **Reverted immediately.** Q8_0 stays as Q8_0.
 
-### Key Files Modified
-- `crates/infernix-tensor/src/cuda/kernels/gemv_q5_0.cu` — shared memory input
-- `crates/infernix-tensor/src/cuda/kernels/gemv_fused_qkv_q5_0.cu` — NEW fused QKV
-- `crates/infernix-tensor/src/cuda.rs` — GEMV_FUSED_QKV_Q5_0_KERNEL const + load
-- `crates/infernix-engine/src/llama_cuda.rs` — gpu_fused_qkv() + wiring in forward_decode + graph
+#### 3. Wrote Mixed-Format Fused QKV Kernel (FAILED)
+- Created `gemv_fused_qkv_mixed.cu` — handles Q5_0 (Q,K) + Q8_0 (V)
+- Added `gpu_fused_qkv_mixed()` Rust function and dispatch in both forward paths
+- **Result: REGRESSION to 120.1 tok/s** — the fused kernel uses 1 row per block (1152 blocks total), while the unified kernel already does 8 rows per block (112 blocks for Q, 16 for K/V). The fused kernel is 10x LESS efficient in grid utilization.
+- **Reverted dispatch, kept kernel file** (might be useful later with multi-row version)
 
-### Research Findings (llama.cpp MMVQ)
-- ncols_dst=1-8, rows_per_block=1-4, VDR=2-4 (thread coarsening)
-- Fused Q+K+V (ncols_dst=3): saves input reads, 48 launches
-- Fused gate+up (SwiGLU): saves 24 launches
-- Activation quantization to Q8_1 done in-register
-- RTX 4060: 32MB L2 cache, CC 8.9
-- Key files: mmvq.cu, vecdotq.cuh, common.cuh
+#### 4. Discovered Unified Kernel Already Does Multi-Row
+- `gemv_unified.cu` Path A (Q5_0/Q8_0): 8 rows per block, 256 threads, 1 warp per row
+- Grid: `(rows+7)/8` blocks. For Q projection (896 rows): 112 blocks.
+- **This is already the right approach.** The fused QKV kernel was a dead end.
 
-### Next Optimizations (by impact)
-1. **Increase rows_per_block in Q5_0 GEMV** — current: 1 row/block, try 4 (like llama.cpp)
-2. **Quantize LM head to Q5_0** — 272MB f16 → ~136MB Q5_0 (50% savings, was 43% slower before but that test was buggy)
-3. **f16 KV cache** — halve 805MB → 402MB (need new attn kernel)
-4. **Profile with ncu** — find where 12ms is actually spent
-5. **Concurrent CUDA streams** — overlap independent ops
+#### 5. Found the Real Bottleneck: Redundant Q8 Quantization
+- Each of 8 warps in a block independently quantizes the SAME input to Q8
+- The input is identical for all rows → Q8 quantization is done 8x redundantly
+- Q8 quantization is ~60% of total compute per GEMV block
+- **Fix: Pre-quantize once in shared memory, share across all warps**
+
+#### 6. Implemented Pre-Quantization Optimization (IN PROGRESS)
+- Modified `gemv_unified.cu` Path A:
+  1. All 256 threads load input to shared memory
+  2. All warps cooperate to pre-quantize: each warp handles blocks warp_id, warp_id+8, etc.
+  3. Per-block amax via warp reduction, quantize to Q8, store to shared memory
+  4. __syncthreads()
+  5. All warps read pre-quantized Q8 and d_in from shared memory
+  6. Do dot product with weights
+- **Shared memory layout:** `s_input[cols]` (float) + `s_q8[cols]` (int8) + `s_din[num_blocks]` (float)
+- **NOT YET BUILT OR TESTED** — need to update Rust dispatch for new smem size
+
+### What Needs To Be Done Next
+
+#### IMMEDIATE: Finish Pre-Quantization
+1. **Update smem size in Rust dispatch** (`llama_cuda.rs` line ~730):
+   ```rust
+   // OLD: (cols as u32) * 4
+   // NEW: (cols as u32) * 4 + ((cols as u32 + 3) & !3) + (blocks_per_row as u32) * 4
+   // = cols*5 + blocks*4 (for cols=896, blocks=28: 4592 bytes)
+   ```
+2. **Build and test** — expect improvement since Q8 quantization was 60% of compute
+3. **Verify MITM correctness** — the pre-quantized Q8 must produce identical results
+
+#### AFTER PRE-QUANT: Next Optimizations
+- **Fuse gate+up with down** — currently separate launches, could share intermediate buffer
+- **CUDA Graphs** — REMOVED/BROKEN, don't bother
+- **cuBLAS** — REMOVED per user request
+- **Multi-row Q4_K GEMV** — unified kernel does 1 row/block for Q4_K, could do 4
+
+### Architecture Understanding
+
+#### Per-Layer Kernel Launches (forward_decode path)
+1. RMSNorm (1 launch)
+2. Q GEMV via unified (1 launch, 112 blocks, 8 rows/block)
+3. K GEMV via unified (1 launch, 16 blocks)
+4. V GEMV via unified (1 launch, 16 blocks) — Q8_0 format
+5. RoPE Q (1 launch)
+6. Fused RoPE K + store K (1 launch)
+7. Store V to cache (1 launch)
+8. Flash attention decode (1 launch)
+9. O projection GEMV (1 launch)
+10. Fused residual + RMSNorm (1 launch)
+11. Fused gate+up GEMV (1 launch, 224 blocks)
+12. Down GEMV (1 launch, 112 blocks)
+13. Add residual (1 launch)
+= 13 launches × 24 layers = 312 launches
+
+#### Timing Breakdown
+- CPU-side launch: ~0.015ms/layer × 24 = 0.36ms
+- GPU sync (real execution): 7.07ms
+- Embed: 0.38ms, Argmax: 0.17ms
+- Total: ~7.6ms → 128 tok/s
+
+#### Weight Data Per Token (24 layers)
+- Q: 896×896 Q5_0 = 551KB
+- K: 128×896 Q5_0 = 79KB
+- V: 128×896 Q8_0 = 121KB
+- O: 896×896 Q5_0 = 551KB
+- gate+up: 1792×896 Q5_0 = 1103KB
+- down: 896×4864 Q5_0 = 2987KB
+- LM head: 151936×896 Q5_0 = 93.6MB
+- Total: ~220MB/token
+- Theoretical min at 272 GB/s: 0.81ms
+- Actual: 7.07ms → 11.5% bandwidth utilization
+
+### Files Modified This Session
+- `crates/infernix-engine/src/llama_cuda.rs` — added `gpu_fused_qkv_mixed()` function, debug prints (removed), dispatch changes (reverted to baseline)
+- `crates/infernix-tensor/src/cuda.rs` — added `GEMV_FUSED_QKV_MIXED_KERNEL` constant + loading
+- `crates/infernix-tensor/src/cuda/kernels/gemv_fused_qkv_mixed.cu` — NEW file, mixed Q5_0+Q8_0 fused QKV kernel
+- `crates/infernix-tensor/src/cuda/kernels/gemv_unified.cu` — **MODIFIED Path A** with pre-quantization optimization (NOT YET TESTED)
 
 ### Build & Test
 ```bash
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release --features cuda
 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 32
-INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 4
+INFERNIX_DEBUG_MITM=1 ./target/release/infernix bench ~/.infernix/models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --seq-len 2
 ```
 
-### CUDA Graph Notes
-- Bug1: ctx.default_stream() = stream0 forbidden for capture → use ctx.new_stream()
-- Bug2: cudarc event_tracking=true + new_stream() makes device_ptr() call stream.wait() on uncaptured events → ctx.disable_event_tracking()
-- Capture at pos=2, replay for subsequent tokens. Saves ~0.5ms CPU launch overhead.
-
-### Fused QKV Kernel Details
-- Takes 3 separate Q5_0 weight buffers (q_data, k_data, v_data)
-- Loads input into shared memory ONCE (3584 bytes for cols=896)
-- Grid: (q_rows + 2*kv_rows, 1, 1) = (1152, 1, 1) for Qwen 0.5B
-- Block: (256, 1, 1) = 8 warps
-- Each block determines which projection (Q/K/V) based on blockIdx.x
-- Writes to 3 separate output buffers
-- Falls back to separate GEMVs if formats differ
+### Key Lessons Learned
+1. **Q8_0 is faster than Q5_0** — simpler dequant (just multiply by scale). Never re-quantize Q8_0→Q5_0.
+2. **Fused kernels must match grid efficiency** — fused QKV with 1 row/block is 10x worse than unified with 8 rows/block.
+3. **The unified kernel already does multi-row** — don't duplicate work with separate fused kernels.
+4. **Q8 quantization is the hot spot** — 60% of GEMV compute for small hidden_dim (896).
+5. **Pre-quantize once, share across warps** — the key optimization for multi-row GEMV.

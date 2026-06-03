@@ -2065,6 +2065,11 @@ pub const GEMV_F16_KERNEL: &str = include_str!("cuda/kernels/gemv_f16.cu");
 #[cfg(feature = "cuda")]
 pub const GEMV_F16_V2_KERNEL: &str = include_str!("cuda/kernels/gemv_f16_v2.cu");
 
+/// Persistent LM head — 48 blocks, input in smem, loops through all rows.
+/// Eliminates 151936 block launches for the LM head bottleneck.
+#[cfg(feature = "cuda")]
+pub const LM_HEAD_PERSISTENT_KERNEL: &str = include_str!("cuda/kernels/lm_head_persistent.cu");
+
 /// Per-format GEMV kernels — compiled only when model uses that format.
 #[cfg(feature = "cuda")]
 pub const GEMV_Q8_0_KERNEL: &str = include_str!("cuda/kernels/gemv_q8_0.cu");
@@ -2078,6 +2083,8 @@ pub const GEMV_FUSED_GATE_UP_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv
 pub const GEMV_FUSED_GATE_UP_Q4K_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_gate_up_q4k.cu");
 #[cfg(feature = "cuda")]
 pub const GEMV_FUSED_QKV_Q5_0_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_qkv_q5_0.cu");
+#[cfg(feature = "cuda")]
+pub const GEMV_FUSED_QKV_MIXED_KERNEL: &str = include_str!("cuda/kernels/gemv_fused_qkv_mixed.cu");
 
 /// Unified GEMV kernel — handles ALL quantization formats in a single module.
 /// One load, one entry point, format dispatched at runtime via format_id parameter.
@@ -2209,6 +2216,11 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_f16_v2", GEMV_F16_V2_KERNEL)?;
     }
 
+    // Persistent LM head — 48 blocks, input in smem, loops through all 151936 rows
+    if !ctx.has_module("lm_head_persistent") {
+        ctx.load_ptx("lm_head_persistent", LM_HEAD_PERSISTENT_KERNEL)?;
+    }
+
     // KV cache kernel — always needed
     if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
 
@@ -2277,6 +2289,10 @@ pub fn load_standard_kernels_for_formats(
         // Fused QKV variant for Q5_0 (saves 2 launches/layer in attention)
         if !ctx.has_module("gemv_fused_qkv_q5_0") {
             ctx.load_ptx("gemv_fused_qkv_q5_0", GEMV_FUSED_QKV_Q5_0_KERNEL)?;
+        }
+        // Fused QKV mixed variant: Q5_0 (Q,K) + Q8_0 (V)
+        if !ctx.has_module("gemv_fused_qkv_mixed") {
+            ctx.load_ptx("gemv_fused_qkv_mixed", GEMV_FUSED_QKV_MIXED_KERNEL)?;
         }
     }
     // Q6_K kernel NOT loaded — Q6_K tensors are re-quantized to Q5_0 at load time
