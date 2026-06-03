@@ -565,11 +565,12 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f
 
     for i in 0..n {
         let t0 = std::time::Instant::now();
-        // Use CUDA graph for decode (pos >= 2: after capture at pos=1)
+        // Use forward() for first token (warmup), embed_and_forward_decode for rest
+        // embed_and_forward_decode is the clean path — no MITM, no timing overhead
         if i == 0 {
             model.embed_and_forward(*tokens.last().unwrap(), i)?;
         } else {
-            model.embed_and_forward_graph(*tokens.last().unwrap(), i)?;
+            model.embed_and_forward_decode(*tokens.last().unwrap(), i)?;
         }
         let t1 = std::time::Instant::now();
         let t2 = std::time::Instant::now();

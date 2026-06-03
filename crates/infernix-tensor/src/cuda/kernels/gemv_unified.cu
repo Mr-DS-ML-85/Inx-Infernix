@@ -322,30 +322,70 @@ extern "C" __global__ void gemv_unified_f32(
     const int num_warps = blockDim.x / 32;
 
     // ─── Path A: 32-weight formats (Q5_0, Q8_0) ───
-    // 4 rows per block, 1 warp per row, input in shared memory
+    // 8 rows per block, 1 warp per row, input in shared memory
+    // OPTIMIZATION: Pre-quantize input to Q8 ONCE (shared across all 8 warps)
     if (format_id == 1 || format_id == 2) {
-        int row = blockIdx.x * 4 + warp_id;
+        int row = blockIdx.x * 8 + warp_id;
         if (row >= rows) return;
 
-        // Load input to shared memory
+        // Load input to shared memory (all 256 threads cooperate)
         extern __shared__ float s_input[];
-        for (int i = tid; i < cols; i += blockDim.x) {
+        // Q8 and d_in go after the float input
+        int8_t* s_q8 = (int8_t*)(s_input + cols);
+        float* s_din = (float*)(s_q8 + ((cols + 3) & ~3));  // aligned
+
+        for (int i = tid; i < cols; i += blockDim.x)
             s_input[i] = input[i];
+        __syncthreads();
+
+        // ── Pre-quantize: all warps cooperate ──
+        // Each warp handles blocks: warp_id, warp_id+8, warp_id+16, ...
+        for (int b = warp_id; b < num_blocks; b += num_warps) {
+            int base = b * 32;
+            // Each lane reads 1 value, compute amax via warp reduction
+            int idx = base + lane_id;
+            float v = (idx < cols) ? s_input[idx] : 0.0f;
+            float av = fabsf(v);
+            // Warp reduction for amax
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                float other = __shfl_down_sync(0xffffffff, av, offset);
+                if (other > av) av = other;
+            }
+            float amax = __shfl_sync(0xffffffff, av, 0);
+            float d_in = amax / 127.0f;
+            float id = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+            if (lane_id == 0) s_din[b] = d_in;
+            // Quantize and store
+            if (idx < cols) {
+                int q = __float2int_rn(v * id);
+                q = max(-127, min(127, q));
+                s_q8[idx] = (int8_t)q;
+            }
         }
         __syncthreads();
 
+        // ── Compute GEMV using pre-quantized Q8 ──
         float sum = 0.0f;
-        const int row_off = row * num_blocks * (format_id == 1 ? 22 : 34);
+        const int block_bytes = (format_id == 1) ? 22 : 34;
+        const int row_off = row * num_blocks * block_bytes;
 
         // Each lane handles a subset of blocks
         for (int b = lane_id; b < num_blocks; b += 32) {
-            int off = row_off + b * (format_id == 1 ? 22 : 34);
+            int off = row_off + b * block_bytes;
             int base = b * 32;
+            float d_in = s_din[b];
 
-            // Q8 quantize from shared memory
+            // Read pre-quantized Q8 from shared memory and pack
             int my_q8[8];
-            float d_in;
-            q8_quantize_independent(s_input, base, cols, my_q8, d_in);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                int q0 = (int)(signed char)s_q8[base + k*4 + 0];
+                int q1 = (int)(signed char)s_q8[base + k*4 + 1];
+                int q2 = (int)(signed char)s_q8[base + k*4 + 2];
+                int q3 = (int)(signed char)s_q8[base + k*4 + 3];
+                my_q8[k] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+            }
 
             if (format_id == 1) {  // Q5_0
                 sum += dot_q50(data, off, my_q8, d_in);
@@ -567,7 +607,7 @@ extern "C" __global__ void gemv_fused_gate_up_unified_f32(
 
     // ─── Q5_0 fused gate+up (32-weight blocks) ───
     if (format_id == 1) {
-        int row = blockIdx.x * 4 + warp_id;
+        int row = blockIdx.x * 8 + warp_id;
         if (row >= rows) return;
 
         // Input to shared memory
