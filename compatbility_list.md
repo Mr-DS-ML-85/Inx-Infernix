@@ -1189,9 +1189,103 @@ For almost every family, the architecture defines the model class, while the for
 
 Would you like me to turn this into
  a single comparison table with columns for task, common architectures, and best deployment formats?
- 
- 
- 
+
+---
+
+# HuggingFace Model Support — "Run any HF LLM"  (researched 2026-06)
+
+## How llama.cpp and vLLM actually achieve broad coverage
+
+Neither tool "runs any model" by magic. They both dispatch on the
+`architectures` field in the model's `config.json`:
+
+- **vLLM** maps `architectures[0]` (e.g. `Qwen2ForCausalLM`) to a Python module
+  that builds the graph from `config.json` hyperparameters. It supports **200+**
+  HF architectures. If the class isn't registered → not supported.
+- **llama.cpp** does the same in two stages: `convert_hf_to_gguf.py` reads
+  `config.json` + safetensors and writes a **GGUF** file with a `general.architecture`
+  key; at runtime `llama.cpp` dispatches on that key to a C++ graph builder.
+
+**Practical conclusion for Infernix:** "100% of HF LLMs" = (a) a `config.json`
+architecture-dispatch table, plus (b) a safetensors/GGUF tensor loader, plus
+(c) a chat-template renderer. The realistic plan is to **copy the llama.cpp model
+list + vLLM config mapping**: implement a generic decoder-only graph parameterized
+by `config.json`, and special-case only the families that deviate.
+
+## Decoder-only LLM architectures to target (from vLLM registry)
+
+Tier 1 (must-have, covers ~90% of real usage — all are standard pre-norm
+decoder + RoPE + GQA/MHA + SwiGLU, differing only in hyperparameters/bias/norm):
+
+| Arch class | Family | Notes vs Llama baseline |
+|---|---|---|
+| `LlamaForCausalLM` | Llama 2/3/3.1/3.2, TinyLlama, Vicuna | baseline (no bias, RMSNorm, SwiGLU) |
+| `Qwen2ForCausalLM` | Qwen2/2.5 | **QKV bias = yes**, tied embeds (small), RoPE θ=1e6 |
+| `Qwen3ForCausalLM` | Qwen3 dense | **q/k RMSNorm (per-head)**, no QKV bias |
+| `MistralForCausalLM` | Mistral, OpenHermes | sliding-window attn (optional) |
+| `MixtralForCausalLM` | Mixtral 8x7B/8x22B | **MoE** (8 experts, top-2) |
+| `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM` | Qwen MoE | MoE + shared expert |
+| `Gemma2ForCausalLM`, `Gemma3ForCausalLM` | Gemma 2/3 | **logit soft-cap**, pre+post norm, GeGLU, embed scale |
+| `Phi3ForCausalLM` | Phi-3/3.5 | fused qkv + gate_up packing |
+| `DeepseekV2/V3ForCausalLM` | DeepSeek V2/V3 | **MLA** + fine-grained MoE |
+| `GraniteForCausalLM` | IBM Granite | residual/attn/embed multipliers |
+| `StableLmForCausalLM`, `Starcoder2ForCausalLM`, `Olmo2ForCausalLM`, `CohereForCausalLM`, `MiniCPMForCausalLM`, `InternLM2ForCausalLM`, `SmolLM3ForCausalLM`, `ExaoneForCausalLM`, `NemotronForCausalLM` | various | mostly Llama-shaped with small tweaks |
+
+Tier 2 (different compute graph — need dedicated code):
+`MambaForCausalLM`, `Mamba2ForCausalLM`, `JambaForCausalLM`, `FalconH1ForCausalLM`,
+`Zamba2ForCausalLM`, `RWKV*`, `Plamo2ForCausalLM`, `Qwen3NextForCausalLM`,
+`KimiLinearForCausalLM`, `MiniMaxM1/M2` (linear/SSM/hybrid attention).
+
+Full vLLM list (reference): AfmoeForCausalLM, AquilaForCausalLM, ArceeForCausalLM,
+ArcticForCausalLM, BaiChuanForCausalLM, Bailing*MoE*, BambaForCausalLM, BloomForCausalLM,
+ChatGLMForConditionalGeneration, Cohere/Cohere2*, DbrxForCausalLM, DeciLMForCausalLM,
+Deepseek/V2/V3/V4, Dots1, Ernie4_5(+Moe), Exaone(+4/MoE), Falcon(+Mamba/H1),
+Gemma/2/3/3n, Glm/Glm4(+Moe), GPT2, GPTBigCode, GPTJ, GPTNeoX, GptOss, Granite(+Moe*),
+Grok1, HunYuan(Dense/MoE), InternLM/2/3, Jais(+2), Jamba, Lfm2(+Moe), Llama,
+Mamba/2, MiMo(+V2), MiniCPM/3, MiniMax*, Mistral(+Large3), Mixtral, MPT, Nemotron(+H),
+Olmo/2/3(+e/Hybrid), OPT, Orion, Ouro, Pangu*, Phi/3(+MoE), Persimmon, Plamo2/3,
+QWenLMHeadModel, Qwen2/3(+Moe/Next), RWForCausalLM, Seed-OSS, Solar, StableLm,
+Starcoder2, Step1/3p5, TeleChat2/3, TeleFLM, Xverse, Zamba2, SmolLM3.
+
+## Chat templates (the "it doesn't have chat templates" problem)
+
+A chat template is a **Jinja2** string that turns `[{role, content}, ...]` into the
+exact token stream the model was tuned on. Where it lives:
+
+- **HF repo:** `tokenizer_config.json -> "chat_template"` (Jinja string).
+- **GGUF:** metadata key `tokenizer.chat_template` (llama.cpp copies it during conversion).
+
+How the big engines handle it:
+- **llama.cpp** ships **`minja`** (a minimal, dependency-free Jinja engine, header-only)
+  to render the model's own template at runtime. If absent, it auto-detects ~30 known
+  templates (chatml, llama2, llama3, gemma, mistral-v1/v3/v7, phi3, deepseek, command-r,
+  zephyr, …) by string-matching, else falls back to ChatML.
+- **vLLM** renders the HF `chat_template` with real Jinja2; `--chat-template` overrides.
+
+**Plan for Infernix (copy this exactly):**
+1. Read `tokenizer.chat_template` from GGUF metadata (or `tokenizer_config.json` for
+   safetensors). Render with a small Jinja engine (Rust: `minijinja` crate ~= minja).
+2. If no template: detect family from `general.architecture` / special tokens and use
+   a built-in (ChatML default — already the safest universal fallback).
+3. Expose `--template <name|path>` and `--system` overrides (already partially present
+   in `infernix run`).
+4. `raw`/completion mode: no template, feed text verbatim.
+
+## Tensor/format ingestion plan
+
+| Source | Path to support |
+|---|---|
+| GGUF (any quant in tables above) | already the native path — extend quant kernels |
+| HF safetensors (fp16/bf16) | add a safetensors loader -> keep fp16; arch-dispatch on `config.json` |
+| HF safetensors (GPTQ/AWQ) | parse `quantization_config` in `config.json`, add GPTQ/AWQ unpack |
+| `.bin`/`.pt` (pickle) | discouraged (code-exec risk); recommend convert-to-GGUF first |
+
+> NOTE (2026-06 status): the GGUF decode path exists but currently produces
+> **incorrect logits** (garbage generation). Broad HF model support is only
+> meaningful after the forward-pass math is verified correct against a reference
+> (llama.cpp / HF) on at least one model (Qwen2.5-0.5B). Fix correctness -> then
+> widen architecture coverage using the dispatch table above.
+
  SafeTensors
 .safetensors
 Container	FP32/BF16/FP16	active	All	HuggingFace default. Safe (no pickle exec). All major HF models ship this.
