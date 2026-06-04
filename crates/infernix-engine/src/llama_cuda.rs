@@ -526,7 +526,7 @@ impl LlamaGpuModel {
         // Check kernel compatibility
         let compatible = match fmt {
             FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K => cols % 256 == 0,
-            FfnFormat::Q6_K => false, // force re-quantize
+            FfnFormat::Q6_K => cols % 256 == 0, // native Q6_K path (dot_q6k)
             FfnFormat::Q8_0 => cols % 32 == 0,
             FfnFormat::Q5_0 => cols % 32 == 0,
             FfnFormat::F32 => true,
@@ -1320,9 +1320,16 @@ impl LlamaGpuModel {
             let d_bytes = Self::f32_to_f16_bytes(d);
             out[off] = d_bytes[0]; out[off+1] = d_bytes[1];
             let mut qh = [0u8; 4]; let mut qs = [0u8; 16];
+            // Canonical GGUF Q5_0 layout (matches dot_q50 / from_q5_0):
+            //   value j (0..15)   -> qs[j] low nibble,  qh bit j
+            //   value j+16        -> qs[j] high nibble, qh bit j+16
             for i in 0..32 {
                 let q = ((data[base+i] * id).round() as i32 + 16).clamp(0, 31) as u32;
-                qs[i/2] |= ((q & 0x0F) as u8) << ((i%2) * 4);
+                if i < 16 {
+                    qs[i] |= (q & 0x0F) as u8;
+                } else {
+                    qs[i - 16] |= ((q & 0x0F) as u8) << 4;
+                }
                 qh[i/8] |= (((q >> 4) & 1) as u8) << (i%8);
             }
             out[off+2..off+6].copy_from_slice(&qh);
