@@ -272,7 +272,7 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Run { model, system, template: _ } => {
+        Commands::Run { model, system, template } => {
             #[cfg(feature = "cuda")]
             {
                 let path = resolve_model_path(&model);
@@ -321,13 +321,26 @@ async fn main() -> Result<()> {
                         infernix_core::ChatMessage { role: "system".into(), content: system.clone().unwrap_or_else(|| "You are a helpful assistant.".into()), name: None, tool_calls: None, tool_call_id: None },
                         infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None },
                     ];
-                    let prompt = infernix_model::chat_template::render_generic(&messages);
+                    // Select the correct chat template for this architecture.
+                    // `template` override: "raw" feeds the input verbatim; named
+                    // templates force a specific format; otherwise dispatch on arch.
+                    let arch = gguf.architecture().to_string();
+                    let prompt = match template.as_deref() {
+                        Some("raw") => input.to_string(),
+                        Some("chatml") => infernix_model::chat_template::render_chatml(&messages),
+                        Some("llama3") => infernix_model::chat_template::render_llama3_instruct(&messages),
+                        Some("gemma") => infernix_model::chat_template::render_gemma(&messages),
+                        Some("mistral") => infernix_model::chat_template::render_mistral(&messages),
+                        _ => infernix_model::chat_template::render_for_arch(&arch, &messages),
+                    };
                     let token_ids = tokenizer.encode(&prompt, false)?;
                     if token_ids.is_empty() { continue; }
 
                     // Generate tokens — proper prefill + autoregressive decode
                     let mut tokens = token_ids.clone();
-                    let eos_id = tokenizer.eos_token_id().unwrap_or(2);
+                    // Prefer the GGUF's own EOS (e.g. Qwen2.5 <|im_end|>=151645);
+                    // the HF tokenizer's "</s>" lookup is wrong for non-Llama models.
+                    let eos_id = gguf.eos_token_id();
                     let start = std::time::Instant::now();
                     eprintln!("  [DEBUG] Prefill: {} tokens, eos_id={}", tokens.len(), eos_id);
                     eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(10)]);
@@ -356,6 +369,15 @@ async fn main() -> Result<()> {
                     let nonzero = logits.iter().filter(|&&v| v != 0.0 && !v.is_nan()).count();
                     eprintln!("  [DEBUG] Logits: len={}, min={:.4}, max={:.4}, nonzero={}, nan={}, inf={}",
                         logits.len(), min_val, max_val, nonzero, has_nan, has_inf);
+                    // Top-5 logits (CPU) to inspect what the model actually predicts.
+                    {
+                        let mut idx: Vec<usize> = (0..logits.len()).collect();
+                        idx.sort_unstable_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
+                        for &t in idx.iter().take(5) {
+                            let tok_str = tokenizer.decode(&[t as u32]).unwrap_or_default();
+                            eprintln!("  [DEBUG] top: id={} logit={:.4} tok={:?}", t, logits[t], tok_str);
+                        }
+                    }
 
                     // First token: argmax after prefill
                     let first = gpu_model.gpu_argmax()?;
