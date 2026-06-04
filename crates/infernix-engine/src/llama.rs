@@ -16,6 +16,10 @@ struct LayerWeights {
     v_proj: Vec<f32>,
     o_proj: Vec<f32>,      // (hidden, hidden)
     attn_norm: Vec<f32>,   // (hidden,)
+    // Optional Qwen2-style biases (None for Llama/Mistral).
+    q_bias: Option<Vec<f32>>,
+    k_bias: Option<Vec<f32>>,
+    v_bias: Option<Vec<f32>>,
 
     // FFN
     gate_proj: Vec<f32>,   // (hidden, intermediate)
@@ -118,8 +122,13 @@ impl LlamaModel {
             let down_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_down.weight"))?;
             let ffn_norm = gguf.load_tensor_f32(&format!("{prefix}.ffn_norm.weight"))?;
 
+            let q_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_q.bias")).ok();
+            let k_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_k.bias")).ok();
+            let v_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_v.bias")).ok();
+
             layers.push(LayerWeights {
                 q_proj, k_proj, v_proj, o_proj, attn_norm,
+                q_bias, k_bias, v_bias,
                 gate_proj, up_proj, down_proj, ffn_norm,
             });
         }
@@ -193,6 +202,19 @@ impl LlamaModel {
 
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
+            let mut v_data = v.as_slice().to_vec();
+
+            // Apply Qwen2-style QKV bias (broadcast over sequence positions).
+            let add_bias = |buf: &mut [f32], bias: &Option<Vec<f32>>, width: usize| {
+                if let Some(bv) = bias {
+                    for row in buf.chunks_mut(width) {
+                        for (x, b) in row.iter_mut().zip(bv.iter()) { *x += *b; }
+                    }
+                }
+            };
+            add_bias(&mut q_data, &layer.q_bias, hidden);
+            add_bias(&mut k_data, &layer.k_bias, num_kv_heads * head_dim);
+            add_bias(&mut v_data, &layer.v_bias, num_kv_heads * head_dim);
 
             // Apply RoPE to each position
             for pos in 0..seq_len {
@@ -204,7 +226,7 @@ impl LlamaModel {
 
             // Scaled dot-product attention
             let attn_out = ops::scaled_dot_product_attention(
-                &q_data, &k_data, v.as_slice(),
+                &q_data, &k_data, &v_data,
                 1, num_heads, num_kv_heads, seq_len, seq_len, head_dim,
             );
 

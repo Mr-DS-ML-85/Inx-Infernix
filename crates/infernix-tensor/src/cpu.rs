@@ -417,15 +417,30 @@ impl CpuStorage {
             let qh = &data[off+128..off+192];
             let scales_raw = &data[off+192..off+208];
             let d = half::f16::from_bits(u16::from_le_bytes([data[off+208], data[off+209]])).to_f32();
-            for i in 0..256 {
-                let base = b * 256 + i;
-                if base >= num_elements { break; }
-                let sub = i / 16;
-                let sc = scales_raw[sub] as i8 as f32;
-                let lo = (ql[i/2] >> ((i%2)*4)) & 0x0F;
-                let hi = (qh[i/4] >> ((i%4)*2)) & 0x03;
-                let q = lo | (hi << 4);
-                out.set(base, d * sc * (q as i8 - 32) as f32);
+            // Canonical GGUF Q6_K layout (llama.cpp dequantize_block_q6_K):
+            // two 128-element halves; each half has 4 groups (l, l+32, l+64, l+96).
+            let blk = b * 256;
+            for half in 0..2 {
+                let qlb = half * 64;
+                let qhb = half * 32;
+                let scb = half * 8;
+                let yb = half * 128;
+                for l in 0..32 {
+                    let is = l / 16;
+                    let q1 = ((ql[qlb + l]      & 0x0F) | (((qh[qhb + l] >> 0) & 3) << 4)) as i32 - 32;
+                    let q2 = ((ql[qlb + l + 32] & 0x0F) | (((qh[qhb + l] >> 2) & 3) << 4)) as i32 - 32;
+                    let q3 = ((ql[qlb + l]      >> 4)   | (((qh[qhb + l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 = ((ql[qlb + l + 32] >> 4)   | (((qh[qhb + l] >> 6) & 3) << 4)) as i32 - 32;
+                    let s1 = scales_raw[scb + is]     as i8 as f32;
+                    let s2 = scales_raw[scb + is + 2] as i8 as f32;
+                    let s3 = scales_raw[scb + is + 4] as i8 as f32;
+                    let s4 = scales_raw[scb + is + 6] as i8 as f32;
+                    let p = blk + yb + l;
+                    if p +  0 < num_elements { out.set(p +  0, d * s1 * q1 as f32); }
+                    if p + 32 < num_elements { out.set(p + 32, d * s2 * q2 as f32); }
+                    if p + 64 < num_elements { out.set(p + 64, d * s3 * q3 as f32); }
+                    if p + 96 < num_elements { out.set(p + 96, d * s4 * q4 as f32); }
+                }
             }
         }
         out

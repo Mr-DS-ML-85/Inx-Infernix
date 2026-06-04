@@ -384,13 +384,20 @@ async fn main() -> Result<()> {
                     // the bug is in the GPU kernels; if both agree, it's shared.
                     if std::env::var("INFERNIX_CPU_ORACLE").is_ok() {
                         if let Ok(cpu_model) = infernix_engine::llama::LlamaModel::from_gguf(&gguf) {
-                            let cpu_logits = cpu_model.forward(&token_ids);
-                            let mut idx: Vec<usize> = (0..cpu_logits.len()).collect();
-                            idx.sort_unstable_by(|&a, &b| cpu_logits[b].partial_cmp(&cpu_logits[a]).unwrap_or(std::cmp::Ordering::Equal));
-                            for &t in idx.iter().take(5) {
-                                let s = tokenizer.decode(&[t as u32]).unwrap_or_default();
-                                eprintln!("  [CPU-ORACLE] top: id={} logit={:.4} tok={:?}", t, cpu_logits[t], s);
+                            // Greedy-generate a short continuation to check coherence.
+                            let mut seq = token_ids.clone();
+                            let mut out_ids = Vec::new();
+                            for _ in 0..8 {
+                                let lg = cpu_model.forward(&seq);
+                                let nxt = lg.iter().enumerate()
+                                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                                    .map(|(i, _)| i as u32).unwrap_or(0);
+                                if nxt == gguf.eos_token_id() { break; }
+                                out_ids.push(nxt);
+                                seq.push(nxt);
                             }
+                            let text = tokenizer.decode(&out_ids).unwrap_or_default();
+                            eprintln!("  [CPU-ORACLE] generated: {:?}", text);
                         }
                     }
 
