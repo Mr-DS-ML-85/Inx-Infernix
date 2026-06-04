@@ -202,7 +202,7 @@ impl LlamaModel {
                 let big: Vec<usize> = last.iter().enumerate().filter(|(_, &v)| v.abs() > 50.0).map(|(i, _)| i).collect();
                 eprintln!("  [CPU-TRACE] layer{} last min={:.2} max={:.2} dims>50: {} {:?}", _li, mn, mx, big.len(), &big[..big.len().min(6)]);
             }
-            let dbg = trace_on && _li == 0;
+            let dbg = trace_on && _li == 2;
             macro_rules! stat { ($lbl:expr, $s:expr) => { if dbg {
                 let mn = $s.iter().cloned().fold(f32::INFINITY, f32::min);
                 let mx = $s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);

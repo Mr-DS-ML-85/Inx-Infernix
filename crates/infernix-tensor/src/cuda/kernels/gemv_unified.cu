@@ -249,8 +249,8 @@ __device__ __forceinline__ float dot_q80(
 
 // Q6_K: 210 bytes/block, 256 weights. Cooperative (32 lanes × 8 weights).
 __device__ __forceinline__ float dot_q6k(
-    const unsigned char * data, int off, int base,
-    const int8_t * q8_smem, float d_in, int lane_id
+    const unsigned char * data, int off,
+    const int8_t my_q8[8], float d_in, int lane_id
 ) {
     // Canonical GGUF Q6_K block (210 bytes): ql[128] qh[64] scales[16] d(f16).
     // Matches the validated CPU from_q6_k group-based layout.
@@ -273,7 +273,7 @@ __device__ __forceinline__ float dot_q6k(
         int hi = (qh[ip * 32 + j] >> (k * 2)) & 0x03;
         int q  = (int)(lo | (hi << 4)) - 32;
         int sc = scales[ip * 8 + (j >> 4) + k * 2];
-        int q8 = (int)q8_smem[base + i];
+        int q8 = (int)my_q8[t];   // lane's per-block activation (input[base + lane*8 + t])
         sumf += (float)(sc * q * q8);
     }
     return d_in * d_w * sumf;
@@ -407,51 +407,8 @@ extern "C" __global__ void gemv_unified_f32(
         int row = blockIdx.x;
         if (row >= rows) return;
 
-        // For Q6_K: pre-quantize input to shared memory
-        extern __shared__ char smem_u[];
-        int8_t * q8_smem = nullptr;
-        float global_d_in = 0.0f;
-
-        if (format_id == 3) {  // Q6_K needs shared Q8
-            q8_smem = (int8_t *)smem_u;
-
-            // Cooperative global amax
-            float local_amax = 0.0f;
-            for (int i = tid; i < cols; i += blockDim.x) {
-                float v = input[i];
-                float av = v < 0 ? -v : v;
-                if (av > local_amax) local_amax = av;
-            }
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                float other = __shfl_down_sync(0xffffffff, local_amax, offset);
-                if (other > local_amax) local_amax = other;
-            }
-            __shared__ float smem_f[32];
-            if (lane_id == 0) smem_f[warp_id] = local_amax;
-            __syncthreads();
-            if (warp_id == 0) {
-                float val = (lane_id < num_warps) ? smem_f[lane_id] : 0.0f;
-                for (int offset = 16; offset > 0; offset >>= 1) {
-                    float other = __shfl_down_sync(0xffffffff, val, offset);
-                    if (other > val) val = other;
-                }
-                if (lane_id == 0) smem_f[0] = val;
-            }
-            __syncthreads();
-            float global_amax = smem_f[0];
-            float d_in = global_amax / 127.0f;
-            float id = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
-            global_d_in = d_in;
-
-            for (int i = tid; i < cols; i += blockDim.x) {
-                float v = input[i] * id;
-                int q = (int)(v + (v > 0 ? 0.5f : -0.5f));
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                q8_smem[i] = (int8_t)q;
-            }
-            __syncthreads();
-        }
+        // Q4_K and Q6_K both quantize the activation per-block cooperatively
+        // inside the dot loop (no global pre-quant — see Q6_K branch below).
 
         // Prefetch first block metadata
         const int block_bytes = (format_id == 0) ? 144 : 210;
@@ -535,7 +492,13 @@ extern "C" __global__ void gemv_unified_f32(
                              - dmin_w * (float)m_val * q8_sum);
 
             } else {  // Q6_K
-                sum += dot_q6k(data, off, base, q8_smem, global_d_in, lane_id);
+                // Per-block cooperative Q8 quantization (isolates massive-activation
+                // outliers to their own block — a single global scale would crush
+                // all normal-magnitude inputs to zero).
+                int8_t my_q8[8];
+                float d_in;
+                q8_quantize_cooperative(input, base, cols, lane_id, my_q8, d_in);
+                sum += dot_q6k(data, off, my_q8, d_in, lane_id);
             }
         }
 
