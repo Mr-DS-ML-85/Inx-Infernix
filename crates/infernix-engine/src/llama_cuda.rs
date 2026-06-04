@@ -138,6 +138,11 @@ struct LayerWeights {
     v_proj: CudaSlice<u8>, v_rows: usize, v_cols: usize, v_blocks: usize, v_fmt: FfnFormat,
     o_proj: CudaSlice<u8>, o_rows: usize, o_cols: usize, o_blocks: usize, o_fmt: FfnFormat,
 
+    // Optional QKV biases (Qwen2-style attention). None for Llama/Mistral.
+    q_bias: Option<CudaSlice<f32>>,
+    k_bias: Option<CudaSlice<f32>>,
+    v_bias: Option<CudaSlice<f32>>,
+
     // FFN weights (quantized raw bytes)
     gate_proj: CudaSlice<u8>, gate_rows: usize, gate_cols: usize, gate_blocks: usize, gate_fmt: FfnFormat,
     up_proj:   CudaSlice<u8>, up_rows: usize,   up_cols: usize,   up_blocks: usize,   up_fmt: FfnFormat,
@@ -411,6 +416,20 @@ impl LlamaGpuModel {
             let (v_proj, v_rows, v_cols, v_blocks, v_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_v.weight", p))?;
             let (o_proj, o_rows, o_cols, o_blocks, o_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_output.weight", p))?;
 
+            // Optional QKV biases (Qwen2-style). Loaded as raw f32 vectors.
+            let load_bias = |suffix: &str| -> Result<Option<CudaSlice<f32>>> {
+                let name = format!("{}.{}", p, suffix);
+                if gguf.tensors.contains_key(&name) {
+                    let data = gguf.load_tensor_f32(&name)?;
+                    Ok(Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let q_bias = load_bias("attn_q.bias")?;
+            let k_bias = load_bias("attn_k.bias")?;
+            let v_bias = load_bias("attn_v.bias")?;
+
             let (gate_proj, gate_rows, gate_cols, gate_blocks, gate_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_gate.weight", p))?;
             let (up_proj, up_rows, up_cols, up_blocks, up_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_up.weight", p))?;
             let (down_proj, down_rows, down_cols, down_blocks, down_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_down.weight", p))?;
@@ -421,6 +440,7 @@ impl LlamaGpuModel {
                 k_proj, k_rows, k_cols, k_blocks, k_fmt,
                 v_proj, v_rows, v_cols, v_blocks, v_fmt,
                 o_proj, o_rows, o_cols, o_blocks, o_fmt,
+                q_bias, k_bias, v_bias,
                 gate_proj, gate_rows, gate_cols, gate_blocks, gate_fmt,
                 up_proj, up_rows, up_cols, up_blocks, up_fmt,
                 down_proj, down_rows, down_cols, down_blocks, down_fmt,
@@ -590,6 +610,11 @@ impl LlamaGpuModel {
                     self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
                     mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
                 }
+
+                // [2b] QKV bias (Qwen2-style). No-op for models without bias.
+                if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
+                if let Some(ref kb) = layer.k_bias { self.gpu_add_into(k, kb)?; }
+                if let Some(ref vb) = layer.v_bias { self.gpu_add_into(v, vb)?; }
 
                 // [3] RoPE on Q (in-place)
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
@@ -1399,6 +1424,11 @@ impl LlamaGpuModel {
                     self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
                     self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
                 }
+
+                // [2b] QKV bias (Qwen2-style). No-op for models without bias.
+                if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
+                if let Some(ref kb) = layer.k_bias { self.gpu_add_into(k, kb)?; }
+                if let Some(ref vb) = layer.v_bias { self.gpu_add_into(v, vb)?; }
 
                 // [3] RoPE on Q
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
