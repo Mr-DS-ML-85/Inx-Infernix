@@ -12,6 +12,12 @@ use std::sync::Arc;
 pub struct CudaContextWrapper {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
+    pub stream_q: Option<Arc<CudaStream>>,
+    pub stream_k: Option<Arc<CudaStream>>,
+    pub stream_v: Option<Arc<CudaStream>>,
+    pub stream_q_event: Option<cudarc::driver::safe::CudaEvent>,
+    pub stream_k_event: Option<cudarc::driver::safe::CudaEvent>,
+    pub stream_v_event: Option<cudarc::driver::safe::CudaEvent>,
     modules: std::sync::RwLock<std::collections::HashMap<String, Arc<cudarc::driver::safe::CudaModule>>>,
 }
 
