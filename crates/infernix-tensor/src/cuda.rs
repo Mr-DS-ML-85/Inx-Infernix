@@ -36,7 +36,17 @@ impl CudaContextWrapper {
         // Non-blocking stream — stream 0 is forbidden for graph capture (Error 900).
         let stream = ctx.new_stream()
             .map_err(|e| format!("Failed to create non-blocking CUDA stream: {}", e))?;
-        Ok(Self { ctx, stream, modules: std::sync::RwLock::new(std::collections::HashMap::new()) })
+        Ok(Self {
+            ctx,
+            stream,
+            stream_q: None,
+            stream_k: None,
+            stream_v: None,
+            stream_q_event: None,
+            stream_k_event: None,
+            stream_v_event: None,
+            modules: std::sync::RwLock::new(std::collections::HashMap::new()),
+        })
     }
 
     /// Create a blocking CUDA stream suitable for graph capture.
