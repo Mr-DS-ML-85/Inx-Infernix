@@ -338,6 +338,11 @@ impl LlamaGpuModel {
 
         eprintln!("  [SPEC] arch={} layers={} hidden={} inter={} heads={} kv_heads={} head_dim={} vocab={} rope_theta={}",
             arch, num_layers, hidden_dim, intermediate_dim, num_heads, num_kv_heads, head_dim, vocab, rope_theta);
+        for tn in ["token_embd.weight", "output.weight", "blk.0.ffn_down.weight", "blk.0.attn_v.weight"] {
+            if let Some(t) = gguf.tensors.get(tn) {
+                eprintln!("  [SPEC] {} dtype={:?} shape={:?}", tn, t.dtype, t.shape);
+            }
+        }
 
         // ── Load global weights ──
         // Convert f32 → f16 for 2x VRAM savings (544MB → 272MB each)
