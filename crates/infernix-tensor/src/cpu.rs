@@ -568,3 +568,51 @@ impl Drop for CpuStorage {
         }
     }
 }
+
+#[cfg(test)]
+mod dequant_tests {
+    use super::CpuStorage;
+
+    fn f16_le(x: f32) -> [u8; 2] { half::f16::from_f32(x).to_bits().to_le_bytes() }
+
+    #[test]
+    fn q8_0_basic() {
+        // block = [d:f16][32 x i8]; d=2.0, qs[i]=i-16 -> out[i]=2*(i-16)
+        let mut b = Vec::new();
+        b.extend_from_slice(&f16_le(2.0));
+        for i in 0..32i32 { b.push(((i - 16) as i8) as u8); }
+        let out = CpuStorage::from_q8_0(&b, 32);
+        for i in 0..32i32 {
+            assert!((out.as_slice()[i as usize] - 2.0 * (i - 16) as f32).abs() < 1e-3, "q8_0 idx {i}");
+        }
+    }
+
+    #[test]
+    fn q5_0_layout() {
+        // d=1.0, qh=0, qs[j]=0x10 (lo nibble 0, hi nibble 1) for j=0..15
+        // canonical: out[j]=(0|0)-16=-16 ; out[j+16]=(1|0)-16=-15
+        let mut b = Vec::new();
+        b.extend_from_slice(&f16_le(1.0));
+        b.extend_from_slice(&0u32.to_le_bytes()); // qh
+        for _ in 0..16 { b.push(0x10); }          // qs
+        let out = CpuStorage::from_q5_0(&b, 32);
+        for j in 0..16 { assert_eq!(out.as_slice()[j] as i32, -16, "q5_0 lo idx {j}"); }
+        for j in 16..32 { assert_eq!(out.as_slice()[j] as i32, -15, "q5_0 hi idx {j}"); }
+    }
+
+    #[test]
+    fn q5_0_5th_bit() {
+        // qh sets bit 0 (-> out[0] high bit) and bit 16 (-> out[16] high bit)
+        // qs[0]=0x00 -> out[0]=(0|0x10)-16=0 ; out[16]=(0|0x10)-16=0
+        let mut b = Vec::new();
+        b.extend_from_slice(&f16_le(1.0));
+        let qh: u32 = (1 << 0) | (1 << 16);
+        b.extend_from_slice(&qh.to_le_bytes());
+        for _ in 0..16 { b.push(0x00); }
+        let out = CpuStorage::from_q5_0(&b, 32);
+        assert_eq!(out.as_slice()[0] as i32, 0, "q5_0 5th-bit out[0]");
+        assert_eq!(out.as_slice()[16] as i32, 0, "q5_0 5th-bit out[16]");
+        // a position WITHOUT the 5th bit set stays -16
+        assert_eq!(out.as_slice()[1] as i32, -16, "q5_0 out[1]");
+    }
+}

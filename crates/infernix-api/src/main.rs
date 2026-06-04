@@ -398,6 +398,20 @@ async fn main() -> Result<()> {
                             }
                             let text = tokenizer.decode(&out_ids).unwrap_or_default();
                             eprintln!("  [CPU-ORACLE] generated: {:?}", text);
+                            // Diagnostic: rank of expected token " Paris" in the first-step logits.
+                            let lg0 = cpu_model.forward(&token_ids);
+                            if let Ok(paris) = tokenizer.encode(" Paris", false) {
+                                if let Some(&pid) = paris.first() {
+                                    let pl = lg0[pid as usize];
+                                    let rank = lg0.iter().filter(|&&v| v > pl).count();
+                                    eprintln!("  [CPU-ORACLE] ' Paris' id={} logit={:.3} rank={}", pid, pl, rank);
+                                }
+                            }
+                            let mut idx: Vec<usize> = (0..lg0.len()).collect();
+                            idx.sort_unstable_by(|&a, &b| lg0[b].partial_cmp(&lg0[a]).unwrap_or(std::cmp::Ordering::Equal));
+                            for &t in idx.iter().take(8) {
+                                eprintln!("  [CPU-ORACLE] top id={} logit={:.3} tok={:?}", t, lg0[t], tokenizer.decode(&[t as u32]).unwrap_or_default());
+                            }
                         }
                     }
 
