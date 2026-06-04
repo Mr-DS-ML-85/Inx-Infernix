@@ -303,13 +303,18 @@ pub fn scaled_dot_product_attention(
                 // (seq_q == seq_k) this is ki <= qi. Essential for decoders.
                 let causal_limit = qi + (seq_k - seq_q);
 
+                // NOTE: Q/K/V are laid out [batch][seq][head][dim] (as produced by
+                // matmul_transb and consumed by o_proj), NOT [batch][head][seq][dim].
+                let q_seq_stride = num_heads * head_dim;
+                let kv_seq_stride = num_kv_heads * head_dim;
+
                 // Compute attention scores
                 let mut scores = vec![f32::NEG_INFINITY; seq_k];
                 for ki in 0..=causal_limit.min(seq_k - 1) {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        let q_idx = b * num_heads * seq_q * head_dim + h * seq_q * head_dim + qi * head_dim + d;
-                        let k_idx = b * num_kv_heads * seq_k * head_dim + kv_h * seq_k * head_dim + ki * head_dim + d;
+                        let q_idx = b * seq_q * q_seq_stride + qi * q_seq_stride + h * head_dim + d;
+                        let k_idx = b * seq_k * kv_seq_stride + ki * kv_seq_stride + kv_h * head_dim + d;
                         dot += q[q_idx] * k[k_idx];
                     }
                     scores[ki] = dot * scale;
@@ -325,11 +330,11 @@ pub fn scaled_dot_product_attention(
                 // Weighted sum of values
                 for d in 0..head_dim {
                     let mut val = 0.0f32;
-                    for ki in 0..seq_k {
-                        let v_idx = b * num_kv_heads * seq_k * head_dim + kv_h * seq_k * head_dim + ki * head_dim + d;
+                    for ki in 0..=causal_limit.min(seq_k - 1) {
+                        let v_idx = b * seq_k * kv_seq_stride + ki * kv_seq_stride + kv_h * head_dim + d;
                         val += scores[ki] * v[v_idx];
                     }
-                    let out_idx = b * num_heads * seq_q * head_dim + h * seq_q * head_dim + qi * head_dim + d;
+                    let out_idx = b * seq_q * q_seq_stride + qi * q_seq_stride + h * head_dim + d;
                     out_slice[out_idx] = val;
                 }
             }
