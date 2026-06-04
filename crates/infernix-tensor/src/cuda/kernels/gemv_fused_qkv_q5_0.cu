@@ -1,6 +1,22 @@
 // gemv_fused_qkv_q5_0 — Fused Q+K+V projection in a single kernel launch.
-// Input loaded into shared memory ONCE, then all rows read from SMEM.
-// Grid: (q_rows + k_rows + v_rows, 1, 1), Block: (256, 1, 1)
+//
+// Design (matches the proven unified Path A, fixes the previous 32x-redundant bug):
+//   - 8 output rows per block, 1 warp (32 lanes) per row.
+//   - The input activation is pre-quantized to Q8 ONCE into shared memory and
+//     shared by all 8 warps (no per-warp / per-lane re-quantization).
+//   - The 28 weight-blocks of a row are DISTRIBUTED across the 32 lanes
+//     (lane l handles blocks l, l+32, ...), then warp-reduced.
+//
+// Previous bug: every lane in a warp loaded the same 32 inputs and computed an
+// identical dot product, and the warp-reduction then SUMMED 32 identical values
+// → output was 32x too large AND 32x redundant compute. Fixed here.
+//
+// Grid:  ((q_rows + 2*kv_rows + 7) / 8, 1, 1)
+// Block: (256, 1, 1) = 8 warps
+// Smem:  cols*4 (f32 input) + align4(cols) (int8 q8) + num_blocks*4 (f32 scales)
+//
+// Q/K/V must all be Q5_0 with the SAME cols (so q_blocks == kv_blocks == cols/32).
+
 typedef signed char int8_t;
 typedef unsigned int uint32_t;
 
@@ -20,14 +36,6 @@ __device__ __forceinline__ float f16_to_f32_fqkv(unsigned short h) {
         f32_bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
     }
     return __int_as_float(f32_bits);
-}
-
-__device__ __forceinline__ int get_int_b1_fqkv(const unsigned char * x, int i32) {
-    int x32  = x[4*i32 + 0];
-    x32     |= x[4*i32 + 1] << 8;
-    x32     |= x[4*i32 + 2] << 16;
-    x32     |= x[4*i32 + 3] << 24;
-    return x32;
 }
 
 __device__ __forceinline__ int dp4a_fqkv(const int a, const int b, int c) {
@@ -51,77 +59,88 @@ extern "C" __global__ void gemv_fused_qkv_q5_0(
     const unsigned char * __restrict__ v_data,
     int q_rows, int kv_rows, int cols, int q_blocks, int kv_blocks
 ) {
-    int total_rows = q_rows + 2 * kv_rows;
-    int row = blockIdx.x;
-    if (row >= total_rows) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid / 32;
+    const int lane_id = tid % 32;
+    const int num_warps = blockDim.x / 32;            // 8
+    const int total_rows = q_rows + 2 * kv_rows;
+    const int num_blocks = cols / 32;                 // q_blocks == kv_blocks
 
-    int tid = threadIdx.x;
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
-    int num_warps = blockDim.x / 32;  // 8
+    // Shared memory: f32 input | int8 pre-quantized | f32 per-block scale
+    extern __shared__ float s_input[];
+    int8_t * s_q8 = (int8_t *)(s_input + cols);
+    float  * s_din = (float *)(s_q8 + ((cols + 3) & ~3));
 
-    // Determine which projection this row belongs to
-    const unsigned char * wdata;
-    int num_blocks;
-    if (row < q_rows) {
-        wdata = q_data;
-        num_blocks = q_blocks;
-    } else if (row < q_rows + kv_rows) {
-        wdata = k_data;
-        num_blocks = kv_blocks;
-        row -= q_rows;
-    } else {
-        wdata = v_data;
-        num_blocks = kv_blocks;
-        row -= q_rows + kv_rows;
-    }
-
-    // Load input into shared memory ONCE (all threads cooperate)
-    extern __shared__ float smem_input[];
-    for (int j = tid; j < cols; j += blockDim.x)
-        smem_input[j] = input[j];
+    // 1) Load activation into shared memory once.
+    for (int i = tid; i < cols; i += blockDim.x)
+        s_input[i] = input[i];
     __syncthreads();
 
-    float sum = 0.0f;
-
+    // 2) Pre-quantize to Q8 once (all warps cooperate, stride by num_warps).
     for (int b = warp_id; b < num_blocks; b += num_warps) {
-        int off = row * num_blocks * 22 + b * 22;
-        float d_w = f16_to_f32_fqkv(*(const unsigned short *)(wdata + off));
-        int base = b * 32;
-
-        // Quantize input to Q8 in registers (from shared memory)
-        float inp[32];
-        for (int i = 0; i < 32; i++)
-            inp[i] = (base + i < cols) ? smem_input[base + i] : 0.0f;
-
-        float amax = 0.0f;
+        int idx = b * 32 + lane_id;
+        float v = (idx < cols) ? s_input[idx] : 0.0f;
+        float av = fabsf(v);
         #pragma unroll
-        for (int i = 0; i < 32; i++) {
-            float av = fabsf(inp[i]);
-            if (av > amax) amax = av;
+        for (int off = 16; off > 0; off >>= 1) {
+            float o = __shfl_down_sync(0xffffffff, av, off);
+            if (o > av) av = o;
         }
-
+        float amax = __shfl_sync(0xffffffff, av, 0);
         float d_in = amax / 127.0f;
         float id = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+        if (lane_id == 0) s_din[b] = d_in;
+        if (idx < cols) {
+            int q = __float2int_rn(v * id);
+            q = max(-127, min(127, q));
+            s_q8[idx] = (int8_t)q;
+        }
+    }
+    __syncthreads();
 
+    // 3) One warp per output row.
+    int row = blockIdx.x * 8 + warp_id;
+    if (row >= total_rows) return;
+
+    const unsigned char * wdata;
+    int local_row;
+    float * out;
+    if (row < q_rows)                 { wdata = q_data; local_row = row;                  out = q_out; }
+    else if (row < q_rows + kv_rows)  { wdata = k_data; local_row = row - q_rows;          out = k_out; }
+    else                              { wdata = v_data; local_row = row - q_rows - kv_rows; out = v_out; }
+
+    const int row_off = local_row * num_blocks * 22;
+    float sum = 0.0f;
+
+    // Distribute weight-blocks across the 32 lanes.
+    for (int b = lane_id; b < num_blocks; b += 32) {
+        int off = row_off + b * 22;
+        int base = b * 32;
+        float d_in = s_din[b];
+
+        // Pack pre-quantized Q8 (4 bytes per dp4a lane group).
         int my_q8[8];
         #pragma unroll
         for (int k = 0; k < 8; k++) {
-            int q0 = max(-127, min(127, __float2int_rn(inp[k*4+0] * id)));
-            int q1 = max(-127, min(127, __float2int_rn(inp[k*4+1] * id)));
-            int q2 = max(-127, min(127, __float2int_rn(inp[k*4+2] * id)));
-            int q3 = max(-127, min(127, __float2int_rn(inp[k*4+3] * id)));
+            int q0 = (int)(signed char)s_q8[base + k*4 + 0];
+            int q1 = (int)(signed char)s_q8[base + k*4 + 1];
+            int q2 = (int)(signed char)s_q8[base + k*4 + 2];
+            int q3 = (int)(signed char)s_q8[base + k*4 + 3];
             my_q8[k] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
         }
 
-        // dp4a dot product with Q5_0 weights
+        // Q5_0 weight dequant + dp4a.
+        float d_w = f16_to_f32_fqkv(*(const unsigned short *)(wdata + off));
         uint32_t qh_val = ((uint32_t)wdata[off+2]) | ((uint32_t)wdata[off+3] << 8)
                         | ((uint32_t)wdata[off+4] << 16) | ((uint32_t)wdata[off+5] << 24);
 
         int sumi = 0;
         #pragma unroll
         for (int l = 0; l < 4; l++) {
-            int packed = get_int_b1_fqkv(wdata + off + 6, l);
+            int packed = (int)(unsigned int)(unsigned char)wdata[off + 6 + l*4]
+                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 1] << 8)
+                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 2] << 16)
+                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 3] << 24);
 
             int vi0 = (packed & 0x0F0F0F0F);
             vi0 |= ((qh_val >> (l * 8 + 0)) << 4) & 0x00000010;
@@ -142,25 +161,10 @@ extern "C" __global__ void gemv_fused_qkv_q5_0(
         sum += d_w * d_in * (float)sumi;
     }
 
-    // Warp reduction
+    // Warp reduction → lane 0 writes.
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_down_sync(0xffffffff, sum, offset);
-    __shared__ float shared[32];
-    if (lane_id == 0) shared[warp_id] = sum;
-    __syncthreads();
-    if (warp_id == 0) {
-        sum = (lane_id < num_warps) ? shared[lane_id] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        if (lane_id == 0) {
-            // Write to correct output (row was already adjusted above)
-            if (blockIdx.x < q_rows)
-                q_out[row] = sum;
-            else if (blockIdx.x < q_rows + kv_rows)
-                k_out[row] = sum;
-            else
-                v_out[row] = sum;
-        }
-    }
+
+    if (lane_id == 0) out[local_row] = sum;
 }
