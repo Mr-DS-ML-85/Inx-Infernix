@@ -238,6 +238,8 @@ impl LlamaModel {
                 }
             };
             stat!("q_proj_prebias", q.as_slice());
+            stat!("k_proj_prebias", k.as_slice());
+            stat!("v_proj_prebias", v.as_slice());
             add_bias(&mut q_data, &layer.q_bias, hidden);
             add_bias(&mut k_data, &layer.k_bias, num_kv_heads * head_dim);
             add_bias(&mut v_data, &layer.v_bias, num_kv_heads * head_dim);
@@ -277,6 +279,8 @@ impl LlamaModel {
             let up = ops::matmul_transb(normed2, &layer.up_proj, seq_len, hidden, self.spec.intermediate_size);
             let silu_gate = ops::silu(gate.as_slice());
             let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
+            stat!("gate", gate.as_slice());
+            stat!("gated(silu*up)", gated.as_slice());
             let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
             stat!("ffn_norm", normed2);
             stat!("ffn_out", ffn_out.as_slice());

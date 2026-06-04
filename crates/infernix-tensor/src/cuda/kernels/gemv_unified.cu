@@ -236,7 +236,12 @@ __device__ __forceinline__ float dot_q80(
     int sumi = 0;
     #pragma unroll
     for (int l = 0; l < 8; l++) {
-        int w = (int)qs[l*4] | ((int)qs[l*4+1] << 8) | ((int)qs[l*4+2] << 16) | ((int)qs[l*4+3] << 24);
+        // Mask each signed byte before packing — otherwise sign-extension of a
+        // negative weight byte corrupts the higher bytes of the packed int.
+        int w = ((int)qs[l*4]   & 0xFF)
+              | (((int)qs[l*4+1] & 0xFF) << 8)
+              | (((int)qs[l*4+2] & 0xFF) << 16)
+              | (((int)qs[l*4+3] & 0xFF) << 24);
         sumi = dp4a_u(w, my_q8[l], sumi);
     }
     return d_w * d_in * (float)sumi;
@@ -247,34 +252,31 @@ __device__ __forceinline__ float dot_q6k(
     const unsigned char * data, int off, int base,
     const int8_t * q8_smem, float d_in, int lane_id
 ) {
-    float d_w = f16_to_f32_u(*(const unsigned short *)(data + off));
-    const unsigned char * ql = data + off + 2;
-    const unsigned char * qh = data + off + 66;
-    const signed char * scales = (const signed char *)(data + off + 98);
+    // Canonical GGUF Q6_K block (210 bytes): ql[128] qh[64] scales[16] d(f16).
+    // Matches the validated CPU from_q6_k group-based layout.
+    const unsigned char * ql = data + off;            // 128 bytes
+    const unsigned char * qh = data + off + 128;      // 64 bytes
+    const signed char  * scales = (const signed char *)(data + off + 192); // 16
+    float d_w = f16_to_f32_u(*(const unsigned short *)(data + off + 208));
 
-    float block_sum = 0.0f;
-    // Each lane handles 8 weights in one of 16 scale groups
-    // lane_id 0-7 → group 0, lane_id 8-15 → group 1, etc.
-    int group = lane_id >> 1;  // 0..15
-    int sub = lane_id & 1;     // 0 or 1 (first/second 4 bytes within group)
-
-    int sc = scales[group];
-    int ql_off = group * 4 + sub;
-    int qh_off = group * 2 + sub;
-    int q8_off = group * 16 + sub * 8;
-
-    int lo_packed = get_int_b1_u(ql, ql_off);
-    int h_packed = get_int_b1_u(qh, qh_off);
-    int v0 = (lo_packed & 0x0F0F0F0F) | ((h_packed & 0x03030303) << 4);
-    v0 -= 0x20202020;
-    int v1 = ((lo_packed >> 4) & 0x0F0F0F0F) | (((h_packed >> 4) & 0x03030303) << 4);
-    v1 -= 0x20202020;
-
-    int q8_0 = *(int *)(q8_smem + base + q8_off);
-    int q8_1 = *(int *)(q8_smem + base + q8_off + 4);
-    int sumi = dp4a_u(v0, q8_0, 0) + dp4a_u(v1, q8_1, 0);
-
-    return d_in * d_w * sc * (float)sumi;
+    // Each lane handles 8 contiguous weights (32 lanes * 8 = 256).
+    float sumf = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 8; t++) {
+        int i  = lane_id * 8 + t;     // 0..255
+        int ip = i >> 7;              // i / 128
+        int k  = (i & 127) >> 5;      // (i % 128) / 32  -> 0..3
+        int j  = i & 31;              // i % 32
+        int ql_idx = ip * 64 + (k & 1) * 32 + j;
+        int nibble = k >> 1;          // 0 for k=0,1 ; 1 for k=2,3
+        int lo = (ql[ql_idx] >> (nibble * 4)) & 0x0F;
+        int hi = (qh[ip * 32 + j] >> (k * 2)) & 0x03;
+        int q  = (int)(lo | (hi << 4)) - 32;
+        int sc = scales[ip * 8 + (j >> 4) + k * 2];
+        int q8 = (int)q8_smem[base + i];
+        sumf += (float)(sc * q * q8);
+    }
+    return d_in * d_w * sumf;
 }
 
 // F32: 128 bytes/block, 32 weights. Independent.
