@@ -287,9 +287,14 @@ pub fn scaled_dot_product_attention(
             let kv_h = h / head_ratio; // GQA: map to KV head
 
             for qi in 0..seq_q {
+                // Causal mask: query position qi may only attend to keys
+                // ki <= qi + (seq_k - seq_q). For full-sequence self-attention
+                // (seq_q == seq_k) this is ki <= qi. Essential for decoders.
+                let causal_limit = qi + (seq_k - seq_q);
+
                 // Compute attention scores
-                let mut scores = vec![0.0f32; seq_k];
-                for ki in 0..seq_k {
+                let mut scores = vec![f32::NEG_INFINITY; seq_k];
+                for ki in 0..=causal_limit.min(seq_k - 1) {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
                         let q_idx = b * num_heads * seq_q * head_dim + h * seq_q * head_dim + qi * head_dim + d;
