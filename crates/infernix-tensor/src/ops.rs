@@ -241,6 +241,8 @@ pub fn add(a: &[f32], b: &[f32]) -> CpuStorage {
 pub fn rope_inplace(input: &mut [f32], dim: usize, pos: usize, theta: f32) {
     assert!(dim % 2 == 0, "RoPE dimension must be even");
     let half_dim = dim / 2;
+    let interleaved = std::env::var("INFERNIX_ROPE_INTERLEAVED").is_ok();
+    let total_pairs = input.len() / dim;
 
     for i in 0..half_dim {
         let freq = 1.0 / theta.powf(2.0 * i as f32 / dim as f32);
@@ -248,14 +250,23 @@ pub fn rope_inplace(input: &mut [f32], dim: usize, pos: usize, theta: f32) {
         let cos = angle.cos();
         let sin = angle.sin();
 
-        // Apply to every element pair in the last dimension
-        let total_pairs = input.len() / dim;
         for p in 0..total_pairs {
             let base = p * dim;
-            let x = input[base + i];
-            let y = input[base + i + half_dim];
-            input[base + i] = x * cos - y * sin;
-            input[base + i + half_dim] = x * sin + y * cos;
+            if interleaved {
+                // GPT-J / NORM convention: rotate adjacent pairs (2i, 2i+1).
+                let a = base + 2 * i;
+                let b = base + 2 * i + 1;
+                let x = input[a];
+                let y = input[b];
+                input[a] = x * cos - y * sin;
+                input[b] = x * sin + y * cos;
+            } else {
+                // NEOX convention: rotate split-half pairs (i, i + dim/2).
+                let x = input[base + i];
+                let y = input[base + i + half_dim];
+                input[base + i] = x * cos - y * sin;
+                input[base + i + half_dim] = x * sin + y * cos;
+            }
         }
     }
 }

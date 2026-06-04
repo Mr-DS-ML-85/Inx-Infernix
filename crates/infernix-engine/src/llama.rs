@@ -188,10 +188,28 @@ impl LlamaModel {
         }
 
         // Process through transformer layers
-        for layer in &self.layers {
+        for (_li, layer) in self.layers.iter().enumerate() {
             // RMSNorm before attention
             let normed = ops::rms_norm(&h, &layer.attn_norm, self.spec.rms_norm_eps);
             let normed = normed.as_slice();
+
+            let trace_on = std::env::var("INFERNIX_CPU_TRACE").is_ok();
+            if trace_on {
+                // Look only at the LAST position's hidden vector.
+                let last = &h[(seq_len-1)*hidden..seq_len*hidden];
+                let mx = last.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mn = last.iter().cloned().fold(f32::INFINITY, f32::min);
+                let big: Vec<usize> = last.iter().enumerate().filter(|(_, &v)| v.abs() > 50.0).map(|(i, _)| i).collect();
+                eprintln!("  [CPU-TRACE] layer{} last min={:.2} max={:.2} dims>50: {} {:?}", _li, mn, mx, big.len(), &big[..big.len().min(6)]);
+            }
+            let dbg = trace_on && _li == 0;
+            macro_rules! stat { ($lbl:expr, $s:expr) => { if dbg {
+                let mn = $s.iter().cloned().fold(f32::INFINITY, f32::min);
+                let mx = $s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                eprintln!("  [CPU-TRACE] L0 {} min={:.4} max={:.4} n={}", $lbl, mn, mx, $s.len());
+            }}; }
+            stat!("embed_in", (&h as &[f32]));
+            stat!("attn_norm", normed);
 
             // Q, K, V projections
             // GGUF weights are stored as [out_features, in_features], need transposed matmul
@@ -205,16 +223,26 @@ impl LlamaModel {
             let mut v_data = v.as_slice().to_vec();
 
             // Apply Qwen2-style QKV bias (broadcast over sequence positions).
+            let no_bias = std::env::var("INFERNIX_NO_BIAS").is_ok();
+            if dbg { if let Some(qb) = &layer.q_bias {
+                let mx = qb.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mn = qb.iter().cloned().fold(f32::INFINITY, f32::min);
+                eprintln!("  [CPU-TRACE] q_bias min={:.4} max={:.4} first={:?}", mn, mx, &qb[..4]);
+            }}
             let add_bias = |buf: &mut [f32], bias: &Option<Vec<f32>>, width: usize| {
+                if no_bias { return; }
                 if let Some(bv) = bias {
                     for row in buf.chunks_mut(width) {
                         for (x, b) in row.iter_mut().zip(bv.iter()) { *x += *b; }
                     }
                 }
             };
+            stat!("q_proj_prebias", q.as_slice());
             add_bias(&mut q_data, &layer.q_bias, hidden);
             add_bias(&mut k_data, &layer.k_bias, num_kv_heads * head_dim);
             add_bias(&mut v_data, &layer.v_bias, num_kv_heads * head_dim);
+            stat!("q_postbias", (&q_data as &[f32]));
+            stat!("v_postbias", (&v_data as &[f32]));
 
             // Apply RoPE to each position
             for pos in 0..seq_len {
@@ -230,8 +258,11 @@ impl LlamaModel {
                 1, num_heads, num_kv_heads, seq_len, seq_len, head_dim,
             );
 
+            stat!("attn_out", attn_out.as_slice());
+
             // Output projection (GGUF weights are [out, in])
             let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
+            stat!("o_proj", attn_proj.as_slice());
 
             // Residual connection
             let h_attn = ops::add(&h, attn_proj.as_slice());
@@ -247,13 +278,23 @@ impl LlamaModel {
             let silu_gate = ops::silu(gate.as_slice());
             let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
             let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
+            stat!("ffn_norm", normed2);
+            stat!("ffn_out", ffn_out.as_slice());
 
             // Residual
             h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
+            stat!("layer_out", (&h as &[f32]));
         }
 
         // Final RMSNorm
         let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
+        if std::env::var("INFERNIX_CPU_TRACE").is_ok() {
+            let hn = h_normed.as_slice();
+            let last = &hn[(seq_len-1)*hidden..seq_len*hidden];
+            let mx = last.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mn = last.iter().cloned().fold(f32::INFINITY, f32::min);
+            eprintln!("  [CPU-TRACE] final_norm(last) min={:.3} max={:.3}", mn, mx);
+        }
 
         // Get logits for the last token only (GGUF lm_head is [vocab, hidden])
         let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
