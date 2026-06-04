@@ -201,30 +201,26 @@ __device__ __forceinline__ float dot_q50(
     uint32_t qh_val = ((uint32_t)data[off+2]) | ((uint32_t)data[off+3] << 8)
                     | ((uint32_t)data[off+4] << 16) | ((uint32_t)data[off+5] << 24);
 
+    // Unpack the pre-quantized activation (my_q8[k] = act[k*4..k*4+3], little-endian)
+    signed char act[32];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        act[k*4 + 0] = (signed char)(my_q8[k] & 0xFF);
+        act[k*4 + 1] = (signed char)((my_q8[k] >> 8) & 0xFF);
+        act[k*4 + 2] = (signed char)((my_q8[k] >> 16) & 0xFF);
+        act[k*4 + 3] = (signed char)((my_q8[k] >> 24) & 0xFF);
+    }
+    const unsigned char * qs = data + off + 6;  // 16 bytes
+    // Scalar reference layout (matches CPU from_q5_0 — known correct):
+    //   weight[j]    = (qs[j] & 0xF | bit_j(qh)<<4)   - 16
+    //   weight[j+16] = (qs[j] >> 4 | bit_{j+16}(qh)<<4) - 16
     int sumi = 0;
     #pragma unroll
-    for (int l = 0; l < 4; l++) {
-        // qs at offset+6+l*4 — also 2-byte aligned, load as short pairs
-        int packed = (int)(unsigned int)(unsigned char)data[off + 6 + l*4]
-                   | ((int)(unsigned int)(unsigned char)data[off + 6 + l*4 + 1] << 8)
-                   | ((int)(unsigned int)(unsigned char)data[off + 6 + l*4 + 2] << 16)
-                   | ((int)(unsigned int)(unsigned char)data[off + 6 + l*4 + 3] << 24);
-
-        int vi0 = (packed & 0x0F0F0F0F);
-        vi0 |= ((qh_val >> (l * 8 + 0)) << 4) & 0x00000010;
-        vi0 |= ((qh_val >> (l * 8 + 1)) << 11) & 0x00001000;
-        vi0 |= ((qh_val >> (l * 8 + 2)) << 18) & 0x00100000;
-        vi0 |= ((qh_val >> (l * 8 + 3)) << 25) & 0x10000000;
-        vi0 -= 0x10101010;
-        sumi = dp4a_u(vi0, my_q8[l * 2], sumi);
-
-        int vi1 = (packed >> 4) & 0x0F0F0F0F;
-        vi1 |= ((qh_val >> (l * 8 + 16 + 0)) << 4) & 0x00000010;
-        vi1 |= ((qh_val >> (l * 8 + 16 + 1)) << 11) & 0x00001000;
-        vi1 |= ((qh_val >> (l * 8 + 16 + 2)) << 18) & 0x00100000;
-        vi1 |= ((qh_val >> (l * 8 + 16 + 3)) << 25) & 0x10000000;
-        vi1 -= 0x10101010;
-        sumi = dp4a_u(vi1, my_q8[l * 2 + 1], sumi);
+    for (int j = 0; j < 16; j++) {
+        int w_lo = (int)((qs[j] & 0x0F) | (((qh_val >> j)        & 1u) << 4)) - 16;
+        int w_hi = (int)((qs[j] >> 4)   | (((qh_val >> (j + 16)) & 1u) << 4)) - 16;
+        sumi += w_lo * (int)act[j];
+        sumi += w_hi * (int)act[j + 16];
     }
     return d_w * d_in * (float)sumi;
 }
