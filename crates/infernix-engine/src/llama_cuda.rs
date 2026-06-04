@@ -336,6 +336,9 @@ impl LlamaGpuModel {
             ..Default::default()
         };
 
+        eprintln!("  [SPEC] arch={} layers={} hidden={} inter={} heads={} kv_heads={} head_dim={} vocab={} rope_theta={}",
+            arch, num_layers, hidden_dim, intermediate_dim, num_heads, num_kv_heads, head_dim, vocab, rope_theta);
+
         // ── Load global weights ──
         // Convert f32 → f16 for 2x VRAM savings (544MB → 272MB each)
         let embed_tokens = {
@@ -615,6 +618,7 @@ impl LlamaGpuModel {
                 if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
                 if let Some(ref kb) = layer.k_bias { self.gpu_add_into(k, kb)?; }
                 if let Some(ref vb) = layer.v_bias { self.gpu_add_into(v, vb)?; }
+                mitm_check!(ctx_ptr, q, &format!("layer{}.q_bias_added", layer_idx), pos);
 
                 // [3] RoPE on Q (in-place)
                 self.gpu_rope(q, num_heads, head_dim, freq_base)?;
