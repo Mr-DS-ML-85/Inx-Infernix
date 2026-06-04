@@ -1062,8 +1062,11 @@ impl LlamaGpuModel {
         let func = module.load_function("gemv_fused_qkv_q5_0")
             .map_err(|e| InfernixError::BackendError(format!("gemv_fused_qkv_q5_0: {}", e)))?;
         let total_rows = q_rows + 2 * kv_rows;
-        let smem = (cols * 4) as u32;  // input in shared memory
-        let cfg = LaunchConfig { grid_dim: (total_rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+        let num_blocks = cols / 32;
+        // smem: f32 input | int8 pre-quantized (align4) | f32 per-block scale
+        let smem = ((cols * 4) + ((cols + 3) & !3) + num_blocks * 4) as u32;
+        let grid = ((total_rows + 7) / 8) as u32;  // 8 rows per block
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(q_out).arg(k_out).arg(v_out)
