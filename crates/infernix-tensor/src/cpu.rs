@@ -309,13 +309,18 @@ impl CpuStorage {
             let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
             let qh = u32::from_le_bytes([data[off+2], data[off+3], data[off+4], data[off+5]]);
             let qs = &data[off+6..off+22];
-            for i in 0..32 {
-                let base = b * 32 + i;
-                if base >= num_elements { break; }
-                let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
-                let hi = ((qh >> i) & 1) as u8;
-                let q = lo | (hi << 4);
-                out.set(base, d * (q as i8 - 16) as f32);
+            // Canonical GGUF Q5_0 layout (llama.cpp dequantize_q5_0):
+            //   value[j]    = ((qs[j] & 0x0F) | (bit j    of qh)<<4) - 16
+            //   value[j+16] = ((qs[j] >>   4) | (bit j+16 of qh)<<4) - 16
+            for j in 0..16 {
+                let xh0 = ((qh >> j) & 1) as u8;
+                let xh1 = ((qh >> (j + 16)) & 1) as u8;
+                let x0 = ((qs[j] & 0x0F) | (xh0 << 4)) as i32 - 16;
+                let x1 = ((qs[j] >> 4) | (xh1 << 4)) as i32 - 16;
+                let b0 = b * 32 + j;
+                let b1 = b * 32 + j + 16;
+                if b0 < num_elements { out.set(b0, d * x0 as f32); }
+                if b1 < num_elements { out.set(b1, d * x1 as f32); }
             }
         }
         out
