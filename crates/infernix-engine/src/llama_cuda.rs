@@ -202,7 +202,20 @@ pub struct LlamaGpuModel {
 
     // CUDA Graphs — capture decode forward pass, replay with single CPU call
     decode_graph: Option<CudaGraph>,
-    graph_captured: bool,
+    pub graph_captured: bool,
+}
+
+// CudaGraph holds raw CUgraph/CUgraphExec pointers with no Arc to the context.
+// Rust drops fields in declaration order, but the CUDA context is kept alive by the
+// CudaSlice buffers' Arc<CudaContext>, so it is destroyed only when the LAST buffer
+// drops — which is BEFORE `decode_graph` (declared last). cuGraphDestroy on a dead
+// context then hangs. Destroy the graph explicitly here, while ctx + buffers are
+// still alive, so the FFI calls run against a valid context.
+#[cfg(feature = "cuda")]
+impl Drop for LlamaGpuModel {
+    fn drop(&mut self) {
+        self.decode_graph = None;
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1633,11 +1646,19 @@ impl LlamaGpuModel {
                 graph.replay(stream_handle)
                     .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
             }
-        } else if pos >= 2 && !self.graph_captured {
-            // Warmup done (pos 0,1 are warmup) — capture graph on main stream
+        } else if pos >= 2 {
+            // First steady-state token — capture the graph, then replay it ONCE.
+            // cuStreamBeginCapture RECORDS kernels without executing them, so the
+            // logits buffer is stale right after capture; without this replay the
+            // capture-position token would be wrong in the live decode path.
             self.capture_decode_graph()?;
+            if let Some(ref graph) = self.decode_graph {
+                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+                graph.replay(stream_handle)
+                    .map_err(|e| InfernixError::BackendError(format!("graph replay (post-capture): {}", e)))?;
+            }
         } else {
-            // Warmup phase — run forward_decode directly (no capture)
+            // Warmup phase (pos 0,1) — run forward_decode directly (no capture)
             self.forward_decode()?;
         }
         Ok(())

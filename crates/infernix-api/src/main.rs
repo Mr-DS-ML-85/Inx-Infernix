@@ -899,61 +899,78 @@ fn pick_next(
 #[cfg(feature = "cuda")]
 fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize) -> Result<(f64, f64, f64)> {
     let mut model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(gguf, 0)?;
-    model.debug = true;
-    let hidden_dim = model.spec.hidden_size;
-    let mut tokens = vec![1u32];
-    let start = std::time::Instant::now();
+    model.debug = false;
+    let _ = model.spec.hidden_size;
+
+    // Steady-state window: skip early tokens so graph capture/warmup and cold
+    // caches pollute neither measurement. BOTH passes are timed over the SAME
+    // position window [warm, n) from a FRESH KV cache (forward_decode kernels read
+    // pos/kv_len from GPU pos_buf, so re-running pos 0 overwrites KV at offset 0 —
+    // at pos j the KV length is j in both passes). That makes attention work match
+    // exactly, so the ONLY variable is graph-replay vs per-kernel launch.
+    let warm = (n / 8).clamp(4, 16).min(n.saturating_sub(1));
+    let windowed = (n - warm).max(1) as f64;
     let mut ttft = 0.0f64;
 
-    // Timing accumulators (skip token 0 for warmup)
-    let mut t_embed = 0.0f64;
-    let mut t_forward = 0.0f64;
-    let mut t_sync = 0.0f64;
-    let mut t_argmax = 0.0f64;
-
+    // ── Pass 1: baseline — ~240 per-kernel launches per token (forward_decode) ──
+    let mut tok = 1u32;
+    let (mut b_launch, mut b_sync, mut b_argmax) = (0.0f64, 0.0f64, 0.0f64);
+    let start = std::time::Instant::now();
     for i in 0..n {
         let t0 = std::time::Instant::now();
-        // Use forward() for first token (warmup), embed_and_forward_decode for rest
-        // embed_and_forward_decode is the clean path — no MITM, no timing overhead
         if i == 0 {
-            model.embed_and_forward(*tokens.last().unwrap(), i)?;
+            model.embed_and_forward(tok, i)?;
+            ttft = start.elapsed().as_secs_f64() * 1000.0;
         } else {
-            model.embed_and_forward_decode(*tokens.last().unwrap(), i)?;
+            model.embed_and_forward_decode(tok, i)?;
         }
-        let t1 = std::time::Instant::now();
-        let t2 = std::time::Instant::now();
-        if i == 0 { ttft = start.elapsed().as_secs_f64() * 1000.0; }
-        // Sync GPU after forward — this is where kernels actually execute
+        let t1 = std::time::Instant::now();   // CPU finished issuing all launches
         model.sync_gpu()?;
-        let t2b = std::time::Instant::now();
-        let next = model.gpu_argmax()?;
+        let t2 = std::time::Instant::now();   // GPU finished executing
+        tok = model.gpu_argmax()?;
         let t3 = std::time::Instant::now();
-
-        if i > 0 { // skip warmup
-            t_embed += (t1 - t0).as_secs_f64() * 1000.0;
-            t_forward += (t2 - t1).as_secs_f64() * 1000.0;
-            t_sync += (t2b - t2).as_secs_f64() * 1000.0;
-            t_argmax += (t3 - t2b).as_secs_f64() * 1000.0;
-        }
-        tokens.push(next);
-
-        // DEBUG: Print per-token breakdown for first 3 decode tokens
-        if i >= 1 && i <= 5 {
-            eprintln!("  [DBG] token {} embed={:.3}ms fwd_queue={:.3}ms gpu_sync={:.3}ms argmax={:.3}ms total={:.3}ms",
-                i, (t1-t0).as_secs_f64()*1000.0, (t2-t1).as_secs_f64()*1000.0,
-                (t2b-t2).as_secs_f64()*1000.0, (t3-t2b).as_secs_f64()*1000.0,
-                (t3-t0).as_secs_f64()*1000.0);
+        if i >= warm {
+            b_launch += (t1 - t0).as_secs_f64() * 1000.0;
+            b_sync   += (t2 - t1).as_secs_f64() * 1000.0;
+            b_argmax += (t3 - t2).as_secs_f64() * 1000.0;
         }
     }
-    let total = start.elapsed().as_secs_f64() * 1000.0;
-    let count = (n - 1).max(1) as f64;
-    eprintln!("  ─── Timing breakdown (avg per token, excl warmup) ───");
-    eprintln!("  Embed:       {:.3} ms", t_embed / count);
-    eprintln!("  Forward queue: {:.3} ms", t_forward / count);
-    eprintln!("  GPU sync:    {:.3} ms", t_sync / count);
-    eprintln!("  Argmax:      {:.3} ms", t_argmax / count);
-    eprintln!("  Total:       {:.3} ms", total / n as f64);
-    Ok((n as f64 / (total / 1000.0), total / n as f64, ttft))
+    let base_ms = (b_launch + b_sync + b_argmax) / windowed;
+    let baseline_tps = 1000.0 / base_ms;
+    eprintln!("  ─── Baseline: per-kernel launch  (window [{warm},{n}), fresh KV) ───");
+    eprintln!("  CPU launch (all ~240 kernels):   {:.3} ms/tok", b_launch / windowed);
+    eprintln!("  GPU exec (sync):                 {:.3} ms/tok", b_sync / windowed);
+    eprintln!("  Argmax:                          {:.3} ms/tok", b_argmax / windowed);
+    eprintln!("  Baseline:                        {:.3} ms/tok, {:.1} tok/s", base_ms, baseline_tps);
+
+    // ── Pass 2: CUDA graph replay — FRESH KV, identical [warm, n) window ──
+    let mut g_tok = 1u32;
+    let (mut g_launch, mut g_sync, mut g_argmax) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let t0 = std::time::Instant::now();
+        model.embed_and_forward_graph(g_tok, i)?; // <warm: warmup+capture; >=warm: replay
+        let t1 = std::time::Instant::now();
+        model.sync_gpu()?;
+        let t2 = std::time::Instant::now();
+        g_tok = model.gpu_argmax()?;
+        let t3 = std::time::Instant::now();
+        if i >= warm {
+            g_launch += (t1 - t0).as_secs_f64() * 1000.0;
+            g_sync   += (t2 - t1).as_secs_f64() * 1000.0;
+            g_argmax += (t3 - t2).as_secs_f64() * 1000.0;
+        }
+    }
+    let graph_ms = (g_launch + g_sync + g_argmax) / windowed;
+    let graph_tps = 1000.0 / graph_ms;
+    eprintln!("  ─── CUDA Graph replay  (captured={}, window [{warm},{n}), fresh KV) ───", model.graph_captured);
+    eprintln!("  CPU launch (1 cuGraphLaunch):    {:.3} ms/tok", g_launch / windowed);
+    eprintln!("  GPU exec (sync):                 {:.3} ms/tok", g_sync / windowed);
+    eprintln!("  Argmax:                          {:.3} ms/tok", g_argmax / windowed);
+    eprintln!("  Graph:                           {:.3} ms/tok, {:.1} tok/s", graph_ms, graph_tps);
+    eprintln!("  ══ Graph vs baseline: {:+.1}%   (CPU launch {:.3} → {:.3} ms/tok) ══",
+        (graph_tps / baseline_tps - 1.0) * 100.0, b_launch / windowed, g_launch / windowed);
+
+    Ok((baseline_tps, base_ms, ttft))
 }
 
 #[allow(dead_code)]
