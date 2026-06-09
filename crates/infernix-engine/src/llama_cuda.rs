@@ -44,32 +44,37 @@ fn init_debug_flags() {
 // ═══════════════════════════════════════════════════════════
 macro_rules! mitm_check {
     ($ctx_ptr:expr, $buf:expr, $label:expr, $pos:expr) => {
-        if DEBUG_MITM.load(Ordering::Relaxed) {
+        // Run when either NaN-watch (DEBUG_MITM) or correctness MITM is enabled.
+        if DEBUG_MITM.load(Ordering::Relaxed) || crate::mitm::enabled() {
             let ctx: &CudaContextWrapper = &*$ctx_ptr;
             match ctx.sync() {
                 Ok(_) => {
                     match ctx.device_to_host($buf) {
                         Ok(data) => {
-                            let has_nan = data.iter().any(|v| v.is_nan());
-                            let has_inf = data.iter().any(|v| v.is_infinite());
-                            let max_val = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                            let min_val = data.iter().cloned().filter(|v| !v.is_nan() && !v.is_infinite()).fold(f32::INFINITY, f32::min);
-                            let nz = data.iter().filter(|&&v| v != 0.0 && !v.is_nan() && !v.is_infinite()).count();
-                            let all_zero = nz == 0 && !has_nan && !has_inf;
+                            // NaN/inf/all-zero watch (only loud under DEBUG_MITM).
+                            if DEBUG_MITM.load(Ordering::Relaxed) {
+                                let has_nan = data.iter().any(|v| v.is_nan());
+                                let has_inf = data.iter().any(|v| v.is_infinite());
+                                let max_val = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                let min_val = data.iter().cloned().filter(|v| !v.is_nan() && !v.is_infinite()).fold(f32::INFINITY, f32::min);
+                                let nz = data.iter().filter(|&&v| v != 0.0 && !v.is_nan() && !v.is_infinite()).count();
+                                let all_zero = nz == 0 && !has_nan && !has_inf;
 
-                            if has_nan || has_inf || all_zero {
-                                eprintln!("  [MITM] *** {} pos={} CORRUPT *** nan={} inf={} zero={} max={:.6} min={:.6} nz={}/{}",
-                                    $label, $pos, has_nan, has_inf, all_zero, max_val, min_val, nz, data.len());
-                                let show: Vec<String> = data.iter().take(32).map(|v| format!("{:.4}", v)).collect();
-                                eprintln!("  [MITM]   first32: [{}]", show.join(", "));
-                                // Show last 8 for tail corruption
-                                let tail_start = data.len().saturating_sub(8);
-                                let tail: Vec<String> = data[tail_start..].iter().map(|v| format!("{:.4}", v)).collect();
-                                eprintln!("  [MITM]   last8:   [{}]", tail.join(", "));
-                            } else if $pos <= 1 {
-                                eprintln!("  [MITM] OK  {} pos={} len={} max={:.6} min={:.6} nz={}/{}",
-                                    $label, $pos, data.len(), max_val, min_val, nz, data.len());
+                                if has_nan || has_inf || all_zero {
+                                    eprintln!("  [MITM] *** {} pos={} CORRUPT *** nan={} inf={} zero={} max={:.6} min={:.6} nz={}/{}",
+                                        $label, $pos, has_nan, has_inf, all_zero, max_val, min_val, nz, data.len());
+                                    let show: Vec<String> = data.iter().take(32).map(|v| format!("{:.4}", v)).collect();
+                                    eprintln!("  [MITM]   first32: [{}]", show.join(", "));
+                                    let tail_start = data.len().saturating_sub(8);
+                                    let tail: Vec<String> = data[tail_start..].iter().map(|v| format!("{:.4}", v)).collect();
+                                    eprintln!("  [MITM]   last8:   [{}]", tail.join(", "));
+                                } else if $pos <= 1 {
+                                    eprintln!("  [MITM] OK  {} pos={} len={} max={:.6} min={:.6} nz={}/{}",
+                                        $label, $pos, data.len(), max_val, min_val, nz, data.len());
+                                }
                             }
+                            // Per-op correctness compare vs CPU oracle (the instant bug catch).
+                            crate::mitm::compare_at($label, &data, $pos);
                         }
                         Err(e) => {
                             eprintln!("  [MITM] ERR {} pos={} download failed: {}", $label, $pos, e);
@@ -95,6 +100,7 @@ pub(crate) enum FfnFormat {
     F32,
 }
 
+#[cfg(feature = "cuda")]
 fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
     use infernix_core::DType;
     match gguf.tensors.get(name).map(|t| t.dtype) {
@@ -206,6 +212,7 @@ pub struct LlamaGpuModel {
 /// GPU embedding lookup — standalone function to avoid borrow checker conflicts.
 /// Copies embedding for `token` into `out` buffer on GPU.
 /// Reads from F16 embedding table, outputs F32.
+#[cfg(feature = "cuda")]
 fn run_gpu_embedding(
     ctx: &CudaContextWrapper,
     embed_tokens: &CudaSlice<half::f16>,
@@ -442,6 +449,12 @@ impl LlamaGpuModel {
             let (up_proj, up_rows, up_cols, up_blocks, up_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_up.weight", p))?;
             let (down_proj, down_rows, down_cols, down_blocks, down_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_down.weight", p))?;
 
+            if crate::mitm::enabled() {
+                eprintln!(
+                    "  [FMT] layer{:02} q={:?} k={:?} v={:?} o={:?} | gate={:?} up={:?} down={:?}",
+                    layers.len(), q_fmt, k_fmt, v_fmt, o_fmt, gate_fmt, up_fmt, down_fmt
+                );
+            }
             layers.push(LayerWeights {
                 attn_norm, ffn_norm,
                 q_proj, q_rows, q_cols, q_blocks, q_fmt,
@@ -519,6 +532,15 @@ impl LlamaGpuModel {
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         let (rows, cols) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, bytes.len()) };
         let n_elements = rows * cols;
+
+        // DEBUG: force a tensor to full-f32 (no Q8 activation quant) to isolate
+        // precision vs structural bugs. INFERNIX_F32_DOWN affects ffn_down.
+        if std::env::var("INFERNIX_F32_DOWN").is_ok() && name.contains("blk.2.ffn_down") {
+            let f32_data = Self::dequant_to_f32(&bytes, n_elements, fmt);
+            let raw: Vec<u8> = f32_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
+            return Ok((dev, rows, cols, 1, FfnFormat::F32));
+        }
         let wpb = weights_per_block(fmt);
         // blocks PER ROW, not total — kernel uses row_off = row * blocks * block_size
         let blocks = if wpb > 0 { cols / wpb } else { 1 };
@@ -673,10 +695,23 @@ impl LlamaGpuModel {
                     self.gpu_silu_mul(gate, up)?;
                     mitm_check!(ctx_ptr, gate, &format!("layer{}.silu_mul", layer_idx), pos);
                 }
+                if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
+                    let ctx: &CudaContextWrapper = &*ctx_ptr;
+                    if let Ok(gv) = ctx.device_to_host(gate) {
+                        let (mi, mv) = gv.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|(i, v)| (i, *v)).unwrap_or((0, 0.0));
+                        eprintln!("  [GPU-PROBE] layer{} down_in argmax_col={} val={:.2}", layer_idx, mi, mv);
+                    }
+                }
                 self.gpu_gemv(gate, &layer.down_proj, scratch, layer.down_rows, layer.down_cols, layer.down_blocks, layer.down_fmt)?;
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos);
                 self.gpu_add_into(hidden, scratch)?;
                 mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
+                if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
+                    let ctx: &CudaContextWrapper = &*ctx_ptr;
+                    if let Ok(hv) = ctx.device_to_host(hidden) {
+                        eprintln!("  [GPU-PROBE] layer{} out d62={:.3} d490={:.3}", layer_idx, hv[62], hv[490]);
+                    }
+                }
 
                 let layer_ms = layer_start.elapsed().as_secs_f64() * 1000.0;
                 if DEBUG_TOKENS.load(Ordering::Relaxed) || pos == 0 {
@@ -1023,6 +1058,9 @@ impl LlamaGpuModel {
     fn gpu_fused_gate_up(&self, input: &CudaSlice<f32>, gate_data: &CudaSlice<u8>, up_data: &CudaSlice<u8>,
                           output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize,
                           gate_fmt: FfnFormat, up_fmt: FfnFormat) -> Result<()> {
+        if std::env::var("INFERNIX_NO_FUSED_FFN").is_ok() {
+            return Err(InfernixError::BackendError("fused ffn disabled".into()));
+        }
         // Map format to unified kernel format_id
         let format_id = match (gate_fmt, up_fmt) {
             (FfnFormat::Q5_0, FfnFormat::Q5_0) => 1i32,

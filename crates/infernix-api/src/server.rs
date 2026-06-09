@@ -35,7 +35,7 @@ struct ChatCompletionRequest {
     temperature: f32,
     #[serde(default = "default_top_p")]
     top_p: f32,
-    #[serde(default)]
+    #[serde(default = "default_top_k")]
     top_k: i32,
     #[serde(default = "default_repetition_penalty")]
     repetition_penalty: f32,
@@ -49,10 +49,16 @@ struct ChatCompletionRequest {
     n: usize,
 }
 
-fn default_max_tokens() -> usize { 2048 }
-fn default_temperature() -> f32 { 0.7 }
-fn default_top_p() -> f32 { 1.0 }
-fn default_repetition_penalty() -> f32 { 1.0 }
+/// Read `key` from env, parsed as `T`, else `fallback`. Lets `serve --temp …`
+/// (which exports `INFERNIX_*`) set the server-side default for omitted fields.
+fn env_or<T: std::str::FromStr>(key: &str, fallback: T) -> T {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+}
+fn default_max_tokens() -> usize { env_or("INFERNIX_MAX_TOKENS", 2048) }
+fn default_temperature() -> f32 { env_or("INFERNIX_TEMPERATURE", 0.7) }
+fn default_top_p() -> f32 { env_or("INFERNIX_TOP_P", 1.0) }
+fn default_top_k() -> i32 { env_or("INFERNIX_TOP_K", 0) }
+fn default_repetition_penalty() -> f32 { env_or("INFERNIX_REPEAT_PENALTY", 1.0) }
 fn default_n() -> usize { 1 }
 
 #[derive(Serialize)]

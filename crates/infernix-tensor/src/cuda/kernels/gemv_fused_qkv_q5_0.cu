@@ -118,45 +118,23 @@ extern "C" __global__ void gemv_fused_qkv_q5_0(
         int base = b * 32;
         float d_in = s_din[b];
 
-        // Pack pre-quantized Q8 (4 bytes per dp4a lane group).
-        int my_q8[8];
-        #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            int q0 = (int)(signed char)s_q8[base + k*4 + 0];
-            int q1 = (int)(signed char)s_q8[base + k*4 + 1];
-            int q2 = (int)(signed char)s_q8[base + k*4 + 2];
-            int q3 = (int)(signed char)s_q8[base + k*4 + 3];
-            my_q8[k] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
-        }
-
-        // Q5_0 weight dequant + dp4a.
+        // Q5_0 dequant — IDENTICAL to the proven dot_q50 scalar path that gives
+        // cos~1.0 on the non-fused layers. Matches CPU from_q5_0:
+        //   w[j]    = (qs[j] & 0xF | bit_j(qh)<<4)     - 16  ↔ act[base+j]
+        //   w[j+16] = (qs[j] >> 4 | bit_{j+16}(qh)<<4) - 16  ↔ act[base+j+16]
+        // The -16 is applied per element (no borrow-prone `-= 0x10101010`).
         float d_w = f16_to_f32_fqkv(*(const unsigned short *)(wdata + off));
         uint32_t qh_val = ((uint32_t)wdata[off+2]) | ((uint32_t)wdata[off+3] << 8)
                         | ((uint32_t)wdata[off+4] << 16) | ((uint32_t)wdata[off+5] << 24);
+        const unsigned char * qs = wdata + off + 6;   // 16 packed weight bytes
 
         int sumi = 0;
         #pragma unroll
-        for (int l = 0; l < 4; l++) {
-            int packed = (int)(unsigned int)(unsigned char)wdata[off + 6 + l*4]
-                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 1] << 8)
-                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 2] << 16)
-                       | ((int)(unsigned int)(unsigned char)wdata[off + 6 + l*4 + 3] << 24);
-
-            int vi0 = (packed & 0x0F0F0F0F);
-            vi0 |= ((qh_val >> (l * 8 + 0)) << 4) & 0x00000010;
-            vi0 |= ((qh_val >> (l * 8 + 1)) << 11) & 0x00001000;
-            vi0 |= ((qh_val >> (l * 8 + 2)) << 18) & 0x00100000;
-            vi0 |= ((qh_val >> (l * 8 + 3)) << 25) & 0x10000000;
-            vi0 -= 0x10101010;
-            sumi = dp4a_fqkv(vi0, my_q8[l * 2], sumi);
-
-            int vi1 = (packed >> 4) & 0x0F0F0F0F;
-            vi1 |= ((qh_val >> (l * 8 + 16 + 0)) << 4) & 0x00000010;
-            vi1 |= ((qh_val >> (l * 8 + 16 + 1)) << 11) & 0x00001000;
-            vi1 |= ((qh_val >> (l * 8 + 16 + 2)) << 18) & 0x00100000;
-            vi1 |= ((qh_val >> (l * 8 + 16 + 3)) << 25) & 0x10000000;
-            vi1 -= 0x10101010;
-            sumi = dp4a_fqkv(vi1, my_q8[l * 2 + 1], sumi);
+        for (int j = 0; j < 16; j++) {
+            int w_lo = (int)((qs[j] & 0x0F) | (((qh_val >> j)        & 1u) << 4)) - 16;
+            int w_hi = (int)((qs[j] >> 4)   | (((qh_val >> (j + 16)) & 1u) << 4)) - 16;
+            sumi += w_lo * (int)(signed char)s_q8[base + j];
+            sumi += w_hi * (int)(signed char)s_q8[base + j + 16];
         }
         sum += d_w * d_in * (float)sumi;
     }

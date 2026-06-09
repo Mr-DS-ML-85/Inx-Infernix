@@ -1,6 +1,105 @@
-//! Simple chat template rendering for Llama-style models.
+//! Chat template rendering.
+//!
+//! Two layers:
+//!   1. [`ChatTemplate`] — the real Jinja2 path. Sources a template from the
+//!      GGUF (`tokenizer.chat_template`), a `--chat-template` string, a
+//!      `--chat-template-file`, or a download, and renders it via the
+//!      pure-Rust [`crate::jinja`] engine. This is what gives universal HF
+//!      coverage (every HF model ships a Jinja chat template).
+//!   2. Hardcoded `render_*` fallbacks (ChatML/Llama3/Gemma/Mistral) for GGUFs
+//!      that lack an embedded template.
+
+use std::collections::BTreeMap;
 
 use infernix_core::ChatMessage;
+
+use crate::jinja::{self, Value};
+
+/// A resolved chat template plus the model's special-token strings.
+#[derive(Debug, Clone)]
+pub struct ChatTemplate {
+    /// Jinja2 source.
+    pub source: String,
+    /// `bos_token` variable for the template.
+    pub bos: String,
+    /// `eos_token` variable for the template.
+    pub eos: String,
+}
+
+impl ChatTemplate {
+    /// Wrap a raw Jinja source (bos/eos empty until set).
+    pub fn from_source<S: Into<String>>(source: S) -> ChatTemplate {
+        ChatTemplate { source: source.into(), bos: String::new(), eos: String::new() }
+    }
+
+    /// Set the bos/eos token strings (used by `{{ bos_token }}` etc.).
+    pub fn with_tokens(mut self, bos: String, eos: String) -> Self {
+        self.bos = bos; self.eos = eos; self
+    }
+
+    /// Build from a GGUF's embedded `tokenizer.chat_template` (+ bos/eos).
+    /// Returns `None` if the GGUF has no embedded template.
+    pub fn from_gguf(gguf: &crate::gguf::GgufReader) -> Option<ChatTemplate> {
+        let source = gguf.chat_template()?.to_string();
+        Some(ChatTemplate {
+            source,
+            bos: gguf.bos_token_str().unwrap_or_default(),
+            eos: gguf.eos_token_str().unwrap_or_default(),
+        })
+    }
+
+    /// Load a Jinja template from a file (`--chat-template-file`).
+    pub fn from_file(path: &str) -> std::io::Result<ChatTemplate> {
+        Ok(ChatTemplate::from_source(std::fs::read_to_string(path)?))
+    }
+
+    /// Download a repo's chat template from HF tokenizer_config.json.
+    pub fn download(repo: &str, revision: &str) -> infernix_core::Result<ChatTemplate> {
+        Ok(ChatTemplate::from_source(crate::hf::chat_template_from_repo(repo, revision)?))
+    }
+
+    /// Render messages to a prompt string. Returns `Err` if the template calls
+    /// `raise_exception(...)` or hits an internal limit.
+    pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool) -> Result<String, String> {
+        let msg_values: Vec<Value> = messages.iter().map(|m| {
+            match serde_json::to_value(m) {
+                Ok(j) => jinja::from_json(&j),
+                Err(_) => {
+                    let mut mm = BTreeMap::new();
+                    mm.insert("role".into(), Value::Str(m.role.clone()));
+                    mm.insert("content".into(), Value::Str(m.content.clone()));
+                    Value::Map(mm)
+                }
+            }
+        }).collect();
+        let mut ctx = BTreeMap::new();
+        ctx.insert("messages".into(), Value::List(msg_values));
+        ctx.insert("add_generation_prompt".into(), Value::Bool(add_generation_prompt));
+        ctx.insert("bos_token".into(), Value::Str(self.bos.clone()));
+        ctx.insert("eos_token".into(), Value::Str(self.eos.clone()));
+        jinja::render_template(&self.source, ctx)
+    }
+}
+
+/// Top-level helper: render via a Jinja [`ChatTemplate`] when available,
+/// falling back to a built-in arch template on absence or error. This never
+/// fails — generation always gets *some* prompt.
+pub fn render_messages(
+    template: Option<&ChatTemplate>,
+    arch: &str,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+) -> String {
+    if let Some(t) = template {
+        match t.render(messages, add_generation_prompt) {
+            Ok(s) => return s,
+            Err(e) => {
+                tracing::warn!("chat template render failed ({e}); falling back to built-in {arch} template");
+            }
+        }
+    }
+    render_for_arch(arch, messages)
+}
 
 /// Render messages into a Llama 3.x style prompt string.
 pub fn render_llama3(messages: &[ChatMessage], bos: &str, eos: &str) -> String {

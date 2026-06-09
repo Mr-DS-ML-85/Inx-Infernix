@@ -15,5 +15,13 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 half = { workspace = true }
 
+# Pure-Rust HTTPS for the HF Hub downloader — no C/C++ in the TLS path.
+# rustls speaks the protocol; rustls-rustcrypto supplies the crypto using the
+# RustCrypto crates (no aws-lc-rs/ring C or assembly); webpki-roots ships the
+# Mozilla trust anchors as static Rust data.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std", "tls12"] }
+webpki-roots = "1"
+
 [dev-dependencies]
 tempfile = "3"

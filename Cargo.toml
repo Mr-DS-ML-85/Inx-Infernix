@@ -8,6 +8,16 @@ members = [
     "crates/infernix-api",
     "crates/infernix-py",
 ]
+# Default build set excludes the Python bindings — they need a Python
+# interpreter and are gated behind infernix-py's `python` feature. Build them
+# explicitly with: cargo build -p infernix-py --features python
+default-members = [
+    "crates/infernix-core",
+    "crates/infernix-tensor",
+    "crates/infernix-model",
+    "crates/infernix-engine",
+    "crates/infernix-api",
+]
 
 [workspace.package]
 version = "0.1.0"

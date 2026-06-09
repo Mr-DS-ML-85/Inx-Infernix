@@ -4,6 +4,8 @@ pub mod gguf;
 pub mod safetensors;
 pub mod registry;
 pub mod tokenizer;
+pub mod jinja;
+pub mod hf;
 pub mod chat_template;
 pub mod synthetic_gguf;
 
