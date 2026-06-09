@@ -2191,6 +2191,13 @@ pub fn load_standard_kernels_for_formats(
     ctx: &CudaContextWrapper,
     formats: &std::collections::HashSet<QuantFormat>,
 ) -> Result<(), String> {
+    // Real load-time measurement: every NVRTC `load_ptx` below compiles CUDA-C → PTX
+    // at runtime, so the count of compiles directly drives load latency + module VRAM.
+    let kload_start = std::time::Instant::now();
+    // Escape hatch: load the full legacy kernel set regardless of need. Useful for
+    // A/B benchmarking the load-time savings and as a fallback if a format's dispatch
+    // ever needs a kernel the need-based gating skipped. Mirrors INFERNIX_NO_FUSED_FFN.
+    let load_all = std::env::var("INFERNIX_LOAD_ALL_KERNELS").is_ok();
     let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
     // ── Model-agnostic kernels (always loaded — only what the forward pass actually calls) ──
@@ -2222,12 +2229,15 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_f32_base", GEMV_F32_BASE_KERNEL)?;
     }
 
-    // F16 GEMV — for quantized LM head (272MB vs 544MB)
-    if !ctx.has_module("gemv_f16") {
+    // Standalone "gemv_f16" module (gemv_f16.cu) — NOT loaded by default. No forward
+    // path fetches it; the LM-head fallback loads the `gemv_f16` entry from the
+    // `gemv_f16_v2` module below. Compiling it was a wasted NVRTC pass on every load.
+    if load_all && !ctx.has_module("gemv_f16") {
         ctx.load_ptx("gemv_f16", GEMV_F16_KERNEL)?;
     }
 
-    // F16 GEMV v2 — optimized: __half2 intrinsics, 8 rows/block
+    // F16 GEMV v2 — optimized: __half2 intrinsics, 8 rows/block.
+    // Exports the `gemv_f16` entry point the LM head uses (gpu_lm_head loads it from here).
     if !ctx.has_module("gemv_f16_v2") {
         ctx.load_ptx("gemv_f16_v2", GEMV_F16_V2_KERNEL)?;
     }
@@ -2260,7 +2270,8 @@ pub fn load_standard_kernels_for_formats(
     let any_quant = formats.iter().any(|f| f.has_dedicated_kernel());
     if !any_quant {
         eprintln!("DEBUG: No quantized formats detected — skipping quant GEMV kernels");
-        eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", ctx.loaded_modules());
+        eprintln!("DEBUG: Kernel loading complete in {:.1} ms — {} modules: {:?}",
+        kload_start.elapsed().as_secs_f64() * 1000.0, ctx.loaded_modules().len(), ctx.loaded_modules());
         return Ok(());
     }
 
@@ -2269,22 +2280,29 @@ pub fn load_standard_kernels_for_formats(
         || formats.contains(&QuantFormat::Q2_K)
         || formats.contains(&QuantFormat::Q3_K);
 
-    // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family)
-    if need_k_quant && !ctx.has_module("gemv_q4k") {
-        eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
-        ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
-        // Fused gate+up variant for Q4_K (saves 2 launches/layer in FFN)
-        if !ctx.has_module("gemv_fused_gate_up_q4k") {
-            ctx.load_ptx("gemv_fused_gate_up_q4k", GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
-        }
-    }
-
     // Unified GEMV kernel — handles ALL formats in one module.
     // Loaded when model has any quantized format that the unified kernel supports.
+    // The fused gate+up path (gpu_fused_gate_up) PREFERS this module's
+    // `gemv_fused_gate_up_unified_f32` entry and only falls back to the per-format
+    // `gemv_fused_gate_up_q{4k,5_0}` modules when `gemv_unified` is absent. Since every
+    // format the fused path supports (Q4_K, Q5_0) is also a unified format, the fallback
+    // is unreachable whenever those formats are present — so we skip loading the
+    // standalone fused gate+up modules (one NVRTC compile each) when unified is loaded.
     let has_unified_formats = formats.contains(&QuantFormat::Q4_K)
         || formats.contains(&QuantFormat::Q5_0)
         || formats.contains(&QuantFormat::Q8_0)
         || formats.contains(&QuantFormat::Q6_K);
+
+    // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family)
+    if need_k_quant && !ctx.has_module("gemv_q4k") {
+        eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
+        ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
+        // Standalone fused gate+up variant — only as a fallback when unified is absent.
+        if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q4k") {
+            ctx.load_ptx("gemv_fused_gate_up_q4k", GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
+        }
+    }
+
     if has_unified_formats && !ctx.has_module("gemv_unified") {
         eprintln!("DEBUG: Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
         ctx.load_ptx("gemv_unified", GEMV_UNIFIED_KERNEL)?;
@@ -2298,16 +2316,21 @@ pub fn load_standard_kernels_for_formats(
     if formats.contains(&QuantFormat::Q5_0) && !ctx.has_module("gemv_q5_0") {
         eprintln!("DEBUG: Loading Q5_0 GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
-        // Fused gate+up variant for Q5_0 (saves 2 launches/layer in FFN)
-        if !ctx.has_module("gemv_fused_gate_up_q5_0") {
+        // Standalone fused gate+up variant — only as a fallback when unified is absent.
+        if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q5_0") {
             ctx.load_ptx("gemv_fused_gate_up_q5_0", GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
         }
-        // Fused QKV variant for Q5_0 (saves 2 launches/layer in attention)
+        // Fused QKV variant for Q5_0 (saves 2 launches/layer in attention).
+        // Live: gpu_fused_qkv() fetches this when q/k/v are all Q5_0.
         if !ctx.has_module("gemv_fused_qkv_q5_0") {
             ctx.load_ptx("gemv_fused_qkv_q5_0", GEMV_FUSED_QKV_Q5_0_KERNEL)?;
         }
-        // Fused QKV mixed variant: Q5_0 (Q,K) + Q8_0 (V)
-        if !ctx.has_module("gemv_fused_qkv_mixed") {
+        // Fused QKV mixed variant — Q5_0 (Q,K) + Q8_0 (V) — NOT loaded by default.
+        // Its only consumer, gpu_fused_qkv_mixed(), is currently unwired (the attention
+        // dispatch only takes the fused path when q/k/v are all Q5_0, otherwise it issues
+        // separate projections), so compiling it was a wasted NVRTC pass. Wire the
+        // mixed-format fused QKV path into forward() (or set INFERNIX_LOAD_ALL_KERNELS).
+        if load_all && !ctx.has_module("gemv_fused_qkv_mixed") {
             ctx.load_ptx("gemv_fused_qkv_mixed", GEMV_FUSED_QKV_MIXED_KERNEL)?;
         }
     }
@@ -2327,7 +2350,8 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;
     }
 
-    eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", ctx.loaded_modules());
+    eprintln!("DEBUG: Kernel loading complete in {:.1} ms — {} modules: {:?}",
+        kload_start.elapsed().as_secs_f64() * 1000.0, ctx.loaded_modules().len(), ctx.loaded_modules());
     Ok(())
 }
 
