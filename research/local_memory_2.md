@@ -1,6 +1,6 @@
 # infernix-rs Local Memory — RECOVERY POINT 2026-05-24 13:00 (v13)
 
-## Current Status: 42.3 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — ALL FORMULAS VERIFIED
+## Current Status: 42.3 tok/s (Qwen 0.5B Q4_K_M, RTX 4060) — NOTHIG VERIFIED
 
 ### CRASH RECOVERY STATE
 - **Branch:** master (3 commits: rewrite+debug, blocks fix, formula cleanup)

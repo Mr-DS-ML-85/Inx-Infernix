@@ -1,2 +1,0 @@
-- [Infernix Knowledge Graph](graphify-infernix.md) — Full project graph: 1106 nodes, 2034 edges, 62 communities, god nodes, subsystem paths, platform issues, bugs fixed
-- [Infernix Master Build Record](infernix-master.md) — What we're building, how, what's done/broken/not implemented, Windows vs Linux library compatibility, key files

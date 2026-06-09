@@ -6,11 +6,11 @@ LANGUAGE: Pure Rust (no C/C++ dependencies)
 
 TARGET HARDWARE:
 - Primary: Ryzen CPU (AVX2/AVX-512)
-- Secondary: Apple Silicon (Metal), AMD GPU (ROCm/Vulkan), Intel GPU (Vulkan), NVIDIA (CUDA optional), Browser (WebGPU), Mobile (Metal/Vulkan)
+- Secondary: Apple Silicon (Metal), AMD GPU (ROCm/Vulkan), Intel GPU (Vulkan), NVIDIA (CUDA mandatory), Browser (WebGPU), Mobile (Metal/Vulkan)
 
 REFERENCE: Read /home/irfan/infernix/infernex/CLAUDE.md for ALL 695+ optimizations to implement.
 
-RESEARCH PAPER: Integrate OpusEdge (v14.4) — 10+4 primitives, 18 equations. Read the paper and implement all primitives as Rust traits and all equations as optimized kernels.
+
 
 IMPLEMENTATION ORDER:
 
@@ -237,49 +237,3 @@ IMPORTANT RULES:
 START NOW. Read CLAUDE.md. Begin with Phase 1. Build the fastest inference engine in the world.
 
 Inshallah.
-```
-
----
-
-## HOW TO USE THIS PROMPT
-
-1. **Copy the prompt above** (everything between the ``` markers)
-2. **Paste into Claude Code** on your Ryzen PC
-3. **Claude Code will read CLAUDE.md** and start building
-4. **Monitor progress** and provide feedback
-5. **Iterate** — ask Claude Code to optimize specific areas
-
-## EXPECTED TIMELINE
-
-- **Week 1**: Core + Quantization (Phases 1-2)
-- **Week 2**: Attention + KV Cache + Kernels (Phases 3-5)
-- **Week 3**: Inference + Speculative Decoding (Phases 6-7)
-- **Week 4**: Advanced + MoE + Serving (Phases 8-11)
-- **Week 5+**: GPU Backends + OpusEdge + RAG (Phases 12-17)
-- **Continuous**: Optimization + Benchmarking (Phase 18)
-
-## EXPECTED RESULTS
-
-After full implementation:
-- **Fastest CPU inference** — 2x faster than llama.cpp
-- **Fastest GPU inference** — 1.5x faster than vLLM
-- **Most hardware support** — CPU, GPU (5 backends), NPU, mobile, browser
-- **Most optimizations** — 695+ techniques implemented
-- **Research-backed** — OpusEdge paper integration
-- **Paradigm shift** — "You don't need NVIDIA to run AI fast"
-
----
-
-## MOTIVATION
-
-```
-InferniX: The Fastest AI Inference Engine in the World
-
-Built with pure Rust.
-Optimized for EVERY hardware.
-Powered by 695+ optimization techniques.
-Backed by OpusEdge research paper.
-Changing how AI runs — forever.
-
-Inshallah.
-
