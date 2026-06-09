@@ -187,20 +187,29 @@ impl LlamaModel {
             }
         }
 
+        // MITM correctness capture: store each op's LAST-position slice under a
+        // label matching the GPU `mitm_check!` labels. The GPU path then compares
+        // its buffers against these refs to localize the first divergent kernel.
+        let kv_dim = num_kv_heads * head_dim;
+        let inter = self.spec.intermediate_size;
+        let cap = |label: &str, buf: &[f32], width: usize| {
+            if crate::mitm::enabled() {
+                crate::mitm::capture(label, &buf[(seq_len - 1) * width..seq_len * width]);
+            }
+        };
+
         // Process through transformer layers
         for (_li, layer) in self.layers.iter().enumerate() {
             // RMSNorm before attention
             let normed = ops::rms_norm(&h, &layer.attn_norm, self.spec.rms_norm_eps);
             let normed = normed.as_slice();
+            cap(&format!("layer{}.attn_norm", _li), normed, hidden);
 
             let trace_on = std::env::var("INFERNIX_CPU_TRACE").is_ok();
             if trace_on {
                 // Look only at the LAST position's hidden vector.
                 let last = &h[(seq_len-1)*hidden..seq_len*hidden];
-                let mx = last.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mn = last.iter().cloned().fold(f32::INFINITY, f32::min);
-                let big: Vec<usize> = last.iter().enumerate().filter(|(_, &v)| v.abs() > 50.0).map(|(i, _)| i).collect();
-                eprintln!("  [CPU-TRACE] layer{} last min={:.2} max={:.2} dims>50: {} {:?}", _li, mn, mx, big.len(), &big[..big.len().min(6)]);
+                eprintln!("  [CPU-TRACE] layer{} in  d62={:.3} d490={:.3}", _li, last[62], last[490]);
             }
             let dbg = trace_on && _li == 2;
             macro_rules! stat { ($lbl:expr, $s:expr) => { if dbg {
@@ -221,6 +230,9 @@ impl LlamaModel {
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
             let mut v_data = v.as_slice().to_vec();
+            cap(&format!("layer{}.q_proj", _li), &q_data, hidden);
+            cap(&format!("layer{}.k_proj", _li), &k_data, kv_dim);
+            cap(&format!("layer{}.v_proj", _li), &v_data, kv_dim);
 
             // Apply Qwen2-style QKV bias (broadcast over sequence positions).
             let no_bias = std::env::var("INFERNIX_NO_BIAS").is_ok();
@@ -245,6 +257,7 @@ impl LlamaModel {
             add_bias(&mut v_data, &layer.v_bias, num_kv_heads * head_dim);
             stat!("q_postbias", (&q_data as &[f32]));
             stat!("v_postbias", (&v_data as &[f32]));
+            cap(&format!("layer{}.q_bias_added", _li), &q_data, hidden);
 
             // Apply RoPE to each position
             for pos in 0..seq_len {
@@ -253,6 +266,7 @@ impl LlamaModel {
                 ops::rope_inplace(&mut q_data[q_start..q_start + hidden], head_dim, pos, self.spec.rope_theta);
                 ops::rope_inplace(&mut k_data[k_start..k_start + num_kv_heads * head_dim], head_dim, pos, self.spec.rope_theta);
             }
+            cap(&format!("layer{}.rope_q", _li), &q_data, hidden);
 
             // Scaled dot-product attention
             let attn_out = ops::scaled_dot_product_attention(
@@ -261,18 +275,22 @@ impl LlamaModel {
             );
 
             stat!("attn_out", attn_out.as_slice());
+            cap(&format!("layer{}.attn_out", _li), attn_out.as_slice(), hidden);
 
             // Output projection (GGUF weights are [out, in])
             let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
             stat!("o_proj", attn_proj.as_slice());
+            cap(&format!("layer{}.o_proj", _li), attn_proj.as_slice(), hidden);
 
             // Residual connection
             let h_attn = ops::add(&h, attn_proj.as_slice());
             let h_attn_vec = h_attn.as_slice().to_vec();
+            cap(&format!("layer{}.ffn_residual", _li), &h_attn_vec, hidden);
 
             // RMSNorm before FFN
             let normed2 = ops::rms_norm(&h_attn_vec, &layer.ffn_norm, self.spec.rms_norm_eps);
             let normed2 = normed2.as_slice();
+            cap(&format!("layer{}.ffn_norm", _li), normed2, hidden);
 
             // FFN: SiLU gated (GGUF weights are [out, in])
             let gate = ops::matmul_transb(normed2, &layer.gate_proj, seq_len, hidden, self.spec.intermediate_size);
@@ -281,17 +299,30 @@ impl LlamaModel {
             let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
             stat!("gate", gate.as_slice());
             stat!("gated(silu*up)", gated.as_slice());
+            cap(&format!("layer{}.gate_proj", _li), gate.as_slice(), inter);
+            cap(&format!("layer{}.up_proj", _li), up.as_slice(), inter);
+            // GPU writes silu(gate)*up into one buffer; match both possible labels.
+            cap(&format!("layer{}.fused_gate_up", _li), gated.as_slice(), inter);
+            cap(&format!("layer{}.silu_mul", _li), gated.as_slice(), inter);
+            if dbg {
+                let g = gated.as_slice();
+                let (mi, mv) = g.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|(i, v)| (i, *v)).unwrap_or((0, 0.0));
+                eprintln!("  [CPU-TRACE] down_in argmax_col={} val={:.2}", mi, mv);
+            }
             let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
             stat!("ffn_norm", normed2);
             stat!("ffn_out", ffn_out.as_slice());
+            cap(&format!("layer{}.down_proj", _li), ffn_out.as_slice(), hidden);
 
             // Residual
             h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
             stat!("layer_out", (&h as &[f32]));
+            cap(&format!("layer{}.ffn_out", _li), &h, hidden);
         }
 
         // Final RMSNorm
         let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
+        cap("final_norm", h_normed.as_slice(), hidden);
         if std::env::var("INFERNIX_CPU_TRACE").is_ok() {
             let hn = h_normed.as_slice();
             let last = &hn[(seq_len-1)*hidden..seq_len*hidden];
@@ -304,6 +335,7 @@ impl LlamaModel {
         let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
         let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
 
+        if crate::mitm::enabled() { crate::mitm::capture("logits", logits.as_slice()); }
         logits.as_slice().to_vec()
     }
 

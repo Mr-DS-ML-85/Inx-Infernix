@@ -147,47 +147,35 @@ __device__ __forceinline__ float dot_q4k(
     const unsigned char * data, int off,
     const int8_t my_q8[8], float d_in, int lane_id
 ) {
-    float d_w = f16_to_f32_u(__ldg((const unsigned short *)(data + off)));
-    float dmin_w = f16_to_f32_u(__ldg((const unsigned short *)(data + off + 2)));
-    const unsigned char * scales = data + off + 4;
-    const unsigned char * qs = data + off + 16;
+    const float d_w    = f16_to_f32_u(__ldg((const unsigned short *)(data + off)));
+    const float dmin_w = f16_to_f32_u(__ldg((const unsigned short *)(data + off + 2)));
+    const unsigned char * scales = data + off + 4;   // 12 bytes, 6-bit packed
+    const unsigned char * qs     = data + off + 16;  // 128 bytes
 
-    const int group = lane_id >> 2;
+    // Blocked GGUF layout (matches trusted CPU from_q4_km):
+    //   weights jo*64 + 0..31  = lo nibbles of qs[jo*32 + 0..31], scale grp 2*jo
+    //   weights jo*64 + 32..63 = hi nibbles of qs[jo*32 + 0..31], scale grp 2*jo+1
+    // Lane l owns the 8 consecutive weights base+l*8..+7 (== cooperative Q8 layout),
+    // which all fall in one nibble-half and one scale group (group == lane_id>>2).
+    const int  jo      = lane_id >> 3;                 // 64-weight super-group (0..3)
+    const bool is_hi   = (lane_id & 4) != 0;           // upper nibble half?
+    const int  qs_base = jo * 32 + (lane_id & 3) * 8;  // first qs byte for this lane
+    const int  group   = lane_id >> 2;                 // 6-bit scale/min selector (0..7)
+
     unsigned char sc_val, m_val;
     get_scale_min_k4_u(group, scales, sc_val, m_val);
 
-    // Pack Q8 for dp4a (lo/hi nibble split)
-    int q8_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-              | (((int)(unsigned int)(unsigned char)my_q8[2]) << 8)
-              | (((int)(unsigned int)(unsigned char)my_q8[4]) << 16)
-              | (((int)(unsigned int)(unsigned char)my_q8[6]) << 24);
-    int q8_hi = ((int)(unsigned int)(unsigned char)my_q8[1])
-              | (((int)(unsigned int)(unsigned char)my_q8[3]) << 8)
-              | (((int)(unsigned int)(unsigned char)my_q8[5]) << 16)
-              | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-
-    // q8_sum for dmin subtraction
-    const int ones = 0x01010101;
-    const int q8_packed_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-                           | (((int)(unsigned int)(unsigned char)my_q8[1]) << 8)
-                           | (((int)(unsigned int)(unsigned char)my_q8[2]) << 16)
-                           | (((int)(unsigned int)(unsigned char)my_q8[3]) << 24);
-    const int q8_packed_hi = ((int)(unsigned int)(unsigned char)my_q8[4])
-                           | (((int)(unsigned int)(unsigned char)my_q8[5]) << 8)
-                           | (((int)(unsigned int)(unsigned char)my_q8[6]) << 16)
-                           | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-    const float q8_sum = (float)(dp4a_u(q8_packed_lo, ones, 0) + dp4a_u(q8_packed_hi, ones, 0));
-
-    // Weight nibbles
-    const int packed = __ldg((const int *)(qs + lane_id * 4));
-    const int lo = packed & 0x0F0F0F0F;
-    const int hi = (packed >> 4) & 0x0F0F0F0F;
-
-    const int dot_lo = dp4a_u(lo, q8_lo, 0);
-    const int dot_hi = dp4a_u(hi, q8_hi, 0);
-
-    return d_in * (d_w * (float)sc_val * (float)(dot_lo + dot_hi)
-                 - dmin_w * (float)m_val * q8_sum);
+    int dot_q = 0, sum_a = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int q4 = is_hi ? ((qs[qs_base + j] >> 4) & 0x0F)
+                       :  (qs[qs_base + j]       & 0x0F);
+        int a  = (int)my_q8[j];
+        dot_q += q4 * a;
+        sum_a += a;
+    }
+    return d_in * (d_w * (float)sc_val * (float)dot_q
+                 - dmin_w * (float)m_val * (float)sum_a);
 }
 
 // Q5_0: 22 bytes/block, 32 weights. Independent (1 thread per block).
@@ -410,96 +398,26 @@ extern "C" __global__ void gemv_unified_f32(
         // Q4_K and Q6_K both quantize the activation per-block cooperatively
         // inside the dot loop (no global pre-quant — see Q6_K branch below).
 
-        // Prefetch first block metadata
         const int block_bytes = (format_id == 0) ? 144 : 210;
         const int row_off = row * num_blocks * block_bytes;
-        const int b_start = warp_id;
-
-        int first_b = b_start;
-        float pf_d_w = 0.0f, pf_dmin_w = 0.0f;
-        const unsigned char * pf_scales = nullptr;
-        const unsigned char * pf_qs = nullptr;
-
-        // Q4_K prefetch
-        if (format_id == 0 && first_b < num_blocks) {
-            const int pf_off = row_off + first_b * 144;
-            pf_d_w = f16_to_f32_u(__ldg((const unsigned short *)(data + pf_off)));
-            pf_dmin_w = f16_to_f32_u(__ldg((const unsigned short *)(data + pf_off + 2)));
-            pf_scales = data + pf_off + 4;
-            pf_qs = data + pf_off + 16;
-        }
 
         float sum = 0.0f;
 
         for (int b = warp_id; b < num_blocks; b += num_warps) {
-            int off = row_off + b * block_bytes;
+            int off  = row_off + b * block_bytes;
             int base = b * 256;
 
-            if (format_id == 0) {  // Q4_K
-                // Use prefetched metadata
-                const float d_w = pf_d_w;
-                const float dmin_w = pf_dmin_w;
-                const unsigned char * scales = pf_scales;
-                const unsigned char * qs = pf_qs;
+            // Per-block cooperative Q8 quantization isolates massive-activation
+            // outliers to their own 256-wide block — a single global scale would
+            // crush all normal-magnitude inputs to zero (the layer-2 down_proj bug).
+            int8_t my_q8[8];
+            float d_in;
+            q8_quantize_cooperative(input, base, cols, lane_id, my_q8, d_in);
 
-                // Prefetch next
-                int next_b = b + num_warps;
-                if (next_b < num_blocks) {
-                    const int next_off = row_off + next_b * 144;
-                    pf_d_w = f16_to_f32_u(__ldg((const unsigned short *)(data + next_off)));
-                    pf_dmin_w = f16_to_f32_u(__ldg((const unsigned short *)(data + next_off + 2)));
-                    pf_scales = data + next_off + 4;
-                    pf_qs = data + next_off + 16;
-                }
-
-                // Cooperative Q8 quantize
-                int8_t my_q8[8];
-                float d_in;
-                q8_quantize_cooperative(input, base, cols, lane_id, my_q8, d_in);
-
-                // Q4_K dot product
-                const int group = lane_id >> 2;
-                unsigned char sc_val, m_val;
-                get_scale_min_k4_u(group, scales, sc_val, m_val);
-
-                int q8_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-                          | (((int)(unsigned int)(unsigned char)my_q8[2]) << 8)
-                          | (((int)(unsigned int)(unsigned char)my_q8[4]) << 16)
-                          | (((int)(unsigned int)(unsigned char)my_q8[6]) << 24);
-                int q8_hi = ((int)(unsigned int)(unsigned char)my_q8[1])
-                          | (((int)(unsigned int)(unsigned char)my_q8[3]) << 8)
-                          | (((int)(unsigned int)(unsigned char)my_q8[5]) << 16)
-                          | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-
-                const int ones = 0x01010101;
-                const int q8_packed_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-                                       | (((int)(unsigned int)(unsigned char)my_q8[1]) << 8)
-                                       | (((int)(unsigned int)(unsigned char)my_q8[2]) << 16)
-                                       | (((int)(unsigned int)(unsigned char)my_q8[3]) << 24);
-                const int q8_packed_hi = ((int)(unsigned int)(unsigned char)my_q8[4])
-                                       | (((int)(unsigned int)(unsigned char)my_q8[5]) << 8)
-                                       | (((int)(unsigned int)(unsigned char)my_q8[6]) << 16)
-                                       | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-                const float q8_sum = (float)(dp4a_u(q8_packed_lo, ones, 0) + dp4a_u(q8_packed_hi, ones, 0));
-
-                const int packed = __ldg((const int *)(qs + lane_id * 4));
-                const int lo = packed & 0x0F0F0F0F;
-                const int hi = (packed >> 4) & 0x0F0F0F0F;
-                const int dot_lo = dp4a_u(lo, q8_lo, 0);
-                const int dot_hi = dp4a_u(hi, q8_hi, 0);
-
-                sum += d_in * (d_w * (float)sc_val * (float)(dot_lo + dot_hi)
-                             - dmin_w * (float)m_val * q8_sum);
-
-            } else {  // Q6_K
-                // Per-block cooperative Q8 quantization (isolates massive-activation
-                // outliers to their own block — a single global scale would crush
-                // all normal-magnitude inputs to zero).
-                int8_t my_q8[8];
-                float d_in;
-                q8_quantize_cooperative(input, base, cols, lane_id, my_q8, d_in);
+            if (format_id == 0)   // Q4_K
+                sum += dot_q4k(data, off, my_q8, d_in, lane_id);
+            else                  // Q6_K
                 sum += dot_q6k(data, off, my_q8, d_in, lane_id);
-            }
         }
 
         // Warp reduction
@@ -628,108 +546,19 @@ extern "C" __global__ void gemv_fused_gate_up_unified_f32(
         const int gate_row_off = row * num_blocks * 144;
         const int up_row_off = row * num_blocks * 144;
 
-        // Prefetch first block metadata
-        int first_b = b_start + warp_id;
-        float pf_gate_d = 0.0f, pf_gate_dmin = 0.0f;
-        const unsigned char * pf_gate_scales = nullptr;
-        const unsigned char * pf_gate_qs = nullptr;
-        float pf_up_d = 0.0f, pf_up_dmin = 0.0f;
-        const unsigned char * pf_up_scales = nullptr;
-        const unsigned char * pf_up_qs = nullptr;
-
-        if (first_b < b_end) {
-            int goff = gate_row_off + first_b * 144;
-            pf_gate_d = f16_to_f32_u(__ldg((const unsigned short *)(gate_data + goff)));
-            pf_gate_dmin = f16_to_f32_u(__ldg((const unsigned short *)(gate_data + goff + 2)));
-            pf_gate_scales = gate_data + goff + 4;
-            pf_gate_qs = gate_data + goff + 16;
-
-            int uoff = up_row_off + first_b * 144;
-            pf_up_d = f16_to_f32_u(__ldg((const unsigned short *)(up_data + uoff)));
-            pf_up_dmin = f16_to_f32_u(__ldg((const unsigned short *)(up_data + uoff + 2)));
-            pf_up_scales = up_data + uoff + 4;
-            pf_up_qs = up_data + uoff + 16;
-        }
-
         for (int b = b_start + warp_id; b < b_end; b += num_warps) {
             const int base = b * 256;
 
-            // Use prefetched gate metadata
-            const float gd_w = pf_gate_d;
-            const float gdmin_w = pf_gate_dmin;
-            const unsigned char * g_scales = pf_gate_scales;
-            const unsigned char * g_qs = pf_gate_qs;
-
-            // Use prefetched up metadata
-            const float ud_w = pf_up_d;
-            const float udmin_w = pf_up_dmin;
-            const unsigned char * u_scales = pf_up_scales;
-            const unsigned char * u_qs = pf_up_qs;
-
-            // Prefetch NEXT block metadata
-            int next_b = b + num_warps;
-            if (next_b < b_end) {
-                int ng = gate_row_off + next_b * 144;
-                pf_gate_d = f16_to_f32_u(__ldg((const unsigned short *)(gate_data + ng)));
-                pf_gate_dmin = f16_to_f32_u(__ldg((const unsigned short *)(gate_data + ng + 2)));
-                pf_gate_scales = gate_data + ng + 4;
-                pf_gate_qs = gate_data + ng + 16;
-
-                int nu = up_row_off + next_b * 144;
-                pf_up_d = f16_to_f32_u(__ldg((const unsigned short *)(up_data + nu)));
-                pf_up_dmin = f16_to_f32_u(__ldg((const unsigned short *)(up_data + nu + 2)));
-                pf_up_scales = up_data + nu + 4;
-                pf_up_qs = up_data + nu + 16;
-            }
-
-            // Cooperative Q8 quantize ONCE
+            // Cooperative Q8 quantize ONCE, reused for both gate and up.
             int8_t my_q8[8];
             float d_in;
             q8_quantize_cooperative(input, base, cols, lane_id, my_q8, d_in);
 
-            // Pack Q8 for dp4a (shared by gate and up)
-            int q8_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-                      | (((int)(unsigned int)(unsigned char)my_q8[2]) << 8)
-                      | (((int)(unsigned int)(unsigned char)my_q8[4]) << 16)
-                      | (((int)(unsigned int)(unsigned char)my_q8[6]) << 24);
-            int q8_hi = ((int)(unsigned int)(unsigned char)my_q8[1])
-                      | (((int)(unsigned int)(unsigned char)my_q8[3]) << 8)
-                      | (((int)(unsigned int)(unsigned char)my_q8[5]) << 16)
-                      | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-
-            const int ones = 0x01010101;
-            const int q8_packed_lo = ((int)(unsigned int)(unsigned char)my_q8[0])
-                                   | (((int)(unsigned int)(unsigned char)my_q8[1]) << 8)
-                                   | (((int)(unsigned int)(unsigned char)my_q8[2]) << 16)
-                                   | (((int)(unsigned int)(unsigned char)my_q8[3]) << 24);
-            const int q8_packed_hi = ((int)(unsigned int)(unsigned char)my_q8[4])
-                                   | (((int)(unsigned int)(unsigned char)my_q8[5]) << 8)
-                                   | (((int)(unsigned int)(unsigned char)my_q8[6]) << 16)
-                                   | (((int)(unsigned int)(unsigned char)my_q8[7]) << 24);
-            const float q8_sum = (float)(dp4a_u(q8_packed_lo, ones, 0) + dp4a_u(q8_packed_hi, ones, 0));
-
-            // Gate dot product
-            const int group = lane_id >> 2;
-            unsigned char g_sc, g_m;
-            get_scale_min_k4_u(group, g_scales, g_sc, g_m);
-            int g_packed = __ldg((const int *)(g_qs + lane_id * 4));
-            int g_lo = g_packed & 0x0F0F0F0F;
-            int g_hi = (g_packed >> 4) & 0x0F0F0F0F;
-            int g_dot_lo = dp4a_u(g_lo, q8_lo, 0);
-            int g_dot_hi = dp4a_u(g_hi, q8_hi, 0);
-            gate_sum += d_in * (gd_w * (float)g_sc * (float)(g_dot_lo + g_dot_hi)
-                              - gdmin_w * (float)g_m * q8_sum);
-
-            // Up dot product (reuse Q8!)
-            unsigned char u_sc, u_m;
-            get_scale_min_k4_u(group, u_scales, u_sc, u_m);
-            int u_packed = __ldg((const int *)(u_qs + lane_id * 4));
-            int u_lo = u_packed & 0x0F0F0F0F;
-            int u_hi = (u_packed >> 4) & 0x0F0F0F0F;
-            int u_dot_lo = dp4a_u(u_lo, q8_lo, 0);
-            int u_dot_hi = dp4a_u(u_hi, q8_hi, 0);
-            up_sum += d_in * (ud_w * (float)u_sc * (float)(u_dot_lo + u_dot_hi)
-                            - udmin_w * (float)u_m * q8_sum);
+            // Same corrected blocked-layout dot used by Path B (matches CPU oracle).
+            const int g_off = gate_row_off + b * 144;
+            const int u_off = up_row_off   + b * 144;
+            gate_sum += dot_q4k(gate_data, g_off, my_q8, d_in, lane_id);
+            up_sum   += dot_q4k(up_data,   u_off, my_q8, d_in, lane_id);
         }
 
         // Warp reduction

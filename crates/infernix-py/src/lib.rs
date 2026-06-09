@@ -1,4 +1,8 @@
 //! PyO3 bindings — exposes Rust core as `infernix._rs` Python extension.
+//!
+//! Gated behind the `python` feature. Without it the crate compiles to an empty
+//! cdylib, so the workspace builds with no Python toolchain present.
+#![cfg(feature = "python")]
 
 use pyo3::prelude::*;
 

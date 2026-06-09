@@ -433,6 +433,29 @@ impl GgufReader {
             .map(|v| v as u32)
             .unwrap_or(1) // Default to <s>
     }
+
+    /// Embedded Jinja chat template (`tokenizer.chat_template`), if present.
+    /// Some GGUFs store multiple named templates under
+    /// `tokenizer.chat_template.<name>`; the unnamed default is preferred.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.get_str("tokenizer.chat_template")
+            .or_else(|| self.get_str("tokenizer.chat_template.default"))
+    }
+
+    /// Look up a token's literal text by id from `tokenizer.ggml.tokens`.
+    pub fn token_text(&self, id: u32) -> Option<String> {
+        if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.tokens") {
+            arr.get(id as usize).and_then(|v| v.as_str()).map(|s| s.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// BOS token string (for the chat-template `bos_token` variable).
+    pub fn bos_token_str(&self) -> Option<String> { self.token_text(self.bos_token_id()) }
+
+    /// EOS token string (for the chat-template `eos_token` variable).
+    pub fn eos_token_str(&self) -> Option<String> { self.token_text(self.eos_token_id()) }
 }
 
 impl std::fmt::Debug for GgufReader {

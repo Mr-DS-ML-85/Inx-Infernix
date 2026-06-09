@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use infernix_core::InfernixConfig;
@@ -18,7 +18,7 @@ struct Cli {
     command: Commands,
 
     /// Config file path
-    #[arg(short, long, default_value = "infernix.toml")]
+    #[arg(long, default_value = "infernix.toml")]
     config: String,
 
     /// Custom models directory (default: ~/.infernix/models)
@@ -26,9 +26,149 @@ struct Cli {
     models_dir: Option<String>,
 }
 
+/// Sampling knobs — superset of llama.cpp + vLLM/OpenAI flags.
+#[derive(Args, Clone, Debug)]
+struct SamplingArgs {
+    /// Sampling temperature (<=0 = greedy argmax). [llama.cpp --temp / vLLM temperature]
+    #[arg(long = "temp", visible_aliases = ["temperature"], default_value_t = 0.8)]
+    temperature: f32,
+
+    /// Top-k sampling; keep the k highest-logit tokens (0 = disabled). [--top-k]
+    #[arg(long = "top-k", default_value_t = 40)]
+    top_k: i32,
+
+    /// Top-p / nucleus sampling. [--top-p / vLLM top_p]
+    #[arg(long = "top-p", default_value_t = 0.95)]
+    top_p: f32,
+
+    /// Min-p sampling threshold relative to the top token. [--min-p / vLLM min_p]
+    #[arg(long = "min-p", default_value_t = 0.05)]
+    min_p: f32,
+
+    /// Locally-typical sampling (1.0 = disabled). [--typical]
+    #[arg(long = "typical", visible_aliases = ["typical-p"], default_value_t = 1.0)]
+    typical_p: f32,
+
+    /// Repetition penalty (1.0 = disabled). [--repeat-penalty / vLLM repetition_penalty]
+    #[arg(long = "repeat-penalty", visible_aliases = ["repetition-penalty"], default_value_t = 1.0)]
+    repeat_penalty: f32,
+
+    /// Tokens to look back for penalties (-1 = whole ctx, 0 = off). [--repeat-last-n]
+    #[arg(long = "repeat-last-n", default_value_t = 64)]
+    repeat_last_n: i32,
+
+    /// Presence penalty. [vLLM/OpenAI presence_penalty]
+    #[arg(long = "presence-penalty", default_value_t = 0.0)]
+    presence_penalty: f32,
+
+    /// Frequency penalty. [vLLM/OpenAI frequency_penalty]
+    #[arg(long = "frequency-penalty", default_value_t = 0.0)]
+    frequency_penalty: f32,
+
+    /// RNG seed (-1 = random). [llama.cpp -s/--seed / vLLM seed]
+    #[arg(long = "seed", default_value_t = -1)]
+    seed: i64,
+
+    /// Max new tokens to generate (-1 = until EOS/ctx). [-n/--n-predict / vLLM max_tokens]
+    #[arg(short = 'n', long = "n-predict", visible_aliases = ["max-tokens", "predict"], default_value_t = 512)]
+    n_predict: i32,
+}
+
+impl SamplingArgs {
+    fn to_params(&self) -> infernix_engine::SamplingParams {
+        infernix_engine::SamplingParams {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            typical_p: self.typical_p,
+            repetition_penalty: self.repeat_penalty,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
+            repeat_last_n: self.repeat_last_n,
+            seed: if self.seed < 0 { None } else { Some(self.seed as u64) },
+        }
+    }
+    /// Generation cap; `-1` means "until EOS / context end" (large bound).
+    fn max_tokens(&self) -> usize {
+        if self.n_predict < 0 { 1 << 20 } else { self.n_predict as usize }
+    }
+}
+
+/// Chat-template resolution flags. [llama.cpp --jinja / --chat-template(-file)]
+#[derive(Args, Clone, Debug)]
+struct TemplateArgs {
+    /// Use the model's embedded Jinja chat template (GGUF tokenizer.chat_template).
+    #[arg(long)]
+    jinja: bool,
+
+    /// Inline Jinja chat-template string. [--chat-template]
+    #[arg(long = "chat-template")]
+    chat_template: Option<String>,
+
+    /// Jinja chat-template file. [--chat-template-file]
+    #[arg(long = "chat-template-file")]
+    chat_template_file: Option<String>,
+
+    /// Built-in template override: chatml|llama3|gemma|mistral|raw (legacy convenience).
+    #[arg(long = "template")]
+    template: Option<String>,
+}
+
+/// Model loading + engine-feature flags (llama.cpp + vLLM parity).
+#[derive(Args, Clone, Debug)]
+struct ModelLoadArgs {
+    /// Context length (0 = use model default). [-c/--ctx-size / vLLM --max-model-len]
+    #[arg(short = 'c', long = "ctx-size", visible_aliases = ["max-model-len"], default_value_t = 0)]
+    ctx_size: usize,
+
+    /// Layers to offload to GPU (0 = auto/all). [--gpu-layers / -ngl / --n-gpu-layers]
+    #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"], default_value_t = 0)]
+    gpu_layers: usize,
+
+    /// Download a GGUF from this HF repo (e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF). [llama.cpp -hf]
+    #[arg(long = "hf", visible_aliases = ["hf-repo", "hf-repo-id"])]
+    hf_repo: Option<String>,
+
+    /// Quant tag / GGUF filename to pick inside --hf repo (e.g. Q4_K_M).
+    #[arg(long = "hf-file", visible_aliases = ["hf-quant"])]
+    hf_file: Option<String>,
+
+    /// Disable TurboQuant KV cache compression.
+    #[arg(long)]
+    no_turboquant: bool,
+    /// Disable Flash Attention kernels.
+    #[arg(long)]
+    no_fa: bool,
+    /// Enable DFlash speculative decoding (EXPERIMENTAL).
+    #[arg(long)]
+    dflash: bool,
+    /// Disable MoE Stackable sparse routing.
+    #[arg(long)]
+    no_moe_stackable: bool,
+    /// Disable Multi-head Latent Attention.
+    #[arg(long)]
+    no_mla: bool,
+    /// Force OLLM SSD offload.
+    #[arg(long)]
+    ollm: bool,
+    /// KV cache quantization bits for TurboQuant (3 or 4).
+    #[arg(long, default_value_t = 4)]
+    kv_bits: u8,
+}
+
+impl ModelLoadArgs {
+    fn overrides(&self) -> FlagOverrides {
+        build_flag_overrides(
+            self.no_turboquant, self.no_fa, self.dflash, self.no_moe_stackable,
+            self.no_mla, self.ollm, self.gpu_layers, self.kv_bits,
+        )
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the inference server
+    /// Start the inference server (OpenAI-compatible REST API).
     Serve {
         /// Bind host
         #[arg(long, default_value = "127.0.0.1")]
@@ -38,7 +178,7 @@ enum Commands {
         #[arg(short, long, default_value_t = 8000)]
         port: u16,
 
-        /// Model GGUF file path
+        /// Model GGUF file path (or use --hf to download).
         #[arg(short, long)]
         model: Option<String>,
 
@@ -50,53 +190,44 @@ enum Commands {
         #[arg(short, long, default_value = "cpu")]
         backend: String,
 
+        /// API key required in `Authorization: Bearer <key>`. [--api-key]
+        #[arg(long = "api-key")]
+        api_key: Option<String>,
+
+        /// Served model name reported by /v1/models. [vLLM --served-model-name]
+        #[arg(long = "served-model-name")]
+        served_model_name: Option<String>,
+
         /// Enable DFlash speculative decoding (UNSTABLE)
         #[arg(long)]
         experimental_dflash: bool,
 
-        /// Disable TurboQuant KV cache compression
-        #[arg(long)]
-        no_turboquant: bool,
+        #[command(flatten)]
+        sampling: SamplingArgs,
 
-        /// Disable Flash Attention kernels
-        #[arg(long)]
-        no_fa: bool,
+        #[command(flatten)]
+        template: TemplateArgs,
 
-        /// Enable DFlash speculative decoding
-        #[arg(long)]
-        dflash: bool,
-
-        /// Disable MoE Stackable sparse routing
-        #[arg(long)]
-        no_moe_stackable: bool,
-
-        /// Disable Multi-head Latent Attention
-        #[arg(long)]
-        no_mla: bool,
-
-        /// Force OLLM SSD offload
-        #[arg(long)]
-        ollm: bool,
-
-        /// Number of layers to keep on GPU (0 = auto)
-        #[arg(long, default_value = "0")]
-        gpu_layers: usize,
-
-        /// KV cache quantization bits for TurboQuant (3 or 4)
-        #[arg(long, default_value = "4")]
-        kv_bits: u8,
+        #[command(flatten)]
+        load: ModelLoadArgs,
     },
 
     /// Interactive chat (Ollama-style)
     Run {
-        /// Model name or path
+        /// Model name, path, or HF repo (with --hf).
         model: String,
-        /// System prompt
-        #[arg(long, short = 's')]
+        /// System prompt.
+        #[arg(long)]
         system: Option<String>,
-        /// Chat template override: qwen2, llama3, mistral, gemma, chatml, raw
-        #[arg(long, short = 't')]
-        template: Option<String>,
+
+        #[command(flatten)]
+        sampling: SamplingArgs,
+
+        #[command(flatten)]
+        template: TemplateArgs,
+
+        #[command(flatten)]
+        load: ModelLoadArgs,
     },
 
     /// Pull a model from the registry
@@ -120,42 +251,13 @@ enum Commands {
     /// Benchmark a model
     Bench {
         model: String,
-        #[arg(long, default_value = "1")]
+        #[arg(long, default_value_t = 1)]
         concurrency: usize,
-        #[arg(long, default_value = "512")]
+        #[arg(long, default_value_t = 512)]
         seq_len: usize,
 
-        /// Disable TurboQuant KV cache compression
-        #[arg(long)]
-        no_turboquant: bool,
-
-        /// Disable Flash Attention kernels
-        #[arg(long)]
-        no_fa: bool,
-
-        /// Enable DFlash speculative decoding
-        #[arg(long)]
-        dflash: bool,
-
-        /// Disable MoE Stackable sparse routing
-        #[arg(long)]
-        no_moe_stackable: bool,
-
-        /// Disable Multi-head Latent Attention
-        #[arg(long)]
-        no_mla: bool,
-
-        /// Force OLLM SSD offload
-        #[arg(long)]
-        ollm: bool,
-
-        /// Number of layers to keep on GPU (0 = auto)
-        #[arg(long, default_value = "0")]
-        gpu_layers: usize,
-
-        /// KV cache quantization bits for TurboQuant (3 or 4)
-        #[arg(long, default_value = "4")]
-        kv_bits: u8,
+        #[command(flatten)]
+        load: ModelLoadArgs,
     },
 
     /// Write default config file
@@ -177,13 +279,20 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Serve {
-            host, port, model, tokenizer, backend, experimental_dflash,
-            no_turboquant, no_fa, dflash, no_moe_stackable, no_mla,
-            ollm, gpu_layers, kv_bits,
+            host, port, model, tokenizer, backend, api_key, served_model_name,
+            experimental_dflash, sampling, template, load,
         } => {
-            if experimental_dflash || dflash {
+            if experimental_dflash || load.dflash {
                 tracing::warn!("DFlash speculative decoding is EXPERIMENTAL and UNSTABLE");
             }
+
+            // Export the llama.cpp/vLLM knobs so the REST layer (server.rs) uses
+            // them as defaults for requests that omit the corresponding field.
+            export_sampling_env(&sampling);
+            export_template_env(&template);
+            if let Some(k) = &api_key { std::env::set_var("INFERNIX_API_KEY", k); }
+            if let Some(n) = &served_model_name { std::env::set_var("INFERNIX_SERVED_MODEL_NAME", n); }
+            if load.ctx_size > 0 { std::env::set_var("INFERNIX_CTX_SIZE", load.ctx_size.to_string()); }
 
             let mut config = if std::path::Path::new(&cli.config).exists() {
                 InfernixConfig::load(&cli.config)?
@@ -194,22 +303,37 @@ async fn main() -> Result<()> {
             config.server.port = port;
             config.backend.default = backend;
 
-            // Apply DFlash config from CLI
-            if experimental_dflash || dflash {
+            if experimental_dflash || load.dflash {
                 config.experimental.dflash_enabled = true;
             }
 
             let mut engine = InfernixEngine::new(config);
+            engine.apply_flag_overrides(&load.overrides());
 
-            // Apply flag overrides from CLI
-            let overrides = build_flag_overrides(
-                no_turboquant, no_fa, dflash, no_moe_stackable,
-                no_mla, ollm, gpu_layers, kv_bits,
-            );
-            engine.apply_flag_overrides(&overrides);
+            // Resolve the model source: explicit --model path, or download --hf.
+            let model_path: Option<String> = if let Some(m) = model {
+                Some(m)
+            } else if let Some(repo) = &load.hf_repo {
+                let (gguf, _tok) = ensure_hf_model(repo, load.hf_file.as_deref())?;
+                Some(gguf.to_string_lossy().to_string())
+            } else {
+                None
+            };
 
-            if let (Some(m), Some(t)) = (model, tokenizer) {
-                engine.load_model(&m, &t).await?;
+            // Tokenizer: explicit --tokenizer, else a sibling tokenizer.json.
+            let tok_path: Option<String> = tokenizer.or_else(|| {
+                model_path.as_ref().and_then(|m| {
+                    let sib = std::path::Path::new(m)
+                        .parent().unwrap_or(std::path::Path::new("."))
+                        .join("tokenizer.json");
+                    sib.exists().then(|| sib.to_string_lossy().to_string())
+                })
+            });
+
+            if let (Some(m), Some(t)) = (&model_path, &tok_path) {
+                engine.load_model(m, t).await?;
+            } else if model_path.is_some() {
+                tracing::warn!("no tokenizer.json found next to the model; load may be incomplete");
             }
 
             let engine = Arc::new(engine);
@@ -272,16 +396,23 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Run { model, system, template } => {
+        Commands::Run { model, system, sampling, template, load } => {
             #[cfg(feature = "cuda")]
             {
-                let path = resolve_model_path(&model);
+                // Resolve the model: a local path/name, or a GGUF downloaded from --hf.
+                let path = if let Some(repo) = &load.hf_repo {
+                    let (gguf_path, _tok) = ensure_hf_model(repo, load.hf_file.as_deref())?;
+                    gguf_path
+                } else {
+                    resolve_model_path(&model)
+                };
                 if !path.exists() {
                     eprintln!("Model not found: {}", path.display());
                     std::process::exit(1);
                 }
+                let debug = std::env::var("INFERNIX_DEBUG").is_ok();
                 let use_gpu = infernix_tensor::cuda::is_cuda_available();
-                eprintln!("Loading model: {} ({})", model, if use_gpu { "GPU" } else { "CPU" });
+                eprintln!("Loading model: {} ({})", path.display(), if use_gpu { "GPU" } else { "CPU" });
                 let gguf = infernix_model::GgufReader::open(&path)?;
                 eprintln!("  Arch: {}, Vocab: {}, Tensors: {}",
                     gguf.architecture(), gguf.vocab_size(), gguf.n_tensors);
@@ -297,10 +428,22 @@ async fn main() -> Result<()> {
                 let tokenizer = infernix_model::TokenizerWrapper::from_file(&tok_path.to_string_lossy())?;
                 eprintln!("  Tokenizer loaded from: {}", tok_path.display());
 
+                // Resolve the chat template once (Jinja embed / file / inline).
+                let chat_tmpl = resolve_chat_template(&gguf, &template);
+                if chat_tmpl.is_some() {
+                    eprintln!("  Chat template: embedded Jinja (pure-Rust renderer)");
+                }
+
+                // Build the sampler from CLI sampling flags. `greedy` short-circuits
+                // to fast on-GPU argmax (no full logits download per token).
+                let sparams = sampling.to_params();
+                let greedy = sparams.temperature <= 0.0 || sparams.top_k == 1;
+                let sampler = infernix_engine::Sampler::from_params(sparams);
+                let max_tokens = sampling.max_tokens();
+
                 // Load model on GPU
                 let mut gpu_model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?;
-                let hidden_dim = gpu_model.spec.hidden_size;
-                let max_tokens = 512;
+                let arch = gguf.architecture().to_string();
 
                 // Interactive chat loop
                 use std::io::{self, BufRead, Write};
@@ -321,17 +464,16 @@ async fn main() -> Result<()> {
                         infernix_core::ChatMessage { role: "system".into(), content: system.clone().unwrap_or_else(|| "You are a helpful assistant.".into()), name: None, tool_calls: None, tool_call_id: None },
                         infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None },
                     ];
-                    // Select the correct chat template for this architecture.
-                    // `template` override: "raw" feeds the input verbatim; named
-                    // templates force a specific format; otherwise dispatch on arch.
-                    let arch = gguf.architecture().to_string();
-                    let prompt = match template.as_deref() {
+                    // Prompt: `--template raw` = verbatim; a named legacy override
+                    // forces a built-in format; otherwise use the resolved Jinja
+                    // template (render_messages falls back to a built-in on error).
+                    let prompt = match template.template.as_deref() {
                         Some("raw") => input.to_string(),
                         Some("chatml") => infernix_model::chat_template::render_chatml(&messages),
                         Some("llama3") => infernix_model::chat_template::render_llama3_instruct(&messages),
                         Some("gemma") => infernix_model::chat_template::render_gemma(&messages),
                         Some("mistral") => infernix_model::chat_template::render_mistral(&messages),
-                        _ => infernix_model::chat_template::render_for_arch(&arch, &messages),
+                        _ => infernix_model::chat_template::render_messages(chat_tmpl.as_ref(), &arch, &messages, true),
                     };
                     let token_ids = tokenizer.encode(&prompt, false)?;
                     if token_ids.is_empty() { continue; }
@@ -342,35 +484,49 @@ async fn main() -> Result<()> {
                     // the HF tokenizer's "</s>" lookup is wrong for non-Llama models.
                     let eos_id = gguf.eos_token_id();
                     let start = std::time::Instant::now();
-                    eprintln!("  [DEBUG] Prefill: {} tokens, eos_id={}", tokens.len(), eos_id);
-                    eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(10)]);
+                    if debug {
+                        eprintln!("  [DEBUG] Prefill: {} tokens, eos_id={}", tokens.len(), eos_id);
+                        eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(10)]);
+                    }
+
+                    // MITM correctness: populate CPU-oracle refs BEFORE the GPU
+                    // forward so each GPU op is compared in-flight. We capture the
+                    // LAST prompt position; the GPU compares its ops at that pos.
+                    // The first op whose cosine drops is the broken kernel.
+                    if infernix_engine::mitm::enabled() {
+                        infernix_engine::mitm::reset();
+                        infernix_engine::mitm::set_target_pos(token_ids.len().saturating_sub(1));
+                        if let Ok(cpu_model) = infernix_engine::llama::LlamaModel::from_gguf(&gguf) {
+                            let _ = cpu_model.forward(&token_ids);
+                            eprintln!("  [MITM] CPU oracle refs captured ({} tokens, target pos={})",
+                                token_ids.len(), token_ids.len().saturating_sub(1));
+                        }
+                    }
 
                     // Prefill: process all input tokens (forward without argmax)
                     for i in 0..tokens.len() {
                         gpu_model.embed_and_forward(tokens[i], i)?;
 
                         // Check logits after first token to detect NaN early
-                        if i == 0 {
+                        if debug && i == 0 {
                             let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
                             let has_nan = logits.iter().any(|v| v.is_nan());
                             let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                             eprintln!("  [DEBUG] After pos=0: logits nan={}, max={:.4}", has_nan, max_val);
                         }
                     }
-                    eprintln!("  [DEBUG] Prefill complete");
 
-                    // Download logits to check if they're valid
-                    let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf)
-                        .unwrap_or_default();
-                    let has_nan = logits.iter().any(|v| v.is_nan());
-                    let has_inf = logits.iter().any(|v| v.is_infinite());
-                    let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let min_val = logits.iter().cloned().fold(f32::INFINITY, f32::min);
-                    let nonzero = logits.iter().filter(|&&v| v != 0.0 && !v.is_nan()).count();
-                    eprintln!("  [DEBUG] Logits: len={}, min={:.4}, max={:.4}, nonzero={}, nan={}, inf={}",
-                        logits.len(), min_val, max_val, nonzero, has_nan, has_inf);
-                    // Top-5 logits (CPU) to inspect what the model actually predicts.
-                    {
+                    // Optional logits validity dump (gated; downloads the full vocab).
+                    if debug {
+                        let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf)
+                            .unwrap_or_default();
+                        let has_nan = logits.iter().any(|v| v.is_nan());
+                        let has_inf = logits.iter().any(|v| v.is_infinite());
+                        let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let min_val = logits.iter().cloned().fold(f32::INFINITY, f32::min);
+                        let nonzero = logits.iter().filter(|&&v| v != 0.0 && !v.is_nan()).count();
+                        eprintln!("  [DEBUG] Prefill complete. Logits: len={}, min={:.4}, max={:.4}, nonzero={}, nan={}, inf={}",
+                            logits.len(), min_val, max_val, nonzero, has_nan, has_inf);
                         let mut idx: Vec<usize> = (0..logits.len()).collect();
                         idx.sort_unstable_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
                         for &t in idx.iter().take(5) {
@@ -383,6 +539,20 @@ async fn main() -> Result<()> {
                     // tokens and print its top-5. If CPU is sensible but GPU is not,
                     // the bug is in the GPU kernels; if both agree, it's shared.
                     if std::env::var("INFERNIX_CPU_ORACLE").is_ok() {
+                        // GPU vs CPU logits: cosine similarity tells precision-drift
+                        // (cos~1.0) vs structural bug (cos low). Both for same prompt.
+                        if let Ok(cpu_model) = infernix_engine::llama::LlamaModel::from_gguf(&gguf) {
+                            let g = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
+                            let c = cpu_model.forward(&token_ids);
+                            if g.len() == c.len() && !g.is_empty() {
+                                let mut dot = 0.0f64; let mut ng = 0.0f64; let mut nc = 0.0f64;
+                                for i in 0..g.len() { dot += g[i] as f64 * c[i] as f64; ng += (g[i] as f64).powi(2); nc += (c[i] as f64).powi(2); }
+                                let cos = dot / (ng.sqrt() * nc.sqrt() + 1e-9);
+                                let gi = g.iter().enumerate().max_by(|a,b| a.1.partial_cmp(b.1).unwrap()).map(|x|x.0).unwrap_or(0);
+                                let ci = c.iter().enumerate().max_by(|a,b| a.1.partial_cmp(b.1).unwrap()).map(|x|x.0).unwrap_or(0);
+                                eprintln!("  [GPU-vs-CPU] logits cosine={:.5}  gpu_argmax={} cpu_argmax={}", cos, gi, ci);
+                            }
+                        }
                         if let Ok(cpu_model) = infernix_engine::llama::LlamaModel::from_gguf(&gguf) {
                             // Greedy-generate a short continuation to check coherence.
                             let mut seq = token_ids.clone();
@@ -415,29 +585,24 @@ async fn main() -> Result<()> {
                         }
                     }
 
-                    // First token: argmax after prefill
-                    let first = gpu_model.gpu_argmax()?;
-                    eprintln!("  [DEBUG] First token: {}", first);
-                    eprintln!("  [TTFT: {:.1}ms]", start.elapsed().as_secs_f64() * 1000.0);
+                    // First token after prefill (greedy argmax or sampled draw).
+                    let first = pick_next(&mut gpu_model, &sampler, greedy, &tokens)?;
+                    if debug { eprintln!("  [TTFT: {:.1}ms] first={}", start.elapsed().as_secs_f64() * 1000.0, first); }
                     if first != eos_id && first != 0 {
                         tokens.push(first);
-                        let new_text = tokenizer.decode(&[first]).unwrap_or_default();
-                        print!("{}", new_text);
+                        print!("{}", tokenizer.decode(&[first]).unwrap_or_default());
                         stdout.flush()?;
                     }
 
-                    // Decode loop: embed + forward + argmax for each new token
+                    // Decode loop: embed + forward + pick for each new token.
                     for pos in tokens.len()..token_ids.len() + max_tokens {
                         let tok = *tokens.last().unwrap();
                         gpu_model.embed_and_forward(tok, pos)?;
-                        let next = gpu_model.gpu_argmax()?;
-                        eprintln!("  [DEBUG] pos={} next={}", pos, next);
-
+                        let next = pick_next(&mut gpu_model, &sampler, greedy, &tokens)?;
+                        if debug { eprintln!("  [DEBUG] pos={} next={}", pos, next); }
                         if next == eos_id || next == 0 { break; }
                         tokens.push(next);
-
-                        let new_text = tokenizer.decode(&[next]).unwrap_or_default();
-                        print!("{}", new_text);
+                        print!("{}", tokenizer.decode(&[next]).unwrap_or_default());
                         stdout.flush()?;
                     }
                     let elapsed = start.elapsed().as_secs_f64();
@@ -455,9 +620,20 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Pull { model: _ } => {
-            println!("Pull not yet implemented. Download GGUF files from https://huggingface.co");
-            println!("  Example: huggingface-cli download TheBloke/Llama-2-7B-GGUF llama-2-7b.Q4_K_M.gguf");
+        Commands::Pull { model } => {
+            // `model` is an HF repo id, optionally `repo:quant` (e.g.
+            // `Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M`). Downloads the GGUF +
+            // tokenizer into the local models cache.
+            let (repo, quant) = match model.split_once(':') {
+                Some((r, q)) => (r.to_string(), Some(q.to_string())),
+                None => (model.clone(), None),
+            };
+            let (gguf, tok) = ensure_hf_model(&repo, quant.as_deref())?;
+            println!("Downloaded GGUF: {}", gguf.display());
+            match tok {
+                Some(t) => println!("Tokenizer:      {}", t.display()),
+                None => println!("(no tokenizer.json in repo — place one next to the GGUF before `run`)"),
+            }
         }
 
         Commands::Remove { model } => {
@@ -472,15 +648,10 @@ async fn main() -> Result<()> {
 
         #[allow(unused_variables)]
         Commands::Bench {
-            model, concurrency: _, seq_len,
-            no_turboquant, no_fa, dflash, no_moe_stackable,
-            no_mla, ollm, gpu_layers, kv_bits,
+            model, concurrency: _, seq_len, load,
         } => {
             // Build flag overrides for benchmark
-            let _overrides = build_flag_overrides(
-                no_turboquant, no_fa, dflash, no_moe_stackable,
-                no_mla, ollm, gpu_layers, kv_bits,
-            );
+            let _overrides = load.overrides();
 
             #[cfg(feature = "cuda")]
             {
@@ -496,7 +667,8 @@ async fn main() -> Result<()> {
                 // Show effective flags
                 let flags_desc = format!(
                     "turboquant={}, flash_attn={}, dflash={}, moe={}, mla={}, ollm={}, kv_bits={}",
-                    !no_turboquant, !no_fa, dflash, !no_moe_stackable, !no_mla, ollm, kv_bits,
+                    !load.no_turboquant, !load.no_fa, load.dflash, !load.no_moe_stackable,
+                    !load.no_mla, load.ollm, load.kv_bits,
                 );
 
                 println!("═══════════════════════════════════════════════════");
@@ -604,6 +776,124 @@ fn argmax(v: &[f32]) -> u32 {
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i as u32)
         .unwrap_or(0)
+}
+
+/// Resolve a chat template from CLI flags. Precedence: --chat-template-file >
+/// --chat-template (inline) > --jinja (embedded GGUF template). Returns `None`
+/// so the caller falls back to a built-in arch template.
+#[allow(dead_code)]
+fn resolve_chat_template(
+    gguf: &infernix_model::GgufReader,
+    targs: &TemplateArgs,
+) -> Option<infernix_model::chat_template::ChatTemplate> {
+    use infernix_model::chat_template::ChatTemplate;
+    let bos = gguf.bos_token_str().unwrap_or_default();
+    let eos = gguf.eos_token_str().unwrap_or_default();
+    if let Some(f) = &targs.chat_template_file {
+        match ChatTemplate::from_file(f) {
+            Ok(t) => return Some(t.with_tokens(bos, eos)),
+            Err(e) => eprintln!("warning: --chat-template-file {f}: {e}"),
+        }
+    }
+    if let Some(s) = &targs.chat_template {
+        return Some(ChatTemplate::from_source(s.clone()).with_tokens(bos, eos));
+    }
+    if targs.jinja {
+        if let Some(t) = ChatTemplate::from_gguf(gguf) { return Some(t); }
+        eprintln!("warning: --jinja set but the model has no embedded chat_template; using built-in");
+    }
+    None
+}
+
+/// Export sampling defaults to env so the REST server (server.rs) reads the same
+/// llama.cpp/vLLM knobs for requests that omit the corresponding field.
+fn export_sampling_env(s: &SamplingArgs) {
+    std::env::set_var("INFERNIX_TEMPERATURE", s.temperature.to_string());
+    std::env::set_var("INFERNIX_TOP_P", s.top_p.to_string());
+    std::env::set_var("INFERNIX_TOP_K", s.top_k.to_string());
+    std::env::set_var("INFERNIX_MIN_P", s.min_p.to_string());
+    std::env::set_var("INFERNIX_TYPICAL_P", s.typical_p.to_string());
+    std::env::set_var("INFERNIX_REPEAT_PENALTY", s.repeat_penalty.to_string());
+    std::env::set_var("INFERNIX_REPEAT_LAST_N", s.repeat_last_n.to_string());
+    std::env::set_var("INFERNIX_PRESENCE_PENALTY", s.presence_penalty.to_string());
+    std::env::set_var("INFERNIX_FREQUENCY_PENALTY", s.frequency_penalty.to_string());
+    std::env::set_var("INFERNIX_MAX_TOKENS", s.max_tokens().to_string());
+    if s.seed >= 0 { std::env::set_var("INFERNIX_SEED", s.seed.to_string()); }
+}
+
+/// Export chat-template selection to env for the REST server.
+fn export_template_env(t: &TemplateArgs) {
+    if t.jinja { std::env::set_var("INFERNIX_JINJA", "1"); }
+    if let Some(s) = &t.chat_template { std::env::set_var("INFERNIX_CHAT_TEMPLATE", s); }
+    if let Some(f) = &t.chat_template_file { std::env::set_var("INFERNIX_CHAT_TEMPLATE_FILE", f); }
+    if let Some(n) = &t.template { std::env::set_var("INFERNIX_TEMPLATE_NAME", n); }
+}
+
+/// Download (if missing) a GGUF + tokenizer from an HF repo into the models
+/// cache. `quant_or_file` selects an exact filename or a quant tag (e.g.
+/// "Q4_K_M"). Returns (gguf_path, optional tokenizer_path).
+fn ensure_hf_model(
+    repo: &str,
+    quant_or_file: Option<&str>,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    use infernix_model::hf;
+    let models_dir = dirs().join("models");
+    let cache = hf::repo_cache_dir(&models_dir, repo);
+    std::fs::create_dir_all(&cache)?;
+
+    eprintln!("Querying HF repo: {repo}");
+    let files = hf::list_repo_files(repo)
+        .map_err(|e| anyhow::anyhow!("list repo {repo}: {e}"))?;
+
+    // Exact filename match wins; otherwise treat the hint as a quant tag.
+    let gguf_name = match quant_or_file {
+        Some(q) if files.iter().any(|f| f == q) => Some(q.to_string()),
+        Some(q) => hf::pick_gguf_file(&files, Some(q)),
+        None => hf::pick_gguf_file(&files, None),
+    }
+    .ok_or_else(|| anyhow::anyhow!("no .gguf file found in repo {repo}"))?;
+
+    let gguf_path = cache.join(gguf_name.replace('/', "__"));
+    if gguf_path.exists() {
+        eprintln!("  Using cached GGUF: {}", gguf_path.display());
+    } else {
+        let url = hf::resolve_url(repo, "main", &gguf_name);
+        eprintln!("  Downloading {gguf_name} …");
+        hf::http_download(&url, &gguf_path)
+            .map_err(|e| anyhow::anyhow!("download {gguf_name}: {e}"))?;
+    }
+
+    // Best-effort tokenizer.json (+ tokenizer_config.json for the chat template).
+    let tok_path = cache.join("tokenizer.json");
+    if !tok_path.exists() && files.iter().any(|f| f == "tokenizer.json") {
+        let url = hf::resolve_url(repo, "main", "tokenizer.json");
+        if let Err(e) = hf::http_download(&url, &tok_path) {
+            eprintln!("  warning: tokenizer.json download failed: {e}");
+        }
+    }
+    let tcfg = cache.join("tokenizer_config.json");
+    if !tcfg.exists() && files.iter().any(|f| f == "tokenizer_config.json") {
+        let url = hf::resolve_url(repo, "main", "tokenizer_config.json");
+        let _ = hf::http_download(&url, &tcfg);
+    }
+
+    Ok((gguf_path, tok_path.exists().then_some(tok_path)))
+}
+
+/// Pick the next token: greedy on-GPU argmax, or a sampled draw from CPU logits.
+#[cfg(feature = "cuda")]
+fn pick_next(
+    gpu_model: &mut infernix_engine::llama_cuda::LlamaGpuModel,
+    sampler: &infernix_engine::Sampler,
+    greedy: bool,
+    prev: &[u32],
+) -> infernix_core::Result<u32> {
+    if greedy {
+        gpu_model.gpu_argmax()
+    } else {
+        let mut lg = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
+        Ok(sampler.sample(&mut lg, prev) as u32)
+    }
 }
 
 #[cfg(feature = "cuda")]

@@ -12,7 +12,14 @@ infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
 infernix-model = { path = "../infernix-model" }
 infernix-engine = { path = "../infernix-engine" }
-pyo3 = { version = "0.24", features = ["extension-module"] }
+pyo3 = { version = "0.24", features = ["extension-module"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[features]
+default = []
+# Build the Python extension module. Off by default so the workspace builds
+# without a Python interpreter (and without pinning to PyO3's supported range).
+# Enable with: cargo build -p infernix-py --features python
+python = ["dep:pyo3"]
