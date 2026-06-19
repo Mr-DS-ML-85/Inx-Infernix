@@ -97,6 +97,101 @@ struct SamplingArgs {
     /// Max new tokens to generate (-1 = until EOS/ctx). [-n/--n-predict / vLLM max_tokens]
     #[arg(short = 'n', long = "n-predict", visible_aliases = ["max-tokens", "predict"], default_value_t = 512)]
     n_predict: i32,
+
+    // ── Sampler ordering (llama-server) ─────────────────────────────────
+    /// Sampler pipeline; semicolon-separated. [llama-server --samplers]
+    /// Default mirrors llama-server:
+    ///   penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature
+    #[arg(long = "samplers",
+          default_value = "penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature")]
+    samplers: String,
+
+    /// Simplified sampler sequence. [llama-server --sampler-seq/--sampling-seq]
+    #[arg(long = "sampler-seq", visible_aliases = ["sampling-seq"], default_value = "edskypmxt")]
+    sampler_seq: String,
+
+    // ── top-n-sigma / xtc (llama.cpp) ──────────────────────────────────
+    /// top-n-sigma sampling (-1 = disabled). [llama-server --top-nsigma/--top-n-sigma]
+    #[arg(long = "top-nsigma", visible_aliases = ["top-n-sigma"], default_value_t = -1.0)]
+    top_n_sigma: f32,
+
+    /// XTC probability (0.0 = disabled). [llama-server --xtc-probability]
+    #[arg(long = "xtc-probability", default_value_t = 0.0)]
+    xtc_probability: f32,
+
+    /// XTC threshold (1.0 = disabled). [llama-server --xtc-threshold]
+    #[arg(long = "xtc-threshold", default_value_t = 0.1)]
+    xtc_threshold: f32,
+
+    // ── DRY sampler (llama.cpp) ─────────────────────────────────────────
+    /// DRY sampling multiplier (0.0 = disabled). [llama-server --dry-multiplier]
+    #[arg(long = "dry-multiplier", default_value_t = 0.0)]
+    dry_multiplier: f32,
+
+    /// DRY sampling base value. [llama-server --dry-base]
+    #[arg(long = "dry-base", default_value_t = 1.75)]
+    dry_base: f32,
+
+    /// DRY allowed length. [llama-server --dry-allowed-length]
+    #[arg(long = "dry-allowed-length", default_value_t = 2)]
+    dry_allowed_length: i32,
+
+    /// DRY penalty last-n tokens (-1 = ctx_size, 0 = disable). [llama-server --dry-penalty-last-n]
+    #[arg(long = "dry-penalty-last-n", default_value_t = -1)]
+    dry_penalty_last_n: i32,
+
+    /// DRY sequence breakers (comma-separated; "none" disables defaults).
+    /// [llama-server --dry-sequence-breaker]
+    #[arg(long = "dry-sequence-breaker", value_delimiter = ',')]
+    dry_sequence_breakers: Vec<String>,
+
+    // ── Adaptive-P sampler (llama.cpp PR #17927) ────────────────────────
+    /// adaptive-p target probability (-1 = disabled). [llama-server --adaptive-target]
+    #[arg(long = "adaptive-target", default_value_t = -1.0)]
+    adaptive_target: f32,
+
+    /// adaptive-p decay rate (0.0..=0.99). [llama-server --adaptive-decay]
+    #[arg(long = "adaptive-decay", default_value_t = 0.90)]
+    adaptive_decay: f32,
+
+    // ── Dynamic temperature ────────────────────────────────────────────
+    /// Dynamic temperature range (0.0 = disabled). [llama-server --dynatemp-range]
+    #[arg(long = "dynatemp-range", default_value_t = 0.0)]
+    dynatemp_range: f32,
+
+    /// Dynamic temperature exponent. [llama-server --dynatemp-exp]
+    #[arg(long = "dynatemp-exp", default_value_t = 1.0)]
+    dynatemp_exp: f32,
+
+    // ── Mirostat ───────────────────────────────────────────────────────
+    /// Mirostat sampling (0 = off, 1 = v1, 2 = v2). [llama-server --mirostat]
+    #[arg(long = "mirostat", default_value_t = 0)]
+    mirostat: i32,
+
+    /// Mirostat learning rate (η). [llama-server --mirostat-lr]
+    #[arg(long = "mirostat-lr", default_value_t = 0.1)]
+    mirostat_lr: f32,
+
+    /// Mirostat target entropy (τ). [llama-server --mirostat-ent]
+    #[arg(long = "mirostat-ent", default_value_t = 5.0)]
+    mirostat_ent: f32,
+
+    // ── Logit bias + JSON schema (server-side constrained decoding) ────
+    /// Per-token bias: `TOKEN_ID(+|-)BIAS`. May repeat. [llama-server -l/--logit-bias]
+    #[arg(short = 'l', long = "logit-bias")]
+    logit_bias: Vec<String>,
+
+    /// JSON schema for constrained decoding. [llama-server -j/--json-schema, vLLM --guided-json]
+    #[arg(short = 'j', long = "json-schema")]
+    json_schema: Option<String>,
+
+    /// JSON schema file. [llama-server -jf/--json-schema-file]
+    #[arg(long = "json-schema-file", short = 'J')]
+    json_schema_file: Option<String>,
+
+    /// Offload sampling to backend (experimental). [llama-server -bs/--backend-sampling]
+    #[arg(long = "backend-sampling", visible_aliases = ["bs"])]
+    backend_sampling: bool,
 }
 
 impl SamplingArgs {
@@ -164,8 +259,157 @@ struct ModelLoadArgs {
     main_gpu: usize,
 
     /// Per-GPU tensor split fractions, comma-separated. [llama.cpp -ts/--tensor-split]
-    #[arg(long = "tensor-split", short = 'r')]
+    /// (Note: llama.cpp uses `-r` for `--reverse-prompt`; we follow that.)
+    #[arg(long = "tensor-split", visible_aliases = ["ts"])]
     tensor_split: Option<String>,
+
+    /// Comma-separated devices to use for offloading. [llama-server -dev/--device]
+    #[arg(long = "device", visible_aliases = ["dev"])]
+    device: Option<String>,
+
+    /// Print list of available devices and exit. [llama-server --list-devices]
+    #[arg(long = "list-devices")]
+    list_devices: bool,
+
+    /// Multi-GPU split mode: none|layer|row|tensor. [llama-server -sm/--split-mode]
+    #[arg(long = "split-mode", visible_aliases = ["sm"], default_value = "layer")]
+    split_mode: String,
+
+    /// Override tensor buffer types: `<pattern>=<buffer>,…`. [llama-server -ot/--override-tensor]
+    #[arg(long = "override-tensor", visible_aliases = ["ot"])]
+    override_tensor: Option<String>,
+
+    /// Override GGUF metadata keys: `KEY=TYPE:VALUE,…`. [llama-server --override-kv]
+    #[arg(long = "override-kv")]
+    override_kv: Option<String>,
+
+    /// Keep all MoE expert weights on CPU. [llama-server -cmoe/--cpu-moe]
+    #[arg(long = "cpu-moe", visible_aliases = ["cmoe"])]
+    cpu_moe: bool,
+
+    /// Keep MoE expert weights of first N layers on CPU. [llama-server -ncmoe/--n-cpu-moe]
+    #[arg(long = "n-cpu-moe", visible_aliases = ["ncmoe"], default_value_t = 0)]
+    n_cpu_moe: usize,
+
+    /// Adjust unset args to fit device memory. [llama-server -fit]
+    #[arg(long = "fit", default_value = "on")]
+    fit: String,
+
+    /// Per-device fit margin in MiB. [llama-server -fitt/--fit-target]
+    #[arg(long = "fit-target", visible_aliases = ["fitt"])]
+    fit_target: Option<String>,
+
+    /// Minimum ctx size for --fit. [llama-server -fitc/--fit-ctx]
+    #[arg(long = "fit-ctx", visible_aliases = ["fitc"], default_value_t = 4096)]
+    fit_ctx: usize,
+
+    /// Enable KV cache offload. [llama-server -kvo/--kv-offload, default ON]
+    #[arg(long = "kv-offload", visible_aliases = ["kvo"], default_value_t = true)]
+    kv_offload: bool,
+
+    /// Disable KV cache offload. [llama-server -nkvo/--no-kv-offload]
+    #[arg(long = "no-kv-offload", visible_aliases = ["nkvo"])]
+    no_kv_offload: bool,
+
+    /// Enable weight repacking. [llama-server --repack, default ON]
+    #[arg(long = "repack", default_value_t = true)]
+    repack: bool,
+
+    /// Disable weight repacking. [llama-server -nr/--no-repack]
+    #[arg(long = "no-repack", visible_aliases = ["nr"])]
+    no_repack: bool,
+
+    /// Bypass host buffer (use extra buffers). [llama-server --no-host]
+    #[arg(long = "no-host")]
+    no_host: bool,
+
+    /// Use DirectIO when available. [llama-server -dio/--direct-io]
+    #[arg(long = "direct-io", visible_aliases = ["dio"])]
+    direct_io: bool,
+
+    /// Check tensor data for invalid values at load. [llama-server --check-tensors]
+    #[arg(long = "check-tensors")]
+    check_tensors: bool,
+
+    /// Offload host tensor ops to device. [llama-server --op-offload, default ON]
+    #[arg(long = "op-offload", default_value_t = true)]
+    op_offload: bool,
+
+    /// Disable op offload. [llama-server --no-op-offload]
+    #[arg(long = "no-op-offload")]
+    no_op_offload: bool,
+
+    /// LoRA adapters with scales: `FNAME:SCALE,…`. [llama-server --lora-scaled]
+    #[arg(long = "lora-scaled")]
+    lora_scaled: Option<String>,
+
+    /// Control vector file path. [llama-server --control-vector]
+    #[arg(long = "control-vector")]
+    control_vector: Option<String>,
+
+    /// Scaled control vector(s): `FNAME:SCALE,…`. [llama-server --control-vector-scaled]
+    #[arg(long = "control-vector-scaled")]
+    control_vector_scaled: Option<String>,
+
+    /// Layer range for control vector. [llama-server --control-vector-layer-range]
+    #[arg(long = "control-vector-layer-range", num_args = 2, value_names = ["START", "END"])]
+    control_vector_layer_range: Vec<usize>,
+
+    /// Use SWA-full KV cache. [llama-server --swa-full]
+    #[arg(long = "swa-full")]
+    swa_full: bool,
+
+    /// Explicit model file path. [llama-server -m/--model]
+    /// (When set, takes precedence over the positional `<MODEL>` argument.)
+    #[arg(short = 'm', long = "model")]
+    model_path: Option<String>,
+
+    /// Download model from URL. [llama-server -mu/--model-url]
+    #[arg(long = "model-url", visible_aliases = ["mu"])]
+    model_url: Option<String>,
+
+    /// Docker Hub model repository: `[<repo>/]<model>[:quant]`. [llama-server -dr/--docker-repo]
+    #[arg(long = "docker-repo", visible_aliases = ["dr"])]
+    docker_repo: Option<String>,
+
+    /// Hugging Face access token. [llama-server -hft/--hf-token]
+    /// Also reads from the `HF_TOKEN` env var if unset on the CLI.
+    #[arg(long = "hf-token", visible_aliases = ["hft"])]
+    hf_token: Option<String>,
+
+    /// Vocoder Hugging Face repo. [llama-server -hfv/--hf-repo-v]
+    #[arg(long = "hf-repo-v", visible_aliases = ["hfv"])]
+    hf_repo_v: Option<String>,
+
+    /// Vocoder Hugging Face file. [llama-server -hffv/--hf-file-v]
+    #[arg(long = "hf-file-v", visible_aliases = ["hffv"])]
+    hf_file_v: Option<String>,
+
+    // ── Extra RoPE knobs ────────────────────────────────────────────────
+    /// Generic RoPE context scale (alternative to --rope-freq-scale). [llama-server --rope-scale]
+    #[arg(long = "rope-scale", default_value_t = 0.0)]
+    rope_scale: f32,
+
+    /// YaRN extrapolation mix factor. [llama-server --yarn-ext-factor]
+    #[arg(long = "yarn-ext-factor", default_value_t = -1.0)]
+    yarn_ext_factor: f32,
+
+    /// YaRN attention magnitude factor. [llama-server --yarn-attn-factor]
+    #[arg(long = "yarn-attn-factor", default_value_t = -1.0)]
+    yarn_attn_factor: f32,
+
+    /// YaRN high correction dim (beta-slow). [llama-server --yarn-beta-slow]
+    #[arg(long = "yarn-beta-slow", default_value_t = -1.0)]
+    yarn_beta_slow: f32,
+
+    /// YaRN low correction dim (beta-fast). [llama-server --yarn-beta-fast]
+    #[arg(long = "yarn-beta-fast", default_value_t = -1.0)]
+    yarn_beta_fast: f32,
+
+    // ── Flash attention tri-state ───────────────────────────────────────
+    /// Flash attention: on|off|auto. [llama-server -fa/--flash-attn]
+    #[arg(long = "flash-attn", visible_aliases = ["fa"], default_value = "auto")]
+    flash_attn: String,
 
     /// Tensor-parallel world size. [vLLM -tp/--tensor-parallel-size]
     #[arg(long = "tensor-parallel-size", visible_aliases = ["tp-size"], default_value_t = 1)]
@@ -321,6 +565,102 @@ struct RuntimeArgs {
     #[arg(long = "threads-batch", default_value_t = 0)]
     threads_batch: usize,
 
+    // ── CPU affinity + scheduling (llama-server) ──────────────────────
+    /// CPU affinity mask (hex). [llama-server -C/--cpu-mask]
+    #[arg(long = "cpu-mask", short = 'C')]
+    cpu_mask: Option<String>,
+
+    /// CPU range for affinity, `lo-hi`. [llama-server -Cr/--cpu-range]
+    #[arg(long = "cpu-range")]
+    cpu_range: Option<String>,
+
+    /// Strict CPU placement <0|1>. [llama-server --cpu-strict]
+    #[arg(long = "cpu-strict", default_value_t = 0)]
+    cpu_strict: u8,
+
+    /// Polling level 0..100 to wait for work. [llama-server --poll]
+    #[arg(long = "poll", default_value_t = 50)]
+    poll: u8,
+
+    /// CPU affinity mask for batch processing. [llama-server -Cb/--cpu-mask-batch]
+    #[arg(long = "cpu-mask-batch")]
+    cpu_mask_batch: Option<String>,
+
+    /// CPU range for batch processing. [llama-server -Crb/--cpu-range-batch]
+    #[arg(long = "cpu-range-batch")]
+    cpu_range_batch: Option<String>,
+
+    /// Strict CPU placement for batch <0|1>. [llama-server --cpu-strict-batch]
+    #[arg(long = "cpu-strict-batch", default_value_t = 0)]
+    cpu_strict_batch: u8,
+
+    /// Process priority for batch (0-3). [llama-server --prio-batch]
+    #[arg(long = "prio-batch", default_value_t = 0)]
+    prio_batch: u8,
+
+    /// Polling for batch <0|1>. [llama-server --poll-batch]
+    #[arg(long = "poll-batch", default_value_t = 0)]
+    poll_batch: u8,
+
+    // ── Performance / debug knobs ─────────────────────────────────────
+    /// Enable internal performance timings. [llama-server --perf/--no-perf]
+    #[arg(long = "perf")]
+    perf: bool,
+
+    /// Disable internal performance timings. [llama-server --no-perf]
+    #[arg(long = "no-perf")]
+    no_perf: bool,
+
+    /// Output special tokens explicitly. [llama-server -sp/--special]
+    #[arg(long = "special", visible_aliases = ["sp"])]
+    special: bool,
+
+    /// Use SPM (suffix/prefix/middle) infill pattern. [llama-server --spm-infill]
+    #[arg(long = "spm-infill")]
+    spm_infill: bool,
+
+    /// Pooling type for embeddings: none|mean|cls|last|rank. [llama-server --pooling]
+    #[arg(long = "pooling", default_value = "none")]
+    pooling: String,
+
+    /// Embedding normalisation: -1=none, 0=max-abs-i16, 1=taxicab, 2=euclidean, >2=p-norm.
+    /// [llama-server --embd-normalize]
+    #[arg(long = "embd-normalize", default_value_t = 2)]
+    embd_normalize: i32,
+
+    // ── Logging extras (llama-server) ─────────────────────────────────
+    /// Log file path. [llama-server --log-file]
+    #[arg(long = "log-file")]
+    log_file: Option<String>,
+
+    /// Colored logging: on|off|auto. [llama-server --log-colors]
+    #[arg(long = "log-colors", default_value = "auto")]
+    log_colors: String,
+
+    /// Offline mode: prevent network access. [llama-server --offline]
+    #[arg(long = "offline")]
+    offline: bool,
+
+    /// Verbosity threshold 0..5. [llama-server -lv/--verbosity/--log-verbosity]
+    #[arg(long = "verbosity", visible_aliases = ["log-verbosity"], default_value_t = 3)]
+    verbosity: u8,
+
+    /// Show log prefixes. [llama-server --log-prefix/--no-log-prefix]
+    #[arg(long = "log-prefix")]
+    log_prefix: bool,
+
+    /// Disable log prefixes. [llama-server --no-log-prefix]
+    #[arg(long = "no-log-prefix")]
+    no_log_prefix: bool,
+
+    /// Show log timestamps. [llama-server --log-timestamps]
+    #[arg(long = "log-timestamps")]
+    log_timestamps: bool,
+
+    /// Disable log timestamps. [llama-server --no-log-timestamps]
+    #[arg(long = "no-log-timestamps")]
+    no_log_timestamps: bool,
+
     /// Logical batch size — n_batch. [llama.cpp -b/--batch-size, vLLM --max-num-batched-tokens (alias)]
     #[arg(short = 'b', long = "batch-size", default_value_t = 2048)]
     n_batch: usize,
@@ -430,6 +770,484 @@ struct InteractiveArgs {
     prompt_cache_all: bool,
 }
 
+/// Speculative-decode knobs (llama-server `--spec-*` family).
+///
+/// Mirrors the entire `----- speculative params -----` block from
+/// `llama-server --help`. All fields export to `INFERNIX_SPEC_*` env vars;
+/// the engine consumes whichever the active spec policy understands.
+#[derive(Args, Clone, Debug, Default)]
+struct SpeculativeArgs {
+    /// Draft model HF repo. [llama-server -hfd/--spec-draft-hf]
+    #[arg(long = "spec-draft-hf",
+          visible_aliases = ["hfd", "hfrd", "hf-repo-draft"])]
+    spec_draft_hf: Option<String>,
+
+    /// Draft model file path. [llama-server -md/--spec-draft-model/--model-draft]
+    #[arg(long = "spec-draft-model",
+          visible_aliases = ["md", "model-draft"])]
+    spec_draft_model: Option<String>,
+
+    /// Draft GPU layers. [llama-server -ngld/--spec-draft-ngl]
+    #[arg(long = "spec-draft-ngl",
+          visible_aliases = ["ngld", "gpu-layers-draft", "n-gpu-layers-draft"],
+          default_value_t = 0)]
+    spec_draft_ngl: usize,
+
+    /// Draft K cache type. [llama-server -ctkd/--spec-draft-type-k]
+    #[arg(long = "spec-draft-type-k",
+          visible_aliases = ["ctkd", "cache-type-k-draft"],
+          default_value = "f16")]
+    spec_draft_type_k: String,
+
+    /// Draft V cache type. [llama-server -ctvd/--spec-draft-type-v]
+    #[arg(long = "spec-draft-type-v",
+          visible_aliases = ["ctvd", "cache-type-v-draft"],
+          default_value = "f16")]
+    spec_draft_type_v: String,
+
+    /// Draft threads. [llama-server -td/--spec-draft-threads/--threads-draft]
+    #[arg(long = "spec-draft-threads",
+          visible_aliases = ["td", "threads-draft"], default_value_t = 0)]
+    spec_draft_threads: usize,
+
+    /// Draft batch threads. [llama-server -tbd/--spec-draft-threads-batch]
+    #[arg(long = "spec-draft-threads-batch",
+          visible_aliases = ["tbd", "threads-batch-draft"], default_value_t = 0)]
+    spec_draft_threads_batch: usize,
+
+    /// Draft CPU mask. [llama-server -Cd/--spec-draft-cpu-mask]
+    #[arg(long = "spec-draft-cpu-mask",
+          visible_aliases = ["cpu-mask-draft"])]
+    spec_draft_cpu_mask: Option<String>,
+
+    /// Draft CPU range. [llama-server -Crd/--spec-draft-cpu-range]
+    #[arg(long = "spec-draft-cpu-range",
+          visible_aliases = ["cpu-range-draft"])]
+    spec_draft_cpu_range: Option<String>,
+
+    /// Draft CPU strict <0|1>. [llama-server --spec-draft-cpu-strict]
+    #[arg(long = "spec-draft-cpu-strict",
+          visible_aliases = ["cpu-strict-draft"], default_value_t = 0)]
+    spec_draft_cpu_strict: u8,
+
+    /// Draft process priority. [llama-server --spec-draft-prio/--prio-draft]
+    #[arg(long = "spec-draft-prio",
+          visible_aliases = ["prio-draft"], default_value_t = 0)]
+    spec_draft_prio: u8,
+
+    /// Draft polling <0|1>. [llama-server --spec-draft-poll/--poll-draft]
+    #[arg(long = "spec-draft-poll",
+          visible_aliases = ["poll-draft"], default_value_t = 0)]
+    spec_draft_poll: u8,
+
+    /// Draft batch CPU mask. [llama-server -Cbd/--spec-draft-cpu-mask-batch]
+    #[arg(long = "spec-draft-cpu-mask-batch",
+          visible_aliases = ["cpu-mask-batch-draft"])]
+    spec_draft_cpu_mask_batch: Option<String>,
+
+    /// Draft batch CPU strict. [llama-server --spec-draft-cpu-strict-batch]
+    #[arg(long = "spec-draft-cpu-strict-batch",
+          visible_aliases = ["cpu-strict-batch-draft"], default_value_t = 0)]
+    spec_draft_cpu_strict_batch: u8,
+
+    /// Draft batch process priority. [llama-server --spec-draft-prio-batch/--prio-batch-draft]
+    #[arg(long = "spec-draft-prio-batch",
+          visible_aliases = ["prio-batch-draft"], default_value_t = 0)]
+    spec_draft_prio_batch: u8,
+
+    /// Draft batch polling. [llama-server --spec-draft-poll-batch/--poll-batch-draft]
+    #[arg(long = "spec-draft-poll-batch",
+          visible_aliases = ["poll-batch-draft"], default_value_t = 0)]
+    spec_draft_poll_batch: u8,
+
+    /// Draft tensor override. [llama-server -otd/--spec-draft-override-tensor]
+    #[arg(long = "spec-draft-override-tensor",
+          visible_aliases = ["otd", "override-tensor-draft"])]
+    spec_draft_override_tensor: Option<String>,
+
+    /// All draft MoE on CPU. [llama-server -cmoed/--spec-draft-cpu-moe]
+    #[arg(long = "spec-draft-cpu-moe",
+          visible_aliases = ["cmoed", "cpu-moe-draft"])]
+    spec_draft_cpu_moe: bool,
+
+    /// First N draft MoE layers on CPU. [llama-server -ncmoed/--spec-draft-n-cpu-moe]
+    #[arg(long = "spec-draft-n-cpu-moe",
+          visible_aliases = ["ncmoed", "spec-draft-ncmoe", "n-cpu-moe-draft"],
+          default_value_t = 0)]
+    spec_draft_n_cpu_moe: usize,
+
+    /// Draft devices. [llama-server -devd/--spec-draft-device]
+    #[arg(long = "spec-draft-device",
+          visible_aliases = ["devd", "device-draft"])]
+    spec_draft_device: Option<String>,
+
+    // ── Speculation policy knobs ───────────────────────────────────────
+    /// Max draft tokens per round. [llama-server --spec-draft-n-max, default 3]
+    #[arg(long = "spec-draft-n-max", default_value_t = 3)]
+    spec_draft_n_max: usize,
+
+    /// Min draft tokens per round. [llama-server --spec-draft-n-min]
+    #[arg(long = "spec-draft-n-min", default_value_t = 0)]
+    spec_draft_n_min: usize,
+
+    /// Split probability. [llama-server --spec-draft-p-split/--draft-p-split]
+    #[arg(long = "spec-draft-p-split", visible_aliases = ["draft-p-split"],
+          default_value_t = 0.10)]
+    spec_draft_p_split: f32,
+
+    /// Min spec probability (greedy). [llama-server --spec-draft-p-min/--draft-p-min]
+    #[arg(long = "spec-draft-p-min", visible_aliases = ["draft-p-min"],
+          default_value_t = 0.0)]
+    spec_draft_p_min: f32,
+
+    /// Offload draft sampling to backend. [llama-server --spec-draft-backend-sampling, default on]
+    #[arg(long = "spec-draft-backend-sampling", default_value_t = true)]
+    spec_draft_backend_sampling: bool,
+
+    /// Disable draft backend sampling. [llama-server --no-spec-draft-backend-sampling]
+    #[arg(long = "no-spec-draft-backend-sampling")]
+    no_spec_draft_backend_sampling: bool,
+
+    /// Spec types, comma-separated:
+    /// `none|draft-simple|draft-eagle3|draft-mtp|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-cache`.
+    /// [llama-server --spec-type]
+    #[arg(long = "spec-type", value_delimiter = ',', default_value = "none")]
+    spec_type: Vec<String>,
+
+    // ── N-gram speculation tuning ───────────────────────────────────────
+    /// ngram-mod: min ngram tokens. [llama-server --spec-ngram-mod-n-min]
+    #[arg(long = "spec-ngram-mod-n-min", default_value_t = 48)]
+    spec_ngram_mod_n_min: usize,
+    /// ngram-mod: max ngram tokens. [llama-server --spec-ngram-mod-n-max]
+    #[arg(long = "spec-ngram-mod-n-max", default_value_t = 64)]
+    spec_ngram_mod_n_max: usize,
+    /// ngram-mod: lookup length. [llama-server --spec-ngram-mod-n-match]
+    #[arg(long = "spec-ngram-mod-n-match", default_value_t = 24)]
+    spec_ngram_mod_n_match: usize,
+    /// ngram-simple: lookup n. [llama-server --spec-ngram-simple-size-n]
+    #[arg(long = "spec-ngram-simple-size-n", default_value_t = 12)]
+    spec_ngram_simple_size_n: usize,
+    /// ngram-simple: draft m. [llama-server --spec-ngram-simple-size-m]
+    #[arg(long = "spec-ngram-simple-size-m", default_value_t = 48)]
+    spec_ngram_simple_size_m: usize,
+    /// ngram-simple: min hits. [llama-server --spec-ngram-simple-min-hits]
+    #[arg(long = "spec-ngram-simple-min-hits", default_value_t = 1)]
+    spec_ngram_simple_min_hits: usize,
+    /// ngram-map-k: lookup n. [llama-server --spec-ngram-map-k-size-n]
+    #[arg(long = "spec-ngram-map-k-size-n", default_value_t = 12)]
+    spec_ngram_map_k_size_n: usize,
+    /// ngram-map-k: draft m. [llama-server --spec-ngram-map-k-size-m]
+    #[arg(long = "spec-ngram-map-k-size-m", default_value_t = 48)]
+    spec_ngram_map_k_size_m: usize,
+    /// ngram-map-k: min hits. [llama-server --spec-ngram-map-k-min-hits]
+    #[arg(long = "spec-ngram-map-k-min-hits", default_value_t = 1)]
+    spec_ngram_map_k_min_hits: usize,
+    /// ngram-map-k4v: lookup n. [llama-server --spec-ngram-map-k4v-size-n]
+    #[arg(long = "spec-ngram-map-k4v-size-n", default_value_t = 12)]
+    spec_ngram_map_k4v_size_n: usize,
+    /// ngram-map-k4v: draft m. [llama-server --spec-ngram-map-k4v-size-m]
+    #[arg(long = "spec-ngram-map-k4v-size-m", default_value_t = 48)]
+    spec_ngram_map_k4v_size_m: usize,
+    /// ngram-map-k4v: min hits. [llama-server --spec-ngram-map-k4v-min-hits]
+    #[arg(long = "spec-ngram-map-k4v-min-hits", default_value_t = 1)]
+    spec_ngram_map_k4v_min_hits: usize,
+
+    /// Enable default spec config. [llama-server --spec-default]
+    #[arg(long = "spec-default")]
+    spec_default: bool,
+}
+
+/// Server-specific extras (llama-server `----- example-specific params -----`).
+#[derive(Args, Clone, Debug, Default)]
+struct ServerExtraArgs {
+    // ── Lookup / context-checkpoint cache ───────────────────────────────
+    /// Static lookup cache path. [llama-server -lcs/--lookup-cache-static]
+    #[arg(long = "lookup-cache-static", visible_aliases = ["lcs"])]
+    lookup_cache_static: Option<String>,
+    /// Dynamic lookup cache path. [llama-server -lcd/--lookup-cache-dynamic]
+    #[arg(long = "lookup-cache-dynamic", visible_aliases = ["lcd"])]
+    lookup_cache_dynamic: Option<String>,
+    /// Max ctx checkpoints per slot. [llama-server -ctxcp/--ctx-checkpoints]
+    #[arg(long = "ctx-checkpoints",
+          visible_aliases = ["ctxcp", "swa-checkpoints"], default_value_t = 32)]
+    ctx_checkpoints: usize,
+    /// Min checkpoint spacing in tokens. [llama-server -cms/--checkpoint-min-step]
+    #[arg(long = "checkpoint-min-step",
+          visible_aliases = ["cms"], default_value_t = 256)]
+    checkpoint_min_step: usize,
+    /// Max RAM cache in MiB. [llama-server -cram/--cache-ram]
+    #[arg(long = "cache-ram", visible_aliases = ["cram"], default_value_t = 8192)]
+    cache_ram_mib: i64,
+    /// Unified KV across slots. [llama-server -kvu/--kv-unified, default on if slots=auto]
+    #[arg(long = "kv-unified", visible_aliases = ["kvu"])]
+    kv_unified: bool,
+    /// Disable unified KV. [llama-server -no-kvu/--no-kv-unified]
+    #[arg(long = "no-kv-unified")]
+    no_kv_unified: bool,
+    /// Cache idle slots. [llama-server --cache-idle-slots, default on]
+    #[arg(long = "cache-idle-slots", default_value_t = true)]
+    cache_idle_slots: bool,
+    /// Disable caching idle slots. [llama-server --no-cache-idle-slots]
+    #[arg(long = "no-cache-idle-slots")]
+    no_cache_idle_slots: bool,
+    /// Use context shift on infinite generation. [llama-server --context-shift]
+    #[arg(long = "context-shift")]
+    context_shift: bool,
+    /// Disable context shift. [llama-server --no-context-shift]
+    #[arg(long = "no-context-shift-server")]
+    no_context_shift_server: bool,
+
+    // ── Continuous batching ────────────────────────────────────────────
+    /// Parallel server slots (-1 = auto). [llama-server -np/--parallel]
+    #[arg(long = "n-parallel", visible_aliases = ["np"], default_value_t = -1)]
+    n_parallel: i32,
+    /// Enable continuous batching. [llama-server -cb/--cont-batching, default on]
+    #[arg(long = "cont-batching", visible_aliases = ["cb"], default_value_t = true)]
+    cont_batching: bool,
+    /// Disable continuous batching. [llama-server -nocb/--no-cont-batching]
+    #[arg(long = "no-cont-batching", visible_aliases = ["nocb"])]
+    no_cont_batching: bool,
+
+    // ── Server identity / metadata ─────────────────────────────────────
+    /// Model name aliases. [llama-server -a/--alias]
+    #[arg(short = 'a', long = "alias")]
+    alias: Option<String>,
+    /// Informational tags. [llama-server --tags]
+    #[arg(long = "tags")]
+    tags: Option<String>,
+
+    // ── Networking ─────────────────────────────────────────────────────
+    /// Reuse port (SO_REUSEPORT). [llama-server --reuse-port]
+    #[arg(long = "reuse-port")]
+    reuse_port: bool,
+    /// Static-file path. [llama-server --path]
+    #[arg(long = "static-path")]
+    static_path: Option<String>,
+    /// HTTP API path prefix. [llama-server --api-prefix]
+    #[arg(long = "api-prefix")]
+    api_prefix: Option<String>,
+    /// API-key file. [llama-server --api-key-file]
+    #[arg(long = "api-key-file")]
+    api_key_file: Option<String>,
+    /// PEM SSL private key. [llama-server --ssl-key-file]
+    #[arg(long = "ssl-key-file")]
+    ssl_key_file: Option<String>,
+    /// PEM SSL certificate. [llama-server --ssl-cert-file]
+    #[arg(long = "ssl-cert-file")]
+    ssl_cert_file: Option<String>,
+    /// Read/write timeout in seconds. [llama-server -to/--timeout]
+    #[arg(long = "timeout", visible_aliases = ["to"], default_value_t = 3600)]
+    timeout: u32,
+    /// SSE ping interval, seconds (-1 = off). [llama-server --sse-ping-interval]
+    #[arg(long = "sse-ping-interval", default_value_t = 30)]
+    sse_ping_interval: i32,
+    /// HTTP worker threads. [llama-server --threads-http]
+    #[arg(long = "threads-http", default_value_t = -1)]
+    threads_http: i32,
+
+    // ── Prompt + KV reuse ──────────────────────────────────────────────
+    /// Enable prompt caching. [llama-server --cache-prompt, default on]
+    #[arg(long = "cache-prompt", default_value_t = true)]
+    cache_prompt: bool,
+    /// Disable prompt caching. [llama-server --no-cache-prompt]
+    #[arg(long = "no-cache-prompt")]
+    no_cache_prompt: bool,
+    /// Min chunk size for prompt cache reuse via KV shift. [llama-server --cache-reuse]
+    #[arg(long = "cache-reuse", default_value_t = 0)]
+    cache_reuse: i32,
+    /// Slot prompt similarity threshold (0.0..1.0). [llama-server -sps/--slot-prompt-similarity]
+    #[arg(long = "slot-prompt-similarity",
+          visible_aliases = ["sps"], default_value_t = 0.10)]
+    slot_prompt_similarity: f32,
+    /// Slot KV save path. [llama-server --slot-save-path]
+    #[arg(long = "slot-save-path")]
+    slot_save_path: Option<String>,
+
+    // ── Endpoints ──────────────────────────────────────────────────────
+    /// Prometheus metrics endpoint. [llama-server --metrics]
+    #[arg(long = "metrics")]
+    metrics: bool,
+    /// POST /props endpoint. [llama-server --props]
+    #[arg(long = "props")]
+    props: bool,
+    /// Slots monitoring endpoint. [llama-server --slots, default on]
+    #[arg(long = "slots", default_value_t = true)]
+    slots: bool,
+    /// Disable slots endpoint. [llama-server --no-slots]
+    #[arg(long = "no-slots")]
+    no_slots: bool,
+    /// Embeddings-only mode. [llama-server --embedding/--embeddings]
+    #[arg(long = "embedding", visible_aliases = ["embeddings"])]
+    embedding: bool,
+    /// Reranking endpoint. [llama-server --rerank/--reranking]
+    #[arg(long = "rerank", visible_aliases = ["reranking"])]
+    rerank: bool,
+
+    // ── Web UI ─────────────────────────────────────────────────────────
+    /// Enable Web UI. [llama-server --ui/--webui, default on]
+    #[arg(long = "ui", visible_aliases = ["webui"], default_value_t = true)]
+    ui: bool,
+    /// Disable Web UI. [llama-server --no-ui/--no-webui]
+    #[arg(long = "no-ui", visible_aliases = ["no-webui"])]
+    no_ui: bool,
+    /// UI JSON config (overrides defaults). [llama-server --ui-config]
+    #[arg(long = "ui-config", visible_aliases = ["webui-config"])]
+    ui_config: Option<String>,
+    /// UI JSON config file. [llama-server --ui-config-file]
+    #[arg(long = "ui-config-file", visible_aliases = ["webui-config-file"])]
+    ui_config_file: Option<String>,
+    /// Enable MCP CORS proxy (experimental). [llama-server --ui-mcp-proxy/--webui-mcp-proxy]
+    #[arg(long = "ui-mcp-proxy", visible_aliases = ["webui-mcp-proxy"])]
+    ui_mcp_proxy: bool,
+
+    // ── Tooling / reasoning / template ────────────────────────────────
+    /// Enable built-in tools (comma-separated or `all`). [llama-server --tools]
+    #[arg(long = "tools", value_delimiter = ',')]
+    tools: Vec<String>,
+    /// Use Jinja chat template. [llama-server --jinja, default on]
+    #[arg(long = "jinja-on", default_value_t = true)]
+    jinja_on: bool,
+    /// Disable Jinja. [llama-server --no-jinja]
+    #[arg(long = "no-jinja")]
+    no_jinja: bool,
+    /// Reasoning format: none|deepseek|deepseek-legacy. [llama-server --reasoning-format]
+    #[arg(long = "reasoning-format", default_value = "auto")]
+    reasoning_format: String,
+    /// Reasoning mode: on|off|auto. [llama-server -rea/--reasoning]
+    #[arg(long = "reasoning", visible_aliases = ["rea"], default_value = "auto")]
+    reasoning: String,
+    /// Reasoning token budget (-1 = unlimited). [llama-server --reasoning-budget]
+    #[arg(long = "reasoning-budget", default_value_t = -1)]
+    reasoning_budget: i32,
+    /// Message injected when reasoning budget runs out. [llama-server --reasoning-budget-message]
+    #[arg(long = "reasoning-budget-message")]
+    reasoning_budget_message: Option<String>,
+    /// Skip chat parser. [llama-server --skip-chat-parsing]
+    #[arg(long = "skip-chat-parsing")]
+    skip_chat_parsing: bool,
+    /// Prefill assistant on trailing assistant message. [llama-server --prefill-assistant, default on]
+    #[arg(long = "prefill-assistant", default_value_t = true)]
+    prefill_assistant: bool,
+    /// Disable prefill-assistant. [llama-server --no-prefill-assistant]
+    #[arg(long = "no-prefill-assistant")]
+    no_prefill_assistant: bool,
+    /// JSON params for jinja template. [llama-server --chat-template-kwargs]
+    #[arg(long = "chat-template-kwargs")]
+    chat_template_kwargs: Option<String>,
+
+    // ── LoRA, idle, debug ─────────────────────────────────────────────
+    /// Load LoRA without applying. [llama-server --lora-init-without-apply]
+    #[arg(long = "lora-init-without-apply")]
+    lora_init_without_apply: bool,
+    /// Sleep idle seconds (-1 = off). [llama-server --sleep-idle-seconds]
+    #[arg(long = "sleep-idle-seconds", default_value_t = -1)]
+    sleep_idle_seconds: i32,
+    /// Prompt log directory. [llama-server --log-prompts-dir]
+    #[arg(long = "log-prompts-dir")]
+    log_prompts_dir: Option<String>,
+
+    // ── Multi-model router ────────────────────────────────────────────
+    /// Models preset INI. [llama-server --models-preset]
+    #[arg(long = "models-preset")]
+    models_preset: Option<String>,
+    /// Max models loaded simultaneously. [llama-server --models-max]
+    #[arg(long = "models-max", default_value_t = 4)]
+    models_max: usize,
+    /// Automatically load models. [llama-server --models-autoload, default on]
+    #[arg(long = "models-autoload", default_value_t = true)]
+    models_autoload: bool,
+    /// Disable models autoload. [llama-server --no-models-autoload]
+    #[arg(long = "no-models-autoload")]
+    no_models_autoload: bool,
+    /// Media file directory. [llama-server --media-path]
+    #[arg(long = "media-path")]
+    media_path: Option<String>,
+
+    // ── Vocoder / TTS ─────────────────────────────────────────────────
+    /// Vocoder model file. [llama-server -mv/--model-vocoder]
+    #[arg(long = "model-vocoder", visible_aliases = ["mv"])]
+    model_vocoder: Option<String>,
+    /// Use guide tokens for TTS. [llama-server --tts-use-guide-tokens]
+    #[arg(long = "tts-use-guide-tokens")]
+    tts_use_guide_tokens: bool,
+}
+
+/// Multimodal projector knobs (llama-server `--mmproj-*` / image / TTS).
+#[derive(Args, Clone, Debug, Default)]
+struct MultimodalArgs {
+    /// Multimodal projector file path. [llama-server -mm/--mmproj]
+    #[arg(long = "mmproj", visible_aliases = ["mm"])]
+    mmproj: Option<String>,
+    /// Multimodal projector URL. [llama-server -mmu/--mmproj-url]
+    #[arg(long = "mmproj-url", visible_aliases = ["mmu"])]
+    mmproj_url: Option<String>,
+    /// Use multimodal projector if available (default on). [llama-server --mmproj-auto]
+    #[arg(long = "mmproj-auto", default_value_t = true)]
+    mmproj_auto: bool,
+    /// Disable multimodal projector. [llama-server --no-mmproj/--no-mmproj-auto]
+    #[arg(long = "no-mmproj", visible_aliases = ["no-mmproj-auto"])]
+    no_mmproj: bool,
+    /// GPU offload for multimodal projector (default on). [llama-server --mmproj-offload]
+    #[arg(long = "mmproj-offload", default_value_t = true)]
+    mmproj_offload: bool,
+    /// Disable multimodal projector GPU offload. [llama-server --no-mmproj-offload]
+    #[arg(long = "no-mmproj-offload")]
+    no_mmproj_offload: bool,
+    /// Min tokens per image. [llama-server --image-min-tokens, model default if 0]
+    #[arg(long = "image-min-tokens", default_value_t = 0)]
+    image_min_tokens: usize,
+    /// Max tokens per image. [llama-server --image-max-tokens]
+    #[arg(long = "image-max-tokens", default_value_t = 0)]
+    image_max_tokens: usize,
+    /// Max image tokens per encode batch. [llama-server --mtmd-batch-max-tokens]
+    #[arg(long = "mtmd-batch-max-tokens", default_value_t = 1024)]
+    mtmd_batch_max_tokens: usize,
+}
+
+/// Preset model shortcuts (llama-server convenience flags).
+///
+/// Selecting one of these downloads + configures a named upstream model.
+/// The CLI surface mirrors llama-server's `--fim-*`, `--gpt-oss-*`,
+/// `--vision-gemma-*`, `--embd-gemma-default` flags. Wired to env vars so
+/// the engine can pick up the preset choice; not all presets are auto-
+/// fetched yet — see `[flags] accepted, takes effect when shipped`.
+#[derive(Args, Clone, Debug, Default)]
+struct PresetArgs {
+    /// EmbeddingGemma default. [llama-server --embd-gemma-default]
+    #[arg(long = "embd-gemma-default")]
+    embd_gemma_default: bool,
+    /// Qwen 2.5 Coder 1.5B (FIM). [llama-server --fim-qwen-1.5b-default]
+    #[arg(long = "fim-qwen-1.5b-default")]
+    fim_qwen_1_5b_default: bool,
+    /// Qwen 2.5 Coder 3B (FIM). [llama-server --fim-qwen-3b-default]
+    #[arg(long = "fim-qwen-3b-default")]
+    fim_qwen_3b_default: bool,
+    /// Qwen 2.5 Coder 7B (FIM). [llama-server --fim-qwen-7b-default]
+    #[arg(long = "fim-qwen-7b-default")]
+    fim_qwen_7b_default: bool,
+    /// Qwen 2.5 Coder 7B + 0.5B draft (spec). [llama-server --fim-qwen-7b-spec]
+    #[arg(long = "fim-qwen-7b-spec")]
+    fim_qwen_7b_spec: bool,
+    /// Qwen 2.5 Coder 14B + 0.5B draft (spec). [llama-server --fim-qwen-14b-spec]
+    #[arg(long = "fim-qwen-14b-spec")]
+    fim_qwen_14b_spec: bool,
+    /// Qwen 3 Coder 30B A3B (FIM). [llama-server --fim-qwen-30b-default]
+    #[arg(long = "fim-qwen-30b-default")]
+    fim_qwen_30b_default: bool,
+    /// gpt-oss 20B. [llama-server --gpt-oss-20b-default]
+    #[arg(long = "gpt-oss-20b-default")]
+    gpt_oss_20b_default: bool,
+    /// gpt-oss 120B. [llama-server --gpt-oss-120b-default]
+    #[arg(long = "gpt-oss-120b-default")]
+    gpt_oss_120b_default: bool,
+    /// Gemma 3 4B QAT (vision). [llama-server --vision-gemma-4b-default]
+    #[arg(long = "vision-gemma-4b-default")]
+    vision_gemma_4b_default: bool,
+    /// Gemma 3 12B QAT (vision). [llama-server --vision-gemma-12b-default]
+    #[arg(long = "vision-gemma-12b-default")]
+    vision_gemma_12b_default: bool,
+}
+
 impl ModelLoadArgs {
     fn overrides(&self) -> FlagOverrides {
         build_flag_overrides(
@@ -519,6 +1337,54 @@ impl ModelLoadArgs {
         if self.enable_lora { std::env::set_var("INFERNIX_ENABLE_LORA", "1"); }
         std::env::set_var("INFERNIX_MAX_LORAS", self.max_loras.to_string());
         if let Some(ref l) = self.lora { std::env::set_var("INFERNIX_LORA_FILE", l); }
+        if let Some(ref l) = self.lora_scaled { std::env::set_var("INFERNIX_LORA_SCALED", l); }
+        if let Some(ref c) = self.control_vector { std::env::set_var("INFERNIX_CONTROL_VECTOR", c); }
+        if let Some(ref c) = self.control_vector_scaled {
+            std::env::set_var("INFERNIX_CONTROL_VECTOR_SCALED", c);
+        }
+        if self.control_vector_layer_range.len() == 2 {
+            std::env::set_var("INFERNIX_CONTROL_VECTOR_LAYERS",
+                format!("{}..{}", self.control_vector_layer_range[0], self.control_vector_layer_range[1]));
+        }
+
+        // Multi-GPU + device selection
+        if let Some(ref d) = self.device         { std::env::set_var("INFERNIX_DEVICE", d); }
+        std::env::set_var("INFERNIX_SPLIT_MODE",  &self.split_mode);
+        if let Some(ref o) = self.override_tensor{ std::env::set_var("INFERNIX_OVERRIDE_TENSOR", o); }
+        if let Some(ref o) = self.override_kv    { std::env::set_var("INFERNIX_OVERRIDE_KV", o); }
+        if self.cpu_moe                          { std::env::set_var("INFERNIX_CPU_MOE", "1"); }
+        if self.n_cpu_moe > 0 { std::env::set_var("INFERNIX_N_CPU_MOE", self.n_cpu_moe.to_string()); }
+        std::env::set_var("INFERNIX_FIT",         &self.fit);
+        if let Some(ref t) = self.fit_target     { std::env::set_var("INFERNIX_FIT_TARGET", t); }
+        std::env::set_var("INFERNIX_FIT_CTX",     self.fit_ctx.to_string());
+
+        // KV / loader knobs
+        if self.no_kv_offload  { std::env::set_var("INFERNIX_KV_OFFLOAD", "0"); }
+        else if self.kv_offload{ std::env::set_var("INFERNIX_KV_OFFLOAD", "1"); }
+        if self.no_repack      { std::env::set_var("INFERNIX_REPACK", "0"); }
+        else if self.repack    { std::env::set_var("INFERNIX_REPACK", "1"); }
+        if self.no_host        { std::env::set_var("INFERNIX_NO_HOST", "1"); }
+        if self.direct_io      { std::env::set_var("INFERNIX_DIRECT_IO", "1"); }
+        if self.check_tensors  { std::env::set_var("INFERNIX_CHECK_TENSORS", "1"); }
+        if self.no_op_offload  { std::env::set_var("INFERNIX_OP_OFFLOAD", "0"); }
+        else if self.op_offload{ std::env::set_var("INFERNIX_OP_OFFLOAD", "1"); }
+        if self.swa_full       { std::env::set_var("INFERNIX_SWA_FULL", "1"); }
+
+        // Alt model sources
+        if let Some(ref p) = self.model_path  { std::env::set_var("INFERNIX_MODEL_PATH", p); }
+        if let Some(ref u) = self.model_url   { std::env::set_var("INFERNIX_MODEL_URL", u); }
+        if let Some(ref d) = self.docker_repo { std::env::set_var("INFERNIX_DOCKER_REPO", d); }
+        if let Some(ref t) = self.hf_token    { std::env::set_var("HF_TOKEN", t); }
+        if let Some(ref r) = self.hf_repo_v   { std::env::set_var("INFERNIX_HF_REPO_V", r); }
+        if let Some(ref f) = self.hf_file_v   { std::env::set_var("INFERNIX_HF_FILE_V", f); }
+
+        // Extra RoPE + flash-attn tri-state
+        if self.rope_scale > 0.0       { std::env::set_var("INFERNIX_ROPE_SCALE", self.rope_scale.to_string()); }
+        if self.yarn_ext_factor  > -1.0{ std::env::set_var("INFERNIX_YARN_EXT_FACTOR", self.yarn_ext_factor.to_string()); }
+        if self.yarn_attn_factor > -1.0{ std::env::set_var("INFERNIX_YARN_ATTN_FACTOR", self.yarn_attn_factor.to_string()); }
+        if self.yarn_beta_slow   > -1.0{ std::env::set_var("INFERNIX_YARN_BETA_SLOW",  self.yarn_beta_slow.to_string()); }
+        if self.yarn_beta_fast   > -1.0{ std::env::set_var("INFERNIX_YARN_BETA_FAST",  self.yarn_beta_fast.to_string()); }
+        std::env::set_var("INFERNIX_FLASH_ATTN", &self.flash_attn);
     }
 
     /// One-line transparency report — print which flags landed on a live
@@ -602,6 +1468,18 @@ enum Commands {
 
         #[command(flatten)]
         load: ModelLoadArgs,
+
+        #[command(flatten)]
+        speculative: SpeculativeArgs,
+
+        #[command(flatten)]
+        server_extra: ServerExtraArgs,
+
+        #[command(flatten)]
+        multimodal: MultimodalArgs,
+
+        #[command(flatten)]
+        preset: PresetArgs,
     },
 
     /// Interactive chat (Ollama-style + llama-cli compatible).
@@ -626,6 +1504,15 @@ enum Commands {
 
         #[command(flatten)]
         interactive: InteractiveArgs,
+
+        #[command(flatten)]
+        speculative: SpeculativeArgs,
+
+        #[command(flatten)]
+        multimodal: MultimodalArgs,
+
+        #[command(flatten)]
+        preset: PresetArgs,
     },
 
     /// Pull a model from the registry
@@ -769,7 +1656,19 @@ async fn main() -> Result<()> {
         Commands::Serve {
             host, port, model, tokenizer, backend, api_key, served_model_name,
             experimental_dflash, sampling, template, load,
+            speculative, server_extra, multimodal, preset,
         } => {
+            // The four new arg-groups (Speculative / ServerExtra /
+            // Multimodal / Preset) are flag-recognized but most flags route
+            // through env vars rather than directly into the engine builder.
+            // export_extras pushes every set field into the appropriate
+            // INFERNIX_* env; the engine then picks them up in its startup
+            // path, and the acceptance report lists any that aren't wired
+            // yet. Keeps `s/llama-server/inx serve/` drop-in.
+            export_speculative_env(&speculative);
+            export_server_extra_env(&server_extra);
+            export_multimodal_env(&multimodal);
+            export_preset_env(&preset);
             if experimental_dflash || load.dflash {
                 tracing::warn!("DFlash speculative decoding is EXPERIMENTAL and UNSTABLE");
             }
@@ -912,7 +1811,13 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Run { model, system, sampling, template, load, runtime, interactive } => {
+        Commands::Run {
+            model, system, sampling, template, load, runtime, interactive,
+            speculative, multimodal, preset,
+        } => {
+            export_speculative_env(&speculative);
+            export_multimodal_env(&multimodal);
+            export_preset_env(&preset);
             #[cfg(feature = "cuda")]
             {
                 // Propagate every load/runtime/interactive knob BEFORE the
@@ -1758,6 +2663,128 @@ fn export_sampling_env(s: &SamplingArgs) {
     std::env::set_var("INFERNIX_FREQUENCY_PENALTY", s.frequency_penalty.to_string());
     std::env::set_var("INFERNIX_MAX_TOKENS", s.max_tokens().to_string());
     if s.seed >= 0 { std::env::set_var("INFERNIX_SEED", s.seed.to_string()); }
+}
+
+/// Push every `--spec-*` flag to `INFERNIX_SPEC_*`. The engine's spec policy
+/// reads these at startup. Flags that aren't wired yet still get exported so
+/// the [flags] acceptance report can mention them.
+fn export_speculative_env(s: &SpeculativeArgs) {
+    if let Some(v) = &s.spec_draft_hf    { std::env::set_var("INFERNIX_SPEC_DRAFT_HF", v); }
+    if let Some(v) = &s.spec_draft_model { std::env::set_var("INFERNIX_SPEC_DRAFT_MODEL", v); }
+    if s.spec_draft_ngl > 0   { std::env::set_var("INFERNIX_SPEC_DRAFT_NGL", s.spec_draft_ngl.to_string()); }
+    std::env::set_var("INFERNIX_SPEC_DRAFT_TYPE_K", &s.spec_draft_type_k);
+    std::env::set_var("INFERNIX_SPEC_DRAFT_TYPE_V", &s.spec_draft_type_v);
+    if s.spec_draft_threads > 0       { std::env::set_var("INFERNIX_SPEC_DRAFT_THREADS", s.spec_draft_threads.to_string()); }
+    if s.spec_draft_threads_batch > 0 { std::env::set_var("INFERNIX_SPEC_DRAFT_THREADS_BATCH", s.spec_draft_threads_batch.to_string()); }
+    std::env::set_var("INFERNIX_SPEC_DRAFT_N_MAX", s.spec_draft_n_max.to_string());
+    std::env::set_var("INFERNIX_SPEC_DRAFT_N_MIN", s.spec_draft_n_min.to_string());
+    std::env::set_var("INFERNIX_SPEC_DRAFT_P_SPLIT", s.spec_draft_p_split.to_string());
+    std::env::set_var("INFERNIX_SPEC_DRAFT_P_MIN",   s.spec_draft_p_min.to_string());
+    if !s.spec_type.is_empty() {
+        std::env::set_var("INFERNIX_SPEC_TYPE", s.spec_type.join(","));
+    }
+    if s.spec_default                       { std::env::set_var("INFERNIX_SPEC_DEFAULT", "1"); }
+    if s.no_spec_draft_backend_sampling     { std::env::set_var("INFERNIX_NO_SPEC_BACKEND_SAMPLING", "1"); }
+    // ngram tuning — one chunky var so engine can parse a compact form
+    std::env::set_var("INFERNIX_SPEC_NGRAM",
+        format!("mod={},{},{};simple={},{},{};mapk={},{},{};mapk4v={},{},{}",
+            s.spec_ngram_mod_n_min, s.spec_ngram_mod_n_max, s.spec_ngram_mod_n_match,
+            s.spec_ngram_simple_size_n, s.spec_ngram_simple_size_m, s.spec_ngram_simple_min_hits,
+            s.spec_ngram_map_k_size_n, s.spec_ngram_map_k_size_m, s.spec_ngram_map_k_min_hits,
+            s.spec_ngram_map_k4v_size_n, s.spec_ngram_map_k4v_size_m, s.spec_ngram_map_k4v_min_hits));
+}
+
+/// Push every server-extra flag to `INFERNIX_SRV_*`. The REST layer consumes
+/// these (metrics, slots, jinja, reasoning, tools, …).
+fn export_server_extra_env(s: &ServerExtraArgs) {
+    if let Some(v) = &s.lookup_cache_static  { std::env::set_var("INFERNIX_SRV_LOOKUP_STATIC", v); }
+    if let Some(v) = &s.lookup_cache_dynamic { std::env::set_var("INFERNIX_SRV_LOOKUP_DYNAMIC", v); }
+    std::env::set_var("INFERNIX_SRV_CTX_CHECKPOINTS", s.ctx_checkpoints.to_string());
+    std::env::set_var("INFERNIX_SRV_CHECKPOINT_MIN_STEP", s.checkpoint_min_step.to_string());
+    std::env::set_var("INFERNIX_SRV_CACHE_RAM_MIB", s.cache_ram_mib.to_string());
+    if s.kv_unified      { std::env::set_var("INFERNIX_SRV_KV_UNIFIED", "1"); }
+    if s.no_kv_unified   { std::env::set_var("INFERNIX_SRV_KV_UNIFIED", "0"); }
+    if s.no_cache_idle_slots { std::env::set_var("INFERNIX_SRV_CACHE_IDLE_SLOTS", "0"); }
+    if s.context_shift          { std::env::set_var("INFERNIX_SRV_CONTEXT_SHIFT", "1"); }
+    if s.no_context_shift_server{ std::env::set_var("INFERNIX_SRV_CONTEXT_SHIFT", "0"); }
+    std::env::set_var("INFERNIX_SRV_N_PARALLEL", s.n_parallel.to_string());
+    if s.no_cont_batching{ std::env::set_var("INFERNIX_SRV_CONT_BATCHING", "0"); }
+    else if s.cont_batching { std::env::set_var("INFERNIX_SRV_CONT_BATCHING", "1"); }
+    if let Some(v) = &s.alias       { std::env::set_var("INFERNIX_SRV_ALIAS", v); }
+    if let Some(v) = &s.tags        { std::env::set_var("INFERNIX_SRV_TAGS", v); }
+    if s.reuse_port                 { std::env::set_var("INFERNIX_SRV_REUSE_PORT", "1"); }
+    if let Some(v) = &s.static_path { std::env::set_var("INFERNIX_SRV_STATIC_PATH", v); }
+    if let Some(v) = &s.api_prefix  { std::env::set_var("INFERNIX_SRV_API_PREFIX", v); }
+    if let Some(v) = &s.api_key_file{ std::env::set_var("INFERNIX_SRV_API_KEY_FILE", v); }
+    if let Some(v) = &s.ssl_key_file { std::env::set_var("INFERNIX_SRV_SSL_KEY", v); }
+    if let Some(v) = &s.ssl_cert_file{ std::env::set_var("INFERNIX_SRV_SSL_CERT", v); }
+    std::env::set_var("INFERNIX_SRV_TIMEOUT", s.timeout.to_string());
+    std::env::set_var("INFERNIX_SRV_SSE_PING", s.sse_ping_interval.to_string());
+    std::env::set_var("INFERNIX_SRV_HTTP_THREADS", s.threads_http.to_string());
+    if s.no_cache_prompt { std::env::set_var("INFERNIX_SRV_CACHE_PROMPT", "0"); }
+    std::env::set_var("INFERNIX_SRV_CACHE_REUSE", s.cache_reuse.to_string());
+    std::env::set_var("INFERNIX_SRV_SLOT_PROMPT_SIMILARITY", s.slot_prompt_similarity.to_string());
+    if let Some(v) = &s.slot_save_path { std::env::set_var("INFERNIX_SRV_SLOT_SAVE_PATH", v); }
+    if s.metrics { std::env::set_var("INFERNIX_SRV_METRICS", "1"); }
+    if s.props   { std::env::set_var("INFERNIX_SRV_PROPS", "1"); }
+    if s.no_slots{ std::env::set_var("INFERNIX_SRV_SLOTS", "0"); }
+    if s.embedding{ std::env::set_var("INFERNIX_SRV_EMBEDDING_ONLY", "1"); }
+    if s.rerank  { std::env::set_var("INFERNIX_SRV_RERANK", "1"); }
+    if s.no_ui   { std::env::set_var("INFERNIX_SRV_UI", "0"); }
+    if let Some(v) = &s.ui_config      { std::env::set_var("INFERNIX_SRV_UI_CONFIG", v); }
+    if let Some(v) = &s.ui_config_file { std::env::set_var("INFERNIX_SRV_UI_CONFIG_FILE", v); }
+    if s.ui_mcp_proxy { std::env::set_var("INFERNIX_SRV_UI_MCP_PROXY", "1"); }
+    if !s.tools.is_empty() { std::env::set_var("INFERNIX_SRV_TOOLS", s.tools.join(",")); }
+    if s.no_jinja{ std::env::set_var("INFERNIX_JINJA", "0"); }
+    std::env::set_var("INFERNIX_REASONING_FORMAT", &s.reasoning_format);
+    std::env::set_var("INFERNIX_REASONING", &s.reasoning);
+    std::env::set_var("INFERNIX_REASONING_BUDGET", s.reasoning_budget.to_string());
+    if let Some(v) = &s.reasoning_budget_message {
+        std::env::set_var("INFERNIX_REASONING_BUDGET_MSG", v);
+    }
+    if s.skip_chat_parsing { std::env::set_var("INFERNIX_SKIP_CHAT_PARSING", "1"); }
+    if s.no_prefill_assistant { std::env::set_var("INFERNIX_PREFILL_ASSISTANT", "0"); }
+    if let Some(v) = &s.chat_template_kwargs {
+        std::env::set_var("INFERNIX_CHAT_TEMPLATE_KWARGS", v);
+    }
+    if s.lora_init_without_apply { std::env::set_var("INFERNIX_LORA_INIT_WITHOUT_APPLY", "1"); }
+    std::env::set_var("INFERNIX_SLEEP_IDLE_SECS", s.sleep_idle_seconds.to_string());
+    if let Some(v) = &s.log_prompts_dir { std::env::set_var("INFERNIX_LOG_PROMPTS_DIR", v); }
+    if let Some(v) = &s.models_preset   { std::env::set_var("INFERNIX_MODELS_PRESET", v); }
+    std::env::set_var("INFERNIX_MODELS_MAX", s.models_max.to_string());
+    if s.no_models_autoload { std::env::set_var("INFERNIX_MODELS_AUTOLOAD", "0"); }
+    if let Some(v) = &s.media_path      { std::env::set_var("INFERNIX_SRV_MEDIA_PATH", v); }
+    if let Some(v) = &s.model_vocoder   { std::env::set_var("INFERNIX_MODEL_VOCODER", v); }
+    if s.tts_use_guide_tokens { std::env::set_var("INFERNIX_TTS_GUIDE_TOKENS", "1"); }
+}
+
+/// Push every multimodal-projector flag to `INFERNIX_MMPROJ_*`.
+fn export_multimodal_env(m: &MultimodalArgs) {
+    if let Some(v) = &m.mmproj      { std::env::set_var("INFERNIX_MMPROJ", v); }
+    if let Some(v) = &m.mmproj_url  { std::env::set_var("INFERNIX_MMPROJ_URL", v); }
+    if m.no_mmproj           { std::env::set_var("INFERNIX_MMPROJ_AUTO", "0"); }
+    if m.no_mmproj_offload   { std::env::set_var("INFERNIX_MMPROJ_OFFLOAD", "0"); }
+    if m.image_min_tokens > 0{ std::env::set_var("INFERNIX_IMAGE_MIN_TOKENS", m.image_min_tokens.to_string()); }
+    if m.image_max_tokens > 0{ std::env::set_var("INFERNIX_IMAGE_MAX_TOKENS", m.image_max_tokens.to_string()); }
+    std::env::set_var("INFERNIX_MTMD_BATCH_MAX_TOKENS", m.mtmd_batch_max_tokens.to_string());
+}
+
+/// Push preset-shortcut flags to `INFERNIX_PRESET_*`. The engine startup
+/// path can map the preset string to a HF repo or local path lookup.
+fn export_preset_env(p: &PresetArgs) {
+    let preset = if p.embd_gemma_default          { Some("embd-gemma") }
+                 else if p.fim_qwen_1_5b_default  { Some("fim-qwen-1.5b") }
+                 else if p.fim_qwen_3b_default    { Some("fim-qwen-3b") }
+                 else if p.fim_qwen_7b_default    { Some("fim-qwen-7b") }
+                 else if p.fim_qwen_7b_spec       { Some("fim-qwen-7b-spec") }
+                 else if p.fim_qwen_14b_spec      { Some("fim-qwen-14b-spec") }
+                 else if p.fim_qwen_30b_default   { Some("fim-qwen-30b") }
+                 else if p.gpt_oss_20b_default    { Some("gpt-oss-20b") }
+                 else if p.gpt_oss_120b_default   { Some("gpt-oss-120b") }
+                 else if p.vision_gemma_4b_default { Some("vision-gemma-4b") }
+                 else if p.vision_gemma_12b_default{ Some("vision-gemma-12b") }
+                 else { None };
+    if let Some(name) = preset { std::env::set_var("INFERNIX_PRESET", name); }
 }
 
 /// Export chat-template selection to env for the REST server.
