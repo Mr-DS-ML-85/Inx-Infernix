@@ -1470,6 +1470,9 @@ enum Commands {
         load: ModelLoadArgs,
 
         #[command(flatten)]
+        runtime: RuntimeArgs,
+
+        #[command(flatten)]
         speculative: SpeculativeArgs,
 
         #[command(flatten)]
@@ -1633,13 +1636,118 @@ enum Commands {
     },
 }
 
+/// Rewrite llama.cpp-style single-dash multi-char flags into double-dash
+/// long form so clap can parse them. llama.cpp uses `-ngl`, `-ts`, `-cmoe`,
+/// `-ngld`, etc. — clap interprets `-ngl 888` as `-n` + `gl` + `888`. We
+/// translate at the argv layer BEFORE clap sees it so pasted llama.cpp /
+/// llama-server commands work unchanged.
+///
+/// Only the well-known llama.cpp single-dash IDs are rewritten; anything
+/// else is left alone so genuine clap shorts (`-c`, `-n`, `-p`, `-t`, `-b`,
+/// `-r`, `-v`, `-q`, `-l`, `-e`, `-i`, `-f`, `-j`, `-J`, `-C`, `-a`, `-o`,
+/// `-g`, `-m`, `-s`) keep working.
+fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
+    // Comprehensive map of llama.cpp / llama-server single-dash multi-char
+    // flags → the corresponding inx long-form. Keep names in the order
+    // they appear in `llama-server --help` so additions are easy to audit.
+    const MAP: &[(&str, &str)] = &[
+        // Common
+        ("-cl",  "--cache-list"),
+        ("-tb",  "--threads-batch"),
+        ("-Cr",  "--cpu-range"),
+        ("-Cb",  "--cpu-mask-batch"),
+        ("-Crb", "--cpu-range-batch"),
+        ("-fa",  "--flash-attn"),
+        ("-ctk", "--cache-type-k"),
+        ("-ctv", "--cache-type-v"),
+        ("-dt",  "--defrag-thold"),
+        ("-dio", "--direct-io"),
+        ("-ndio","--no-direct-io"),
+        ("-dev", "--device"),
+        ("-ot",  "--override-tensor"),
+        ("-cmoe","--cpu-moe"),
+        ("-ncmoe","--n-cpu-moe"),
+        ("-ngl", "--ngl"),
+        ("-sm",  "--split-mode"),
+        ("-ts",  "--tensor-split"),
+        ("-mg",  "--main-gpu"),
+        ("-fit", "--fit"),
+        ("-fitt","--fit-target"),
+        ("-fitc","--fit-ctx"),
+        ("-kvo", "--kv-offload"),
+        ("-nkvo","--no-kv-offload"),
+        ("-nr",  "--no-repack"),
+        ("-mu",  "--model-url"),
+        ("-dr",  "--docker-repo"),
+        ("-hf",  "--hf"),
+        ("-hfr", "--hf"),
+        ("-hff", "--hf-file"),
+        ("-hfv", "--hf-repo-v"),
+        ("-hfrv","--hf-repo-v"),
+        ("-hffv","--hf-file-v"),
+        ("-hft", "--hf-token"),
+        ("-lv",  "--verbosity"),
+        // Speculative
+        ("-hfd", "--spec-draft-hf"),
+        ("-hfrd","--spec-draft-hf"),
+        ("-td",  "--spec-draft-threads"),
+        ("-tbd", "--spec-draft-threads-batch"),
+        ("-Cd",  "--spec-draft-cpu-mask"),
+        ("-Crd", "--spec-draft-cpu-range"),
+        ("-Cbd", "--spec-draft-cpu-mask-batch"),
+        ("-otd", "--spec-draft-override-tensor"),
+        ("-cmoed","--spec-draft-cpu-moe"),
+        ("-ncmoed","--spec-draft-n-cpu-moe"),
+        ("-devd","--spec-draft-device"),
+        ("-ngld","--spec-draft-ngl"),
+        ("-md",  "--spec-draft-model"),
+        ("-ctkd","--spec-draft-type-k"),
+        ("-ctvd","--spec-draft-type-v"),
+        // Example-specific
+        ("-lcs", "--lookup-cache-static"),
+        ("-lcd", "--lookup-cache-dynamic"),
+        ("-ctxcp","--ctx-checkpoints"),
+        ("-cms", "--checkpoint-min-step"),
+        ("-cram","--cache-ram"),
+        ("-kvu", "--kv-unified"),
+        ("-np",  "--n-parallel"),
+        ("-cb",  "--cont-batching"),
+        ("-nocb","--no-cont-batching"),
+        ("-mm",  "--mmproj"),
+        ("-mmu", "--mmproj-url"),
+        ("-mv",  "--model-vocoder"),
+        ("-sps", "--slot-prompt-similarity"),
+        ("-rea", "--reasoning"),
+        ("-to",  "--timeout"),
+        ("-bs",  "--backend-sampling"),
+        ("-jf",  "--json-schema-file"),
+    ];
+    args.into_iter().map(|a| {
+        if a.starts_with("--") || !a.starts_with('-') || a.len() < 3 { return a; }
+        // a starts with single `-` and is multi-char. Check map.
+        // Also handle `-XYZ=value` form by splitting on `=`.
+        let (head, tail) = match a.find('=') {
+            Some(i) => (&a[..i], &a[i..]),  // tail keeps the `=`
+            None => (a.as_str(), ""),
+        };
+        for (from, to) in MAP {
+            if head == *from { return format!("{to}{tail}"); }
+        }
+        a
+    }).collect()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("infernix=info".parse()?))
         .init();
 
-    let cli = Cli::parse();
+    // Translate `-ngl`, `-cmoe`, `-ctk` … into `--ngl`, `--cpu-moe`,
+    // `--cache-type-k` … BEFORE clap sees argv. Makes pasted llama-server
+    // commands run unchanged.
+    let argv = rewrite_llamacpp_argv(std::env::args().collect());
+    let cli = Cli::parse_from(argv);
 
     // Top-level flag propagation.
     if cli.verbose {
@@ -1656,6 +1764,7 @@ async fn main() -> Result<()> {
         Commands::Serve {
             host, port, model, tokenizer, backend, api_key, served_model_name,
             experimental_dflash, sampling, template, load,
+            runtime: _runtime,
             speculative, server_extra, multimodal, preset,
         } => {
             // The four new arg-groups (Speculative / ServerExtra /
