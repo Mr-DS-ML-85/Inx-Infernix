@@ -121,6 +121,15 @@ struct ModelInfo {
     object: String,
     created: i64,
     owned_by: String,
+    /// Non-standard extension: GGUF arch ("qwen2", "olmoe", "falcon-h1", ...).
+    /// llama.cpp's server reports this on /v1/models too; harmless for OpenAI
+    /// clients that ignore unknown fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arch: Option<String>,
+    /// Non-standard extension: absolute path of the loaded GGUF. Useful for
+    /// tools that want to inspect/swap the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -144,8 +153,16 @@ async fn chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> impl IntoResponse {
     if !state.engine.is_loaded() {
+        // OpenAI-spec error: { "error": { "message", "type", "code", "param" } }.
+        // Plain `{ "error": "..." }` (string body) trips strict OpenAI clients,
+        // which surfaces upstream as JSONDecodeError (WP-08).
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-            "error": "No model loaded"
+            "error": {
+                "message": "no model loaded",
+                "type": "service_unavailable",
+                "code": "no_model_loaded",
+                "param": serde_json::Value::Null,
+            }
         }))).into_response();
     }
 
@@ -203,18 +220,39 @@ async fn chat_completions(
                                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap()));
                             }
                             Err(e) => {
-                                yield Ok(Event::default().data(format!("error: {e}")));
+                                // WP-08 fix: emit a VALID JSON error chunk so
+                                // SSE consumers don't choke. Raw "error: …"
+                                // string used to surface as JSONDecodeError.
+                                let err_payload = serde_json::json!({
+                                    "error": {
+                                        "message": e.to_string(),
+                                        "type": "stream_error",
+                                        "code": "stream_token_failed",
+                                        "param": serde_json::Value::Null,
+                                    }
+                                });
+                                yield Ok(Event::default().data(err_payload.to_string()));
                                 break;
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    yield Ok(Event::default().data(format!("error: {e}")));
+                    let err_payload = serde_json::json!({
+                        "error": {
+                            "message": e.to_string(),
+                            "type": "stream_error",
+                            "code": "stream_start_failed",
+                            "param": serde_json::Value::Null,
+                        }
+                    });
+                    yield Ok(Event::default().data(err_payload.to_string()));
                 }
             }
 
-            // Final done marker
+            // Final done marker — always sent, even after an error frame, so
+            // every SSE consumer sees the terminator and can close cleanly
+            // (mitigates WP-09 retry loops on dangling connections).
             yield Ok(Event::default().data("[DONE]"));
         };
 
@@ -246,8 +284,27 @@ async fn chat_completions(
                 (StatusCode::OK, Json(resp)).into_response()
             }
             Err(e) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-                    "error": e.to_string()
+                // Map common backend errors to specific status codes so
+                // clients can decide retry vs abort (WP-09 amplification).
+                let msg = e.to_string();
+                let (status, code, type_) = if msg.contains("context length exceeded") {
+                    (StatusCode::BAD_REQUEST, "context_length_exceeded", "invalid_request_error")
+                } else if msg.contains("CUDA_ERROR_OUT_OF_MEMORY") || msg.contains("out of memory") {
+                    (StatusCode::SERVICE_UNAVAILABLE, "out_of_memory", "service_unavailable")
+                } else if msg.contains("CUDA_ERROR_") {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "cuda_error", "backend_error")
+                } else if msg.contains("not yet supported") {
+                    (StatusCode::NOT_IMPLEMENTED, "arch_unsupported", "invalid_request_error")
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "backend_error")
+                };
+                (status, Json(serde_json::json!({
+                    "error": {
+                        "message": msg,
+                        "type": type_,
+                        "code": code,
+                        "param": serde_json::Value::Null,
+                    }
                 }))).into_response()
             }
         }
@@ -257,10 +314,12 @@ async fn chat_completions(
 async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
     let data = if state.engine.is_loaded() {
         vec![ModelInfo {
-            id: "local-model".into(),
+            id: state.engine.served_model_name(),
             object: "model".into(),
-            created: 0,
+            created: state.engine.loaded_model_created(),
             owned_by: "infernix".into(),
+            arch: state.engine.loaded_model_arch().map(|s| s.to_string()),
+            path: state.engine.loaded_model_path().map(|s| s.to_string()),
         }]
     } else {
         Vec::new()
@@ -277,7 +336,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok".into(),
         uptime_seconds: state.engine.uptime().as_secs_f64(),
         model_loaded: state.engine.is_loaded(),
-        backend: "cpu".into(),
+        backend: state.engine.backend_name().to_string(),
     })
 }
 

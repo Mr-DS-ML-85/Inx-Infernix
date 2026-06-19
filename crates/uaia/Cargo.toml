@@ -1,0 +1,19 @@
+[package]
+name = "uaia"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "UAIA — Unified AI Inference Architecture. Public ABI trait surface for the layered inference spec. Implementations include `inx` (reference) and any third-party engine that targets the L1-L6 traits."
+readme = "../../UAIA_SPECIFICATION.md"
+
+# Deliberately zero heavy deps. uaia is a SPEC-IN-CODE — the contract every
+# implementation depends on. Pulling in tokio/cudarc here would force every
+# implementer to inherit those choices.
+[dependencies]
+serde = { workspace = true, features = ["derive"], optional = true }
+
+[features]
+default = []
+# `serde` feature exists for the conformance-report TOML serializer below.
+# Adopters that just need the trait surface don't pay for serde.
+serde = ["dep:serde"]

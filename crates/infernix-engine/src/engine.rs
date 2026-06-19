@@ -34,6 +34,16 @@ pub struct InfernixEngine {
     mla_kv_cache: Option<MlaKvCache>,
     backend_name: String,
     start_time: std::time::Instant,
+
+    /// Absolute path of the currently loaded GGUF (None before load_model).
+    /// Drives `/v1/models` id + the served-model-name in serve mode.
+    loaded_model_path: Option<String>,
+    /// Loaded model's arch (e.g. "qwen2", "olmoe", "falcon-h1"). Reported on
+    /// /v1/models so OpenAI clients can match it against tool/template hints.
+    loaded_model_arch: Option<String>,
+    /// Wall-clock seconds since epoch when the model finished loading. Replaces
+    /// the hardcoded 0 in /v1/models' `created` field (OpenAI parity).
+    loaded_model_created: i64,
 }
 
 impl InfernixEngine {
@@ -77,6 +87,9 @@ impl InfernixEngine {
             mla_kv_cache: None,
             backend_name,
             start_time: std::time::Instant::now(),
+            loaded_model_path: None,
+            loaded_model_arch: None,
+            loaded_model_created: 0,
         }
     }
 
@@ -106,6 +119,9 @@ impl InfernixEngine {
             mla_kv_cache: None,
             backend_name: name,
             start_time: std::time::Instant::now(),
+            loaded_model_path: None,
+            loaded_model_arch: None,
+            loaded_model_created: 0,
         }
     }
 
@@ -116,8 +132,34 @@ impl InfernixEngine {
     pub async fn load_model(&mut self, model_path: &str, tokenizer_path: &str) -> Result<()> {
         tracing::info!("Loading model from: {model_path}");
 
-        // Load tokenizer
-        let tokenizer = TokenizerWrapper::from_file(tokenizer_path)?;
+        // Sneak a peek at GGUF metadata BEFORE tokenizer load so we have the
+        // arch string to report in /v1/models even if tokenizer build fails.
+        if let Ok(gguf) = infernix_model::GgufReader::open(model_path) {
+            self.loaded_model_arch = Some(gguf.architecture().to_string());
+        }
+        self.loaded_model_path = Some(model_path.to_string());
+        self.loaded_model_created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64).unwrap_or(0);
+
+        // Tokenizer resolution order matches `infernix run`:
+        //   1. explicit --tokenizer path (if non-empty AND exists),
+        //   2. sibling tokenizer.json next to the GGUF,
+        //   3. build from GGUF metadata (gpt2-family byte-level BPE).
+        let tokenizer = if !tokenizer_path.is_empty() && std::path::Path::new(tokenizer_path).exists() {
+            TokenizerWrapper::from_file(tokenizer_path)?
+        } else {
+            let sib = std::path::Path::new(model_path)
+                .parent().unwrap_or(std::path::Path::new("."))
+                .join("tokenizer.json");
+            if sib.exists() {
+                tracing::info!("Tokenizer: sibling {}", sib.display());
+                TokenizerWrapper::from_file(sib.to_string_lossy().as_ref())?
+            } else {
+                let gguf = infernix_model::GgufReader::open(model_path)?;
+                TokenizerWrapper::from_gguf(&gguf)?
+            }
+        };
         self.tokenizer = Some(tokenizer);
 
         // Create model spec
@@ -340,5 +382,44 @@ impl InfernixEngine {
     /// Engine uptime.
     pub fn uptime(&self) -> std::time::Duration {
         self.start_time.elapsed()
+    }
+
+    /// OpenAI `/v1/models` id — resolution order:
+    ///   1. `INFERNIX_SERVED_MODEL_NAME` env var (CLI `--served-model-name`),
+    ///   2. GGUF basename without `.gguf` (e.g. `Qwen2.5-0.5B-Instruct-Q4_K_M`),
+    ///   3. `infernix-<arch>` (e.g. `infernix-qwen2`),
+    ///   4. `local-model` (legacy fallback).
+    /// Matches vLLM `--served-model-name` semantics.
+    pub fn served_model_name(&self) -> String {
+        if let Ok(name) = std::env::var("INFERNIX_SERVED_MODEL_NAME") {
+            if !name.is_empty() { return name; }
+        }
+        if let Some(path) = &self.loaded_model_path {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !stem.is_empty() { return stem.to_string(); }
+        }
+        if let Some(arch) = &self.loaded_model_arch {
+            return format!("infernix-{arch}");
+        }
+        "local-model".to_string()
+    }
+
+    /// Arch reported by the GGUF (`qwen2`, `olmoe`, `falcon-h1`, ...). None
+    /// before a model is loaded.
+    pub fn loaded_model_arch(&self) -> Option<&str> {
+        self.loaded_model_arch.as_deref()
+    }
+
+    /// Unix-seconds timestamp when the model finished loading. 0 before load.
+    pub fn loaded_model_created(&self) -> i64 {
+        self.loaded_model_created
+    }
+
+    /// Absolute path of the loaded GGUF. None before load.
+    pub fn loaded_model_path(&self) -> Option<&str> {
+        self.loaded_model_path.as_deref()
     }
 }

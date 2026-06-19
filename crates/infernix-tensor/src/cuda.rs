@@ -102,6 +102,13 @@ impl CudaContextWrapper {
             .map_err(|e| format!("GPU alloc failed: {}", e))
     }
 
+    /// Zeroed `len`-byte device buffer. Used for Q8_1 activation scratch and
+    /// any other raw byte-stream device storage.
+    pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, String> {
+        self.stream.alloc_zeros::<u8>(len)
+            .map_err(|e| format!("GPU alloc failed: {}", e))
+    }
+
     pub fn host_to_device_i32(&self, data: &[i32]) -> Result<CudaSlice<i32>, String> {
         self.stream.clone_htod(data)
             .map_err(|e| format!("H2D copy failed: {}", e))
@@ -418,6 +425,49 @@ extern "C" __global__ void scaled_add_f32(float* __restrict__ output, const floa
     if (idx >= n) return;
     output[idx] += src[idx] * scale;
 }
+
+// Gemma-family input embedding scale: embed_buf[i] *= scale.
+// Gemma2/3 multiply the token embedding by sqrt(n_embd) before the first
+// transformer layer (llama.cpp src/models/gemma2.cpp embed_scale).
+extern "C" __global__ void scale_inplace_f32(
+    float* __restrict__ buf, float scale, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    buf[idx] *= scale;
+}
+
+// Logit / attention softcap (Gemma2): out = tanh(x / cap) * cap.
+// Bounded gradient version of clipping; preserves order so argmax/top-k are
+// equivalent to the unsoftcapped logits, but bounds the dynamic range. We
+// apply it to final logits when arch_variant.final_logit_softcap > 0.
+extern "C" __global__ void softcap_inplace_f32(
+    float* __restrict__ buf, float cap, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx];
+    float inv = 1.0f / cap;
+    buf[idx] = tanhf(x * inv) * cap;
+}
+
+// Batched n=2 residual add for the speculative-decode batched FFN path.
+// Adds src[0..n) into a0 and src[n..2n) into a1 in ONE launch, replacing
+// two sequential add_f32 calls + their double launch overhead.
+//   a0 : [n] f32 — token 0 running hidden state (read+write).
+//   a1 : [n] f32 — token 1 running hidden state (read+write).
+//   src: [2n] f32 — concatenated FFN-down outputs [t0 | t1].
+extern "C" __global__ void add_into_split_f32(
+    float* __restrict__ a0,
+    float* __restrict__ a1,
+    const float* __restrict__ src,
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    a0[idx] += src[idx];
+    a1[idx] += src[idx + n];
+}
 "#;
 
 /// FlashAttention-style tiled attention kernel (f32) with online softmax.
@@ -588,8 +638,13 @@ extern "C" __global__ void flash_attn_f32(
 }
 
 // Decode-optimized attention: Q_len=1, iterate over KV with online softmax.
+// Flash-decoding (see GRAPH_ATTN_DECODE_KERNEL): 8 warps each run an independent
+// online-softmax over a strided KV subset (no per-position block sync), then one
+// cross-warp max-rescale merge. Same math as the serial version, ~8× less serial
+// work and 1 sync instead of 2 per KV position.
 // Grid:  (batch * num_heads,)
 // Block: (256,)
+// Shared: (head_dim + 2*num_warps + num_warps*head_dim) floats.
 extern "C" __global__ void flash_attn_decode_f32(
     float* __restrict__ out,
     const float* __restrict__ q,
@@ -610,10 +665,13 @@ extern "C" __global__ void flash_attn_decode_f32(
     const int tid       = threadIdx.x;
     const int warp_id   = tid / WARP_SIZE;
     const int lane_id   = tid % WARP_SIZE;
-    const int num_warps = NUM_THREADS / WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;   // 8 (compile-time)
 
     extern __shared__ float smem[];
-    float* Q_smem = smem;
+    float* Q_smem = smem;                         // [head_dim]
+    float* s_m    = Q_smem + head_dim;            // [num_warps]
+    float* s_l    = s_m + num_warps;              // [num_warps]
+    float* s_O    = s_l + num_warps;              // [num_warps * head_dim]
 
     const int q_seq_stride = num_heads * head_dim;
     const int q_base = (size_t)batch_idx * q_seq_stride
@@ -622,62 +680,66 @@ extern "C" __global__ void flash_attn_decode_f32(
         Q_smem[d] = q[q_base + d];
     __syncthreads();
 
-    float m_running = -1e30f;
-    float l_running = 0.0f;
-
-    int dims_per_warp = (head_dim + num_warps - 1) / num_warps;
-    int d_start = warp_id * dims_per_warp;
-    int d_end   = min(d_start + dims_per_warp, head_dim);
-
-    float O_reg[64];
-    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
-
     const int kv_seq_stride = num_kv_heads * head_dim;
     const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
                       + (size_t)kv_head_idx * head_dim;
 
-    float* warp_smem = Q_smem + head_dim;
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    #pragma unroll
+    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
 
-    for (int j = 0; j < kv_len; j++) {
+    for (int j = warp_id; j < kv_len; j += num_warps) {
         const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
         float partial = 0.0f;
-        for (int d = tid; d < head_dim; d += NUM_THREADS)
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE)
             partial += Q_smem[d] * __ldg(&k_j[d]);
-
         #pragma unroll
         for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
             partial += __shfl_down_sync(0xffffffff, partial, off);
+        float s_j = __shfl_sync(0xffffffff, partial, 0) * scale;
 
-        if (lane_id == 0) warp_smem[warp_id] = partial;
-        __syncthreads();
-        if (warp_id == 0) {
-            float val = (lane_id < num_warps) ? warp_smem[lane_id] : 0.0f;
-            #pragma unroll
-            for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-                val += __shfl_down_sync(0xffffffff, val, off);
-            if (lane_id == 0) warp_smem[0] = val;
-        }
-        __syncthreads();
-        float s_j = warp_smem[0] * scale;
-
-        float m_new = fmaxf(m_running, s_j);
-        float alpha = expf(m_running - m_new);
+        float m_new = fmaxf(m_w, s_j);
+        float alpha = expf(m_w - m_new);
         float p_j   = expf(s_j - m_new);
-
-        l_running = alpha * l_running + p_j;
-        for (int i = 0; i < (d_end - d_start); i++) O_reg[i] *= alpha;
-        m_running = m_new;
+        l_w = alpha * l_w + p_j;
 
         const float* v_j = v + kv_base + (size_t)j * kv_seq_stride;
-        for (int i = 0; i < (d_end - d_start); i++)
-            O_reg[i] += p_j * __ldg(&v_j[d_start + i]);
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            o_w[slot] = alpha * o_w[slot] + p_j * __ldg(&v_j[d]);
+            slot++;
+        }
+        m_w = m_new;
     }
 
-    float inv_l = 1.0f / l_running;
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    {
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            s_O[warp_id * head_dim + d] = o_w[slot];
+            slot++;
+        }
+    }
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
     const int out_base = (size_t)batch_idx * q_seq_stride
                        + (size_t)head_idx * head_dim;
-    for (int i = 0; i < (d_end - d_start); i++)
-        out[out_base + d_start + i] = O_reg[i] * inv_l;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++)
+            num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
 }
 "#;
 
@@ -1351,6 +1413,201 @@ extern "C" __global__ void store_to_cache_pos_f32(
 }
 "#;
 
+// ═══════════════════════════════════════════════════════════════════════════
+// F16 KV CACHE — store/rope-store/flash-attn-decode that reads/writes f16.
+//
+// Why: OLMoE bench reports 91% of DRAM ceiling with f32 KV. Going past the
+// wall requires shrinking per-token DRAM. KV is 50% of decode DRAM on dense
+// models with full KV; the KV BW is what dominates as kv_len grows. f16 KV
+// halves K and V traffic in the attention kernel → directly raises the
+// memory-bound tok/s ceiling reported by the bench.
+//
+// Layout: cache is `[max_seq_len × kv_dim]` shorts, with the K/V f16 stored
+// AS unsigned short. We use inline PTX cvt.rn.f16.f32 / cvt.f32.f16 for the
+// conversions so we don't need cuda_fp16.h at NVRTC time. Matches the f16
+// embedding kernel pattern already in this file.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// V cache store (f32 src → f16 cache at pos). Companion to
+/// `store_to_cache_pos_f32`. Graph-compatible: pos read from pos_buf.
+#[cfg(feature = "cuda")]
+pub const GRAPH_STORE_CACHE_F16_KERNEL: &str = r#"
+__device__ __forceinline__ unsigned short f32_to_f16_kv(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+extern "C" __global__ void store_to_cache_pos_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    int kv_dim
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= kv_dim) return;
+    int offset = pos_buf[0] * kv_dim;
+    cache[offset + idx] = f32_to_f16_kv(src[idx]);
+}
+"#;
+
+/// Fused RoPE + f16 K cache store. Same math as `rope_and_store_cache_f32`
+/// but the destination cache is `unsigned short` (f16 bits).
+#[cfg(feature = "cuda")]
+pub const FUSED_ROPE_STORE_F16_KERNEL: &str = r#"
+__device__ __forceinline__ unsigned short f32_to_f16_kr(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+extern "C" __global__ void rope_and_store_cache_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+    int pos = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = src[base];
+    float x1 = src[base + half_dim];
+    float r0 = x0 * cos_val - x1 * sin_val;
+    float r1 = x0 * sin_val + x1 * cos_val;
+
+    int offset = pos * kv_dim;
+    cache[offset + base]            = f32_to_f16_kr(r0);
+    cache[offset + base + half_dim] = f32_to_f16_kr(r1);
+}
+"#;
+
+/// Flash-decode attention reading f16 K/V cache (dequantize inline).
+/// Same algorithm as `flash_attn_decode_pos_f32` but K and V are
+/// `unsigned short` (f16 bits). Dequant cost is ~1 PTX instruction per
+/// element, hides behind the existing memory read.
+#[cfg(feature = "cuda")]
+pub const GRAPH_ATTN_DECODE_F16_KERNEL: &str = r#"
+#define WARP_SIZE 32
+#define NUM_THREADS 256
+
+__device__ __forceinline__ float f16_to_f32_kv(unsigned short h) {
+    float f;
+    asm("{ .reg .f16 t; mov.b16 t, %1; cvt.f32.f16 %0, t; }" : "=f"(f) : "h"(h));
+    return f;
+}
+
+extern "C" __global__ void flash_attn_decode_pos_f16kv(
+    float*                __restrict__ out,
+    const float*          __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    const int*            __restrict__ pos_buf,
+    const int num_heads,
+    const int num_kv_heads,
+    const int head_dim,
+    const float scale
+) {
+    const int kv_len = pos_buf[0] + 1;
+    const int bh        = blockIdx.x;
+    const int batch_idx = bh / num_heads;
+    const int head_idx  = bh % num_heads;
+    const int group_size  = num_heads / num_kv_heads;
+    const int kv_head_idx = head_idx / group_size;
+
+    const int tid       = threadIdx.x;
+    const int warp_id   = tid / WARP_SIZE;
+    const int lane_id   = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m    = Q_smem + head_dim;
+    float* s_l    = s_m + num_warps;
+    float* s_O    = s_l + num_warps;
+
+    const int q_seq_stride = num_heads * head_dim;
+    const int q_base = (size_t)batch_idx * q_seq_stride
+                     + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS)
+        Q_smem[d] = q[q_base + d];
+    __syncthreads();
+
+    const int kv_seq_stride = num_kv_heads * head_dim;
+    const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
+                      + (size_t)kv_head_idx * head_dim;
+
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    #pragma unroll
+    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+
+    for (int j = warp_id; j < kv_len; j += num_warps) {
+        const unsigned short* k_j = k + kv_base + (size_t)j * kv_seq_stride;
+        float partial = 0.0f;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE)
+            partial += Q_smem[d] * f16_to_f32_kv(__ldg(&k_j[d]));
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            partial += __shfl_down_sync(0xffffffff, partial, off);
+        float s_j = __shfl_sync(0xffffffff, partial, 0) * scale;
+
+        float m_new = fmaxf(m_w, s_j);
+        float alpha = expf(m_w - m_new);
+        float p_j   = expf(s_j - m_new);
+        l_w = alpha * l_w + p_j;
+
+        const unsigned short* v_j = v + kv_base + (size_t)j * kv_seq_stride;
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            o_w[slot] = alpha * o_w[slot] + p_j * f16_to_f32_kv(__ldg(&v_j[d]));
+            slot++;
+        }
+        m_w = m_new;
+    }
+
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    {
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            s_O[warp_id * head_dim + d] = o_w[slot];
+            slot++;
+        }
+    }
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
+    const int out_base = (size_t)batch_idx * q_seq_stride
+                       + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++)
+            num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
+}
+"#;
+
 /// Fused RoPE + KV Cache Store — applies RoPE to K in-place, then stores to cache.
 /// Eliminates 1 kernel launch per layer (RoPE_K + store_K → 1 fused kernel).
 /// Graph-compatible: reads pos from pos_buf, uses freq_base as kernel arg.
@@ -1558,6 +1815,15 @@ extern "C" __global__ void fused_silu_mul_f32(
 /// Graph-compatible decode attention — reads kv_len from GPU-side pos_buf.
 /// Identical to flash_attn_decode_f32 but takes pos_buf instead of kv_len.
 /// Required for CUDA graph capture (pos changes each call, must be read from GPU memory).
+///
+/// Flash-decoding design (Dao et al. "Flash-Decoding for long-context inference"):
+/// the single block per (batch,head) was serial over all KV positions with TWO
+/// __syncthreads() per position and only `head_dim` of 256 threads active in the
+/// QK dot — the #1 GPU consumer. Here each of the 8 warps runs an INDEPENDENT
+/// online-softmax over a strided subset of KV positions (zero block syncs inside
+/// the loop, all 32 lanes busy per warp), then a single cross-warp max-rescale
+/// merge combines the 8 partials. ~8× fewer serial iterations and 512→1 syncs
+/// per layer at seq-len 256.
 #[cfg(feature = "cuda")]
 pub const GRAPH_ATTN_DECODE_KERNEL: &str = r#"
 #define WARP_SIZE 32
@@ -1584,10 +1850,14 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
     const int tid       = threadIdx.x;
     const int warp_id   = tid / WARP_SIZE;
     const int lane_id   = tid % WARP_SIZE;
-    const int num_warps = NUM_THREADS / WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;   // 8 (compile-time)
 
+    // Shared: Q row, then each warp's partial {m, l} and O accumulator.
     extern __shared__ float smem[];
-    float* Q_smem = smem;
+    float* Q_smem = smem;                         // [head_dim]
+    float* s_m    = Q_smem + head_dim;            // [num_warps]
+    float* s_l    = s_m + num_warps;              // [num_warps]
+    float* s_O    = s_l + num_warps;              // [num_warps * head_dim]
 
     const int q_seq_stride = num_heads * head_dim;
     const int q_base = (size_t)batch_idx * q_seq_stride
@@ -1596,62 +1866,71 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
         Q_smem[d] = q[q_base + d];
     __syncthreads();
 
-    float m_running = -1e30f;
-    float l_running = 0.0f;
-
-    int dims_per_warp = (head_dim + num_warps - 1) / num_warps;
-    int d_start = warp_id * dims_per_warp;
-    int d_end   = min(d_start + dims_per_warp, head_dim);
-
-    float O_reg[64];
-    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
-
     const int kv_seq_stride = num_kv_heads * head_dim;
     const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
                       + (size_t)kv_head_idx * head_dim;
 
-    float* warp_smem = Q_smem + head_dim;
+    // Each warp owns the strided KV subset j = warp_id, warp_id+8, ... ; each
+    // lane owns head-dim components d = lane_id, lane_id+32, ... (<=8 for D<=256).
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    #pragma unroll
+    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
 
-    for (int j = 0; j < kv_len; j++) {
+    for (int j = warp_id; j < kv_len; j += num_warps) {
         const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
         float partial = 0.0f;
-        for (int d = tid; d < head_dim; d += NUM_THREADS)
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE)
             partial += Q_smem[d] * __ldg(&k_j[d]);
-
         #pragma unroll
         for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
             partial += __shfl_down_sync(0xffffffff, partial, off);
+        float s_j = __shfl_sync(0xffffffff, partial, 0) * scale;  // dot broadcast
 
-        if (lane_id == 0) warp_smem[warp_id] = partial;
-        __syncthreads();
-        if (warp_id == 0) {
-            float val = (lane_id < num_warps) ? warp_smem[lane_id] : 0.0f;
-            #pragma unroll
-            for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-                val += __shfl_down_sync(0xffffffff, val, off);
-            if (lane_id == 0) warp_smem[0] = val;
-        }
-        __syncthreads();
-        float s_j = warp_smem[0] * scale;
-
-        float m_new = fmaxf(m_running, s_j);
-        float alpha = expf(m_running - m_new);
+        float m_new = fmaxf(m_w, s_j);
+        float alpha = expf(m_w - m_new);
         float p_j   = expf(s_j - m_new);
-
-        l_running = alpha * l_running + p_j;
-        for (int i = 0; i < (d_end - d_start); i++) O_reg[i] *= alpha;
-        m_running = m_new;
+        l_w = alpha * l_w + p_j;
 
         const float* v_j = v + kv_base + (size_t)j * kv_seq_stride;
-        for (int i = 0; i < (d_end - d_start); i++)
-            O_reg[i] += p_j * __ldg(&v_j[d_start + i]);
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            o_w[slot] = alpha * o_w[slot] + p_j * __ldg(&v_j[d]);
+            slot++;
+        }
+        m_w = m_new;
     }
 
-    float inv_l = 1.0f / l_running;
+    // Publish each warp's partial to shared (m,l identical across the warp's lanes).
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    {
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            s_O[warp_id * head_dim + d] = o_w[slot];
+            slot++;
+        }
+    }
+    __syncthreads();
+
+    // Cross-warp combine: global max, then rescale-and-sum each warp's partial.
+    // Empty warps (kv_len < num_warps) carry m=-1e30 so exp(m-gm)=0 → no effect.
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
     const int out_base = (size_t)batch_idx * q_seq_stride
                        + (size_t)head_idx * head_dim;
-    for (int i = 0; i < (d_end - d_start); i++)
-        out[out_base + d_start + i] = O_reg[i] * inv_l;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++)
+            num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
 }
 "#;
 
@@ -2108,6 +2387,1000 @@ pub const GEMV_FUSED_QKV_MIXED_KERNEL: &str = include_str!("cuda/kernels/gemv_fu
 #[cfg(feature = "cuda")]
 pub const GEMV_UNIFIED_KERNEL: &str = include_str!("cuda/kernels/gemv_unified.cu");
 
+/// Mamba2 SSM decode-step kernels (Falcon-H1 hybrid, Mamba2). Single-token
+/// recurrence — the prefill path simply steps once per prompt token. Math
+/// mirrors ggml's ssm_scan_f32_group (ggml-cuda/ssm-scan.cu):
+///   dt' = softplus(dt + dt_bias)   (passthrough above 20, like ggml)
+///   dA  = exp(dt' * A[h])          (A is a per-head SCALAR in Mamba2)
+///   s   = s*dA + B[g,s]*x*dt';  y = Σ_s s*C[g,s];  y = silu(z)·(y + D[h]·x)
+/// All state lives in device buffers → CUDA-graph-safe.
+#[cfg(feature = "cuda")]
+pub const MAMBA_KERNEL: &str = r#"
+// Depthwise causal conv1d, single decode step, channel-major rolling state.
+//   conv_state: [conv_dim][d_conv-1]   (channel-major, thread-owned)
+//   w:          [conv_dim][d_conv]     (GGUF ne0=d_conv is contiguous per channel)
+//   xc[c] = silu( sum_j st[j]*w[j] + xbc_new[c]*w[d_conv-1] + b[c] ),
+//   then the state shifts left and appends xbc_new[c].
+extern "C" __global__ void ssm_conv_step_f32(
+    float* __restrict__ xc,
+    float* __restrict__ conv_state,
+    const float* __restrict__ zx, int xbc_off,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    int conv_dim, int d_conv
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const float xnew = zx[xbc_off + c];
+    const float* wc = w + c * d_conv;
+    float* st = conv_state + c * (d_conv - 1);
+    float acc = xnew * wc[d_conv - 1] + b[c];
+    for (int j = 0; j < d_conv - 1; j++) acc += st[j] * wc[j];
+    xc[c] = acc / (1.0f + expf(-acc));   // SiLU
+    for (int j = 0; j < d_conv - 2; j++) st[j] = st[j + 1];
+    st[d_conv - 2] = xnew;
+}
+
+// Mamba2 SSD single-step scan. One warp per (head, p) row; lanes stride the
+// d_state axis. state layout: [n_head][head_dim][d_state] (contiguous states).
+//   x  = xc[row],   B = xc[b_off + g*d_state + s],  C = xc[c_off + g*d_state + s]
+//   dt = zx[dt_off + h] + dt_bias[h]
+extern "C" __global__ void ssm_scan_step_f32(
+    float* __restrict__ y,
+    float* __restrict__ state,
+    const float* __restrict__ xc,
+    const float* __restrict__ zx, int dt_off,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ A,
+    int b_off, int c_off,
+    int n_head, int head_dim, int d_state, int n_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_block = blockDim.x >> 5;
+    const int row = blockIdx.x * warps_per_block + warp;   // h*head_dim + p
+    if (row >= n_head * head_dim) return;
+    const int h = row / head_dim;
+    const int g = h / (n_head / n_group);
+
+    const float dt_raw = zx[dt_off + h] + dt_bias[h];
+    const float dt_sp = (dt_raw <= 20.0f) ? log1pf(expf(dt_raw)) : dt_raw;
+    const float dA = expf(dt_sp * A[h]);
+    const float x_dt = xc[row] * dt_sp;
+
+    float* st = state + (long long)row * d_state;
+    const float* Bg = xc + b_off + g * d_state;
+    const float* Cg = xc + c_off + g * d_state;
+
+    float sum = 0.0f;
+    for (int s = lane; s < d_state; s += 32) {
+        const float v = st[s] * dA + Bg[s] * x_dt;
+        st[s] = v;
+        sum += v * Cg[s];
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
+    if (lane == 0) y[row] = sum;
+}
+
+// y[i] = silu(z[i]) * (y[i] + D[i/head_dim] * x[i])   over n = n_head*head_dim
+extern "C" __global__ void mamba2_gate_f32(
+    float* __restrict__ y,
+    const float* __restrict__ xc,     // x  (conv output, first d_inner)
+    const float* __restrict__ zx,     // z  (in_proj output, first d_inner)
+    const float* __restrict__ D,
+    int n, int head_dim
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = y[i] + D[i / head_dim] * xc[i];
+    const float z = zx[i];
+    y[i] = (z / (1.0f + expf(-z))) * v;
+}
+"#;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Q8_1 activation pre-quantize — port of llama.cpp/ggml/src/ggml-cuda/quantize.cu
+//                                  `quantize_q8_1` (file lines 4-52 at master).
+//
+// Why: every quantized GEMV path (mmvq) wants the activation in Q8_1 form to
+// shrink the per-block DRAM read from 4 B/col (f32) → 1.125 B/col. Running
+// this ONCE per FFN (before gate, up, down, q, k, v, o) replaces the per-row
+// re-quantize logic that lives inside our `gemv_bigrows_256_*` kernels, and
+// is the foundation of the full mmvq port (P1.2).
+//
+// Block layout (matches `block_q8_1` in ggml/src/ggml-common.h:248-258):
+//   ┌──────────────────────────────────────────────┐
+//   │  qs[0..31]  : 32 × int8 quants                │  32 B
+//   │  ds         : half2 (d, s)                    │   4 B
+//   └──────────────────────────────────────────────┘  total 36 B / 32 weights
+//
+//   d = amax(x) / 127                  (the per-block delta)
+//   q = round(x / d)  clamped to ±127  (signed-int8 quants)
+//   s = Σ x_i                          (raw sum — used by MMQ; MMVQ reads only d)
+//
+// Launch:  block_dim = (32, 1, 1)  — one warp per Q8_1 block
+//          grid_dim  = (cols/32, 1, 1)
+//   Each warp owns ONE 32-weight block; lane i handles element i.
+// ═══════════════════════════════════════════════════════════════════════════
+#[cfg(feature = "cuda")]
+pub const QUANTIZE_Q8_1_KERNEL: &str = r#"
+// Inline PTX f32→f16 (round-to-nearest-even). Avoids needing <cuda_fp16.h>
+// at NVRTC time — same pattern as gemv_f16_v2.cu in this crate.
+__device__ __forceinline__ unsigned short f32_to_f16_rn(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+extern "C" __global__ void quantize_q8_1_f32_blocks(
+    const float* __restrict__ x,   // [cols] input activations
+    char*        __restrict__ vy,  // output Q8_1 byte buffer base
+    int          cols,             // must be a multiple of 32
+    unsigned long long vy_byte_offset   // start of THIS call's Q8_1 row inside vy
+) {
+    // One warp per Q8_1 block — block_dim=(32,1,1), grid_dim=(cols/32,1,1).
+    const int ib  = blockIdx.x;            // block index
+    const int iqs = threadIdx.x;           // lane within block (0..31)
+    const int idx = ib * 32 + iqs;
+    if (idx >= cols) return;
+
+    // 32-byte qs + 4-byte ds (half2 = two u16) = 36 bytes per block.
+    char* y = vy + vy_byte_offset + ib * 36;
+    signed char*    qs = (signed char*)y;
+    unsigned short* ds = (unsigned short*)(y + 32);   // [d_u16, sum_u16]
+
+    // Load this lane's f32 value; reduce amax + sum across the 32-lane warp.
+    const float xi = x[idx];
+    float amax = fabsf(xi);
+    float sum  = xi;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        sum  +=             __shfl_xor_sync(0xffffffff, sum,  o);
+    }
+
+    // Per-block delta + quantize this lane.
+    const float d  = amax / 127.0f;
+    const float id = (amax == 0.0f) ? 0.0f : (1.0f / d);
+    int q = __float2int_rn(xi * id);
+    if (q < -127) q = -127;
+    if (q >  127) q =  127;
+    qs[iqs] = (signed char)q;
+
+    // Lane 0 stores the (d, sum) half2 at the end of the block.
+    if (iqs == 0) {
+        ds[0] = f32_to_f16_rn(d);
+        ds[1] = f32_to_f16_rn(sum);
+    }
+}
+"#;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Q4_K mmvq — port of llama.cpp `mul_mat_vec_q<Q4_K, ncols_dst=1, !fusion>`
+//
+// Reference:
+//   ggml/src/ggml-cuda/mmvq.cu        lines 475-672  (mul_mat_vec_q template)
+//   ggml/src/ggml-cuda/vecdotq.cuh    lines 501-527  (vec_dot_q4_K_q8_1_impl_vmmq)
+//   ggml/src/ggml-cuda/vecdotq.cuh    lines 864-908  (vec_dot_q4_K_q8_1 wrapper)
+//
+// Geometry (Turing/Ada @ ncols_dst=1, Q4_K family):
+//   qi  = QI4_K   = 32          (int32s per Q4_K block)
+//   vdr = VDR_Q4_K_Q8_1_MMVQ = 2
+//   nwarps = 2                  (calc_nwarps Q4_K @ Turing)
+//   rows_per_cuda_block = 1     (ncols_dst=1)
+//   blocks_per_iter = vdr * nwarps * warp_size / qi = 2*2*32/32 = 4
+//
+// Launch: grid = (rows, 1, 1)
+//          block = (warp_size=32, nwarps=2, 1) = 64 threads
+//
+// Each thread:
+//   * tid = 32 * threadIdx.y + threadIdx.x ∈ [0,63]
+//   * iqs (kqs in C++) = vdr * (tid % 16) = 0,2,4,…,30 (per-block lane offset)
+//   * kbx_start = tid / 16, then stride by blocks_per_iter=4
+//   * per call to vec_dot: 8 dp4a → 64 Q4 weights × 32 Q8_1 quants partial
+//   * 16 lanes (per kbx) cover the 4 distinct bq8_offsets (0,2,4,6) and the
+//     4 distinct q4_offsets (0,4,8,12) — so all 256 weights of one Q4_K block
+//     are touched once per kbx iter.
+//
+// Final reduction: partial sums in 2-warp shared-mem buffer, warp_reduce_sum,
+// lane 0 of warp 0 writes the single output row.
+// ═══════════════════════════════════════════════════════════════════════════
+#[cfg(feature = "cuda")]
+pub const GEMV_Q4K_MMVQ_KERNEL: &str = r#"
+// f16 → f32 conversion (inline PTX, avoids cuda_fp16.h at NVRTC time).
+__device__ __forceinline__ float f16_to_f32_mmvq(unsigned short h) {
+    float r;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
+// 2-byte-aligned 32-bit load — port of `get_int_b2` (vecdotq.cuh:18-25).
+// Q5_0/Q6_K block fields are NOT 4-byte aligned (qh at +2, qs at +6, etc.),
+// so reading as `(const int*)ptr` triggers CUDA_ERROR_MISALIGNED_ADDRESS on
+// sm_8x. Two u16 reads do the same load without alignment requirements.
+__device__ __forceinline__ int get_int_b2(const void* x, int i32) {
+    const unsigned short* x16 = (const unsigned short*)x;
+    return ((int)x16[2*i32 + 0]) | ((int)x16[2*i32 + 1] << 16);
+}
+
+// vec_dot_q4_K_q8_1_impl_vmmq — port of vecdotq.cuh:501-527
+//   v[0..1]  = 8 bytes of Q4_K qs (16 nibbles → 32 weights via QR4_K=2 unroll)
+//   u[0..3]  = 16 bytes of Q8_1 qs (32 q8 quants from 2 Q8_1 blocks)
+//   sc[0..1] = 6-bit unsigned scales (one per QR4_K iter)
+//   m[0..1]  = 6-bit unsigned mins
+//   dm_x, dm_y = (d, dmin) from Q4_K block header
+//   d8[0..1] = Q8_1 deltas (one per Q8_1 block touched)
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
+    const int* v, const int* u,
+    const unsigned char* sc, const unsigned char* m,
+    float dm_x, float dm_y, const float* d8
+) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {                          // QR4_K = 2
+        const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;      // 4 q4 nibbles
+        const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
+
+        const int dot1 = __dp4a(v1i, u[2*i+1], __dp4a(v0i, u[2*i+0], 0));        // Σ q4·q8
+        const int dot2 = __dp4a(0x01010101, u[2*i+1], __dp4a(0x01010101, u[2*i+0], 0));  // Σ q8
+
+        sumf_d += d8[i] * (float)(dot1 * (int)sc[i]);
+        sumf_m += d8[i] * (float)(dot2 * (int)m[i]);
+    }
+    return dm_x * sumf_d - dm_y * sumf_m;
+}
+
+// vec_dot_q4_K_q8_1 (vecdotq.cuh:864-907) — extracts v, u, sc, m, d8 from
+// the byte-stream Q4_K block + the Q8_1 row, then calls the impl.
+//   vbq    = pointer to the START of the Q4_K row (rows × num_blocks × 144 B).
+//   kbx    = which Q4_K block within this row.
+//   vbq8_1 = pointer to the START of the Q8_1 row (num_blocks × 8 Q8_1 × 36 B).
+//            kby_off is added by the caller (= kbx * 8) so the lane just indexes
+//            bq8_offset + i from here.
+//   iqs    = vdr * (tid % 16) ∈ {0,2,…,30}
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_lane(
+    const char* vbq, int kbx,
+    const char* vbq8_1,           // already shifted by kby = kbx*8 by caller
+    int iqs
+) {
+    const char* bq4_K = vbq + kbx * 144;
+
+    int v[2];
+    int u[4];                 // 2 × QR4_K = 4 ints from Q8_1
+    float d8[2];
+
+    // bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2)) = 2 * (iqs/8)   ∈ {0,2,4,6}
+    const int bq8_offset = 2 * ((iqs/2) / 4);
+
+    // q4 read: bq4_K->qs is at offset 16 (after d, dmin, scales[12]).
+    // q4 = (const int*)(bq4_K->qs + 16*bq8_offset + 4*((iqs/2)%4))
+    const int* q4 = (const int*)(bq4_K + 16 + 16*bq8_offset + 4*((iqs/2) % 4));
+    v[0] = q4[0];
+    v[1] = q4[4];
+
+    // Scales/mins (6-bit packed in 12-byte buffer at offset 4). Same shuffle
+    // used by vec_dot_q4_K_q8_1 and our existing dot_q4k helper.
+    const unsigned short* scales = (const unsigned short*)(bq4_K + 4);
+    unsigned short aux[2];
+    const int j = bq8_offset / 2;
+    if (j < 2) {
+        aux[0] = scales[j+0] & 0x3f3f;
+        aux[1] = scales[j+2] & 0x3f3f;
+    } else {
+        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
+        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j  ] & 0xc0c0) >> 2);
+    }
+    const unsigned char* sc = (const unsigned char*)aux;
+    const unsigned char* m  = sc + 2;
+
+    // d, dmin at offset 0..3 (two f16 halves of dm.x, dm.y).
+    const unsigned short* dm = (const unsigned short*)bq4_K;
+    const float dm_x = f16_to_f32_mmvq(dm[0]);
+    const float dm_y = f16_to_f32_mmvq(dm[1]);
+
+    // Two Q8_1 blocks at indices bq8_offset + 0..1.
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const char* bq8i = vbq8_1 + (bq8_offset + i) * 36;
+        const unsigned short* ds = (const unsigned short*)(bq8i + 32);
+        d8[i] = f16_to_f32_mmvq(ds[0]);                    // d (low half of ds)
+
+        const int* q8 = (const int*)bq8i + ((iqs/2) % 4);  // ints index, not bytes
+        u[2*i+0] = q8[0];
+        u[2*i+1] = q8[4];
+    }
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm_x, dm_y, d8);
+}
+
+// mul_mat_vec_q<Q4_K, ncols_dst=1, has_fusion=false, nwarps=4>
+//   weights : [rows × num_blocks × 144]  Q4_K bytes
+//   acts    : [num_blocks × 8 × 36]       Q8_1 bytes (pre-quantized by P1.1)
+//   output  : [rows] f32
+//
+// num_blocks = cols / 256.   warp_size=32, nwarps=4 → 128 threads/block.
+//
+// Per llama.cpp's `calc_nwarps`, the non-Turing generic tuning for Q4_K is
+// nwarps=4 (the Q4_K block has 256 weights → 8 q8_1 blocks → blocks_per_iter
+// = vdr*nwarps*warp/qi = 2*4*32/32 = 8). 128 threads give the SM more warps
+// to hide the dp4a latency vs the nwarps=2 path. Opt-in via
+// `INFERNIX_MMVQ_NWARPS=4` so we can A/B against the nwarps=2 path before
+// promoting it to default.
+extern "C" __global__ void gemv_q4k_mmvq_q8_1_f32_nw4(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;   // [0..127]
+    constexpr int blocks_per_iter = 8;                // vdr*nwarps*warp/qi
+    // kbx_init still mod 16 — 16 threads per Q4_K block as before; the extra
+    // warps simply move further down the kbx axis per iteration.
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 144;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        tmp += vec_dot_q4_K_q8_1_lane(vx_row, kbx, vy + (long long)kby * 36, kqs);
+    }
+
+    // 4-warp reduction: warps 1,2,3 stash their partials, warp 0 sums them
+    // (3 entries) then reduces within the warp via shfl_down_sync.
+    __shared__ float tmp_shared[3][32];      // nwarps-1 = 3
+    if (threadIdx.y > 0) {
+        tmp_shared[threadIdx.y - 1][threadIdx.x] = tmp;
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+
+    #pragma unroll
+    for (int l = 0; l < 3; ++l) {
+        tmp += tmp_shared[l][threadIdx.x];
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    }
+    if (threadIdx.x == 0) {
+        dst[row0] = tmp;
+    }
+}
+
+// mul_mat_vec_q<Q4_K, ncols_dst=1, has_fusion=false>
+//   weights : [rows × num_blocks × 144]  Q4_K bytes
+//   acts    : [num_blocks × 8 × 36]       Q8_1 bytes (pre-quantized by P1.1)
+//   output  : [rows] f32
+//
+// num_blocks = cols / 256.   warp_size=32, nwarps=2 → 64 threads/block.
+extern "C" __global__ void gemv_q4k_mmvq_q8_1_f32(
+    const char*  __restrict__ vx,    // Q4_K weight rows (rows × num_blocks × 144)
+    const char*  __restrict__ vy,    // Q8_1 pre-quantized activation row (num_blocks*8*36 B)
+    float*       __restrict__ dst,   // [rows]
+    int          rows,
+    int          num_blocks          // = cols / 256
+) {
+    const int row0 = blockIdx.x;                 // rows_per_cuda_block = 1
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;   // [0..63]
+    // Initial kbx + stride from C++ mmvq.cu lines 572-583.
+    constexpr int blocks_per_iter = 4;           // vdr*nwarps*warp_size/qi
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);         // vdr=2
+
+    // Per-row weight base.
+    const char* vx_row = vx + (long long)row0 * num_blocks * 144;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;                 // q8_1 blocks per q4_K block = 8
+        tmp += vec_dot_q4_K_q8_1_lane(vx_row, kbx, vy + (long long)kby * 36, kqs);
+    }
+
+    // Warp-level partial sums → shared-mem buffer (one row per warp − 1) →
+    // warp-0 final reduce → lane 0 writes the output row. Same layout as the
+    // C++ mmvq template (mmvq.cu lines 594-642).
+    __shared__ float tmp_shared[1][1][32];       // [nwarps-1][rows_per_cuda_block][warp_size]
+    if (threadIdx.y > 0) {
+        tmp_shared[threadIdx.y - 1][0][threadIdx.x] = tmp;
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+
+    // Warp 0: combine all warp partials, then warp_reduce_sum.
+    #pragma unroll
+    for (int l = 0; l < 1; ++l) {                // nwarps - 1 = 1
+        tmp += tmp_shared[l][0][threadIdx.x];
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    }
+    if (threadIdx.x == 0) {
+        dst[row0] = tmp;
+    }
+}
+
+// ─── P2.1 ──────────────────────────────────────────────────────────────────
+// Q4_K mmvq with ncols_dst=2 — port of `mul_mat_vec_q<Q4_K, ncols_dst=2>`
+// (mmvq.cu lines 565-590, the multi-col inner loop).
+//
+// Same vec_dot, same launch geometry as ncols_dst=1 (block_dim=(32,2,1) = 64
+// threads, nwarps=2), but each thread accumulates TWO partial sums — one per
+// activation column. The weight row read is SHARED across the 2 outputs,
+// so the per-token weight DRAM read effectively halves for batched decode.
+// This is the kernel-level unlock for speculative decoding (n-gram draft at
+// N=2) and for the multi-token prefill path.
+//
+// vy layout: two consecutive Q8_1 activation rows packed in the same buffer.
+//   col 0 starts at vy + 0
+//   col 1 starts at vy + act_stride_bytes  (= num_blocks * 8 * 36)
+// dst layout: dst[0..rows] = col 0 results, dst[rows..2*rows] = col 1.
+extern "C" __global__ void gemv_q4k_mmvq_n2_q8_1_f32(
+    const char*  __restrict__ vx,        // Q4_K weights
+    const char*  __restrict__ vy,        // 2 packed Q8_1 activation rows
+    unsigned long long act_stride_bytes, // bytes between the 2 activation rows
+    float*       __restrict__ dst,       // [2 * rows] f32 output
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 144;
+    const char* vy_col0 = vy;
+    const char* vy_col1 = vy + act_stride_bytes;
+
+    // Two partial sums — one per activation column.
+    float tmp0 = 0.0f, tmp1 = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        // SAME weight row read, used twice (against col 0 + col 1 activations).
+        // vec_dot_q4_K_q8_1_lane re-reads weight bytes per call but the L1 hit
+        // on the second call makes the effective DRAM traffic ~1x weights.
+        tmp0 += vec_dot_q4_K_q8_1_lane(vx_row, kbx,
+                                        vy_col0 + (long long)kby * 36, kqs);
+        tmp1 += vec_dot_q4_K_q8_1_lane(vx_row, kbx,
+                                        vy_col1 + (long long)kby * 36, kqs);
+    }
+
+    // 2-warp reduce → warp 0 → lane 0 writes both outputs.
+    __shared__ float sm0[32];
+    __shared__ float sm1[32];
+    if (threadIdx.y > 0) {
+        sm0[threadIdx.x] = tmp0;
+        sm1[threadIdx.x] = tmp1;
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tmp0 += sm0[threadIdx.x];
+    tmp1 += sm1[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tmp0 += __shfl_down_sync(0xffffffff, tmp0, o);
+        tmp1 += __shfl_down_sync(0xffffffff, tmp1, o);
+    }
+    if (threadIdx.x == 0) {
+        dst[row0]              = tmp0;     // col 0
+        dst[(long long)rows + row0] = tmp1;     // col 1
+    }
+}
+
+// ─── P1.3 ──────────────────────────────────────────────────────────────────
+// Fused gate+up with shared Q8_1 input  (mmvq has_fusion=true SwiGLU path)
+//
+// Reference:  mmvq.cu lines 526-668 (has_fusion fork + GLU switch on line 652).
+// Reads the SAME Q8_1 activation buffer twice — once against the gate row,
+// once against the up row — then writes silu(gate_dot) * up_dot for the row.
+// Saves a launch + a full read of the activation versus running two separate
+// mmvq calls + a silu_mul fixup.
+//
+// Inputs:
+//   gate_w / up_w : Q4_K weights, both [rows × num_blocks × 144 B].
+//   q8_1_act      : Q8_1 pre-quantized activation row (cols/256 × 8 × 36 B).
+//   dst           : [rows] f32, output of silu(gate·x)*(up·x) per row.
+extern "C" __global__ void gemv_q4k_mmvq_gate_up_silu_mul_f32(
+    const char*  __restrict__ gate_w,
+    const char*  __restrict__ up_w,
+    const char*  __restrict__ q8_1_act,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* g_row = gate_w + (long long)row0 * num_blocks * 144;
+    const char* u_row = up_w   + (long long)row0 * num_blocks * 144;
+
+    float tmp_g = 0.0f, tmp_u = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        const char* bq8 = q8_1_act + (long long)kby * 36;
+        tmp_g += vec_dot_q4_K_q8_1_lane(g_row, kbx, bq8, kqs);
+        tmp_u += vec_dot_q4_K_q8_1_lane(u_row, kbx, bq8, kqs);
+    }
+
+    // Cross-warp partial-sum reduce  (nwarps=2 ⇒ tmp_shared[1][32] per stream).
+    __shared__ float sg[32];
+    __shared__ float su[32];
+    if (threadIdx.y == 1) {
+        sg[threadIdx.x] = tmp_g;
+        su[threadIdx.x] = tmp_u;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+    tmp_g += sg[threadIdx.x];
+    tmp_u += su[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tmp_g += __shfl_down_sync(0xffffffff, tmp_g, o);
+        tmp_u += __shfl_down_sync(0xffffffff, tmp_u, o);
+    }
+    if (threadIdx.x == 0) {
+        // SwiGLU = silu(gate_dot) * up_dot
+        const float silu_g = tmp_g / (1.0f + __expf(-tmp_g));
+        dst[row0] = silu_g * tmp_u;
+    }
+}
+
+// ─── P2.2 ──────────────────────────────────────────────────────────────────
+// Q4_K mmvq fused gate+up with ncols_dst=2 — the FFN-batched kernel that
+// unlocks speculative decode at N=2.
+//
+// Reads ONE pair (gate_row, up_row) of weights, against TWO packed Q8_1
+// activation rows. Per output row, computes:
+//   gate_dot[c]  = gate_row · act[c]       (c = 0, 1)
+//   up_dot[c]    = up_row   · act[c]
+//   dst[c][row]  = silu(gate_dot[c]) * up_dot[c]
+//
+// Weight DRAM read PER OUTPUT TOKEN ≈ half what the ncols_dst=1 version
+// does (one weight pair is consumed by 2 output tokens). FFN is ~half of
+// per-layer time → expected effective per-token speedup ≈ 1.5× when paired
+// with N=2 spec decode (gated on acceptance rate).
+//
+// Inputs:
+//   gate_w / up_w : Q4_K weights, both [rows × num_blocks × 144 B].
+//   q8_1_act      : 2 packed Q8_1 activation rows, offset by `act_stride_bytes`.
+//   dst           : [2 * rows] f32 — col 0 fills dst[0..rows), col 1 fills [rows..2*rows).
+extern "C" __global__ void gemv_q4k_mmvq_n2_gate_up_silu_mul_f32(
+    const char*  __restrict__ gate_w,
+    const char*  __restrict__ up_w,
+    const char*  __restrict__ q8_1_act,
+    unsigned long long act_stride_bytes,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;        // [0..63]
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* g_row = gate_w + (long long)row0 * num_blocks * 144;
+    const char* u_row = up_w   + (long long)row0 * num_blocks * 144;
+    const char* act0  = q8_1_act;
+    const char* act1  = q8_1_act + act_stride_bytes;
+
+    // Four partial sums per thread: (gate|up) × (act0|act1).
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        const char* bq8_0 = act0 + (long long)kby * 36;
+        const char* bq8_1 = act1 + (long long)kby * 36;
+        // Weight row is read ONCE per kbx — the L1 hit on the 2nd/3rd/4th
+        // call below covers the 2× activation reuse.
+        g0 += vec_dot_q4_K_q8_1_lane(g_row, kbx, bq8_0, kqs);
+        g1 += vec_dot_q4_K_q8_1_lane(g_row, kbx, bq8_1, kqs);
+        u0 += vec_dot_q4_K_q8_1_lane(u_row, kbx, bq8_0, kqs);
+        u1 += vec_dot_q4_K_q8_1_lane(u_row, kbx, bq8_1, kqs);
+    }
+
+    // Two-warp partial-sum reduction (nwarps=2).
+    __shared__ float sg0[32], sg1[32], su0[32], su1[32];
+    if (threadIdx.y == 1) {
+        sg0[threadIdx.x] = g0;
+        sg1[threadIdx.x] = g1;
+        su0[threadIdx.x] = u0;
+        su1[threadIdx.x] = u1;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+    g0 += sg0[threadIdx.x];
+    g1 += sg1[threadIdx.x];
+    u0 += su0[threadIdx.x];
+    u1 += su1[threadIdx.x];
+
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        g0 += __shfl_down_sync(0xffffffff, g0, o);
+        g1 += __shfl_down_sync(0xffffffff, g1, o);
+        u0 += __shfl_down_sync(0xffffffff, u0, o);
+        u1 += __shfl_down_sync(0xffffffff, u1, o);
+    }
+    if (threadIdx.x == 0) {
+        const float silu_g0 = g0 / (1.0f + __expf(-g0));
+        const float silu_g1 = g1 / (1.0f + __expf(-g1));
+        dst[row0]                  = silu_g0 * u0;            // col 0
+        dst[(long long)rows + row0] = silu_g1 * u1;           // col 1
+    }
+}
+
+// ─── P1.4 Q5_0 mmvq ──────────────────────────────────────────────────────
+//
+// Reference:
+//   vecdotq.cuh:172-198    (vec_dot_q5_0_q8_1_impl<vdr>)
+//   vecdotq.cuh:757-775    (vec_dot_q5_0_q8_1)
+//   mmvq.cu                (mul_mat_vec_q template, non-K-quant @ Turing)
+//
+// Constants (Q5_0): QK5_0=32, QR5_0=2, QI5_0=4, VDR_Q5_0_Q8_1_MMVQ=2.
+// Turing @ ncols_dst=1, non-K-quant: nwarps=4, rows_per_cuda_block=1,
+//   qi/vdr = 2 → blocks_per_iter = vdr * nwarps * warp_size / qi = 2*4*32/4 = 64.
+// kbx_init = tid/2; kqs = vdr*(tid%2) ∈ {0,2}.
+//
+// Block layout (block_q5_0 in ggml-common.h:218-224):
+//   d  : ggml_half  (2 B at offset 0)
+//   qh : uint8[4]   (4 B at offset 2)
+//   qs : uint8[16]  (16 B at offset 6)
+//   total = 22 B / 32 weights.
+//
+// Per-call vec_dot covers vdr=2 q8_1-ints worth = 16 weights × 2 lanes/block
+// → each q5_0 block fully covered.
+
+// Q5_0 vec_dot — port of vecdotq.cuh:172-198 + 757-775.
+__device__ __forceinline__ float vec_dot_q5_0_q8_1_lane(
+    const char* vbq, int kbx,           // q5_0 row pointer + block index
+    const char* vbq8_1,                  // q8_1 row pointer (caller offsets by kby = kbx)
+    int iqs                              // 0 or 2 (vdr*(tid%2))
+) {
+    const char* bq5 = vbq + kbx * 22;
+
+    // d (f16 at offset 0).
+    const unsigned short* d_p = (const unsigned short*)bq5;
+    const float d5 = f16_to_f32_mmvq(d_p[0]);
+
+    // qh is 4 bytes at offset 2 (2-byte-aligned; needs get_int_b2).
+    const int qh_int = get_int_b2(bq5 + 2, 0);
+
+    // qs is 16 bytes at offset 6 (2-byte-aligned, NOT 4-byte) → 4 ints
+    // accessed via get_int_b2 indexing.
+    int vl[2], vh[2];
+    int  u[4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {                 // VDR=2
+        vl[i] = get_int_b2(bq5 + 6, iqs + i);
+        vh[i] = qh_int >> (4 * (iqs + i));
+    }
+
+    // q8_1 qs is 32 bytes (8 ints) at offset 0; ds (half2) at offset 32.
+    const int* q8_qs = (const int*)vbq8_1;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        u[2*i+0] = q8_qs[iqs + i];
+        u[2*i+1] = q8_qs[iqs + i + 4];            // +QI5_0=4
+    }
+    const unsigned short* ds = (const unsigned short*)(vbq8_1 + 32);
+    const float d8 = f16_to_f32_mmvq(ds[0]);
+    const float s8 = f16_to_f32_mmvq(ds[1]);
+
+    // vec_dot_q5_0_q8_1_impl — exact port (vecdotq.cuh:172-198).
+    int sumi = 0;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F;
+        vi0    |= (vh[i] <<  4) & 0x00000010;
+        vi0    |= (vh[i] << 11) & 0x00001000;
+        vi0    |= (vh[i] << 18) & 0x00100000;
+        vi0    |= (vh[i] << 25) & 0x10000000;
+        sumi = __dp4a(vi0, u[2*i+0], sumi);
+
+        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F;
+        vi1    |= (vh[i] >> 12) & 0x00000010;
+        vi1    |= (vh[i] >>  5) & 0x00001000;
+        vi1    |= (vh[i] <<  2) & 0x00100000;
+        vi1    |= (vh[i] <<  9) & 0x10000000;
+        sumi = __dp4a(vi1, u[2*i+1], sumi);
+    }
+    // Final form: d5 * (sumi * d8 - (16*vdr/QI5_0) * s8) = d5 * (sumi*d8 - 8*s8)
+    return d5 * (sumi * d8 - 8.0f * s8);
+}
+
+// Q5_0 mmvq dense GEMV. 128 threads = 4 warps × 32.
+// Pair of lanes (tid%2 == 0 / 1) cover one q5_0 block with kqs={0,2}.
+extern "C" __global__ void gemv_q5_0_mmvq_q8_1_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks        // = cols / 32
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;     // [0..127]
+    constexpr int blocks_per_iter = 64;                 // vdr*nwarps*warp/qi
+    const int kbx_init = tid / 2;
+    const int kqs      = 2 * (tid % 2);                 // 0 or 2
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 22;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx;                            // qk/QK8_1 = 32/32 = 1
+        tmp += vec_dot_q5_0_q8_1_lane(vx_row, kbx,
+                                       vy + (long long)kby * 36, kqs);
+    }
+
+    // 4-warp reduce → warp_0 → lane_0 writes.
+    __shared__ float sm[3][32];                         // nwarps-1 = 3
+    if (threadIdx.y > 0) {
+        sm[threadIdx.y - 1][threadIdx.x] = tmp;
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l = 0; l < 3; ++l) tmp += sm[l][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] = tmp;
+}
+
+// ─── P1.4 Q6_K mmvq ──────────────────────────────────────────────────────
+//
+// Reference:
+//   vecdotq.cuh:624-644    (vec_dot_q6_K_q8_1_impl_mmvq)
+//   vecdotq.cuh:956-980    (vec_dot_q6_K_q8_1)
+//
+// Constants (Q6_K): QK_K=256, QR6_K=2, QI6_K=32, VDR_Q6_K_Q8_1_MMVQ=1.
+// Turing K-quant @ ncols_dst=1: nwarps=2, rows_per_cuda_block=1,
+//   qi/vdr = 32 → blocks_per_iter = 1*2*32/32 = 2.
+// kbx_init = tid/32 (warp_id); kqs = vdr*(tid%32) = tid%32 ∈ [0,31].
+//
+// Block layout (block_q6_K in ggml-common.h:352-360):
+//   ql      : uint8[128]  (lower 4 bits, offset 0)
+//   qh      : uint8[64]   (upper 2 bits, offset 128)
+//   scales  : int8[16]    (signed scales, offset 192)
+//   d       : ggml_half   (offset 208)
+//   total = 210 B / 256 weights.
+__device__ __forceinline__ float vec_dot_q6_K_q8_1_lane(
+    const char* vbq, int kbx,
+    const char* vbq8_1,                  // base Q8_1 ptr (caller offsets by kby = kbx*8)
+    int iqs                              // tid % 32 ∈ [0..31]
+) {
+    const char* bq6 = vbq + kbx * 210;        // 210 % 4 != 0 — bq6 is only 2-byte aligned.
+
+    const int bq8_offset   = 2 * 2 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift     = 2 * ((iqs % 16) / 8);
+
+    // All int reads via get_int_b2 to tolerate the 2-byte block stride.
+    const int vl = get_int_b2(bq6, iqs);
+    const int vh = get_int_b2(bq6 + 128, 8 * (iqs / 16) + (iqs % 16) % 8) >> vh_shift;
+
+    // scales (16 int8 at offset 192) — byte access, alignment-agnostic.
+    const signed char* scales = (const signed char*)(bq6 + 192) + scale_offset;
+
+    // d at offset 208 (f16) — 2-byte access, alignment-agnostic.
+    const unsigned short* d_p = (const unsigned short*)(bq6 + 208);
+    const float d = f16_to_f32_mmvq(d_p[0]);
+
+    int   u[2];
+    float d8[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {            // QR6_K = 2
+        // Each Q8_1 block is 36 B (4-byte aligned), so bq8i is 4-byte aligned
+        // and `(int*)bq8i` is safe. Kept as get_int_b2 for symmetry / future
+        // tolerance if the buffer is ever re-laid-out.
+        const char* bq8i = vbq8_1 + (bq8_offset + 2*i) * 36;
+        u[i] = get_int_b2(bq8i, iqs % 8);    // iqs % QI8_1
+        const unsigned short* ds = (const unsigned short*)(bq8i + 32);
+        d8[i] = f16_to_f32_mmvq(ds[0]);
+    }
+
+    // vec_dot_q6_K_q8_1_impl_mmvq — exact port (vecdotq.cuh:624-644).
+    float sumf = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int sc = (int)scales[4*i];
+        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
+        const int vi  = __vsubss4((vil | vih), 0x20202020);     // - 32 element-wise
+        sumf += d8[i] * (float)(__dp4a(vi, u[i], 0) * sc);
+    }
+    return d * sumf;
+}
+
+// ─── Q8_0 mmvq ──────────────────────────────────────────────────────────
+//
+// Reference:  vecdotq.cuh:243-255 (vec_dot_q8_0_q8_1_impl), 797-811 (wrapper).
+//
+// Constants: QK8_0=32, QR8_0=1, QI8_0=8, VDR_Q8_0_Q8_1_MMVQ=2.
+// nwarps=4 @ Turing/Ada non-K-quant, ncols_dst=1, rows_per_cuda_block=1.
+//   qi/vdr = 4 → blocks_per_iter = vdr*nwarps*warp_size/qi = 2*4*32/8 = 32.
+//   kbx_init = tid / 4; kqs = vdr * (tid % 4) ∈ {0,2,4,6}.
+//
+// Block layout (block_q8_0 in ggml-common.h:241-246):
+//   d  : ggml_half  (2 B at offset 0)
+//   qs : int8[32]   (32 B at offset 2)
+//   total = 34 B / 32 weights. 2-byte aligned only — reads via get_int_b2.
+__device__ __forceinline__ float vec_dot_q8_0_q8_1_lane(
+    const char* vbq, int kbx,
+    const char* vbq8_1,                  // q8_1 block ptr (caller offsets by kby = kbx)
+    int iqs                              // 0, 2, 4, or 6 = vdr*(tid%4)
+) {
+    const char* bq8 = vbq + kbx * 34;
+
+    // d at offset 0 (2-byte aligned read).
+    const unsigned short* d_p = (const unsigned short*)bq8;
+    const float dw = f16_to_f32_mmvq(d_p[0]);
+
+    // qs at offset 2 — read 2 ints (vdr=2) starting at iqs.
+    int v[2];
+    int u[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        v[i] = get_int_b2(bq8 + 2, iqs + i);
+    }
+
+    // Q8_1 qs is 32 bytes (8 ints) at offset 0; ds at offset 32.
+    const int* q8_1_qs = (const int*)vbq8_1;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        u[i] = q8_1_qs[iqs + i];
+    }
+    const unsigned short* ds = (const unsigned short*)(vbq8_1 + 32);
+    const float da = f16_to_f32_mmvq(ds[0]);
+
+    int sumi = 0;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        sumi = __dp4a(v[i], u[i], sumi);
+    }
+    return dw * da * (float)sumi;
+}
+
+extern "C" __global__ void gemv_q8_0_mmvq_q8_1_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks        // = cols / 32
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;     // [0..127]
+    constexpr int blocks_per_iter = 32;
+    const int kbx_init = tid / 4;
+    const int kqs      = 2 * (tid % 4);
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 34;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx;                            // qk/QK8_1 = 32/32 = 1
+        tmp += vec_dot_q8_0_q8_1_lane(vx_row, kbx,
+                                       vy + (long long)kby * 36, kqs);
+    }
+
+    __shared__ float sm[3][32];
+    if (threadIdx.y > 0) sm[threadIdx.y - 1][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l = 0; l < 3; ++l) tmp += sm[l][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] = tmp;
+}
+
+// ─── P1.5 Q4_K MoE mmvq (mul_mat_id variant) ────────────────────────────
+//
+// Reference:  mmvq.cu lines 510-512  (channel_x = ids[channel_dst] for
+//             ncols_dst==1 && ids != nullptr — the expert-indirect path).
+//
+// Same Q4_K dot product as gemv_q4k_mmvq_q8_1_f32 but the weight pointer is
+// offset by `ids[k_idx] * expert_stride` first. Lets the MoE forward loop
+// run one mmvq launch per (k, projection) instead of routing through the
+// slower gemv_bigrows_256_id_f32 path.
+extern "C" __global__ void gemv_q4k_mmvq_id_q8_1_f32(
+    const char*  __restrict__ vx,                  // expert slab base
+    const char*  __restrict__ vy,                  // Q8_1 activation
+    const int*   __restrict__ ids,                 // selected expert ids
+    int                       k_idx,
+    unsigned long long        expert_stride,       // bytes per expert
+    float*       __restrict__ dst,
+    int                       rows,
+    int                       num_blocks
+) {
+    // Pick the right expert's weight slab.
+    const char* vx_expert = vx + (unsigned long long)ids[k_idx] * expert_stride;
+
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* vx_row = vx_expert + (long long)row0 * num_blocks * 144;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        tmp += vec_dot_q4_K_q8_1_lane(vx_row, kbx,
+                                       vy + (long long)kby * 36, kqs);
+    }
+
+    __shared__ float tmp_shared[1][32];
+    if (threadIdx.y > 0) tmp_shared[0][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tmp += tmp_shared[0][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] = tmp;
+}
+
+// Q6_K mmvq dense GEMV. 64 threads = 2 warps × 32. blocks_per_iter = 2.
+extern "C" __global__ void gemv_q6k_mmvq_q8_1_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks        // = cols / 256
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;     // [0..63]
+    constexpr int blocks_per_iter = 2;
+    const int kbx_init = tid / 32;
+    const int kqs      = tid % 32;                      // vdr=1
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 210;
+
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;                        // qk/QK8_1 = 256/32 = 8
+        tmp += vec_dot_q6_K_q8_1_lane(vx_row, kbx,
+                                       vy + (long long)kby * 36, kqs);
+    }
+
+    __shared__ float sm[1][32];
+    if (threadIdx.y > 0) sm[0][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tmp += sm[0][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] = tmp;
+}
+"#;
+
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
 /// Formats with `has_dedicated_kernel() == true` get custom CUDA GEMV.
@@ -2212,8 +3485,8 @@ pub fn load_standard_kernels_for_formats(
         let path = format!("{}/{}", kernel_dir, filename);
         if std::path::Path::new(&path).exists() {
             match ctx.load_ptx_file(name, &path) {
-                Ok(_) => eprintln!("DEBUG: Loaded PTX: {}", name),
-                Err(e) => eprintln!("DEBUG: Failed to load PTX {}: {}", name, e),
+                Ok(_) => tracing::debug!("Loaded PTX: {}", name),
+                Err(e) => tracing::debug!("Failed to load PTX {}: {}", name, e),
             }
         }
     }
@@ -2269,8 +3542,8 @@ pub fn load_standard_kernels_for_formats(
     // Only compile quant kernels if the model actually uses quantized formats
     let any_quant = formats.iter().any(|f| f.has_dedicated_kernel());
     if !any_quant {
-        eprintln!("DEBUG: No quantized formats detected — skipping quant GEMV kernels");
-        eprintln!("DEBUG: Kernel loading complete in {:.1} ms — {} modules: {:?}",
+        tracing::debug!("No quantized formats detected — skipping quant GEMV kernels");
+        tracing::debug!("Kernel loading complete in {:.1} ms — {} modules: {:?}",
         kload_start.elapsed().as_secs_f64() * 1000.0, ctx.loaded_modules().len(), ctx.loaded_modules());
         return Ok(());
     }
@@ -2295,7 +3568,7 @@ pub fn load_standard_kernels_for_formats(
 
     // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family)
     if need_k_quant && !ctx.has_module("gemv_q4k") {
-        eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
+        tracing::debug!("Loading Q4_K GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
         // Standalone fused gate+up variant — only as a fallback when unified is absent.
         if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q4k") {
@@ -2304,17 +3577,17 @@ pub fn load_standard_kernels_for_formats(
     }
 
     if has_unified_formats && !ctx.has_module("gemv_unified") {
-        eprintln!("DEBUG: Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
+        tracing::debug!("Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
         ctx.load_ptx("gemv_unified", GEMV_UNIFIED_KERNEL)?;
     }
 
     // Per-format NVRTC kernels — only compile what the model needs
     if formats.contains(&QuantFormat::Q8_0) && !ctx.has_module("gemv_q8_0") {
-        eprintln!("DEBUG: Loading Q8_0 GEMV kernel (NVRTC)");
+        tracing::debug!("Loading Q8_0 GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q8_0", GEMV_Q8_0_KERNEL)?;
     }
     if formats.contains(&QuantFormat::Q5_0) && !ctx.has_module("gemv_q5_0") {
-        eprintln!("DEBUG: Loading Q5_0 GEMV kernel (NVRTC)");
+        tracing::debug!("Loading Q5_0 GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
         // Standalone fused gate+up variant — only as a fallback when unified is absent.
         if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q5_0") {
@@ -2346,22 +3619,49 @@ pub fn load_standard_kernels_for_formats(
         || formats.contains(&QuantFormat::Q3_K);
     if need_gemv_quant_fallback && !ctx.has_module("gemv_quant")
     {
-        eprintln!("DEBUG: Loading gemv_quant module (NVRTC, full)");
+        tracing::debug!("Loading gemv_quant module (NVRTC, full)");
         ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;
     }
 
-    eprintln!("DEBUG: Kernel loading complete in {:.1} ms — {} modules: {:?}",
-        kload_start.elapsed().as_secs_f64() * 1000.0, ctx.loaded_modules().len(), ctx.loaded_modules());
+    // Visible, single-line auto-detect summary — shows which kernels the format
+    // detector loaded vs disabled. Suppress with INFERNIX_KERNEL_QUIET.
+    let load_ms = kload_start.elapsed().as_secs_f64() * 1000.0;
+    let loaded = ctx.loaded_modules();
+    let n_loaded = loaded.len();
+    tracing::debug!("Kernel loading complete in {:.1} ms — {} modules: {:?}",
+        load_ms, n_loaded, loaded);
+    if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        let mut fmt_str: Vec<String> = formats.iter().map(|f| format!("{:?}", f)).collect();
+        fmt_str.sort();
+        // Catalog of disable-able modules so the user sees the auto-detect choices.
+        let disable_catalog: [(&str, bool); 8] = [
+            ("gemv_q4k",                 need_k_quant),
+            ("gemv_fused_gate_up_q4k",   load_all || !has_unified_formats),
+            ("gemv_unified",             has_unified_formats),
+            ("gemv_q8_0",                formats.contains(&QuantFormat::Q8_0)),
+            ("gemv_q5_0",                formats.contains(&QuantFormat::Q5_0)),
+            ("gemv_fused_gate_up_q5_0",  formats.contains(&QuantFormat::Q5_0) && (load_all || !has_unified_formats)),
+            ("gemv_q6k",                 false), // never loaded — Q6_K dequant-to-Q5_0 at load
+            ("gemv_quant",               need_gemv_quant_fallback),
+        ];
+        let disabled: Vec<&str> = disable_catalog.iter().filter(|(_, on)| !*on).map(|(n, _)| *n).collect();
+        eprintln!("[kernel] auto-detect: formats=[{}]", fmt_str.join(", "));
+        eprintln!("[kernel] auto-detect: loaded {} modules in {:.1} ms  ({})", n_loaded, load_ms, loaded.join(", "));
+        if !disabled.is_empty() {
+            eprintln!("[kernel] auto-detect: disabled {} modules (format not present): {}",
+                     disabled.len(), disabled.join(", "));
+        }
+    }
     Ok(())
 }
 
 pub fn is_cuda_available() -> bool {
     #[cfg(feature = "cuda")]
     {
-        eprintln!("DEBUG: Attempting CudaContext::new(0)...");
+        tracing::debug!("Attempting CudaContext::new(0)...");
         match CudaContext::new(0) {
             Ok(_) => {
-                eprintln!("DEBUG: CUDA context created successfully!");
+                tracing::debug!("CUDA context created successfully!");
                 true
             }
             Err(e) => {
@@ -2372,7 +3672,7 @@ pub fn is_cuda_available() -> bool {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        eprintln!("DEBUG: CUDA feature not enabled");
+        tracing::debug!("CUDA feature not enabled");
         false
     }
 }

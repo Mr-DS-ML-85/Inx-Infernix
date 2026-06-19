@@ -1,0 +1,56 @@
+# UAIA Conformance Report — spec v0.1.0
+# Implementation: inx v0.1.0
+# Claimed level: UAIA-CORE
+# Avg % of DRAM ceiling: 47.8
+#
+# Per UAIA spec §3: every number in this file is MEASURED. No estimation.
+# Report schema: UAIA_SPECIFICATION.md Appendix A.
+
+implementation_name = "inx"
+implementation_version = "0.1.0"
+uaia_spec_version = "0.1.0"
+measured_dram_bw_gbs = 228.59951973909014
+level = "Core"
+
+[device]
+name = "NVIDIA GPU"
+vram_bytes = 0
+backend = "cuda"
+compute_cap = "auto"
+
+[[benches]]
+model = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+arch = "qwen2"
+n_prompt = 32
+n_gen = 128
+pct_of_dram_ceiling = 47.76990601529805
+
+[benches.decode_raw]
+mean_ms = 3.918800044642857
+stddev_ms = 0.19449492966097703
+p50_ms = 3.917422
+p95_ms = 4.18709
+p99_ms = 4.417838000000001
+min_ms = 3.451505
+max_ms = 4.452388
+n = 112
+
+[benches.graph_raw]
+mean_ms = 3.671636375
+stddev_ms = 0.1914732328711438
+p50_ms = 3.692833
+p95_ms = 3.920662
+p99_ms = 4.038622
+min_ms = 3.198487
+max_ms = 4.20323
+n = 112
+
+[benches.decode_real]
+mean_ms = 3.5574930892857153
+stddev_ms = 0.23399642111020602
+p50_ms = 3.501944
+p95_ms = 3.964362
+p99_ms = 4.023732000000001
+min_ms = 3.165707
+max_ms = 4.3033790000000005
+n = 112

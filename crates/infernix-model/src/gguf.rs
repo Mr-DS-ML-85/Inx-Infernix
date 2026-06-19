@@ -451,6 +451,67 @@ impl GgufReader {
         }
     }
 
+    /// Tokenizer model family (`tokenizer.ggml.model`), e.g. "gpt2", "llama", "bert".
+    pub fn tokenizer_model(&self) -> Option<&str> {
+        self.get_str("tokenizer.ggml.model")
+    }
+
+    /// Pre-tokenizer regex variant name (`tokenizer.ggml.pre`), e.g. "qwen2", "llama-bpe".
+    pub fn tokenizer_pre(&self) -> Option<&str> {
+        self.get_str("tokenizer.ggml.pre")
+    }
+
+    /// Full vocabulary as a Vec indexed by token id (`tokenizer.ggml.tokens`).
+    pub fn tokens(&self) -> Option<Vec<String>> {
+        if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.tokens") {
+            Some(arr.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+        } else {
+            None
+        }
+    }
+
+    /// BPE merge rules as space-joined pairs (`tokenizer.ggml.merges`), e.g. "Ġ Ġ".
+    pub fn merges(&self) -> Option<Vec<String>> {
+        if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.merges") {
+            Some(arr.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+        } else {
+            None
+        }
+    }
+
+    /// Per-token type codes (`tokenizer.ggml.token_type`):
+    /// NORMAL=1, UNKNOWN=2, CONTROL=3, USER_DEFINED=4, UNUSED=5, BYTE=6.
+    pub fn token_types(&self) -> Option<Vec<i32>> {
+        if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.token_type") {
+            Some(arr.iter().map(|v| v.as_usize().unwrap_or(1) as i32).collect())
+        } else {
+            None
+        }
+    }
+
+    /// Per-token SPM merge scores (`tokenizer.ggml.scores`). Llama-family GGUFs
+    /// (SentencePiece) ship this array; higher score = earlier merge in the BPE
+    /// priority queue. Returns `None` for non-SPM vocabs.
+    pub fn scores(&self) -> Option<Vec<f32>> {
+        if let Some(MetadataValue::Array(arr)) = self.metadata.get("tokenizer.ggml.scores") {
+            Some(arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect())
+        } else {
+            None
+        }
+    }
+
+    /// BOS token id only if the GGUF explicitly declares one (no default).
+    pub fn bos_token_id_opt(&self) -> Option<u32> {
+        self.get_usize("tokenizer.ggml.bos_token_id").map(|v| v as u32)
+    }
+
+    /// EOS token id only if the GGUF explicitly declares one (no default).
+    pub fn eos_token_id_opt(&self) -> Option<u32> {
+        self.get_usize("tokenizer.ggml.eos_token_id")
+            .or_else(|| self.get_usize("tokenizer.ggml.eos_id"))
+            .map(|v| v as u32)
+    }
+
     /// BOS token string (for the chat-template `bos_token` variable).
     pub fn bos_token_str(&self) -> Option<String> { self.token_text(self.bos_token_id()) }
 

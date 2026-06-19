@@ -1,0 +1,304 @@
+# inx — Reference Implementation of UAIA
+
+> **UAIA** (Unified AI Inference Architecture) is to AI inference what CUDA is
+> to compute: a single, layered, vendor-neutral contract that hardware
+> backends, model architectures, and serving frontends can all target.
+> **`inx`** is the reference implementation — pure Rust, custom CUDA kernels,
+> zero C/C++/Python deps. The CLI is drop-in for both `llama.cpp` and `vLLM`.
+
+📖 **Read the spec:** [`UAIA_SPECIFICATION.md`](UAIA_SPECIFICATION.md) (v0.1.0 draft)
+📊 **Published conformance reports:** [`conformance/`](conformance/)
+🦀 **ABI crate (zero deps):** [`crates/uaia/`](crates/uaia/)
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  L6  Serving Frontend     OpenAI / Anthropic / Ollama / gRPC         │
+│  L5  Orchestration        continuous batch • prefix cache • LoRA     │
+│  L4  Model Runtime        Llama • Qwen • Gemma • Phi • MoE • Mamba   │
+│  L3  Compute Primitives   GEMV • flash attn • RoPE • RMSNorm         │
+│  L2  Memory + KV Cache    PagedAttention • block alloc • prefix dedup│
+│  L1  Hardware Backend     CUDA • ROCm • Metal • Vulkan • WebGPU • CPU│
+└──────────────────────────────────────────────────────────────────────┘
+            UAIA — published spec, mechanical conformance tests
+                  inx — reference implementation (Apache-2.0 / MIT)
+```
+
+**The win condition isn't "inx beats vLLM."** It's *"inx and vLLM both publish
+UAIA-CORE conformance reports, and a user can swap them under one bench
+harness without rewriting clients."* That's the CUDA-of-inference story.
+
+---
+
+## Why this matters now
+
+Every modern inference engine — vLLM, llama.cpp, TensorRT-LLM, MLX, Ollama,
+TGI, SGLang — reinvents the same six layers from scratch. Hardware vendors
+end up writing one backend per engine. Model architectures get ported N
+times. Users can't swap engines without rewriting clients.
+
+UAIA defines that stack **once**, with:
+
+- A **published spec** ([UAIA_SPECIFICATION.md](UAIA_SPECIFICATION.md)) with
+  four conformance levels (CORE/STD/FULL/EXT).
+- An **ABI crate** ([crates/uaia](crates/uaia/)) with the trait surface.
+  Zero heavy deps — adopters don't inherit our CUDA / tokio / axum choices.
+- A **mechanical conformance check** (`inx conformance`) that produces TOML
+  reports anyone can reproduce by running the same command.
+- An **external-endpoint probe** (`inx conformance --against <url>`) that
+  benches any OpenAI-compatible engine — vLLM, llama-server, Ollama, TGI,
+  SGLang — under the same harness.
+
+Without UAIA, "X tok/s on vLLM" and "Y tok/s on llama.cpp" aren't comparable
+numbers — they measure different things on different hardware with different
+prompts. UAIA fixes that with one harness, one schema, one definition of
+`decode_real`, and one definition of `% of DRAM ceiling`.
+
+---
+
+## What `inx` is
+
+The reference implementation. Pure-Rust LLM inference engine — custom CUDA
+kernels, zero C/C++/Python deps, llama.cpp + vLLM ported into Rust where
+useful.
+
+[![Rust](https://img.shields.io/badge/Rust-1.82+-CE422B?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![CUDA](https://img.shields.io/badge/CUDA-13.0+-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
+[![Build](https://img.shields.io/badge/build-passing-success?style=for-the-badge&logo=github)](#)
+[![Status](https://img.shields.io/badge/status-active%20development-orange?style=for-the-badge)](#)
+
+[![Pure Rust](https://img.shields.io/badge/Pure%20Rust-100%25-orange?logo=rust)](https://www.rust-lang.org/)
+[![No cuBLAS](https://img.shields.io/badge/No%20cuBLAS-✓-success)](#)
+[![No cuDNN](https://img.shields.io/badge/No%20cuDNN-✓-success)](#)
+[![No Python](https://img.shields.io/badge/No%20Python-✓-success)](#)
+[![No C++](https://img.shields.io/badge/No%20C%2B%2B-✓-success)](#)
+[![CUDA Graphs](https://img.shields.io/badge/CUDA%20Graphs-enabled-blue)](#)
+[![Custom NVRTC Kernels](https://img.shields.io/badge/NVRTC%20Kernels-30%2B-blueviolet)](#)
+
+[![llama.cpp parity](https://img.shields.io/badge/llama.cpp_port-mmvq%20%7C%20SPM%20%7C%20K--quants-informational)](#llamacpp--vllm-port-progress)
+[![vLLM parity](https://img.shields.io/badge/vLLM_port-PagedAttention%20%7C%20chunked%20prefill-informational)](#llamacpp--vllm-port-progress)
+[![Arches](https://img.shields.io/badge/architectures-Llama%20%7C%20Qwen%20%7C%20Mistral%20%7C%20OLMoE%20%7C%20Mamba2-purple)](#supported-architectures)
+[![Quants](https://img.shields.io/badge/quants-Q4__K%20%7C%20Q5__0%20%7C%20Q6__K%20%7C%20Q8__0%20%7C%20Q2__K%20%7C%20Q3__K%20%7C%20Q5__K-yellow)](#quantization-support)
+
+---
+
+## ⚡ Live Performance — RTX 4060 8GB, Q4_K_M
+
+| Model | Class | tok/s (graph) | Memory peak ceiling | % of peak |
+|---|---|---|---|---|
+| **Falcon-H1-0.5B** | Mamba2 Hybrid | **552.8** | ~776 | **71%** |
+| **Qwen2.5-0.5B** | Dense | **297.1** | ~1200 | 25% |
+| **OLMoE-1B-7B** | Sparse MoE (8/64) | **191.7** | ~480 | 40% |
+
+All numbers measured on a stock RTX 4060 (272 GB/s BW, 24 SMs, sm_89). Bit-identical greedy output to the reference (`infernix run … --temp 0` matches `llama-cli --temp 0` token-for-token where validated).
+
+## 🎯 Goals
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Beat llama.cpp 2× on CPU            ████████░░░░░░░░░░░░  ~45% │
+│  Beat vLLM 1.5× on GPU               ██████░░░░░░░░░░░░░░  ~35% │
+│  100% HuggingFace arch coverage      ████░░░░░░░░░░░░░░░░  ~15% │
+│  98% GPU utilization                 █████████████░░░░░░░  ~65% │
+│  Pure Rust, zero foreign-lang deps   ████████████████████  100% │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## 🚀 Quick Start
+
+```bash
+# Build (CUDA required)
+cargo build --release --features cuda -p infernix-api
+
+# Pull + run any HF GGUF (Ollama-style short names)
+./target/release/infernix run qwen2.5:0.5b
+./target/release/infernix run falcon-h1:0.5b
+./target/release/infernix run olmoe:1b
+./target/release/infernix run llama3.2:1b
+./target/release/infernix run smollm2:360m
+./target/release/infernix run tinyllama:1.1b
+./target/release/infernix run mistral:7b
+./target/release/infernix run gemma2:2b
+
+# Or by direct path
+./target/release/infernix run /path/to/model.gguf --temp 0 -n 64
+
+# OpenAI-compatible REST server
+./target/release/infernix serve --model qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf -b nvidia
+curl -fsS http://127.0.0.1:8000/v1/models | jq
+
+# Benchmark (llama-bench compatible)
+./target/release/infernix bench falcon-h1-0.5b/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf -p 512 -n 128
+```
+
+## 🏗️ Architecture
+
+```
+infernix-core      ←  shared types + error
+infernix-tensor    ←  CUDA wrapper + 30+ custom NVRTC kernels
+infernix-model     ←  GGUF reader, SPM/BPE tokenizers, HF downloader
+infernix-engine    ←  forward(), KV cache, MoE, Mamba2, ArchVariant
+infernix-api       ←  CLI + OpenAI-compatible REST server
+infernix-py        ←  optional Python bindings (feature-gated)
+```
+
+**Zero C/C++/Python in the live build.** `cudarc` is a thin pure-Rust binding to CUDA driver + NVRTC — no cuBLAS, no cuDNN, no NCCL, no TensorRT.
+
+## 📋 Supported Architectures
+
+[![Llama](https://img.shields.io/badge/Llama_1%2F2%2F3%2F3.x-✓-success)](#)
+[![Qwen](https://img.shields.io/badge/Qwen2%2F2.5%2F3-✓-success)](#)
+[![Mistral](https://img.shields.io/badge/Mistral%2FTinyLlama%2FVicuna-✓-success)](#)
+[![OLMoE](https://img.shields.io/badge/OLMoE_MoE-✓-success)](#)
+[![Falcon-H1](https://img.shields.io/badge/Falcon--H1_Mamba2_hybrid-✓-success)](#)
+[![Phi3](https://img.shields.io/badge/Phi3%2FPhi3.5-detected-yellow)](#)
+[![Gemma2](https://img.shields.io/badge/Gemma2%2FGemma3-detected-yellow)](#)
+[![DeepSeek-V2/V3](https://img.shields.io/badge/DeepSeek--V2%2FV3-Phase_9-lightgrey)](#)
+[![Mamba1/RWKV](https://img.shields.io/badge/Mamba1%2FRWKV%2FJamba-Phase_9-lightgrey)](#)
+[![Vision/Multimodal](https://img.shields.io/badge/Vision%2FMultimodal-Phase_10-lightgrey)](#)
+
+ArchVariant detector wires:
+- **MoE flavor** (Mixtral vs OLMoE renormalization, DeepSeek expert-weights-scale, shared experts)
+- **Q/K-norm shape** (per-head Qwen3 vs full-vec OLMoE) — both wired into `forward()`
+- **Sandwich norms + softcap + sliding window** (Gemma2/3) — detected, partial wiring
+- **Longrope** (Phi3) — detected
+- **Hybrid recurrent** (Falcon-H1 Mamba2 — fully working)
+
+## 🎨 Quantization Support
+
+[![Q4_K_M](https://img.shields.io/badge/Q4__K__M-native_mmvq-success)](#)
+[![Q5_0](https://img.shields.io/badge/Q5__0-native_mmvq-success)](#)
+[![Q6_K](https://img.shields.io/badge/Q6__K-native_mmvq-success)](#)
+[![Q8_0](https://img.shields.io/badge/Q8__0-native_mmvq-success)](#)
+[![Q2_K](https://img.shields.io/badge/Q2__K-dequant_fallback-yellow)](#)
+[![Q3_K](https://img.shields.io/badge/Q3__K-dequant_fallback-yellow)](#)
+[![Q5_K](https://img.shields.io/badge/Q5__K-dequant_fallback-yellow)](#)
+[![IQ*](https://img.shields.io/badge/IQ1%2F2%2F3%2F4-dequant_fallback-yellow)](#)
+[![F16/BF16](https://img.shields.io/badge/F16%2FBF16-✓-success)](#)
+[![GPTQ/AWQ](https://img.shields.io/badge/GPTQ%2FAWQ-planned-lightgrey)](#)
+[![NVFP4](https://img.shields.io/badge/NVFP4_(Blackwell)-planned-lightgrey)](#)
+
+Native means a custom NVRTC kernel reads the GGUF block format directly via dp4a (no cuBLAS). Dequant fallback means the weights are decoded to F32 at load time and the F32 GEMV kernel runs on them.
+
+## 🔧 llama.cpp + vLLM Port Progress
+
+Each row is a port from upstream into this repo:
+
+### llama.cpp
+
+| llama.cpp source | Rust port location | Status |
+|---|---|---|
+| `ggml/src/ggml-cuda/mmvq.cu` (Q4_K) | `tensor/src/cuda.rs` `GEMV_Q4K_MMVQ_KERNEL` | ✅ ported, default |
+| `ggml/src/ggml-cuda/mmvq.cu` (Q5_0) | `tensor/src/cuda.rs` `gemv_q5_0_mmvq_q8_1_f32` | ✅ |
+| `ggml/src/ggml-cuda/mmvq.cu` (Q6_K) | `tensor/src/cuda.rs` `gemv_q6k_mmvq_q8_1_f32` | ✅ |
+| `ggml/src/ggml-cuda/mmvq.cu` (Q8_0) | `tensor/src/cuda.rs` `gemv_q8_0_mmvq_q8_1_f32` | ✅ |
+| `ggml/src/ggml-cuda/mmvq.cu` (`mul_mat_id`, MoE) | `tensor/src/cuda.rs` `gemv_q4k_mmvq_id_q8_1_f32` | ✅ |
+| `ggml/src/ggml-cuda/mmvq.cu` (`has_fusion`, gate+up SwiGLU) | `gemv_q4k_mmvq_gate_up_silu_mul_f32` | ✅ |
+| `ggml/src/ggml-cuda/quantize.cu` (Q8_1 activation) | `tensor/src/cuda.rs` `QUANTIZE_Q8_1_KERNEL` | ✅ |
+| `ggml/src/ggml-cuda/ssm-conv.cu` + `ssm-scan.cu` (Mamba2) | `tensor/src/cuda.rs` `MAMBA_KERNEL` | ✅ |
+| `ggml/src/ggml-quants.c` `dequantize_row_q2_K` | `engine/src/llama_cuda.rs` `dequant_to_f32` Q2_K | ✅ |
+| `ggml/src/ggml-quants.c` `dequantize_row_q3_K` | same | ✅ |
+| `ggml/src/ggml-quants.c` `dequantize_row_q5_K` | same | ✅ |
+| `ggml/src/ggml-cuda/vecdotq.cuh` `get_int_b2` (unaligned int read) | `tensor/src/cuda.rs` inline `get_int_b2` | ✅ |
+| `src/llama-vocab.cpp` `llm_tokenizer_spm` + session | `model/src/tokenizer.rs` `SpmTokenizer` | ✅ ported |
+| `src/llama-vocab.cpp` pre-tokenizer regex table | `model/src/tokenizer.rs` `pretokenizer_regex` | ✅ |
+| `src/models/falcon-h1.cpp` | wired in `forward()` | ✅ |
+| `src/models/mamba-base.cpp` (mamba2 build) | wired in `forward()` | ✅ |
+| `src/models/qwen3.cpp` per-head Q/K norm | `arch_variant.qk_norm_per_head` + `gpu_rms_norm_per_head` | ✅ wired |
+| `src/models/gemma2.cpp` (sandwich norm + softcap + ISWA) | `arch_variant` flags set, **wiring in forward() pending** | 🟡 |
+| `src/models/phi3.cpp` longrope | `arch_variant.rope_long_factors` set, **wiring pending** | 🟡 |
+| `src/models/qwen35moe.cpp` (gated DeltaNet) | clean Phase-9 reject | ⏳ |
+| `src/models/deepseek2.cpp` (MLA) | clean Phase-9 reject | ⏳ |
+| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` (FA-3 + WMMA) | bigrows persistent FA decode | 🟡 partial |
+| `common/sampling.cpp` (top-k/p, min-p, repeat, typical) | `api/src/main.rs` `SamplingArgs` | ✅ basics |
+| `common/grammar.cpp` (GBNF) | — | ⏳ |
+| `common/arg.cpp` (409 CLI flags) | CLI clap structs (~30 of 409 flags) | 🟡 |
+
+### vLLM
+
+| vLLM source | Rust port location | Status |
+|---|---|---|
+| `vllm/core/block/block_table.py` (PagedAttention) | `engine/src/block_allocator.rs` (CPU side) | 🟡 partial |
+| `vllm/v1/core/scheduler.py` (continuous batching) | `engine/src/scheduler.rs` | 🟡 |
+| `vllm/model_executor/layers/mamba/mamba_mixer2.py` | `cuda.rs` `MAMBA_KERNEL` (semantic match) | ✅ |
+| `vllm/spec_decode/ngram_proposer.py` | next-turn port (P2.1) | ⏳ |
+| `vllm/v1/sample/sampler.py` | `api/src/main.rs` sampling chain | 🟡 |
+| `vllm/entrypoints/openai/serving_chat.py` (OAI) | `api/src/server.rs` | 🟡 |
+
+## 🛠️ Custom CUDA Kernels (NVRTC, no cuBLAS)
+
+All kernels are Rust string constants compiled at runtime via NVRTC:
+
+| Kernel | Purpose | BW % of peak |
+|---|---|---|
+| `gemv_q4k_mmvq_q8_1_f32` | Q4_K decode GEMV | ~70% peak (port of llama.cpp mmvq) |
+| `gemv_q4k_mmvq_gate_up_silu_mul_f32` | Fused gate+up + SwiGLU | ~70% peak |
+| `gemv_q4k_mmvq_id_q8_1_f32` | MoE expert-indirect Q4_K | ~70% peak |
+| `gemv_q5_0_mmvq_q8_1_f32` / `gemv_q5_0_lmhead` | Q5_0 GEMV / LM head | ~70-88% peak |
+| `gemv_q6k_mmvq_q8_1_f32` | Q6_K decode | ~70% peak |
+| `gemv_q8_0_mmvq_q8_1_f32` | Q8_0 decode | ~70% peak |
+| `quantize_q8_1_f32_blocks` | Q8_1 activation pre-quant (1 launch/FFN) | ~95% peak |
+| `gemv_bigrows_256_*` | Many-rows-per-warp persistent GEMV | ~30% peak (fallback) |
+| `lm_head_persistent` | LM head specialized | 70-88% peak |
+| `flash_attn_decode_pos_f32` | Flash-attn decode (graph-compatible) | — |
+| `rope_f32` / `fused_rope_store_k_f32` | RoPE + KV-store fused | — |
+| `rms_norm_f32` / `fused_residual_rmsnorm_f32` | Norms (per-vec + per-head) | — |
+| `fused_silu_mul_f32` | SwiGLU fallback | — |
+| `ssm_conv_step_f32` / `ssm_scan_step_f32` / `mamba2_gate_f32` | Mamba2 single-step | — |
+| `moe_topk_softmax_f32` / `moe_scale_accum_f32` | MoE routing (with norm_w + scale) | — |
+| `copy_embedding_f16` | Token embed lookup | — |
+
+## 🧪 Roadmap
+
+### Phase 1 — mmvq port (✅ COMPLETE)
+- [x] P1.1 Q8_1 activation pre-quant kernel
+- [x] P1.2 Q4_K mmvq (nwarps=2)
+- [x] P1.3 Fused gate+up SwiGLU
+- [x] P1.4 Q5_0 + Q6_K mmvq
+- [x] P1.5 Q4_K MoE mmvq (mul_mat_id)
+- [x] Q8_0 mmvq
+
+### Phase 2 — Throughput unlock (🟡 IN PROGRESS)
+- [ ] **P2.1 Batched mmvq (ncols_dst=2,4,8)** — share weight reads across N tokens
+- [ ] **P2.2 Batched forward path** — multi-token Q/K/V/O/FFN in one launch
+- [ ] **P2.3 N-gram speculative decode** — break BW ceiling toward 800+ tok/s
+- [ ] **P2.4 Batched prefill** (T-PrefBatch) — real `pp{N}` parity with llama-bench
+
+### Phase 3 — KV + attention (PENDING)
+- [ ] KV cache `q8_0` / `q4_0` quantization (`-ctk q8_0 -ctv q8_0`)
+- [ ] FA-3 / WMMA tensor-core attention decode
+- [ ] PagedAttention block manager
+
+### Phase 4 — Arch coverage (ONGOING)
+- [ ] Wire Gemma2 (sandwich norm + softcap + ISWA) into forward()
+- [ ] Wire Phi3 longrope
+- [ ] Mixtral MoE end-to-end test
+- [ ] Llama4 use_kq_norm post-RoPE
+- [ ] DeepSeek-V2/V3 MLA (Phase 9)
+- [ ] Mamba1 / RWKV6/7 / Jamba (Phase 9)
+
+### Phase 5 — Beyond 800 tok/s
+- [ ] EAGLE-3 speculative
+- [ ] MTP (DeepSeek-V3 multi-token prediction)
+- [ ] Continuous batching + chunked prefill
+- [ ] Multi-GPU tensor parallel
+
+## 🤝 Design Rules
+
+1. **Pure Rust.** No `cc =`, no `cmake`, no `bindgen`, no `pyo3` in the live build. `pyo3` is a feature-gated optional dep.
+2. **No cuBLAS/cuDNN/NCCL/TensorRT.** Every kernel is hand-written CUDA-C compiled via NVRTC at runtime.
+3. **All-in-one file when wiring matters.** Tokenizer dispatch lives in one file because cross-file wiring was the historic bug surface.
+4. **Bit-identical correctness gates every kernel ship.** Greedy decode must match the reference path before a new kernel is enabled by default.
+5. **Measured numbers only.** No ™ TFLOPS™ marketing — `infernix bench` is the source of truth.
+
+## 📜 License
+
+MIT — see [LICENSE](LICENSE).
+
+## 🙏 Built On
+
+This is a Rust port of:
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — kernel patterns, mmvq template, GGUF
+- [vLLM](https://github.com/vllm-project/vllm) — PagedAttention, continuous batching
+- [cudarc](https://github.com/coreylowman/cudarc) — pure-Rust CUDA driver bindings
+- [tokenizers](https://github.com/huggingface/tokenizers) — sidecar `tokenizer.json` BPE

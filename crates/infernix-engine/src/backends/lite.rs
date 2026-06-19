@@ -48,7 +48,7 @@ impl Backend for LiteBackend {
     async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
         let gguf = GgufReader::open(&spec.path)?;
         let model = LlamaModel::from_gguf(&gguf)?;
-        let tokenizer = TokenizerWrapper::from_file(&spec.tokenizer_path)?;
+        let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
         self.model = Some(model);
         self.tokenizer = Some(tokenizer);
         self.loaded = true;

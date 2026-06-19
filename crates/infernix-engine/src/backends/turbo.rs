@@ -62,8 +62,8 @@ impl Backend for TurboBackend {
         let gguf = GgufReader::open(&spec.path)?;
         let model = LlamaGpuModel::from_gguf(&gguf, 0)?;
 
-        // Load tokenizer
-        let tokenizer = TokenizerWrapper::from_file(&spec.tokenizer_path)?;
+        // Tokenizer: sidecar if present, otherwise built straight from the GGUF.
+        let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
 
         *self.model.lock().unwrap() = Some(model);
         *self.tokenizer.lock().unwrap() = Some(tokenizer);

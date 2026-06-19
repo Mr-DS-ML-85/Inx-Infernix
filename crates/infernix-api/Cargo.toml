@@ -7,11 +7,19 @@ edition.workspace = true
 default = []
 cuda = ["infernix-engine/cuda", "infernix-tensor/cuda"]
 
+# Binary renamed `infernix` → `inx`. Short form to avoid name conflicts /
+# trademark friction with the prior product name. Workspace crate names
+# (`infernix-core`, `infernix-engine`, …) are internal Rust identifiers and
+# stay untouched — only the user-visible CLI binary is renamed.
 [[bin]]
-name = "infernix"
+name = "inx"
 path = "src/main.rs"
 
 [dependencies]
+# UAIA public ABI — `inx` is the reference implementation of this spec.
+# The CLI's `conformance` subcommand serializes its bench output as a
+# ConformanceReport from this crate.
+uaia = { path = "../uaia", features = ["serde"] }
 infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
 infernix-model = { path = "../infernix-model" }
@@ -31,5 +39,7 @@ anyhow = { workspace = true }
 uuid = { workspace = true }
 async-stream = { workspace = true }
 tokio-stream = { workspace = true }
+# HTTP client for `inx conformance --against <url>` mode.
+reqwest = { workspace = true }
 dirs-next = { workspace = true }
 chrono = { workspace = true }
