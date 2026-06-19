@@ -1,0 +1,58 @@
+# UAIA Conformance Report — spec v0.1.0
+# Implementation: unknown-openai-compat (probed via OpenAI-compat HTTP)
+# Endpoint: http://localhost:9090
+# Claimed level: UAIA-CORE
+# Avg % of DRAM ceiling: NaN
+#
+# Per UAIA spec §3: every number in this file is MEASURED. No estimation.
+# External-mode caveat: DRAM ceiling is unverified (the remote engine's
+# bandwidth probe is unreachable over HTTP). pct_of_dram_ceiling = NaN.
+
+implementation_name = "unknown-openai-compat"
+implementation_version = "unknown"
+uaia_spec_version = "0.1.0"
+measured_dram_bw_gbs = nan
+level = "Core"
+
+[device]
+name = "remote (HTTP)"
+vram_bytes = 0
+backend = "openai-compat"
+compute_cap = "unknown"
+
+[[benches]]
+model = "qwen2.5-0.5b-instruct"
+arch = "unknown"
+n_prompt = 16
+n_gen = 32
+pct_of_dram_ceiling = nan
+
+[benches.decode_raw]
+mean_ms = 0.0
+stddev_ms = 0.0
+p50_ms = 0.0
+p95_ms = 0.0
+p99_ms = 0.0
+min_ms = 0.0
+max_ms = 0.0
+n = 0
+
+[benches.graph_raw]
+mean_ms = 0.0
+stddev_ms = 0.0
+p50_ms = 0.0
+p95_ms = 0.0
+p99_ms = 0.0
+min_ms = 0.0
+max_ms = 0.0
+n = 0
+
+[benches.decode_real]
+mean_ms = 3.4298299696969736
+stddev_ms = 0.11380918018543511
+p50_ms = 3.341050666666667
+p95_ms = 3.574085666666667
+p99_ms = 3.574085666666667
+min_ms = 3.3326064848484847
+max_ms = 3.574085666666667
+n = 165

@@ -1,0 +1,85 @@
+NOTICE
+======
+
+This project (`inx`, workspace `infernix-rs`) is licensed under the MIT
+License — see LICENSE.
+
+ALGORITHMIC REFERENCES
+----------------------
+
+The Rust + custom-CUDA (NVRTC + inline PTX) code in this workspace was
+written independently by the project author(s). During development the
+following open-source LLM inference projects were studied as references
+for algorithm design, kernel layout, and protocol shape. **No source code
+from these projects is included verbatim** in this repository; only the
+algorithms / design patterns are implemented in the target language.
+
+- llama.cpp — MIT License
+  https://github.com/ggerganov/llama.cpp
+  Studied for: quantized GEMV kernel design (mmvq, vecdotq), GGUF format
+  parsing, SentencePiece (SPM) tokenization algorithm, per-architecture
+  forward-graph topology, CUDA kernel organization.
+  Comments in this repository that say "port of <file>.cu" or "based on
+  <file>.cpp" mean the same *algorithm* is implemented in Rust/CUDA-via-
+  Rust; they do not mean text was copied. Where a specific block layout
+  or dispatch pattern is identical (because it MUST be — e.g. the Q4_K
+  144-byte block layout is part of the GGUF on-disk format), that
+  identity is dictated by the file format, not by code copying.
+
+- vLLM — Apache License 2.0
+  https://github.com/vllm-project/vllm
+  Studied for: PagedAttention block-allocator design, continuous-batching
+  scheduler shape, OpenAI-compatible HTTP server protocol.
+  None of vLLM's Python source is translated into Rust here; only the
+  architectural concepts are implemented from scratch.
+
+LICENSE COMPATIBILITY
+---------------------
+
+MIT (this project) is compatible with both MIT (llama.cpp) and
+Apache-2.0 (vLLM). No clause of either upstream's license is violated
+by an independent reimplementation that only studies the upstream as
+a reference.
+
+UAIA POSITIONING
+----------------
+
+Under UAIA (Unified AI Inference Architecture, see
+UAIA_SPECIFICATION.md), llama.cpp and vLLM are treated as **peer
+implementations** that can claim UAIA conformance by publishing a
+report in `conformance/` (see `conformance/README.md`). They are not
+upstreams of this project.
+
+CORRECTION POLICY
+-----------------
+
+If any code in this repository is found to inadvertently duplicate a
+specific copyrighted expression from another project, please open an
+issue on the project repository. The maintainers will investigate and,
+if duplication is confirmed, replace the offending section with an
+independent reimplementation.
+
+ATTRIBUTION FOR THIRD-PARTY ALGORITHMS
+--------------------------------------
+
+Specific named algorithms re-implemented in this repository:
+
+- "Q4_K mmvq" — quantized GEMV using dp4a int8 dot product against a
+  pre-quantized Q8_1 activation buffer. The block layout (144 bytes,
+  two f16 scales, twelve scale/min bytes, 128 quantized nibbles) is
+  defined by GGUF and is therefore a data-format specification.
+- "Flash Attention (decode)" — Dao et al. The decode-path (Q_len=1)
+  online-softmax algorithm is described in the paper; multiple
+  independent implementations exist.
+- "SentencePiece (SPM)" — Kudo et al. The bigram-merge greedy
+  segmentation is the published algorithm; implementations are
+  numerous.
+- "PagedAttention" — Kwon et al. (vLLM team paper). The block table
+  + virtual KV memory design is published.
+- "RoPE" — Su et al. The rotary positional encoding rotation is
+  published math, independent implementations are universal.
+- "SwiGLU FFN" — Shazeer. Published activation function.
+
+For each of the above, what is in this repo is an independent
+implementation of the published algorithm, not a translation of any
+specific upstream's source code.

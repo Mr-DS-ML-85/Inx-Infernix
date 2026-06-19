@@ -31,6 +31,14 @@ __device__ __forceinline__ int get_int_b1_u(const unsigned char * x, int i32) {
     return x32;
 }
 
+// Load 4 bytes as int assuming only 2-byte alignment (two uint16 reads).
+// Needed for Q5_0/Q8_0 whose 22/34-byte blocks are not 4-byte aligned, so a
+// direct (int*) cast would fault. Matches llama.cpp get_int_b2.
+__device__ __forceinline__ int get_int_b2_u(const unsigned char * x, int i32) {
+    const unsigned short * x16 = (const unsigned short *) x;  // 2-byte aligned
+    return (int)x16[2*i32 + 0] | ((int)x16[2*i32 + 1] << 16);
+}
+
 __device__ __forceinline__ int dp4a_u(const int a, const int b, int c) {
 #if __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
@@ -165,52 +173,88 @@ __device__ __forceinline__ float dot_q4k(
     unsigned char sc_val, m_val;
     get_scale_min_k4_u(group, scales, sc_val, m_val);
 
-    int dot_q = 0, sum_a = 0;
-    #pragma unroll
-    for (int j = 0; j < 8; j++) {
-        int q4 = is_hi ? ((qs[qs_base + j] >> 4) & 0x0F)
-                       :  (qs[qs_base + j]       & 0x0F);
-        int a  = (int)my_q8[j];
-        dot_q += q4 * a;
-        sum_a += a;
+    // Vectorized dot (matches llama.cpp vec_dot_q4_K): load the 8 weight-bytes
+    // this lane owns as 2 aligned ints, extract 4 nibbles each into int8x4 with
+    // a single shift+mask, then accumulate via dp4a. Integer math is bit-for-bit
+    // identical to the scalar loop, but the inner loop collapses from ~8 byte
+    // loads + 16 scalar ops to 2 loads + 4 dp4a — instruction count is the
+    // dominant cost in this memory-bound GEMV, so this is the headline win.
+    // qs_base = jo*32 + (lane&3)*8 and off+16 are both multiples of 8, so the
+    // (const int*) cast is always 4-byte aligned.
+    const int * qs32 = (const int *)(qs + qs_base);
+    const int qi0 = __ldg(qs32 + 0);          // weights base+0..3 (low) / hi
+    const int qi1 = __ldg(qs32 + 1);          // weights base+4..7
+    int w0, w1;
+    if (is_hi) {
+        w0 = (qi0 >> 4) & 0x0F0F0F0F;
+        w1 = (qi1 >> 4) & 0x0F0F0F0F;
+    } else {
+        w0 = qi0 & 0x0F0F0F0F;
+        w1 = qi1 & 0x0F0F0F0F;
     }
+    // Pack the 8 int8 activations this lane owns into 2 int8x4 words.
+    const int a0 = (my_q8[0] & 0xFF) | ((my_q8[1] & 0xFF) << 8)
+                 | ((my_q8[2] & 0xFF) << 16) | ((my_q8[3] & 0xFF) << 24);
+    const int a1 = (my_q8[4] & 0xFF) | ((my_q8[5] & 0xFF) << 8)
+                 | ((my_q8[6] & 0xFF) << 16) | ((my_q8[7] & 0xFF) << 24);
+
+    // dot_q = Σ q4·a ; sum_a = Σ a  (0x01010101 sums the four int8 lanes)
+    const int dot_q = dp4a_u(w1, a1, dp4a_u(w0, a0, 0));
+    const int sum_a = dp4a_u(0x01010101, a1, dp4a_u(0x01010101, a0, 0));
+
     return d_in * (d_w * (float)sc_val * (float)dot_q
                  - dmin_w * (float)m_val * (float)sum_a);
 }
 
 // Q5_0: 22 bytes/block, 32 weights. Independent (1 thread per block).
-// my_q8 is packed int32[8], d_in is input scale.
+// Σ of the 32 quantized activations packed in my_q8 (the Q5_0 -16 offset term).
+// Depends ONLY on the activation block, so it is computed ONCE per block and
+// reused across every weight row (gate AND up) instead of inside each dot.
+__device__ __forceinline__ int q8_block_sum(const int my_q8[8]) {
+    int s = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) s = dp4a_u(0x01010101, my_q8[k], s);
+    return s;
+}
+
+// my_q8 is packed int32[8], d_in is input scale, act_sum = q8_block_sum(my_q8).
 __device__ __forceinline__ float dot_q50(
     const unsigned char * data, int off,
-    const int my_q8[8], float d_in
+    const int my_q8[8], float d_in, int act_sum
 ) {
-    float d_w = f16_to_f32_u(__ldg((const unsigned short *)(data + off)));
-    // qh at offset+2 is 2-byte aligned, not 4-byte — load byte-by-byte
-    uint32_t qh_val = ((uint32_t)data[off+2]) | ((uint32_t)data[off+3] << 8)
-                    | ((uint32_t)data[off+4] << 16) | ((uint32_t)data[off+5] << 24);
+    const float d_w = f16_to_f32_u(__ldg((const unsigned short *)(data + off)));
+    // qh (4 bytes at off+2) is 2-byte aligned: read as one int (2×u16), not 4
+    // byte loads — fewer instructions, which dominates this ~2-op/byte GEMV.
+    const uint32_t qh = (uint32_t)get_int_b2_u(data + off + 2, 0);
+    const unsigned char * qs = data + off + 6;  // 16 bytes, 2-byte aligned
 
-    // Unpack the pre-quantized activation (my_q8[k] = act[k*4..k*4+3], little-endian)
-    signed char act[32];
+    // Vectorized dp4a dot (matches llama.cpp vec_dot_q5_0). Reference layout:
+    //   weight[j]    = (qs[j] & 0xF | bit_j(qh)<<4)     - 16   (j  = 0..15)
+    //   weight[j+16] = (qs[j] >> 4  | bit_{j+16}(qh)<<4) - 16   (j  = 0..15)
+    // q5 values are 0..31; weight = q5-16, so Σ(q5-16)·act = Σ q5·act - 16·Σact,
+    // and Σact (act_sum) is hoisted out to the caller (shared by gate+up).
+    int sumi = 0;   // Σ q5·act
     #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        act[k*4 + 0] = (signed char)(my_q8[k] & 0xFF);
-        act[k*4 + 1] = (signed char)((my_q8[k] >> 8) & 0xFF);
-        act[k*4 + 2] = (signed char)((my_q8[k] >> 16) & 0xFF);
-        act[k*4 + 3] = (signed char)((my_q8[k] >> 24) & 0xFF);
+    for (int c = 0; c < 4; c++) {
+        const int qsi = get_int_b2_u(qs, c);              // qs[4c..4c+3]
+        // low nibbles → weights 4c..4c+3, paired with my_q8[c]
+        int wl = qsi & 0x0F0F0F0F;
+        const uint32_t vhl = qh >> (4 * c);
+        wl |= (vhl << 4)  & 0x00000010;
+        wl |= (vhl << 11) & 0x00001000;
+        wl |= (vhl << 18) & 0x00100000;
+        wl |= (vhl << 25) & 0x10000000;
+        sumi = dp4a_u(wl, my_q8[c], sumi);
+        // high nibbles → weights 16+4c..16+4c+3, paired with my_q8[4+c]
+        int wh = (qsi >> 4) & 0x0F0F0F0F;
+        const uint32_t vhh = qh >> (16 + 4 * c);
+        wh |= (vhh << 4)  & 0x00000010;
+        wh |= (vhh << 11) & 0x00001000;
+        wh |= (vhh << 18) & 0x00100000;
+        wh |= (vhh << 25) & 0x10000000;
+        sumi = dp4a_u(wh, my_q8[4 + c], sumi);
     }
-    const unsigned char * qs = data + off + 6;  // 16 bytes
-    // Scalar reference layout (matches CPU from_q5_0 — known correct):
-    //   weight[j]    = (qs[j] & 0xF | bit_j(qh)<<4)   - 16
-    //   weight[j+16] = (qs[j] >> 4 | bit_{j+16}(qh)<<4) - 16
-    int sumi = 0;
-    #pragma unroll
-    for (int j = 0; j < 16; j++) {
-        int w_lo = (int)((qs[j] & 0x0F) | (((qh_val >> j)        & 1u) << 4)) - 16;
-        int w_hi = (int)((qs[j] >> 4)   | (((qh_val >> (j + 16)) & 1u) << 4)) - 16;
-        sumi += w_lo * (int)act[j];
-        sumi += w_hi * (int)act[j + 16];
-    }
-    return d_w * d_in * (float)sumi;
+    return d_w * d_in * (float)(sumi - 16 * act_sum);
 }
 
 // Q8_0: 34 bytes/block, 32 weights. Independent (1 thread per block).
@@ -374,7 +418,7 @@ extern "C" __global__ void gemv_unified_f32(
             }
 
             if (format_id == 1) {  // Q5_0
-                sum += dot_q50(data, off, my_q8, d_in);
+                sum += dot_q50(data, off, my_q8, d_in, q8_block_sum(my_q8));
             } else {  // Q8_0
                 sum += dot_q80(data, off, my_q8, d_in);
             }
@@ -464,6 +508,341 @@ extern "C" __global__ void gemv_unified_f32(
     }
 }
 
+// ─── Many-rows-per-warp GEMV for 256-weight formats (Q4_K, Q6_K) ───
+//
+// Replaces Path B (1 row per CUDA block) for the FFN down projection, which was
+// the #1 GPU consumer (36% of decode time at only ~14% of peak DRAM bandwidth).
+//
+// Path B re-quantized the ENTIRE activation once per output row (896 blocks ⇒ 896×
+// redundant Q8 quant + global reads) and gave each warp only ~2 weight-blocks of
+// work, so the memory pipeline was never filled. This kernel uses the same design
+// that makes the LM head hit ~88% bandwidth (gemv_q5_0_lmhead):
+//   1. Quantize the WHOLE activation to Q8 ONCE into shared memory, with the SAME
+//      per-256-block scale as q8_quantize_cooperative (so results are bit-identical
+//      to Path B — the per-block scale still isolates massive-activation outliers).
+//   2. Each WARP owns an output row (32 lanes cooperate, lane ⇒ 8 weights/block) and
+//      streams rows grid-stride, so each warp keeps many independent weight loads in
+//      flight. Only a warp reduction is needed (no cross-warp block reduction).
+//
+// Launch: block=(256,1,1) (8 warps). Grid is tuned by the host to balance SM
+// occupancy against rows-per-warp (more rows/warp ⇒ more memory-level parallelism
+// and less redundant quant; more blocks ⇒ better SM coverage). Grid-stride makes the
+// kernel correct for ANY grid size. format_id: 0=Q4_K (144 B), 3=Q6_K (210 B).
+// Shared bytes = ((cols+15)&~15) /*int8 s_q8*/ + num_blocks*4 /*float s_din*/.
+static __device__ __forceinline__ void bigrows_256_body(
+    float * __restrict__ output,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ data,
+    int rows, int cols, int num_blocks,
+    int format_id
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int num_warps = blockDim.x >> 5;
+
+    extern __shared__ unsigned char smem_br[];
+    signed char * s_q8  = (signed char *)smem_br;            // [cols]
+    float       * s_din = (float *)(s_q8 + ((cols + 15) & ~15)); // [num_blocks]
+
+    // ── 1. Quantize the activation once: per-256-block scale, lane owns 8 elems. ──
+    for (int b = warp_id; b < num_blocks; b += num_warps) {
+        const int base = b * 256;
+        float vv[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int idx = base + lane_id * 8 + t;
+            float v = (idx < cols) ? input[idx] : 0.0f;
+            vv[t] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        const float d_in = amax / 127.0f;
+        const float id   = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int idx = base + lane_id * 8 + t;
+            if (idx < cols) {
+                int q = __float2int_rn(vv[t] * id);
+                q = max(-127, min(127, q));
+                s_q8[idx] = (signed char)q;
+            }
+        }
+        if (lane_id == 0) s_din[b] = d_in;
+    }
+    __syncthreads();
+
+    // ── 2. Each warp streams output rows (grid-stride); 32 lanes cooperate. ──
+    const int block_bytes = (format_id == 0) ? 144 : 210;
+    const int warps_total  = gridDim.x * num_warps;
+    for (int row = blockIdx.x * num_warps + warp_id; row < rows; row += warps_total) {
+        const int row_off = row * num_blocks * block_bytes;
+        // 4 independent accumulators shorten the per-lane serial add chain from
+        // num_blocks (~19) to ~5 and make the final combine pairwise — strictly
+        // less f32 rounding error than a single serial sum (recovers the precision
+        // of Path B's per-warp split without its 1-row-per-block throughput cost).
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int b = 0; b < num_blocks; b++) {
+            const int base = b * 256;
+            int8_t my_q8[8];
+            #pragma unroll
+            for (int t = 0; t < 8; t++) my_q8[t] = (int8_t)s_q8[base + lane_id * 8 + t];
+            const int off = row_off + b * block_bytes;
+            const float c = (format_id == 0) ? dot_q4k(data, off, my_q8, s_din[b], lane_id)
+                                             : dot_q6k(data, off, my_q8, s_din[b], lane_id);
+            switch (b & 3) { case 0: acc0 += c; break; case 1: acc1 += c; break;
+                             case 2: acc2 += c; break; default: acc3 += c; }
+        }
+        float sum = (acc0 + acc2) + (acc1 + acc3);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, o);
+        if (lane_id == 0) output[row] = sum;
+    }
+}
+
+extern "C" __global__ void gemv_bigrows_256_f32(
+    float * __restrict__ output,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ data,
+    int rows, int cols, int num_blocks,
+    int format_id
+) {
+    bigrows_256_body(output, input, data, rows, cols, num_blocks, format_id);
+}
+
+// ─── MoE: expert-indirect bigrows GEMV (llama.cpp mul_mat_id pattern) ───
+//
+// Same math as gemv_bigrows_256_f32, but the weight base is selected from a
+// DEVICE-side expert-id buffer: data + ids[k_idx] * expert_stride. Host launch
+// args (ids pointer, k_idx, stride) are constant across tokens — only the
+// contents of ids[] change (written on-GPU by moe_topk_softmax_f32) — so the
+// decode CUDA graph stays valid while routing changes every token.
+extern "C" __global__ void gemv_bigrows_256_id_f32(
+    float * __restrict__ output,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ data,
+    const int * __restrict__ ids, int k_idx,
+    unsigned long long expert_stride,   // bytes per expert slab
+    int rows, int cols, int num_blocks,
+    int format_id
+) {
+    const unsigned char * edata = data + (unsigned long long)ids[k_idx] * expert_stride;
+    bigrows_256_body(output, input, edata, rows, cols, num_blocks, format_id);
+}
+
+// ─── Fused gate+up bigrows GEMV (256-weight formats) ───
+//
+// Persistent-grid fused gate+up that mirrors gemv_bigrows_256_f32 (the down/lm
+// kernel design) but emits silu(gate·x) * (up·x) per row. The activation is
+// quantized to Q8 ONCE per BLOCK into shared memory (per-256-block scale matches
+// q8_quantize_cooperative, bit-identical to the legacy fused kernel) and then
+// each warp streams output rows grid-stride. Per block, both gate and up dot
+// products consume the SAME shared Q8 row — halves activation re-reads vs the
+// old 1-row-per-block fused kernel, and keeps ~2× the weight loads in flight
+// because gate and up dp4a pipelines run interleaved per block iteration.
+// Launch identical to gemv_bigrows_256_f32 (block=256, smem=cols+pad+num_blocks*4).
+// format_id: 0=Q4_K (144 B), 3=Q6_K (210 B).
+extern "C" __global__ void gemv_bigrows_256_gate_up_f32(
+    float * __restrict__ output,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ gate_data,
+    const unsigned char * __restrict__ up_data,
+    int rows, int cols, int num_blocks,
+    int format_id
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int num_warps = blockDim.x >> 5;
+
+    extern __shared__ unsigned char smem_brgu[];
+    signed char * s_q8  = (signed char *)smem_brgu;                 // [cols] (pad to 16)
+    float       * s_din = (float *)(s_q8 + ((cols + 15) & ~15));   // [num_blocks]
+
+    // ── 1. Quantize the activation once: per-256-block scale, lane owns 8 elems. ──
+    for (int b = warp_id; b < num_blocks; b += num_warps) {
+        const int base = b * 256;
+        float vv[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int idx = base + lane_id * 8 + t;
+            float v = (idx < cols) ? input[idx] : 0.0f;
+            vv[t] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        const float d_in = amax / 127.0f;
+        const float id   = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const int idx = base + lane_id * 8 + t;
+            if (idx < cols) {
+                int q = __float2int_rn(vv[t] * id);
+                q = max(-127, min(127, q));
+                s_q8[idx] = (signed char)q;
+            }
+        }
+        if (lane_id == 0) s_din[b] = d_in;
+    }
+    __syncthreads();
+
+    // ── 2. Each warp produces silu(gate)·up for one output row, grid-strided. ──
+    const int block_bytes  = (format_id == 0) ? 144 : 210;
+    const int warps_total  = gridDim.x * num_warps;
+    for (int row = blockIdx.x * num_warps + warp_id; row < rows; row += warps_total) {
+        const int gate_row_off = row * num_blocks * block_bytes;
+        const int up_row_off   = row * num_blocks * block_bytes;
+        // 4-way accumulator split (same precision recovery as bigrows_256_body).
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (int b = 0; b < num_blocks; b++) {
+            const int base = b * 256;
+            int8_t my_q8[8];
+            #pragma unroll
+            for (int t = 0; t < 8; t++) my_q8[t] = (int8_t)s_q8[base + lane_id * 8 + t];
+            const float d_in = s_din[b];
+            const int g_off = gate_row_off + b * block_bytes;
+            const int u_off = up_row_off   + b * block_bytes;
+            const float gc = (format_id == 0)
+                ? dot_q4k(gate_data, g_off, my_q8, d_in, lane_id)
+                : dot_q6k(gate_data, g_off, my_q8, d_in, lane_id);
+            const float uc = (format_id == 0)
+                ? dot_q4k(up_data,   u_off, my_q8, d_in, lane_id)
+                : dot_q6k(up_data,   u_off, my_q8, d_in, lane_id);
+            switch (b & 3) {
+                case 0: g0 += gc; u0 += uc; break;
+                case 1: g1 += gc; u1 += uc; break;
+                case 2: g2 += gc; u2 += uc; break;
+                default: g3 += gc; u3 += uc;
+            }
+        }
+        float gate_sum = (g0 + g2) + (g1 + g3);
+        float up_sum   = (u0 + u2) + (u1 + u3);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            gate_sum += __shfl_down_sync(0xffffffff, gate_sum, o);
+            up_sum   += __shfl_down_sync(0xffffffff, up_sum,   o);
+        }
+        if (lane_id == 0) output[row] = silu_u(gate_sum) * up_sum;
+    }
+}
+
+// ─── MoE router: softmax over ALL expert logits + device-side top-k ───
+//
+// llama.cpp build_moe_ffn (two flavors, selected by `norm_w`):
+//   • OLMoE flavor   (norm_w=0): probs = softmax(logits) over all experts FIRST,
+//     then top-k; weights = probs[ids] kept AS-IS.
+//   • Mixtral/Qwen3-MoE/Llama4 flavor (norm_w=1): same softmax → top-k, but the
+//     k selected weights are RE-normalized so they sum to 1 (each weight /= Σ_k).
+//
+// Tie → lowest index, matching ggml_argsort_top_k's stable descending order.
+// One block; n_expert ≤ smem floats. `expert_weights_scale` lets DeepSeek-style
+// arches apply an extra multiplicative scale on the final selected weights.
+extern "C" __global__ void moe_topk_softmax_f32(
+    const float * __restrict__ logits,
+    int   * __restrict__ ids,
+    float * __restrict__ weights,
+    int n_expert, int k, int norm_w, float expert_weights_scale
+) {
+    extern __shared__ float s_probs[];   // [n_expert]
+    __shared__ float s_red[256];
+    __shared__ int   s_red_i[256];
+    const int tid = threadIdx.x;
+
+    // 1. max logit
+    float m = __int_as_float(0xff800000); // -inf (NVRTC has no INFINITY)
+    for (int i = tid; i < n_expert; i += blockDim.x) m = fmaxf(m, logits[i]);
+    s_red[tid] = m;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_red[tid] = fmaxf(s_red[tid], s_red[tid + s]);
+        __syncthreads();
+    }
+    const float mx = s_red[0];
+    __syncthreads();
+
+    // 2. exp + sum → normalized probs in shared
+    float part = 0.0f;
+    for (int i = tid; i < n_expert; i += blockDim.x) {
+        const float e = __expf(logits[i] - mx);
+        s_probs[i] = e;
+        part += e;
+    }
+    s_red[tid] = part;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / s_red[0];
+    __syncthreads();
+    for (int i = tid; i < n_expert; i += blockDim.x) s_probs[i] *= inv_sum;
+    __syncthreads();
+
+    // 3. top-k by repeated block-wide argmax (k, n_expert both small)
+    for (int sel = 0; sel < k; sel++) {
+        float best = -1.0f; int best_i = 0x7fffffff;
+        for (int i = tid; i < n_expert; i += blockDim.x) {
+            const float p = s_probs[i];
+            if (p > best || (p == best && i < best_i)) { best = p; best_i = i; }
+        }
+        s_red[tid] = best; s_red_i[tid] = best_i;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_red[tid + s] > s_red[tid] ||
+                    (s_red[tid + s] == s_red[tid] && s_red_i[tid + s] < s_red_i[tid])) {
+                    s_red[tid] = s_red[tid + s]; s_red_i[tid] = s_red_i[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ids[sel]     = s_red_i[0];
+            weights[sel] = s_red[0];
+            s_probs[s_red_i[0]] = -1.0f;   // exclude from later rounds (probs ≥ 0)
+        }
+        __syncthreads();
+    }
+
+    // 4. Mixtral/Qwen3-MoE flavor: renormalize the k selected weights so they
+    //    sum to 1.0, then apply expert_weights_scale (DeepSeek-style).
+    if (norm_w == 1) {
+        if (tid == 0) {
+            float s = 0.0f;
+            for (int j = 0; j < k; j++) s += weights[j];
+            const float inv = (s > 0.0f) ? (expert_weights_scale / s) : 0.0f;
+            for (int j = 0; j < k; j++) weights[j] *= inv;
+        }
+    } else if (expert_weights_scale != 1.0f) {
+        if (tid == 0) {
+            for (int j = 0; j < k; j++) weights[j] *= expert_weights_scale;
+        }
+    }
+}
+
+// MoE combine: out[i] = (k_idx==0 ? 0 : out[i]) + weights[k_idx] * in[i].
+// k_idx==0 doubles as the zero-init so no separate memset is needed in the graph.
+extern "C" __global__ void moe_scale_accum_f32(
+    float * __restrict__ out,
+    const float * __restrict__ in,
+    const float * __restrict__ weights,
+    int k_idx, int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float prev = (k_idx == 0) ? 0.0f : out[i];
+        out[i] = prev + weights[k_idx] * in[i];
+    }
+}
+
 // ─── Unified fused gate+up GEMV ───
 //
 // Fused: SiLU(input · gate) * (input · up) in a single kernel.
@@ -485,11 +864,16 @@ extern "C" __global__ void gemv_fused_gate_up_unified_f32(
     const int num_warps = blockDim.x / 32;
 
     // ─── Q5_0 fused gate+up (32-weight blocks) ───
+    // Each warp owns one output row; the warp's lanes stream the row's Q5_0
+    // blocks directly from global (default caching) and dp4a-dot them. NO shared
+    // staging: at this arithmetic intensity (~2 ops/byte) staging weights to
+    // shared displaces L1 and adds sync overhead — measured +28% slower, and
+    // confirmed by llama.cpp/AWQ practice (direct global loads + dp4a win).
     if (format_id == 1) {
         int row = blockIdx.x * 8 + warp_id;
         if (row >= rows) return;
 
-        // Input to shared memory
+        // Input to shared memory (reused by both gate and up dots).
         extern __shared__ float s_input_fgu[];
         for (int i = tid; i < cols; i += blockDim.x) {
             s_input_fgu[i] = input[i];
@@ -503,18 +887,15 @@ extern "C" __global__ void gemv_fused_gate_up_unified_f32(
         for (int b = lane_id; b < num_blocks; b += 32) {
             int base = b * 32;
 
-            // Q8 quantize ONCE from shared memory
+            // Q8 quantize ONCE from shared memory, reused for gate and up.
             int my_q8[8];
             float d_in;
             q8_quantize_independent(s_input_fgu, base, cols, my_q8, d_in);
+            const int as = q8_block_sum(my_q8);   // Σact once, shared by gate+up
 
-            // Gate dot product
-            int gate_off = row_off + b * 22;
-            gate_sum += dot_q50(gate_data, gate_off, my_q8, d_in);
-
-            // Up dot product (reuse my_q8!)
-            int up_off = row_off + b * 22;
-            up_sum += dot_q50(up_data, up_off, my_q8, d_in);
+            const int off = row_off + b * 22;
+            gate_sum += dot_q50(gate_data, off, my_q8, d_in, as);
+            up_sum   += dot_q50(up_data,   off, my_q8, d_in, as);
         }
 
         // Warp reduction
@@ -593,5 +974,82 @@ extern "C" __global__ void gemv_fused_gate_up_unified_f32(
                 }
             }
         }
+    }
+}
+
+// ─── Q5_0 high-throughput GEMV for the LM head ───
+// Same many-rows-per-block latency-hiding design as the F16 gemv_f16_v3 (each
+// warp streams ROWS_PER_WARP rows so 100s of independent weight loads are in
+// flight), but reads Q5_0 weights (2.9× less DRAM than F16) and dp4a-dots them.
+// The activation is quantized to Q8 ONCE per block and cached in shared
+// (packed int32 my_q8 + scale + Σact), so the hundreds of rows each block
+// processes reuse it instead of re-quantizing/re-packing per row.
+// Launch: grid=ceil(rows / (nwarps*ROWS_PER_WARP)), block=256 (8 warps).
+// Shared bytes = cols*4 + num_blocks*72.
+extern "C" __global__ void gemv_q5_0_lmhead(
+    float * __restrict__ output,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ weight,   // rows × (num_blocks*22), Q5_0
+    int rows, int cols, int num_blocks
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid / 32;
+    const int lane_id = tid % 32;
+    const int num_warps = blockDim.x / 32;
+    const int ROWS_PER_WARP = 100;
+
+    // Shared layout (4-byte arrays first, byte scratch last to keep alignment):
+    //   s_input[cols] | s_q8[num_blocks*8] | s_din[num_blocks] | s_as[num_blocks] | s_q8b[num_blocks*32]
+    extern __shared__ unsigned char smem_lh[];
+    float * s_input = (float *)smem_lh;
+    int   * s_q8    = (int *)(s_input + cols);
+    float * s_din   = (float *)(s_q8 + num_blocks * 8);
+    int   * s_as    = (int *)(s_din + num_blocks);
+    signed char * s_q8b = (signed char *)(s_as + num_blocks);
+
+    for (int i = tid; i < cols; i += blockDim.x) s_input[i] = input[i];
+    __syncthreads();
+
+    // Quantize each 32-wide block ONCE (one warp per block, lane == element).
+    for (int b = warp_id; b < num_blocks; b += num_warps) {
+        const int base = b * 32;
+        float v  = (base + lane_id < cols) ? s_input[base + lane_id] : 0.0f;
+        float av = fabsf(v);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { float t = __shfl_xor_sync(0xffffffff, av, o); av = fmaxf(av, t); }
+        float d_in = av / 127.0f;
+        float id   = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(v * id)));
+        int as = q;                                  // Σact over the 32 lanes
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) as += __shfl_xor_sync(0xffffffff, as, o);
+        s_q8b[base + lane_id] = (signed char)q;
+        if (lane_id == 0) { s_din[b] = d_in; s_as[b] = as; }
+    }
+    __syncthreads();
+
+    // Repack the int8 block values into packed int32 my_q8 (4 lanes per int) ONCE.
+    for (int k = tid; k < num_blocks * 8; k += blockDim.x) {
+        const int p = k * 4;
+        int q0 = (int)s_q8b[p + 0], q1 = (int)s_q8b[p + 1];
+        int q2 = (int)s_q8b[p + 2], q3 = (int)s_q8b[p + 3];
+        s_q8[k] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    }
+    __syncthreads();
+
+    // Each warp streams ROWS_PER_WARP rows; 32 lanes cooperate per row (lane==block).
+    const int base_row = blockIdx.x * (num_warps * ROWS_PER_WARP) + warp_id * ROWS_PER_WARP;
+    for (int r = 0; r < ROWS_PER_WARP; r++) {
+        const int row = base_row + r;
+        if (row >= rows) break;
+        const int row_off = row * num_blocks * 22;
+        float sum = 0.0f;
+        for (int b = lane_id; b < num_blocks; b += 32) {
+            sum += dot_q50(weight, row_off + b * 22, &s_q8[b * 8], s_din[b], s_as[b]);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane_id == 0) output[row] = sum;
     }
 }

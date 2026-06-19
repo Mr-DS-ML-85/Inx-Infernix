@@ -49,6 +49,119 @@ __device__ __forceinline__ int dp4a_fqkv(const int a, const int b, int c) {
 #endif
 }
 
+// Variant with inline biases: replaces 3 separate gpu_add_into calls.
+// `has_*` flags decide whether each bias buffer is read. Passing all three
+// 0 → identical behavior to gemv_fused_qkv_q5_0 (which is now a thin
+// wrapper at the host level).
+//
+// Net win on Qwen-style (24 layers × 3 add launches per layer) = 72 launches
+// per decoded token removed. Each launch ≈ 2-4 µs on the GPU side; this is
+// the single biggest "kernel launch count" reduction we can do without
+// touching the FFN block.
+extern "C" __global__ void gemv_fused_qkv_q5_0_bias(
+    float * __restrict__ q_out,
+    float * __restrict__ k_out,
+    float * __restrict__ v_out,
+    const float * __restrict__ input,
+    const unsigned char * __restrict__ q_data,
+    const unsigned char * __restrict__ k_data,
+    const unsigned char * __restrict__ v_data,
+    const float * __restrict__ q_bias,
+    const float * __restrict__ k_bias,
+    const float * __restrict__ v_bias,
+    int q_rows, int kv_rows, int cols, int q_blocks, int kv_blocks,
+    int has_q_bias, int has_k_bias, int has_v_bias
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid / 32;
+    const int lane_id = tid % 32;
+    const int num_warps = blockDim.x / 32;
+    const int total_rows = q_rows + 2 * kv_rows;
+    const int num_blocks = cols / 32;
+
+    extern __shared__ float s_input[];
+    int8_t * s_q8 = (int8_t *)(s_input + cols);
+    float  * s_din = (float *)(s_q8 + ((cols + 3) & ~3));
+
+    for (int i = tid; i < cols; i += blockDim.x)
+        s_input[i] = input[i];
+    __syncthreads();
+
+    for (int b = warp_id; b < num_blocks; b += num_warps) {
+        int idx = b * 32 + lane_id;
+        float v = (idx < cols) ? s_input[idx] : 0.0f;
+        float av = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o = __shfl_down_sync(0xffffffff, av, off);
+            if (o > av) av = o;
+        }
+        float amax = __shfl_sync(0xffffffff, av, 0);
+        float d_in = amax / 127.0f;
+        float id = (d_in != 0.0f) ? 1.0f / d_in : 0.0f;
+        if (lane_id == 0) s_din[b] = d_in;
+        if (idx < cols) {
+            int q = __float2int_rn(v * id);
+            q = max(-127, min(127, q));
+            s_q8[idx] = (int8_t)q;
+        }
+    }
+    __syncthreads();
+
+    int row = blockIdx.x * 8 + warp_id;
+    if (row >= total_rows) return;
+
+    const unsigned char * wdata;
+    int local_row;
+    float * out;
+    const float * bias_ptr = 0;
+    int has_bias = 0;
+    if (row < q_rows) {
+        wdata = q_data; local_row = row; out = q_out;
+        bias_ptr = q_bias; has_bias = has_q_bias;
+    } else if (row < q_rows + kv_rows) {
+        wdata = k_data; local_row = row - q_rows; out = k_out;
+        bias_ptr = k_bias; has_bias = has_k_bias;
+    } else {
+        wdata = v_data; local_row = row - q_rows - kv_rows; out = v_out;
+        bias_ptr = v_bias; has_bias = has_v_bias;
+    }
+
+    const int row_off = local_row * num_blocks * 22;
+    float sum = 0.0f;
+
+    for (int b = lane_id; b < num_blocks; b += 32) {
+        int off = row_off + b * 22;
+        int base = b * 32;
+        float d_in = s_din[b];
+
+        float d_w = f16_to_f32_fqkv(*(const unsigned short *)(wdata + off));
+        uint32_t qh_val = ((uint32_t)wdata[off+2]) | ((uint32_t)wdata[off+3] << 8)
+                        | ((uint32_t)wdata[off+4] << 16) | ((uint32_t)wdata[off+5] << 24);
+        const unsigned char * qs = wdata + off + 6;
+
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int w_lo = (int)((qs[j] & 0x0F) | (((qh_val >> j)        & 1u) << 4)) - 16;
+            int w_hi = (int)((qs[j] >> 4)   | (((qh_val >> (j + 16)) & 1u) << 4)) - 16;
+            sumi += w_lo * (int)(signed char)s_q8[base + j];
+            sumi += w_hi * (int)(signed char)s_q8[base + j + 16];
+        }
+        sum += d_w * d_in * (float)sumi;
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    if (lane_id == 0) {
+        // Inline bias add — replaces a separate gpu_add_into launch.
+        float bias_val = (has_bias != 0 && bias_ptr != 0) ? bias_ptr[local_row] : 0.0f;
+        out[local_row] = sum + bias_val;
+    }
+}
+
 extern "C" __global__ void gemv_fused_qkv_q5_0(
     float * __restrict__ q_out,
     float * __restrict__ k_out,

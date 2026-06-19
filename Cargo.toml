@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    # `uaia` — the UAIA spec-in-code (public ABI trait surface). Zero heavy
+    # deps; third-party engines depend on this crate to claim conformance.
+    "crates/uaia",
     "crates/infernix-core",
     "crates/infernix-tensor",
     "crates/infernix-model",
@@ -12,6 +15,7 @@ members = [
 # interpreter and are gated behind infernix-py's `python` feature. Build them
 # explicitly with: cargo build -p infernix-py --features python
 default-members = [
+    "crates/uaia",
     "crates/infernix-core",
     "crates/infernix-tensor",
     "crates/infernix-model",
@@ -33,6 +37,10 @@ futures = "0.3"
 axum = { version = "0.8", features = ["macros"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
+# HTTP client — used by `inx conformance --against <url>` to bench any
+# OpenAI-compatible server (vLLM, llama-server, ollama, TGI, sglang, …).
+# rustls-tls keeps the dep tree pure-Rust; no openssl-sys.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

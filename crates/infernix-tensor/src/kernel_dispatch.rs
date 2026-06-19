@@ -209,6 +209,7 @@ impl KernelDispatch {
     /// actually referenced by the model's tensor formats.
     pub fn load_for_formats(&self, formats: &HashSet<QuantFormat>) -> Result<(), String> {
         let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
+        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
 
         // ── Always-load kernels (model-agnostic) ──
         let always_modules = [
@@ -221,9 +222,8 @@ impl KernelDispatch {
         for (name, filename) in &always_modules {
             let path = format!("{}/{}", kernel_dir, filename);
             if std::path::Path::new(&path).exists() {
-                match self.ctx.load_ptx_file(name, &path) {
-                    Ok(_) => eprintln!("DEBUG: Loaded PTX: {}", name),
-                    Err(e) => eprintln!("DEBUG: Failed to load PTX {}: {}", name, e),
+                if let Err(e) = self.ctx.load_ptx_file(name, &path) {
+                    eprintln!("[kernel] PTX load failed for {}: {}", name, e);
                 }
             }
         }
@@ -269,10 +269,16 @@ impl KernelDispatch {
         if !self.ctx.has_module("graph_cache") { self.ctx.load_ptx("graph_cache", super::cuda::GRAPH_STORE_CACHE_KERNEL)?; }
 
         // ── Format-dependent GEMV kernels ──
+        // Track skipped modules for the end-of-load summary so the user can see
+        // EXACTLY which kernels were disabled by format detection (vs. always-loaded).
+        let mut skipped: Vec<&'static str> = Vec::new();
+
         let any_quant = formats.iter().any(|f| f.has_dedicated_kernel());
         if !any_quant {
-            eprintln!("DEBUG: No quantized formats detected — skipping quant GEMV kernels");
-            eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", self.ctx.loaded_modules());
+            for m in ["gemv_q4k", "gemv_fused_gate_up_q4k", "gemv_unified",
+                      "gemv_q8_0", "gemv_q5_0", "gemv_fused_gate_up_q5_0",
+                      "gemv_q6k", "gemv_quant"] { skipped.push(m); }
+            self.print_kernel_summary(formats, &skipped, quiet);
             return Ok(());
         }
 
@@ -282,12 +288,16 @@ impl KernelDispatch {
             || formats.contains(&QuantFormat::Q2_K)
             || formats.contains(&QuantFormat::Q3_K);
 
-        if need_k_quant && !self.ctx.has_module("gemv_q4k") {
-            eprintln!("DEBUG: Loading Q4_K GEMV kernel (NVRTC)");
-            self.ctx.load_ptx("gemv_q4k", super::cuda::GEMV_Q4K_KERNEL)?;
+        if need_k_quant {
+            if !self.ctx.has_module("gemv_q4k") {
+                self.ctx.load_ptx("gemv_q4k", super::cuda::GEMV_Q4K_KERNEL)?;
+            }
             if !self.ctx.has_module("gemv_fused_gate_up_q4k") {
                 self.ctx.load_ptx("gemv_fused_gate_up_q4k", super::cuda::GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
             }
+        } else {
+            skipped.push("gemv_q4k");
+            skipped.push("gemv_fused_gate_up_q4k");
         }
 
         // Unified GEMV kernel — handles ALL formats in one module
@@ -295,43 +305,65 @@ impl KernelDispatch {
             || formats.contains(&QuantFormat::Q5_0)
             || formats.contains(&QuantFormat::Q8_0)
             || formats.contains(&QuantFormat::Q6_K);
-        if has_unified && !self.ctx.has_module("gemv_unified") {
-            eprintln!("DEBUG: Loading unified GEMV kernel (NVRTC) — handles Q4_K/Q5_0/Q8_0/Q6_K");
-            self.ctx.load_ptx("gemv_unified", super::cuda::GEMV_UNIFIED_KERNEL)?;
+        if has_unified {
+            if !self.ctx.has_module("gemv_unified") {
+                self.ctx.load_ptx("gemv_unified", super::cuda::GEMV_UNIFIED_KERNEL)?;
+            }
+        } else {
+            skipped.push("gemv_unified");
         }
 
         // Q8_0
-        if formats.contains(&QuantFormat::Q8_0) && !self.ctx.has_module("gemv_q8_0") {
-            eprintln!("DEBUG: Loading Q8_0 GEMV kernel (NVRTC)");
-            self.ctx.load_ptx("gemv_q8_0", super::cuda::GEMV_Q8_0_KERNEL)?;
-        }
+        if formats.contains(&QuantFormat::Q8_0) {
+            if !self.ctx.has_module("gemv_q8_0") {
+                self.ctx.load_ptx("gemv_q8_0", super::cuda::GEMV_Q8_0_KERNEL)?;
+            }
+        } else { skipped.push("gemv_q8_0"); }
 
         // Q5_0
-        if formats.contains(&QuantFormat::Q5_0) && !self.ctx.has_module("gemv_q5_0") {
-            eprintln!("DEBUG: Loading Q5_0 GEMV kernel (NVRTC)");
-            self.ctx.load_ptx("gemv_q5_0", super::cuda::GEMV_Q5_0_KERNEL)?;
+        if formats.contains(&QuantFormat::Q5_0) {
+            if !self.ctx.has_module("gemv_q5_0") {
+                self.ctx.load_ptx("gemv_q5_0", super::cuda::GEMV_Q5_0_KERNEL)?;
+            }
             if !self.ctx.has_module("gemv_fused_gate_up_q5_0") {
                 self.ctx.load_ptx("gemv_fused_gate_up_q5_0", super::cuda::GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
             }
-        }
+        } else { skipped.push("gemv_q5_0"); skipped.push("gemv_fused_gate_up_q5_0"); }
 
         // Q6_K — dedicated kernel (or re-quantized to Q5_0 at load time)
-        if formats.contains(&QuantFormat::Q6_K) && !self.ctx.has_module("gemv_q6k") {
-            eprintln!("DEBUG: Loading Q6_K GEMV kernel (NVRTC)");
-            self.ctx.load_ptx("gemv_q6k", super::cuda::GEMV_Q6K_KERNEL)?;
-        }
+        if formats.contains(&QuantFormat::Q6_K) {
+            if !self.ctx.has_module("gemv_q6k") {
+                self.ctx.load_ptx("gemv_q6k", super::cuda::GEMV_Q6K_KERNEL)?;
+            }
+        } else { skipped.push("gemv_q6k"); }
 
         // Fallback gemv_quant module
         let need_gemv_quant = formats.contains(&QuantFormat::Q4_0)
             || formats.contains(&QuantFormat::Q4_1)
             || formats.contains(&QuantFormat::Q5_1);
-        if need_gemv_quant && !self.ctx.has_module("gemv_quant") {
-            eprintln!("DEBUG: Loading gemv_quant module (NVRTC, full)");
-            self.ctx.load_ptx("gemv_quant", super::cuda::GEMV_QUANT_KERNEL)?;
-        }
+        if need_gemv_quant {
+            if !self.ctx.has_module("gemv_quant") {
+                self.ctx.load_ptx("gemv_quant", super::cuda::GEMV_QUANT_KERNEL)?;
+            }
+        } else { skipped.push("gemv_quant"); }
 
-        eprintln!("DEBUG: Kernel loading complete. Loaded modules: {:?}", self.ctx.loaded_modules());
+        self.print_kernel_summary(formats, &skipped, quiet);
         Ok(())
+    }
+
+    /// One-line load summary: shows loaded kernels and skipped/disabled kernels
+    /// so it's obvious which ones the format detector turned off.
+    fn print_kernel_summary(&self, formats: &HashSet<QuantFormat>, skipped: &[&'static str], quiet: bool) {
+        if quiet { return; }
+        let loaded: Vec<String> = self.ctx.loaded_modules().into_iter().collect();
+        let mut fmt_str: Vec<String> = formats.iter().map(|f| format!("{:?}", f)).collect();
+        fmt_str.sort();
+        eprintln!("[kernel] formats detected: [{}]", fmt_str.join(", "));
+        eprintln!("[kernel] loaded {} modules:  {:?}", loaded.len(), loaded);
+        if !skipped.is_empty() {
+            eprintln!("[kernel] disabled {} modules: {:?}  (format not present in this model)",
+                     skipped.len(), skipped);
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
