@@ -88,6 +88,81 @@ impl CudaContextWrapper {
         self.modules.read().unwrap().get(name).cloned()
     }
 
+    /// Try to load a kernel from a chain of `(module_name, ptx_source)`
+    /// candidates, in order. The first one that NVRTC-compiles + module-loads
+    /// wins; any failure causes a `[kernel] standalone X failed → falling
+    /// back` log line and the next candidate in the chain is tried.
+    ///
+    /// Caller layout:
+    /// ```ignore
+    /// ctx.try_load_kernel("add_into_split_f32", &[
+    ///     // Preferred: small standalone module with just this one function
+    ///     ("elementwise_add_into_split", ELEMENTWISE_ADD_INTO_SPLIT_KERNEL),
+    ///     // Fallback: the giant elementwise module with all 9 functions
+    ///     ("elementwise", ELEMENTWISE_KERNEL),
+    /// ])?;
+    /// ```
+    ///
+    /// Returns the module name that succeeded, so the host helper can
+    /// `get_module(returned_name).load_function(kernel_name)`. The returned
+    /// name is cached in `self.modules` and survives across subsequent
+    /// `has_module(name)` queries.
+    pub fn try_load_kernel(&self, kernel_name: &str,
+                            chain: &[(&str, &str)]) -> Result<String, String> {
+        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
+        // Debug knob: skip the standalone shard(s), force the giant fallback.
+        // Useful for verifying that the fallback safety net works even when
+        // every standalone would compile successfully.
+        let force_giant = std::env::var("INFERNIX_FORCE_GIANT_KERNELS").is_ok();
+        let effective_chain: &[(&str, &str)] = if force_giant && chain.len() > 1 {
+            if !quiet {
+                eprintln!("[kernel] FORCE_GIANT for '{}' — skipping {} standalone candidates",
+                    kernel_name, chain.len() - 1);
+            }
+            &chain[chain.len() - 1..]   // only the last (= giant) candidate
+        } else {
+            chain
+        };
+        let mut last_err: Option<String> = None;
+        for (mod_name, ptx) in effective_chain {
+            // Already loaded? Verify the kernel is callable from it, then done.
+            if self.has_module(mod_name) {
+                if let Some(module) = self.get_module(mod_name) {
+                    if module.load_function(kernel_name).is_ok() {
+                        return Ok((*mod_name).to_string());
+                    }
+                }
+            }
+            // Try to compile + load.
+            match self.load_ptx(mod_name, ptx) {
+                Ok(()) => {
+                    if let Some(module) = self.get_module(mod_name) {
+                        if module.load_function(kernel_name).is_ok() {
+                            if !quiet {
+                                eprintln!("[kernel] resolved '{}' → {}",
+                                    kernel_name, mod_name);
+                            }
+                            return Ok((*mod_name).to_string());
+                        }
+                    }
+                    last_err = Some(format!("module {mod_name} loaded but {kernel_name} not found"));
+                }
+                Err(e) => {
+                    last_err = Some(format!("module {mod_name}: {e}"));
+                    if !quiet {
+                        eprintln!("[kernel] standalone {} failed ({}) — falling back",
+                            mod_name, e.lines().next().unwrap_or(""));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "no candidate in chain compiled+loaded for kernel '{}': last error = {}",
+            kernel_name,
+            last_err.unwrap_or_else(|| "(empty chain)".into()),
+        ))
+    }
+
     pub fn loaded_modules(&self) -> Vec<String> {
         self.modules.read().unwrap().keys().cloned().collect()
     }
@@ -539,6 +614,71 @@ extern "C" __global__ void softcap_inplace_f32(
 //   a0 : [n] f32 — token 0 running hidden state (read+write).
 //   a1 : [n] f32 — token 1 running hidden state (read+write).
 //   src: [2n] f32 — concatenated FFN-down outputs [t0 | t1].
+extern "C" __global__ void add_into_split_f32(
+    float* __restrict__ a0,
+    float* __restrict__ a1,
+    const float* __restrict__ src,
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    a0[idx] += src[idx];
+    a1[idx] += src[idx + n];
+}
+"#;
+
+// ─────────────────────────────────────────────────────────────────────────
+// ELEMENTWISE — STANDALONE FALLBACK SHARDS
+//
+// The ELEMENTWISE_KERNEL string above is the *giant* aggregate: 9 unrelated
+// kernels (silu, add, mul, scale, store_to_cache, scaled_add, add_into_split,
+// scale_inplace, softcap_inplace) in one NVRTC compilation unit. That's good
+// for a single fast load when all 9 are used, but it has two failure modes:
+//
+//   1. If ANY kernel in the file has a syntax error in some future driver,
+//      NONE of the 9 work — single point of failure.
+//   2. If a model only uses 1 of the 9, we still NVRTC-compile all 9.
+//
+// To address both, each of these "STANDALONE" string consts holds the
+// single kernel function. Host helpers use `ctx.try_load_kernel(name, &[
+//     (small_module, STANDALONE_SHARD),
+//     ("elementwise", ELEMENTWISE_KERNEL),  // fallback
+// ])` — the small shard wins if it compiles, the giant kicks in if not.
+//
+// This is the demonstration. Adding the remaining ~60 kernels follows the
+// same pattern mechanically. The giant module stays as the fallback so a
+// busted shard never kills the model.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Standalone shard for `scale_inplace_f32` (Gemma input embed scale).
+#[cfg(feature = "cuda")]
+pub const ELEMENTWISE_SCALE_INPLACE_SHARD: &str = r#"
+extern "C" __global__ void scale_inplace_f32(
+    float* __restrict__ buf, float scale, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    buf[idx] *= scale;
+}
+"#;
+
+/// Standalone shard for `softcap_inplace_f32` (Gemma2 final logit softcap).
+#[cfg(feature = "cuda")]
+pub const ELEMENTWISE_SOFTCAP_INPLACE_SHARD: &str = r#"
+extern "C" __global__ void softcap_inplace_f32(
+    float* __restrict__ buf, float cap, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx];
+    float inv = 1.0f / cap;
+    buf[idx] = tanhf(x * inv) * cap;
+}
+"#;
+
+/// Standalone shard for `add_into_split_f32` (n=2 spec-decode batched residual).
+#[cfg(feature = "cuda")]
+pub const ELEMENTWISE_ADD_INTO_SPLIT_SHARD: &str = r#"
 extern "C" __global__ void add_into_split_f32(
     float* __restrict__ a0,
     float* __restrict__ a1,

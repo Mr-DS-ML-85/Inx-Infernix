@@ -772,6 +772,37 @@ impl LlamaGpuModel {
             eprintln!("[kernel] arch-gated for '{}': loaded={:?} skipped={:?}",
                 arch, arch_gated_loaded, arch_gated_skipped);
         }
+
+        // Optional resolver-probe: dry-load each kernel with a fallback chain
+        // so users can SEE which path each one took for this model, even if
+        // the model never calls them at runtime. Set INFERNIX_PROBE_RESOLVER=1.
+        if std::env::var("INFERNIX_PROBE_RESOLVER").is_ok() {
+            let probes: &[(&str, &[(&str, &str)])] = &[
+                ("scale_inplace_f32", &[
+                    ("elementwise_scale_inplace",
+                        infernix_tensor::cuda::ELEMENTWISE_SCALE_INPLACE_SHARD),
+                    ("elementwise", infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+                ]),
+                ("softcap_inplace_f32", &[
+                    ("elementwise_softcap_inplace",
+                        infernix_tensor::cuda::ELEMENTWISE_SOFTCAP_INPLACE_SHARD),
+                    ("elementwise", infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+                ]),
+                ("add_into_split_f32", &[
+                    ("elementwise_add_into_split",
+                        infernix_tensor::cuda::ELEMENTWISE_ADD_INTO_SPLIT_SHARD),
+                    ("elementwise", infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+                ]),
+            ];
+            eprintln!("[kernel] PROBE_RESOLVER (showing chain choices for {} registered kernels):",
+                probes.len());
+            for (kn, chain) in probes {
+                match ctx.try_load_kernel(kn, chain) {
+                    Ok(m) => eprintln!("[kernel]   {} → {}", kn, m),
+                    Err(e) => eprintln!("[kernel]   {} → ERR: {}", kn, e),
+                }
+            }
+        }
         let num_layers = gguf.get_usize(&format!("{}.block_count", arch))
             .or_else(|| gguf.get_usize("general.block_count"))
             .unwrap_or(32);
@@ -2756,33 +2787,49 @@ impl LlamaGpuModel {
 
     /// In-place scale: buf[i] *= scale. Used for Gemma input embedding scale.
     fn gpu_scale_inplace(&self, buf: &mut CudaSlice<f32>, scale: f32) -> Result<()> {
-        let module = self.ctx.get_module("elementwise")
-            .ok_or_else(|| InfernixError::BackendError("elementwise not loaded".into()))?;
+        // Standalone-first then fall back to the giant `elementwise` module.
+        // Demonstrates the kernel-resolver pattern: small modules win when
+        // they compile, the big aggregate kicks in if a shard breaks.
+        // `INFERNIX_FORCE_GIANT_KERNELS=1` skips the standalone for testing.
+        let mod_name = self.ctx.try_load_kernel("scale_inplace_f32", &[
+            ("elementwise_scale_inplace",
+                infernix_tensor::cuda::ELEMENTWISE_SCALE_INPLACE_SHARD),
+            ("elementwise",
+                infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+        ]).map_err(InfernixError::BackendError)?;
+        let module = self.ctx.get_module(&mod_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{mod_name} vanished after load")))?;
         let func = module.load_function("scale_inplace_f32")
-            .map_err(|e| InfernixError::BackendError(format!("scale_inplace_f32: {}", e)))?;
+            .map_err(|e| InfernixError::BackendError(format!("scale_inplace_f32: {e}")))?;
         let n = buf.len();
         let cfg = LaunchConfig::for_num_elems(n as u32);
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(buf).arg(&scale).arg(&(n as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("scale_inplace_f32: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("scale_inplace_f32: {e}")))
     }
 
     /// In-place softcap: buf[i] = tanh(buf[i] / cap) * cap. Used for Gemma2
     /// final logit softcap and attention logit softcap.
     fn gpu_softcap_inplace(&self, buf: &mut CudaSlice<f32>, cap: f32) -> Result<()> {
-        let module = self.ctx.get_module("elementwise")
-            .ok_or_else(|| InfernixError::BackendError("elementwise not loaded".into()))?;
+        let mod_name = self.ctx.try_load_kernel("softcap_inplace_f32", &[
+            ("elementwise_softcap_inplace",
+                infernix_tensor::cuda::ELEMENTWISE_SOFTCAP_INPLACE_SHARD),
+            ("elementwise",
+                infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+        ]).map_err(InfernixError::BackendError)?;
+        let module = self.ctx.get_module(&mod_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{mod_name} vanished after load")))?;
         let func = module.load_function("softcap_inplace_f32")
-            .map_err(|e| InfernixError::BackendError(format!("softcap_inplace_f32: {}", e)))?;
+            .map_err(|e| InfernixError::BackendError(format!("softcap_inplace_f32: {e}")))?;
         let n = buf.len();
         let cfg = LaunchConfig::for_num_elems(n as u32);
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(buf).arg(&cap).arg(&(n as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("softcap_inplace_f32: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("softcap_inplace_f32: {e}")))
     }
 
     /// Batched n=2 residual add. `src` holds [token0_hidden | token1_hidden]
@@ -2794,16 +2841,22 @@ impl LlamaGpuModel {
         debug_assert_eq!(a0.len(), n, "a0 must be exactly n elements");
         debug_assert_eq!(a1.len(), n, "a1 must be exactly n elements");
         debug_assert!(src.len() >= 2 * n, "src must hold at least 2n elements");
-        let module = self.ctx.get_module("elementwise")
-            .ok_or_else(|| InfernixError::BackendError("elementwise not loaded".into()))?;
+        let mod_name = self.ctx.try_load_kernel("add_into_split_f32", &[
+            ("elementwise_add_into_split",
+                infernix_tensor::cuda::ELEMENTWISE_ADD_INTO_SPLIT_SHARD),
+            ("elementwise",
+                infernix_tensor::cuda::ELEMENTWISE_KERNEL),
+        ]).map_err(InfernixError::BackendError)?;
+        let module = self.ctx.get_module(&mod_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{mod_name} vanished after load")))?;
         let func = module.load_function("add_into_split_f32")
-            .map_err(|e| InfernixError::BackendError(format!("add_into_split_f32: {}", e)))?;
+            .map_err(|e| InfernixError::BackendError(format!("add_into_split_f32: {e}")))?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(a0).arg(a1).arg(src).arg(&(n as i32))
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_into_split_f32: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_into_split_f32: {e}")))
     }
 
     /// Fused gate+up GEMV with inline SiLU*mul — single kernel replaces 3 launches.
