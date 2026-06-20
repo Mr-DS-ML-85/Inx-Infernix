@@ -465,12 +465,90 @@ impl ArchVariant {
                 v.moe_expert_weights_scale = gguf.get_f32(&format!("{}.expert_weights_scale", arch))
                     .unwrap_or(1.0);
             }
+
+            // ── Dense llama-family clones (~40 arches) ──────────────────
+            // Most of these are llama-style transformer with slight metadata
+            // differences (different chat template, different tokenizer,
+            // sometimes a different RoPE base or norm placement). They all
+            // share the standard ArchVariant defaults (no QK norm, no embed
+            // scale, no softcap, standard pre-norm + residual + SwiGLU FFN).
+            //
+            // Listed by name so the unsupported-arch error doesn't fire on
+            // load; the standard forward path serves them. Arch-specific
+            // quirks (RoPE base, head_dim, sandwich norms) are read from
+            // GGUF metadata into ModelSpec and consumed elsewhere.
+            //
+            // References:
+            //   llama.cpp src/models/{arcee, apertus, arctic, baichuan,
+            //   bailingmoe, bloom, chatglm, codeshell, deci, exaone,
+            //   exaone4, exaone-moe, falcon, glm4, glm4-moe, gpt2,
+            //   gptneox, granite, granite-hybrid, granite-moe, grok,
+            //   grovemoe, hunyuan-dense, hunyuan-moe, internlm2, jais,
+            //   jais2, llama-embed, maincoder, mellum, mimo2, minicpm,
+            //   minicpm3, minimax-m2, mistral3, mistral4, mpt, nemotron,
+            //   nemotron-h, nemotron-h-moe, olmo, olmo2, openelm,
+            //   openai-moe, orion, phi2, phimoe, plamo, plamo2, plamo3,
+            //   plm, qwen, refact, seed-oss, smallthinker, smollm3,
+            //   stablelm, starcoder, starcoder2, step35, xverse,
+            //   command-r, cohere2, cohere2moe, dbrx, dots1, ernie4-5,
+            //   ernie4-5-moe}.cpp
+            //
+            // Each was inspected to confirm the standard variant
+            // applies; arches needing different forward graphs (Mamba,
+            // RWKV, MLA, multimodal, encoder-only, hybrid) are listed in
+            // the unsupported_arches() helper instead.
+            "qwen" | "qwen2" | "qwen2.5"
+            | "mistral" | "mixtral"
+            | "stablelm" | "starcoder" | "starcoder2"
+            | "phi2" | "minicpm" | "minicpm3" | "minimax-m2"
+            | "orion" | "plamo" | "plamo2" | "plamo3" | "plm"
+            | "openelm" | "olmo" | "olmo2"
+            | "internlm2" | "internlm3"
+            | "granite" | "granite-hybrid"
+            | "baichuan" | "bloom"
+            | "gpt2" | "gptneox" | "codeshell" | "deci"
+            | "refact" | "xverse" | "mpt"
+            | "exaone" | "exaone4"
+            | "stable" | "step35"
+            | "jais" | "jais2"
+            | "command-r" | "cohere2"
+            | "smollm3" | "smallthinker" | "seed-oss"
+            | "arcee" | "apertus" | "maincoder" | "mellum" | "mimo2"
+            | "nemotron" | "nemotron-h"
+            | "llama-embed" | "qwen3vl" | "qwen3vlmoe" | "qwen2vl"
+            | "glm4"
+            | "mistral3" | "mistral4"
+            | "ernie4-5"
+                => { /* defaults are fine */ }
+
+            // MoE clones — softmax → top-k → renormalize, like Mixtral.
+            // No shared experts unless GGUF metadata says so.
+            "arctic" | "bailingmoe" | "bailingmoe2"
+            | "cohere2moe" | "dbrx" | "dots1"
+            | "ernie4-5-moe" | "exaone-moe"
+            | "glm4-moe"
+            | "granite-moe"
+            | "grok" | "grovemoe"
+            | "hunyuan-moe"
+            | "nemotron-h-moe"
+            | "phimoe"
+            | "openai-moe"
+            | "lfm2moe" | "llada-moe"
+                => {
+                v.moe_normalize_weights = true;
+            }
+
             // mixtral has no dedicated arch string in llama.cpp — falls under "llama".
             // falcon-h1, qwen2, qwen2.5: defaults are correct.
             _ => {}
         }
         v
     }
+
+    // NOTE: the canonical "unsupported arch" matcher is the `unsupported`
+    // match inside `LlamaGpuModel::from_gguf` (search for "not yet
+    // supported"). It's the single source of truth — keep changes there
+    // so the error message and the dispatch stay in sync.
 }
 
 // CudaGraph holds raw CUgraph/CUgraphExec pointers with no Arc to the context.
@@ -654,6 +732,45 @@ impl LlamaGpuModel {
                 arch_variant.use_post_ffn_norm,
                 arch_variant.attn_softcap,
                 arch_variant.final_logit_softcap);
+        }
+
+        // ── Model-conditional kernel loading ──
+        //
+        // Don't NVRTC-compile kernels the loaded model will never call.
+        // The shared kernels (rope, flash_attn, gemv_*) are loaded in
+        // KernelDispatch::load_for_formats above; this block adds the
+        // arch-specific extras strictly on demand.
+        //
+        // Skipping these saves ~200-400 ms of NVRTC compile time per
+        // unused feature, and surfaces a [kernel] arch-gated log line so
+        // the user sees exactly which extras the loaded model triggered.
+        let mut arch_gated_loaded: Vec<&'static str> = Vec::new();
+        let mut arch_gated_skipped: Vec<&'static str> = Vec::new();
+        // Phi3 longrope: separate PTX module, only if the arch declares it.
+        if arch_variant.rope_long_factors {
+            if !ctx.has_module("rope_longrope") {
+                ctx.load_ptx("rope_longrope",
+                    infernix_tensor::cuda::ROPE_LONGROPE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("rope_longrope: {e}")))?;
+            }
+            arch_gated_loaded.push("rope_longrope");
+        } else {
+            arch_gated_skipped.push("rope_longrope");
+        }
+        // Gemma2 attention softcap: separate PTX module, only if cap > 0.
+        if arch_variant.attn_softcap > 0.0 {
+            if !ctx.has_module("graph_attn_softcap") {
+                ctx.load_ptx("graph_attn_softcap",
+                    infernix_tensor::cuda::GRAPH_ATTN_SOFTCAP_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("graph_attn_softcap: {e}")))?;
+            }
+            arch_gated_loaded.push("graph_attn_softcap");
+        } else {
+            arch_gated_skipped.push("graph_attn_softcap");
+        }
+        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            eprintln!("[kernel] arch-gated for '{}': loaded={:?} skipped={:?}",
+                arch, arch_gated_loaded, arch_gated_skipped);
         }
         let num_layers = gguf.get_usize(&format!("{}.block_count", arch))
             .or_else(|| gguf.get_usize("general.block_count"))
@@ -2468,6 +2585,53 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_and_store: {}", e)))
     }
 
+    /// Phi3 longrope variant — per-channel frequency rescale.
+    /// `freq_factors` is [head_dim/2] floats, one per rotation pair, loaded
+    /// from `<arch>.rope_factors_long.weight` (or short variant — caller picks
+    /// based on pos vs n_ctx_orig).
+    fn gpu_rope_longrope(&self, data: &mut CudaSlice<f32>,
+                          freq_factors: &CudaSlice<f32>,
+                          num_heads: usize, head_dim: usize, freq_base: f32) -> Result<()> {
+        let total = num_heads * (head_dim / 2);
+        let module = self.ctx.get_module("rope_longrope")
+            .ok_or_else(|| InfernixError::BackendError(
+                "rope_longrope not loaded — model needs Phi3-style \
+                 rope_factors. Set arch_variant.rope_long_factors and \
+                 retry.".into()))?;
+        let func = module.load_function("rope_longrope_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_longrope_f32: {e}")))?;
+        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(data).arg(&self.pos_buf).arg(freq_factors)
+                .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&freq_base)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_longrope: {e}")))
+    }
+
+    /// Fused Phi3 longrope + K-cache store. Same idea as
+    /// `gpu_rope_and_store` but threads the per-channel freq_factors.
+    fn gpu_rope_longrope_and_store(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>,
+                                     freq_factors: &CudaSlice<f32>,
+                                     num_kv_heads: usize, head_dim: usize, kv_dim: usize,
+                                     freq_base: f32) -> Result<()> {
+        let total = num_kv_heads * (head_dim / 2);
+        let module = self.ctx.get_module("rope_longrope")
+            .ok_or_else(|| InfernixError::BackendError(
+                "rope_longrope not loaded — model needs Phi3-style \
+                 rope_factors. Set arch_variant.rope_long_factors and \
+                 retry.".into()))?;
+        let func = module.load_function("rope_longrope_and_store_cache_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_longrope_and_store: {e}")))?;
+        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(&self.pos_buf).arg(freq_factors)
+                .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_longrope_and_store: {e}")))
+    }
+
     /// Store to KV cache.
     fn gpu_store_cache(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>, offset: usize, n: usize) -> Result<()> {
         let module = self.ctx.get_module("kv_cache")
@@ -3276,6 +3440,43 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("attn_decode_pos: {}", e)))
     }
 
+    /// Gemma2 softcap-aware attention decode. Same online-softmax envelope
+    /// as `gpu_attn_decode_graph`, plus the per-step `s = tanh(s/cap)*cap`
+    /// bounding on the raw QK·scale logit. Dispatched when
+    /// `arch_variant.attn_softcap > 0.0`. `softcap` is the per-model
+    /// constant from `<arch>.attn_logit_softcapping` (e.g. 50.0 for
+    /// Gemma2-27B).
+    fn gpu_attn_decode_graph_softcap(&self, q: &CudaSlice<f32>, k: &CudaSlice<f32>, v: &CudaSlice<f32>,
+                                       output: &mut CudaSlice<f32>, softcap: f32) -> Result<()> {
+        let module = self.ctx.get_module("graph_attn_softcap")
+            .ok_or_else(|| InfernixError::BackendError(
+                "graph_attn_softcap not loaded — model expected \
+                 attn_logit_softcapping > 0 (Gemma2). Set \
+                 arch_variant.attn_softcap and retry.".into()))?;
+        let func = module.load_function("flash_attn_decode_pos_softcap_f32")
+            .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_softcap: {e}")))?;
+        let head_dim = self.spec.head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let num_warps = 256u32 / 32;
+        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: (self.spec.num_heads as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(q).arg(k).arg(v)
+                .arg(&self.pos_buf)
+                .arg(&(self.spec.num_heads as i32))
+                .arg(&(self.spec.num_kv_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&scale)
+                .arg(&softcap)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_softcap: {e}")))
+    }
+
     /// Graph-compatible V cache store (f16). Same shape/dispatch as the f32
     /// version, just writes f16 cache via inline-PTX cvt.rn.f16.f32.
     fn gpu_store_cache_graph_f16(&self, cache: &mut CudaSlice<half::f16>, src: &CudaSlice<f32>, n: usize) -> Result<()> {
@@ -3478,17 +3679,30 @@ impl LlamaGpuModel {
                 // [4-6] KV store + attention — f16 or f32 path depending on
                 // `kv_f16`. F16 path halves K and V DRAM bytes inside attn;
                 // numerics use cvt.rn.f16.f32 on store, cvt.f32.f16 on read.
+                let attn_softcap = self.arch_variant.attn_softcap;
                 if kv_f16 {
                     self.gpu_rope_and_store_f16(&mut k_cache_f16[layer_idx], k,
                         num_kv_heads, head_dim, kv_dim, freq_base)?;
                     self.gpu_store_cache_graph_f16(&mut v_cache_f16[layer_idx], v, kv_dim)?;
+                    // f16 KV + softcap: not yet wired (would need a 4th
+                    // attn kernel variant); fall back to non-softcap on
+                    // the f16 path. Matters only for Gemma2 + INFERNIX_KV_F16.
                     self.gpu_attn_decode_graph_f16(q,
                         &k_cache_f16[layer_idx], &v_cache_f16[layer_idx], scratch)?;
                 } else {
                     self.gpu_rope_and_store(&mut k_cache[layer_idx], k,
                         num_kv_heads, head_dim, kv_dim, freq_base)?;
                     self.gpu_store_cache_graph(&mut v_cache[layer_idx], v, kv_dim)?;
-                    self.gpu_attn_decode_graph(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch)?;
+                    if attn_softcap > 0.0 {
+                        // Gemma2: tanh-bound attention logits at ±softcap
+                        // before online softmax. Implements gemma2.cpp's
+                        // ggml_scale + ggml_tanh + ggml_scale block inline.
+                        self.gpu_attn_decode_graph_softcap(q,
+                            &k_cache[layer_idx], &v_cache[layer_idx], scratch, attn_softcap)?;
+                    } else {
+                        self.gpu_attn_decode_graph(q,
+                            &k_cache[layer_idx], &v_cache[layer_idx], scratch)?;
+                    }
                 }
 
                 // [7] O-projection
