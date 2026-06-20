@@ -2434,28 +2434,139 @@ async fn main() -> Result<()> {
                 let (eff_bw_gbs, ceiling_tps) = if use_gpu {
                     match measure_effective_dram_bw() {
                         Ok(gbs) => {
-                            // Crude per-token DRAM read: model size on disk
-                            // (≈ weight reads on a dense decode forward). MoE
-                            // factor (n_used/n_expert) is applied below.
+                            // ── Honest per-token DRAM accounting ──
+                            //
+                            // Old version: per_tok = file_size × MoE_factor.
+                            // That overcounts (includes GGUF metadata, tokenizer
+                            // JSON, alignment padding the forward never reads)
+                            // AND undercounts (doesn't include KV cache reads
+                            // that grow with context length).
+                            //
+                            // New version: walk `gguf.tensors` and sum the bytes
+                            // of every tensor the decode forward actually touches:
+                            //   • token_embd.weight — one ROW per token = 1/vocab fraction
+                            //   • per-layer attn norms, Q/K/V/O proj, ffn norm,
+                            //     gate/up/down proj, biases — full read
+                            //   • For MoE FFN: only the routed top-k of {n_expert}
+                            //     expert slabs are touched per token. Shared
+                            //     experts (if present) are touched in full.
+                            //   • output.norm + output (LM head) — full read on
+                            //     each decode step.
+                            //   • KV cache read inside attention: kv_len × kv_dim ×
+                            //     2 (K+V) × bytes-per-elem × num_layers, where
+                            //     kv_len ≈ pp_tokens + n_gen/2 (windowed avg).
+                            //
+                            // This is the number the bench has been trying to
+                            // approximate. Computing it from tensors removes the
+                            // file-size fudge.
                             let n_expert = gguf.get_usize(&format!("{arch_p}.expert_count")).unwrap_or(0);
                             let n_used   = gguf.get_usize(&format!("{arch_p}.expert_used_count")).unwrap_or(0);
-                            let moe_factor = if n_expert > 0 && n_used > 0 {
-                                // Routed experts read only n_used/n_expert of expert weights;
-                                // shared layers (~20% of param count) read fully.
-                                0.2 + 0.8 * (n_used as f64 / n_expert as f64)
-                            } else { 1.0 };
-                            let per_tok_mb = model_mb * moe_factor;
+                            let n_layers = gguf.get_usize(&format!("{arch_p}.block_count")).unwrap_or(0);
+                            let kv_dim   = {
+                                let h  = gguf.get_usize(&format!("{arch_p}.embedding_length")).unwrap_or(0);
+                                let nh = gguf.get_usize(&format!("{arch_p}.attention.head_count")).unwrap_or(1);
+                                let kh = gguf.get_usize(&format!("{arch_p}.attention.head_count_kv")).unwrap_or(nh);
+                                if nh > 0 { (h / nh) * kh } else { 0 }
+                            };
+                            let vocab = gguf.vocab_size();
+
+                            // Walk all tensors once.
+                            let mut total_b: u64 = 0;
+                            let mut expert_full_b: u64 = 0;
+                            let mut shared_b: u64 = 0;
+                            let mut lm_head_b: u64 = 0;
+                            let mut token_embed_b: u64 = 0;
+                            for (name, info) in &gguf.tensors {
+                                let nb = info.n_bytes as u64;
+                                total_b += nb;
+                                if name == "token_embd.weight" || name == "tok_embeddings.weight" {
+                                    token_embed_b = nb;
+                                } else if name == "output.weight" || name == "lm_head.weight" {
+                                    lm_head_b = nb;
+                                } else if name.contains("_exps.") || name.contains("ffn_gate_exps")
+                                       || name.contains("ffn_up_exps") || name.contains("ffn_down_exps") {
+                                    // Full expert bank — N copies of each per layer.
+                                    expert_full_b += nb;
+                                } else if name.contains("shexp") {
+                                    // Shared experts — touched on every token.
+                                    shared_b += nb;
+                                }
+                            }
+                            // Tied embeddings: when there's no separate
+                            // `output.weight`/`lm_head.weight`, the LM head
+                            // step re-reads the whole `token_embd` table as
+                            // the output projection. (Qwen 2.5 small,
+                            // Mistral, many compact models.) Count its bytes
+                            // toward the per-token LM-head read.
+                            let tied_embed = lm_head_b == 0 && token_embed_b > 0;
+                            let lm_head_effective_b = if tied_embed { token_embed_b } else { lm_head_b };
+
+                            // What's left after pulling out embed/lm_head/expert_full/shared:
+                            // attn + ffn weights + norms + biases — all touched per token.
+                            // Don't double-subtract for tied embeddings.
+                            let touched_layers_b = total_b
+                                .saturating_sub(token_embed_b)
+                                .saturating_sub(if tied_embed { 0 } else { lm_head_b })
+                                .saturating_sub(expert_full_b)
+                                .saturating_sub(shared_b);
+                            // Embedding lookup: ONE row per token, not the whole table.
+                            let one_embed_row_b = if vocab > 0 {
+                                (token_embed_b as f64) / (vocab as f64)
+                            } else { 0.0 };
+                            // Routed experts: top_k / n_expert of the bank per token.
+                            let routed_b = if n_expert > 0 && n_used > 0 {
+                                (expert_full_b as f64) * (n_used as f64 / n_expert as f64)
+                            } else { 0.0 };
+                            // KV cache reads at attention. Conservative: f32 KV (4 B)
+                            // unless INFERNIX_KV_F16 is set (2 B). Average across
+                            // the window: prefill + n_gen/2 (so the bench, with its
+                            // mid-window measurement, sees this much KV traffic on
+                            // average per generated token).
+                            let kv_byte = if std::env::var("INFERNIX_KV_F16").ok().as_deref() == Some("1") { 2 } else { 4 };
+                            let kv_len_avg = (n_prompt as u64) + (seq_len as u64) / 2;
+                            let kv_traffic_b = kv_len_avg
+                                * (kv_dim as u64) * 2 /* K + V */
+                                * (kv_byte as u64) * (n_layers as u64);
+                            let per_tok_b = one_embed_row_b
+                                          + touched_layers_b as f64
+                                          + shared_b as f64
+                                          + routed_b
+                                          + lm_head_effective_b as f64
+                                          + kv_traffic_b as f64;
+                            let per_tok_mb = per_tok_b / 1.048_576e6;
                             let ceiling = (gbs * 1024.0) / per_tok_mb.max(1.0);
+
+                            // Format any byte count in the unit that gives 1-3 digits before the decimal.
+                            let fmt_b = |b: f64| -> String {
+                                if b >= 1.048_576e6 { format!("{:>7.2} MB", b / 1.048_576e6) }
+                                else if b >= 1024.0 { format!("{:>7.2} KB", b / 1024.0) }
+                                else                { format!("{:>7.1} B ", b) }
+                            };
                             println!("─── DRAM CEILING (memory-bound upper bound) ───");
                             println!("  Effective HBM/GDDR bandwidth: {:.0} GB/s (measured D2D copy on 1 GB buf)", gbs);
-                            println!("  Model on disk:                {:.0} MB", model_mb);
-                            if n_expert > 0 {
-                                println!("  MoE active factor:            {:.2}  ({}/{} experts active)", moe_factor, n_used, n_expert);
-                                println!("  Per-token DRAM read:          ~{:.0} MB  (shared 20% + sparse experts)", per_tok_mb);
-                            } else {
-                                println!("  Per-token DRAM read:          ~{:.0} MB", per_tok_mb);
+                            println!("  Per-token DRAM accounting (from tensors, not file size):");
+                            println!("    embed row (1/vocab):       {}", fmt_b(one_embed_row_b));
+                            println!("    per-layer weights+norms:   {}", fmt_b(touched_layers_b as f64));
+                            if shared_b > 0 {
+                                println!("    shared experts (full):     {}", fmt_b(shared_b as f64));
                             }
+                            if expert_full_b > 0 {
+                                println!("    routed experts ({}/{}):  {}  (of {} full bank)",
+                                    n_used, n_expert,
+                                    fmt_b(routed_b),
+                                    fmt_b(expert_full_b as f64));
+                            }
+                            if tied_embed {
+                                println!("    LM head (TIED to embed):   {}", fmt_b(lm_head_effective_b as f64));
+                            } else {
+                                println!("    LM head:                   {}", fmt_b(lm_head_effective_b as f64));
+                            }
+                            println!("    KV cache (kv_len≈{}, {}B): {}  (×{} layers)",
+                                kv_len_avg, kv_byte, fmt_b(kv_traffic_b as f64), n_layers);
+                            println!("    ────────────────────────── + ───────");
+                            println!("    Per-token DRAM read:       {:>7.2} MB", per_tok_mb);
                             println!("  ► tok/s ceiling (BW-bound):   {:.0} tok/s", ceiling);
+                            println!("  (file size for reference: {:.0} MB — NOT used in ceiling calc)", model_mb);
                             println!();
                             (gbs, ceiling)
                         }

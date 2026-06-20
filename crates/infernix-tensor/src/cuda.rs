@@ -313,6 +313,88 @@ extern "C" __global__ void rope_f32(
 }
 "#;
 
+/// **Phi-3/3.5/4 longrope** — separate PTX module so we only NVRTC-compile
+/// it for models that have `rope_factors_long`/`rope_factors_short`
+/// tensors (Phi family). Standard llama/qwen models skip this entirely.
+///
+/// Loaded by `kernel_dispatch::load_arch_gated` only when
+/// `arch_variant.rope_long_factors == true`.
+#[cfg(feature = "cuda")]
+pub const ROPE_LONGROPE_KERNEL: &str = r#"
+// RoPE with per-channel longrope/shortrope frequency scaling factors.
+// Phi-3/3.5/4 use this to extend the trained 4k context to 128k:
+//   freq_factors[d] is loaded from `<arch>.rope_factors_long.weight` (or
+//   short variant depending on position vs n_ctx_orig). The standard RoPE
+//   theta is divided by this per-channel factor — effectively stretching
+//   the rotation period for high-d channels so they encode positions far
+//   beyond the training context without numerical aliasing.
+//
+// Algorithm: theta = pos * freq_base^(-2d/head_dim) / freq_factors[d].
+// Reference: llama.cpp src/models/phi3.cpp + ggml_rope_ext.
+//   (Implementation written independently — no source copied.)
+extern "C" __global__ void rope_longrope_f32(
+    float* __restrict__ data,
+    const int*   __restrict__ pos_buf,
+    const float* __restrict__ freq_factors,
+    int num_heads, int head_dim,
+    float freq_base
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+    int pos = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float base_theta = (float)pos * powf(theta_scale, (float)d);
+    float ff = freq_factors[d];
+    float theta = (ff > 0.0f) ? (base_theta / ff) : base_theta;
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = data[base];
+    float x1 = data[base + half_dim];
+    data[base]            = x0 * cos_val - x1 * sin_val;
+    data[base + half_dim] = x0 * sin_val + x1 * cos_val;
+}
+
+extern "C" __global__ void rope_longrope_and_store_cache_f32(
+    float* __restrict__ cache,
+    const float* __restrict__ src,
+    const int*   __restrict__ pos_buf,
+    const float* __restrict__ freq_factors,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+    int pos = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float base_theta = (float)pos * powf(theta_scale, (float)d);
+    float ff = freq_factors[d];
+    float theta = (ff > 0.0f) ? (base_theta / ff) : base_theta;
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int kbase = head_idx * head_dim + d;
+    float x0 = src[kbase];
+    float x1 = src[kbase + half_dim];
+    int offset = pos * kv_dim;
+    cache[offset + kbase]            = x0 * cos_val - x1 * sin_val;
+    cache[offset + kbase + half_dim] = x0 * sin_val + x1 * cos_val;
+}
+"#;
+
 /// Dequant Q4_K_M kernel source (CUDA C).
 #[cfg(feature = "cuda")]
 pub const DEQUANT_Q4_K_KERNEL: &str = r#"
@@ -1914,6 +1996,134 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
 
     // Cross-warp combine: global max, then rescale-and-sum each warp's partial.
     // Empty warps (kv_len < num_warps) carry m=-1e30 so exp(m-gm)=0 → no effect.
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
+    const int out_base = (size_t)batch_idx * q_seq_stride
+                       + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++)
+            num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
+}
+"#;
+
+/// **Gemma2 attention softcap** — separate PTX module so we only
+/// NVRTC-compile it for models with non-zero `attn_logit_softcapping`
+/// (Gemma2 family). Non-Gemma models skip this entirely.
+///
+/// Loaded by `kernel_dispatch::load_arch_gated` only when
+/// `arch_variant.attn_softcap > 0`.
+#[cfg(feature = "cuda")]
+pub const GRAPH_ATTN_SOFTCAP_KERNEL: &str = r#"
+#define WARP_SIZE 32
+#define NUM_THREADS 256
+
+// Gemma2 attention-logit softcap variant.
+//
+// Identical online-softmax layout as flash_attn_decode_pos_f32 but BEFORE
+// the running-max update we apply the tanh-based softcap:
+//     s = tanh(s / cap) * cap
+// to the raw QK·scale score. Bounds attention logits at ±cap, preventing
+// late-layer attention from blowing up on 27B-class Gemma2 where logit
+// magnitudes hit triple-digits without it.
+//
+// Reference: llama.cpp src/models/gemma2.cpp uses ggml_scale + ggml_tanh +
+// ggml_scale around the QK product (~lines 169-172 of gemma2.cpp + the
+// matching block at the attention-score step). Implemented independently
+// in our online-softmax structure — no source copied.
+extern "C" __global__ void flash_attn_decode_pos_softcap_f32(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const int*   __restrict__ pos_buf,
+    const int   num_heads,
+    const int   num_kv_heads,
+    const int   head_dim,
+    const float scale,
+    const float softcap     // Gemma2 attn_logit_softcapping (e.g. 50.0)
+) {
+    const int kv_len = pos_buf[0] + 1;
+    const int bh        = blockIdx.x;
+    const int batch_idx = bh / num_heads;
+    const int head_idx  = bh % num_heads;
+    const int group_size  = num_heads / num_kv_heads;
+    const int kv_head_idx = head_idx / group_size;
+
+    const int tid       = threadIdx.x;
+    const int warp_id   = tid / WARP_SIZE;
+    const int lane_id   = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m    = Q_smem + head_dim;
+    float* s_l    = s_m + num_warps;
+    float* s_O    = s_l + num_warps;
+
+    const int q_seq_stride = num_heads * head_dim;
+    const int q_base = (size_t)batch_idx * q_seq_stride
+                     + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS)
+        Q_smem[d] = q[q_base + d];
+    __syncthreads();
+
+    const int kv_seq_stride = num_kv_heads * head_dim;
+    const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
+                      + (size_t)kv_head_idx * head_dim;
+
+    const float inv_cap = 1.0f / softcap;
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    #pragma unroll
+    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+
+    for (int j = warp_id; j < kv_len; j += num_warps) {
+        const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
+        float partial = 0.0f;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE)
+            partial += Q_smem[d] * __ldg(&k_j[d]);
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            partial += __shfl_down_sync(0xffffffff, partial, off);
+        // Soft-capped score: tanh(s/cap) * cap. Symmetric, monotonic,
+        // bounded at ±cap. Preserves argmax order; only changes magnitude.
+        float raw = __shfl_sync(0xffffffff, partial, 0) * scale;
+        float s_j = tanhf(raw * inv_cap) * softcap;
+
+        float m_new = fmaxf(m_w, s_j);
+        float alpha = expf(m_w - m_new);
+        float p_j   = expf(s_j - m_new);
+        l_w = alpha * l_w + p_j;
+
+        const float* v_j = v + kv_base + (size_t)j * kv_seq_stride;
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            o_w[slot] = alpha * o_w[slot] + p_j * __ldg(&v_j[d]);
+            slot++;
+        }
+        m_w = m_new;
+    }
+
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    {
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            s_O[warp_id * head_dim + d] = o_w[slot];
+            slot++;
+        }
+    }
+    __syncthreads();
+
     float gm = -1e30f;
     #pragma unroll
     for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
