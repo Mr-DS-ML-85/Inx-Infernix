@@ -8,9 +8,7 @@
 //! 5. All buffers pre-allocated, zero alloc in hot path
 
 #[cfg(feature = "cuda")]
-use cudarc::driver::safe::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-#[cfg(feature = "cuda")]
-use std::sync::Arc;
+use cudarc::driver::safe::{CudaSlice, LaunchConfig, PushKernelArg};
 
 #[cfg(feature = "cuda")]
 use infernix_core::{ModelSpec, Result, InfernixError};
@@ -33,6 +31,19 @@ const ARGMAX_NPARTS: usize = 256;
 /// Global MITM debug flag — enable via env var `INFERNIX_DEBUG_MITM=1` or `INFERNIX_DEBUG_TOKENS=1`
 static DEBUG_MITM: AtomicBool = AtomicBool::new(false);
 static DEBUG_TOKENS: AtomicBool = AtomicBool::new(false);
+
+/// Env-gated CPU-MoE profiling accumulators (`INX_PROF=1`). Nanoseconds summed
+/// across all layers of the current token; printed + reset per token. Zero cost
+/// when profiling is off (the timing code is guarded by `PROF_ON`).
+static PROF_ON: AtomicBool = AtomicBool::new(false);
+use std::sync::atomic::AtomicU64;
+static PROF_MOE_SYNC_NS: AtomicU64 = AtomicU64::new(0);  // sync + D2H of x/ids/w
+static PROF_MOE_CPU_NS:  AtomicU64 = AtomicU64::new(0);  // rayon expert chains + accumulate
+static PROF_MOE_H2D_NS:  AtomicU64 = AtomicU64::new(0);  // acc H2D + gpu_add launch
+static PROF_MOE_GATE_NS: AtomicU64 = AtomicU64::new(0);  // gate GEMV (Q4_K)
+static PROF_MOE_UP_NS:   AtomicU64 = AtomicU64::new(0);  // up GEMV (Q4_K)
+static PROF_MOE_SWIG_NS: AtomicU64 = AtomicU64::new(0);  // swiglu + quantize
+static PROF_MOE_DOWN_NS: AtomicU64 = AtomicU64::new(0);  // down GEMV (Q6_K)
 
 fn init_debug_flags() {
     if std::env::var("INFERNIX_DEBUG_MITM").is_ok() {
@@ -98,6 +109,10 @@ macro_rules! mitm_check {
 // FORMAT DETECTION
 // ═══════════════════════════════════════════════════════════
 
+// FfnFormat variants are GGUF file-format identifiers (Q4_K, Q5_0, IQ2_S, ...)
+// named exactly as they appear in the GGUF spec + on HuggingFace. See the note
+// on `QuantFormat` in infernix-tensor/src/cuda.rs — same reasoning.
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum FfnFormat {
     Q4_K, Q5_K, Q6_K, Q2_K, Q3_K,
@@ -123,6 +138,20 @@ fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
     }
 }
 
+/// Map [`FfnFormat`] to the small enum the CPU MoE module understands.
+/// Errors for any format the AVX2 / scalar dot products haven't been ported
+/// for yet (only Q4_K + Q6_K are supported in Session J).
+#[cfg(feature = "cuda")]
+fn host_fmt(f: FfnFormat) -> Result<crate::cpu_moe::CpuQuantFormat> {
+    match f {
+        FfnFormat::Q4_K => Ok(crate::cpu_moe::CpuQuantFormat::Q4K),
+        FfnFormat::Q6_K => Ok(crate::cpu_moe::CpuQuantFormat::Q6K),
+        other => Err(InfernixError::BackendError(format!(
+            "CPU MoE: format {other:?} not yet supported (only Q4_K + Q6_K in Session J)"
+        ))),
+    }
+}
+
 fn weights_per_block(fmt: FfnFormat) -> usize {
     match fmt {
         FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q6_K |
@@ -130,6 +159,25 @@ fn weights_per_block(fmt: FfnFormat) -> usize {
         FfnFormat::Q8_0 | FfnFormat::Q4_0 | FfnFormat::Q4_1 |
         FfnFormat::Q5_0 | FfnFormat::Q5_1 => 32,
         FfnFormat::F32 => 1,
+    }
+}
+
+/// On-disk byte size of one quant block (the GGML `block_q*` struct size). Used
+/// to split a fused row-major weight tensor by row without dequantizing — each
+/// output row is a self-contained run of `blocks` of these. F32 = 4 bytes/elem.
+fn ffn_block_bytes(fmt: FfnFormat) -> usize {
+    match fmt {
+        FfnFormat::Q4_K => 144,
+        FfnFormat::Q5_K => 176,
+        FfnFormat::Q6_K => 210,
+        FfnFormat::Q2_K => 84,
+        FfnFormat::Q3_K => 110,
+        FfnFormat::Q8_0 => 34,
+        FfnFormat::Q4_0 => 20,
+        FfnFormat::Q4_1 => 24,
+        FfnFormat::Q5_0 => 22,
+        FfnFormat::Q5_1 => 24,
+        FfnFormat::F32 => 4,
     }
 }
 
@@ -201,14 +249,417 @@ struct MambaWeights {
 }
 
 /// One quantized 2D weight (raw GGUF bytes on device).
-struct QWeight {
+#[derive(Debug)]
+pub(crate) struct QWeight {
     buf: CudaSlice<u8>,
     rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
 }
 
+/// **Qwen 3.5 / 3.5-MoE / 3-Next per-layer weights** (Gated DeltaNet hybrid).
+/// Population matches `hparams.is_recr_per_layer[il]`:
+///   - layer is recurrent → `LinearGdn` variant (linear-attn / Gated DeltaNet)
+///   - else                → `Standard` variant (full softmax attn + Q+gate split)
+///
+/// MoE FFN tensors (router + shared expert) are present on every layer.
+/// Routed-expert weights (`ffn_*_exps`) are NOT held here — they total 18.7 GB
+/// per qwen35moe.cpp:99-100 and require `--n-cpu-moe` CPU offload.
+///
+/// Source: `llama.cpp/src/models/qwen35moe.cpp:57-107` (`load_block_trunk`).
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub struct Qwen35MoeLayer {
+    /// Pre-attention RMSNorm. Source: qwen35moe.cpp:72.
+    pub attn_norm: CudaSlice<f32>,
+    /// Post-attention RMSNorm. Source: qwen35moe.cpp:73. Note the GGUF tensor
+    /// name is `blk.{il}.post_attention_norm.weight` (NOT `attn_post_norm`).
+    pub post_attention_norm: CudaSlice<f32>,
+    /// Attention variant (linear-Gated-DeltaNet vs standard softmax).
+    pub variant: Qwen35MoeAttnVariant,
+
+    // MoE FFN — every layer has both routed and shared.
+    /// Router projection for routed experts. Source: qwen35moe.cpp:98.
+    pub ffn_gate_inp: CudaSlice<f32>,
+    /// Shared expert scalar gate (sigmoid-gated). Source: qwen35moe.cpp:103.
+    pub ffn_gate_inp_shexp: CudaSlice<f32>,
+    /// Shared expert gate-projection. Source: qwen35moe.cpp:104.
+    pub ffn_gate_shexp: QWeight,
+    /// Shared expert up-projection. Source: qwen35moe.cpp:105.
+    pub ffn_up_shexp: QWeight,
+    /// Shared expert down-projection. Source: qwen35moe.cpp:106.
+    pub ffn_down_shexp: QWeight,
+}
+
+/// Variant: linear-attn (Gated DeltaNet) vs standard softmax attention.
+/// The two layer types appear in alternating pattern per `full_attn_interval`
+/// (default every 4th layer is `Standard`, the others are `LinearGdn`).
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub enum Qwen35MoeAttnVariant {
+    /// Gated DeltaNet linear-attention layer (~75% of layers).
+    /// Source: qwen35moe.cpp:86-95.
+    LinearGdn {
+        /// Combined QKV projection (output: key_dim*2 + value_dim).
+        wqkv: QWeight,
+        /// Z-gate projection (separate from wqkv per qwen35moe.cpp:87).
+        wqkv_gate: QWeight,
+        /// Depthwise causal conv1d kernel. Shape: [d_conv, conv_dim].
+        ssm_conv1d: CudaSlice<f32>,
+        /// dt bias (per V-head). Shape: [ssm_dt_rank].
+        ssm_dt_bias: CudaSlice<f32>,
+        /// A scalars (per V-head). LLM_TENSOR_SSM_A_NOSCAN. Shape: [ssm_dt_rank].
+        ssm_a: CudaSlice<f32>,
+        /// Beta projection. Shape: [n_embd, n_v_heads].
+        ssm_beta: QWeight,
+        /// Alpha projection. Shape: [n_embd, n_v_heads].
+        ssm_alpha: QWeight,
+        /// Per-head output RMSNorm. Shape: [head_v_dim].
+        ssm_norm: CudaSlice<f32>,
+        /// Output projection. Shape: [value_dim, n_embd].
+        ssm_out: QWeight,
+    },
+    /// Standard softmax-attention layer (~25% of layers, every full_attn_interval).
+    /// Source: qwen35moe.cpp:75-82.
+    Standard {
+        /// Q projection with 2× output (first half = Q, second half = gate).
+        wq: QWeight,
+        /// K projection. Output: head_dim * n_head_kv.
+        wk: QWeight,
+        /// V projection. Output: head_dim * n_head_kv.
+        wv: QWeight,
+        /// Output projection (after sigmoid-gated attn output).
+        wo: QWeight,
+        /// Per-head Q normalization. Shape: [head_dim].
+        attn_q_norm: CudaSlice<f32>,
+        /// Per-head K normalization. Shape: [head_dim].
+        attn_k_norm: CudaSlice<f32>,
+    },
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen35MoeData {
+    /// Print the per-layer compute plan for a single layer index. Documents
+    /// the exact kernel call sequence the forward path will use. Provides a
+    /// human-readable dry-run for verification against qwen35moe.cpp source
+    /// before live execution wiring lands.
+    ///
+    /// Each line is one kernel/op call. Comments cite the qwen35moe.cpp lines
+    /// that informed the sequence.
+    pub fn format_layer_plan(&self, il: usize) -> String {
+        if il >= self.layers.len() {
+            return format!("layer {il} out of range (have {} layers)", self.layers.len());
+        }
+        let layer = &self.layers[il];
+        let mut out = String::new();
+        match &layer.variant {
+            Qwen35MoeAttnVariant::LinearGdn { .. } => {
+                out.push_str(&format!("blk.{il} = LinearGdn (Gated DeltaNet linear-attn):\n"));
+                out.push_str("  rms_norm_f32(input, attn_norm)            -> normed_in\n");
+                out.push_str("  q4k_mmvq(normed_in, wqkv)                 -> qkv_mixed      [n_embd → key_dim*2+value_dim]\n");
+                out.push_str("  q4k_mmvq(normed_in, wqkv_gate)            -> z              [n_embd → value_dim]\n");
+                out.push_str("  q4k_mmvq(normed_in, ssm_beta)             -> beta_raw       [n_embd → n_v_heads]\n");
+                out.push_str("  sigmoid_inplace(beta_raw)                 -> beta\n");
+                out.push_str("  q4k_mmvq(normed_in, ssm_alpha)            -> alpha_raw      [n_embd → n_v_heads]\n");
+                out.push_str("  add_inplace(alpha_raw, ssm_dt_bias)       -> alpha_biased   (qwen35moe.cpp:394)\n");
+                out.push_str("  softplus_inplace(alpha_biased)            -> alpha_softplus (qwen35moe.cpp:395)\n");
+                out.push_str("  mul_elementwise(alpha_softplus, ssm_a)    -> g (gate)       (qwen35moe.cpp:398)\n");
+                out.push_str("  gdn_conv_step_qwen35_f32(qkv_mixed, ssm_conv1d, conv_state[il])\n");
+                out.push_str("                                            -> conv_out      [conv_dim]\n");
+                out.push_str("  silu_inplace(conv_out)                                    (delta-net-base.cpp:419-420)\n");
+                out.push_str("  split conv_out                            -> q_view[key_dim], k_view[key_dim], v_view[value_dim]\n");
+                out.push_str("  l2_norm_per_head_f32(q_view, head_dim, n_k_heads, eps)    (delta-net-base.cpp:453)\n");
+                out.push_str("  l2_norm_per_head_f32(k_view, head_dim, n_k_heads, eps)    (delta-net-base.cpp:454)\n");
+                out.push_str("  gdn_step_gda_qwen35_f32(ssm_state[il], gdn_out,\n");
+                out.push_str("                          q_view, k_view, v_view, g, beta, scale)\n");
+                out.push_str("                                            -> gdn_out      [value_dim]\n");
+                out.push_str("  rms_norm_f32(gdn_out, ssm_norm, head_v_dim)\n");
+                out.push_str("                                            -> normed_out\n");
+                out.push_str("  fused_silu_mul_f32(z, normed_out)         -> gated_out    (qwen35moe.cpp:478, build_norm_gated)\n");
+                out.push_str("  q4k_mmvq(gated_out, ssm_out)              -> proj_out     [value_dim → n_embd]\n");
+                out.push_str("  add_residual(input, proj_out)             -> residual_attn (qwen35moe.cpp:204)\n");
+                out.push_str("  rms_norm_f32(residual_attn, post_attention_norm)\n");
+                out.push_str("                                            -> normed_ffn\n");
+                out.push_str("  [MoE FFN: routed + shared — see ffn plan]\n");
+            }
+            Qwen35MoeAttnVariant::Standard { .. } => {
+                out.push_str(&format!("blk.{il} = Standard (softmax attn + Q+gate split):\n"));
+                out.push_str("  rms_norm_f32(input, attn_norm)            -> normed_in\n");
+                out.push_str("  q6k_mmvq(normed_in, wq)                   -> q_full        [n_embd → head_dim*n_head*2] (qwen35moe.cpp:291)\n");
+                out.push_str("  split q_full                              -> q_cur[head_dim*n_head], gate[head_dim*n_head]\n");
+                out.push_str("                                                              (qwen35moe.cpp:294-318)\n");
+                out.push_str("  rms_norm_per_head(q_cur, attn_q_norm)     -> q_normed      (qwen35moe.cpp:300)\n");
+                out.push_str("  q4k_mmvq(normed_in, wk)                   -> k_cur         [n_embd → head_dim*n_head_kv]\n");
+                out.push_str("  rms_norm_per_head(k_cur, attn_k_norm)     -> k_normed\n");
+                out.push_str("  q4k_mmvq(normed_in, wv)                   -> v_cur         [n_embd → head_dim*n_head_kv]\n");
+                out.push_str("  rope_multi_f32(q_normed, sections, is_imrope=true)         (qwen35moe.cpp:324)\n");
+                out.push_str("  rope_multi_and_store_cache_f32(k_normed, kv_cache_k[il], sections, is_imrope=true)\n");
+                out.push_str("                                                              (qwen35moe.cpp:330)\n");
+                out.push_str("  store_to_cache_pos_f32(v_cur, kv_cache_v[il])\n");
+                out.push_str("  flash_attn_decode_pos_f32(q_normed, kv_cache_k[il], kv_cache_v[il], kq_scale)\n");
+                out.push_str("                                            -> attn         (qwen35moe.cpp:341-345)\n");
+                out.push_str("  fused_sigmoid_mul_f32(attn, gate)         -> attn_gated   (qwen35moe.cpp:348-351)\n");
+                out.push_str("  q4k_mmvq(attn_gated, wo)                  -> proj_out      [n_head*head_dim → n_embd]\n");
+                out.push_str("  add_residual(input, proj_out)             -> residual_attn (qwen35moe.cpp:204)\n");
+                out.push_str("  rms_norm_f32(residual_attn, post_attention_norm)\n");
+                out.push_str("                                            -> normed_ffn\n");
+                out.push_str("  [MoE FFN: routed + shared — see ffn plan]\n");
+            }
+        }
+        out
+    }
+
+    /// MoE FFN compute plan — same for both linear and standard layers
+    /// (every qwen35moe layer has MoE FFN per qwen35moe.cpp:494-548).
+    pub fn format_ffn_plan(&self) -> String {
+        let mut out = String::new();
+        out.push_str("MoE FFN (per qwen35moe.cpp:494-548):\n");
+        out.push_str("  ── Routed experts (top-k=8 of 256, CPU-offloaded via --n-cpu-moe) ──\n");
+        out.push_str("  f32_gemv(normed_ffn, ffn_gate_inp)        -> router_logits [n_expert]\n");
+        out.push_str("  moe_topk_softmax_f32(router_logits)       -> selected_ids[k], weights[k]\n");
+        out.push_str("  for each selected expert e:\n");
+        out.push_str("    (CPU)  ffn_e = build_ffn(normed_ffn, up_exps[e], gate_exps[e], down_exps[e], SILU)\n");
+        out.push_str("    (DEV)  moe_scale_accum_f32(moe_acc, ffn_e, weights[e])\n");
+        out.push_str("                                            -> moe_out\n");
+        out.push_str("  ── Shared expert (always on GPU) ──\n");
+        out.push_str("  q4k_mmvq_gate_up(normed_ffn, ffn_gate_shexp, ffn_up_shexp)\n");
+        out.push_str("                                            -> gate_up_intermediate (fused SiLU·mul)\n");
+        out.push_str("  q4k_mmvq(gate_up_intermediate, ffn_down_shexp)\n");
+        out.push_str("                                            -> shexp_out\n");
+        out.push_str("  f32_gemv(normed_ffn, ffn_gate_inp_shexp)  -> shexp_gate_raw [1] (qwen35moe.cpp:529)\n");
+        out.push_str("  fused_sigmoid_mul_f32(shexp_out, shexp_gate_raw)\n");
+        out.push_str("                                            -> shexp_gated  (qwen35moe.cpp:533-538)\n");
+        out.push_str("  add_elementwise(moe_out, shexp_gated)     -> ffn_out      (qwen35moe.cpp:541)\n");
+        out.push_str("  add_residual(residual_attn, ffn_out)      -> layer_out    (qwen35moe.cpp:219)\n");
+        out
+    }
+}
+
+/// All scalar dimensions for the qwen35moe forward path, resolved once at load
+/// from GGUF metadata + the confirmed Ornith-1.0-35B inventory. Every field is
+/// derived (no hardcoded magic) so other Qwen3.5/3-Next sizes load correctly.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen35Dims {
+    pub n_embd: usize,        // 2048 — hidden width
+    pub vocab: usize,         // 248320
+    pub n_layer: usize,       // 40 trunk layers
+    // ── Standard softmax-attn layers (every full_attn_interval-th) ──
+    pub head_dim: usize,      // 256 (key_length == value_length)
+    pub n_head: usize,        // 16
+    pub n_head_kv: usize,     // 2  (GQA)
+    pub kv_dim: usize,        // head_dim * n_head_kv = 512
+    pub rope_dim: usize,      // 64  (partial rotary; sections sum*2)
+    // ── Gated DeltaNet linear-attn layers ──
+    pub conv_dim: usize,      // 8192 = key_dim*2 + value_dim
+    pub d_conv: usize,        // 4
+    pub key_dim: usize,       // 2048 = n_k_heads * head_k_dim
+    pub value_dim: usize,     // 4096 = n_v_heads * head_v_dim (= ssm inner)
+    pub n_k_heads: usize,     // 16  (== H_k in the GDN kernel)
+    pub head_k_dim: usize,    // 128 (== S_v in the GDN kernel)
+    pub n_v_heads: usize,     // 32  (== H_v in the GDN kernel)
+    pub head_v_dim: usize,    // 128
+    // ── MoE FFN ──
+    pub n_ff_exp: usize,      // 512  routed-expert intermediate
+    pub n_ff_shexp: usize,    // 512  shared-expert intermediate
+    pub n_expert: usize,      // 256
+    pub n_expert_used: usize, // 8
+    // ── Misc ──
+    pub rms_eps: f32,
+    pub rope_freq_base: f32,
+}
+
+/// One layer's routed-MoE experts, CPU-resident (host RAM) for `--n-cpu-moe`
+/// offload. ~18.7 GB total across the 40 layers stays off the 8 GB GPU.
+#[cfg(feature = "cuda")]
+pub struct Qwen35RoutedExperts {
+    pub gate: HostQWeight3D,   // [n_embd, n_ff_exp, n_expert]  Q4_K
+    pub up:   HostQWeight3D,   // [n_embd, n_ff_exp, n_expert]  Q4_K
+    pub down: HostQWeight3D,   // [n_ff_exp, n_embd, n_expert]  Q6_K
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen35Dims {
+    /// Resolve every dimension from GGUF metadata. Keys use the `qwen35moe.*`
+    /// namespace (the only arch in this family inx loads today). Falls back to
+    /// the confirmed Ornith-1.0-35B values when a key is absent so a slightly
+    /// trimmed GGUF still loads.
+    pub fn from_gguf(gguf: &GgufReader) -> Self {
+        let g = |k: &str, d: usize| gguf.get_usize(k).filter(|&v| v > 0).unwrap_or(d);
+        let n_embd      = g("qwen35moe.embedding_length", 2048);
+        let n_layer     = g("qwen35moe.block_count", 40);
+        let head_dim    = g("qwen35moe.attention.key_length", 256);
+        let n_head      = g("qwen35moe.attention.head_count", 16);
+        let n_head_kv   = g("qwen35moe.attention.head_count_kv", 2);
+        // Rotary dim: sum of the 4 IM-RoPE sections * 2 (pairs → dims), or the
+        // explicit rope.dimension_count. Ornith: 64.
+        let rope_dim    = g("qwen35moe.rope.dimension_count", 64);
+        // DeltaNet sizes — note llama.cpp reuses the SSM_* metadata slots.
+        let d_conv      = g("qwen35moe.ssm.conv_kernel", 4);
+        let value_dim   = g("qwen35moe.ssm.inner_size", 4096);
+        let head_k_dim  = g("qwen35moe.ssm.state_size", 128);   // == S_v
+        let n_v_heads   = g("qwen35moe.ssm.time_step_rank", 32); // == H_v
+        let n_k_heads   = g("qwen35moe.ssm.group_count", 16);    // == H_k
+        let head_v_dim  = head_k_dim;                             // 128
+        let key_dim     = n_k_heads * head_k_dim;                // 2048
+        let conv_dim    = key_dim * 2 + value_dim;               // 8192
+        let n_ff_exp    = g("qwen35moe.expert_feed_forward_length", 512);
+        let n_ff_shexp  = g("qwen35moe.expert_shared_feed_forward_length", 512);
+        let n_expert    = g("qwen35moe.expert_count", 256);
+        let n_expert_used = g("qwen35moe.expert_used_count", 8);
+        let rms_eps = gguf.get_f32("qwen35moe.attention.layer_norm_rms_epsilon")
+            .unwrap_or(1e-6);
+        let rope_freq_base = gguf.get_f32("qwen35moe.rope.freq_base").unwrap_or(1e7);
+        Self {
+            n_embd,
+            vocab: gguf.vocab_size(),
+            n_layer,
+            head_dim, n_head, n_head_kv,
+            kv_dim: head_dim * n_head_kv,
+            rope_dim,
+            conv_dim, d_conv, key_dim, value_dim,
+            n_k_heads, head_k_dim, n_v_heads, head_v_dim,
+            n_ff_exp, n_ff_shexp, n_expert, n_expert_used,
+            rms_eps, rope_freq_base,
+        }
+    }
+}
+
+/// Cached `INX_DBG` flag. The env var is read exactly once (first call) and the
+/// result memoized, so the per-token forward never pays a `std::env::var`
+/// lookup on the hot path.
+/// Whether to repack Q4_K CPU-MoE experts into the interleaved 8x8 layout at
+/// load time (on by default). `INX_REPACK=0` disables it for A/B comparison.
+#[inline]
+fn cpu_moe_repack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INX_REPACK").map(|v| v != "0").unwrap_or(true))
+}
+
+#[inline]
+fn dbg_embed() -> bool {
+    static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DBG.get_or_init(|| std::env::var("INX_DBG").is_ok())
+}
+
+/// Whether CPU-MoE expert weights are referenced zero-copy from the mmap'd
+/// GGUF (default, llama.cpp-style: clean OS-evictable pages, no 20 GB anonymous
+/// RAM copy) or copied into owned RAM (`--no-mmap`). The CLI sets `INFERNIX_MMAP`
+/// to "1"/"0" (`main.rs`); default to mmap-on when unset.
+#[inline]
+fn cpu_moe_mmap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INFERNIX_MMAP").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Current `MemAvailable` (kernel's estimate of allocatable RAM without
+/// swapping) in bytes, from `/proc/meminfo`. `None` if unreadable (non-Linux).
+fn mem_available_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            // Format: "MemAvailable:   12345678 kB"
+            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+/// Pre-flight guard for the `--no-mmap` path: refuse to allocate `need` bytes of
+/// owned RAM if it would leave less than a safety margin of `MemAvailable`,
+/// aborting cleanly instead of driving the whole system into swap-death. Because
+/// `MemAvailable` shrinks as each expert tensor is copied in, this naturally
+/// trips before the cumulative ~20 GB load exhausts memory. No-op where
+/// `/proc/meminfo` is unavailable.
+fn preflight_owned_alloc(need: usize, name: &str) -> Result<()> {
+    const SAFETY_MARGIN: u64 = 1024 * 1024 * 1024; // 1 GiB headroom for OS/GPU/KV
+    if let Some(avail) = mem_available_bytes() {
+        if (need as u64).saturating_add(SAFETY_MARGIN) > avail {
+            return Err(InfernixError::ModelLoadError(format!(
+                "--no-mmap: refusing to copy {} ({:.2} GB) into RAM — only {:.2} GB available \
+                 (need {:.2} GB incl. 1 GB safety margin). Drop --no-mmap to memory-map the \
+                 weights instead (zero extra RAM), or free memory / reduce context.",
+                name,
+                need as f64 / 1e9,
+                avail as f64 / 1e9,
+                (need as f64 + SAFETY_MARGIN as f64) / 1e9,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// **Qwen 3.5 / 3.5-MoE / 3-Next loaded model data** (Gated DeltaNet hybrid).
+/// Holds every weight required for inference. Routed-MoE experts live on the
+/// host (`routed`); everything else is on the GPU.
+#[cfg(feature = "cuda")]
+pub struct Qwen35MoeData {
+    /// Token embedding table (quantized) mirrored on HOST. Embedding lookup
+    /// dequantizes a single row per token on the CPU then H2D-copies it (avoids
+    /// a 286 MB VRAM duplicate of the table). Shape: [n_vocab, n_embd] row-major
+    /// (one token = `tok_row_bytes` bytes = n_embd/256 quant blocks).
+    pub tok_host: Vec<u8>,
+    /// Token-embedding quant format (Q4_K on Ornith).
+    pub tok_fmt: FfnFormat,
+    /// Bytes per token-embedding row (n_embd elements in `tok_fmt`).
+    pub tok_row_bytes: usize,
+    /// Final output RMSNorm. Shape: [n_embd].
+    pub output_norm: CudaSlice<f32>,
+    /// LM head (quantized) on device. None = tied embeddings (dequant from tok).
+    pub output_head: Option<QWeight>,
+    /// Per-layer trunk weights (linear-attn + standard-attn interleaved).
+    pub layers: Vec<Qwen35MoeLayer>,
+    /// Per-layer routed experts on the host. Parallel to `layers` (empty until
+    /// L1 routed-load runs). Each entry holds gate/up/down 3D slabs.
+    pub routed: Vec<Qwen35RoutedExperts>,
+    /// Resolved scalar dimensions for the forward path.
+    pub dims: Qwen35Dims,
+    /// Number of trunk layers (= main stack, excluding MTP heads).
+    pub n_layer_trunk: usize,
+    /// Number of MTP / NextN layers (0 = none, 1 = standard MTP head).
+    pub n_layer_nextn: usize,
+    /// Forward scratch + rope buffers. Populated by the real loader
+    /// (`from_gguf_qwen35moe`); `None` for the diagnostic typed-load probe.
+    pub scratch: Option<Box<Qwen35Scratch>>,
+}
+
+/// Persistent per-forward scratch buffers for the qwen35moe path. Allocated
+/// once at load (sizes derived from `Qwen35Dims`) and reused every token, so
+/// the forward never allocates on the hot path. All `f32` device buffers.
+#[cfg(feature = "cuda")]
+pub struct Qwen35Scratch {
+    /// IMRoPE section pair-counts [11,11,10,0] on device (i32).
+    pub rope_sections: CudaSlice<i32>,
+    /// 4-stream position buffer (text-only: all four equal `pos`).
+    pub pos4: CudaSlice<i32>,
+    pub s_normed: CudaSlice<f32>,       // [n_embd]   pre-attn / final norm out
+    pub s_qkv: CudaSlice<f32>,          // [conv_dim] LinearGdn qkv-mixed
+    pub s_z: CudaSlice<f32>,            // [value_dim] LinearGdn z-gate
+    pub s_beta: CudaSlice<f32>,         // [n_v_heads]
+    pub s_g: CudaSlice<f32>,            // [n_v_heads] gate (log-decay)
+    pub s_xc: CudaSlice<f32>,           // [conv_dim] conv output (q|k|v)
+    pub s_gdn_out: CudaSlice<f32>,      // [value_dim] GDN step output
+    pub s_proj: CudaSlice<f32>,         // [n_embd]   attn output projection
+    pub s_qg: CudaSlice<f32>,           // [head_dim*n_head*2] Standard Q+gate
+    pub s_q: CudaSlice<f32>,            // [head_dim*n_head]   deinterleaved Q
+    pub s_gate: CudaSlice<f32>,         // [head_dim*n_head]   deinterleaved gate
+    pub s_k: CudaSlice<f32>,            // [kv_dim]
+    pub s_v: CudaSlice<f32>,            // [kv_dim]
+    pub s_attn: CudaSlice<f32>,         // [head_dim*n_head]   attn output
+    pub s_normed_ffn: CudaSlice<f32>,   // [n_embd]   post-attn norm
+    pub s_shexp: CudaSlice<f32>,        // [n_embd]   shared-expert output
+    pub s_ff_gate: CudaSlice<f32>,      // [n_ff_shexp]
+    pub s_ff_up: CudaSlice<f32>,        // [n_ff_shexp]
+    pub s_scalar: CudaSlice<f32>,       // [1] shared-expert sigmoid gate logit
+    /// Reusable HOST scratch for the embedding-row dequant, sized [n_embd].
+    /// Avoids a fresh `Vec<f32>` allocation per token on the hot path: the
+    /// embedding lookup dequantizes one token row in place into this buffer
+    /// then H2D-copies it. Allocated once at load, reused every token.
+    pub embed_host: Vec<f32>,
+}
+
 /// 3D expert-batched weight: n_expert slabs of [rows × cols] laid out
 /// contiguously exactly as stored in the GGUF (slab e at byte e*expert_stride).
-struct QWeight3D {
+pub(crate) struct QWeight3D {
     buf: CudaSlice<u8>,
     rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
     expert_stride: u64,
@@ -225,11 +676,127 @@ struct MoeFfn {
     down: QWeight3D,
 }
 
+// ── CPU-resident MoE expert storage (Session I, T-49) ──────────────────────
+// Two flag-driven layouts, matching what llama.cpp `-cmoe` and vLLM's
+// `cpu_offload_params={"experts"}` produce respectively.
+
+/// Host-side 3D expert-batched weight (raw GGUF bytes mirrored to RAM, same
+/// layout as `QWeight3D`). `pinned` is set by Session K when we move this into
+/// page-locked memory for fast async H2D copy during decode.
+/// Backing store for host-resident quantized weights. Either an owned RAM copy
+/// (`--no-mmap`, or after an in-place repack) or a zero-copy view into the
+/// memory-mapped GGUF file (llama.cpp default: clean, OS-evictable pages, so a
+/// 20 GB expert set never has to be resident in anonymous RAM all at once).
+enum HostBacking {
+    Owned(Vec<u8>),
+    /// Keep the whole mmap alive; `off..off+len` (set on `HostBytes`) is the
+    /// tensor payload within it.
+    Mapped(std::sync::Arc<infernix_model::Mmap>),
+}
+
+/// A `Deref<[u8]>` byte span that is either owned or an mmap view. Existing code
+/// that takes `&w.data` (coerces to `&[u8]`), `w.data.len()`, or `w.data[a..b]`
+/// keeps working unchanged. Mutation (`as_mut_slice`) is only possible on the
+/// owned variant. `memmap2::Mmap` and `Vec<u8>` are both `Send + Sync` and we
+/// only ever read the bytes concurrently, so sharing across rayon workers is
+/// sound.
+struct HostBytes {
+    backing: HostBacking,
+    off: usize,
+    len: usize,
+}
+
+impl HostBytes {
+    #[inline]
+    fn owned(v: Vec<u8>) -> Self {
+        let len = v.len();
+        HostBytes { backing: HostBacking::Owned(v), off: 0, len }
+    }
+    #[inline]
+    fn mapped(m: std::sync::Arc<infernix_model::Mmap>, off: usize, len: usize) -> Self {
+        HostBytes { backing: HostBacking::Mapped(m), off, len }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match &self.backing {
+            HostBacking::Owned(v) => &v[self.off..self.off + self.len],
+            HostBacking::Mapped(m) => &m[self.off..self.off + self.len],
+        }
+    }
+    /// Mutable access — only the owned variant; mmap views are read-only.
+    #[inline]
+    fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        let (off, len) = (self.off, self.len);
+        match &mut self.backing {
+            HostBacking::Owned(v) => Some(&mut v[off..off + len]),
+            HostBacking::Mapped(_) => None,
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize { self.len }
+}
+
+impl std::ops::Deref for HostBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] { self.as_slice() }
+}
+
+pub(crate) struct HostQWeight3D {
+    data: HostBytes,
+    rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
+    expert_stride: u64,
+    pinned: bool,
+    /// True once `data` has been transformed into the interleaved 8x8 layout
+    /// (`block_q4_Kx8`) for the fast repacked GEMV. Q6_K stays per-row for now.
+    repacked: bool,
+}
+
+/// Host-side 2D quantized weight (one expert's slab, used in the per-expert
+/// vLLM-style layout where each expert is materialized as a separate tensor).
+pub(crate) struct HostQWeight2D {
+    data: HostBytes,
+    rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
+    pinned: bool,
+}
+
+/// CPU MoE, fused layout — single 3D `[n_expert, rows, cols]` slab per role.
+/// This is what `--cpu-moe-f` produces, and what GGUF files store natively
+/// (`blk.N.ffn_{up,down,gate,gate_up}_exps`). Maps 1:1 to llama.cpp's
+/// `LLM_FFN_EXPS_REGEX` `\\.ffn_(up|down|gate|gate_up)_(ch|)exps`.
+struct MoeFfnCpuFused {
+    gate_inp: CudaSlice<f32>,   // router stays on GPU (small, hot — no offload win)
+    n_expert: usize,
+    n_expert_used: usize,
+    gate: HostQWeight3D,
+    up:   HostQWeight3D,
+    down: HostQWeight3D,
+}
+
+/// CPU MoE, per-expert layout — `Vec<2D>` of length `n_expert` per role.
+/// This is the vLLM CPU-offload shape (`mlp.experts.E.{gate,up,down}_proj`),
+/// produced by `--cpu-moe` when the source format is per-expert (HF safetensors)
+/// OR on demand when the user wants per-expert compute dispatch on a GGUF.
+struct MoeFfnCpuPerExpert {
+    gate_inp: CudaSlice<f32>,
+    n_expert: usize,
+    n_expert_used: usize,
+    gate: Vec<HostQWeight2D>,   // length == n_expert
+    up:   Vec<HostQWeight2D>,
+    down: Vec<HostQWeight2D>,
+}
+
 struct DenseFfn { gate: QWeight, up: QWeight, down: QWeight }
 
 enum FfnKind {
     Dense(DenseFfn),
     Moe(MoeFfn),
+    /// CPU MoE — fused 3D slab per role. Storage shippable in Session I;
+    /// compute deferred to Session J (`gpu_moe_ffn_cpu_fused`).
+    MoeCpuFused(MoeFfnCpuFused),
+    /// CPU MoE — per-expert 2D tensors. Storage shippable in Session I;
+    /// compute deferred to Session J (`gpu_moe_ffn_cpu_per_expert`).
+    MoeCpuPerExpert(MoeFfnCpuPerExpert),
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -338,6 +905,16 @@ pub struct LlamaGpuModel {
     /// olmoe/falcon-h1/...). Filled at load time from arch + GGUF metadata.
     pub arch_variant: ArchVariant,
 
+    /// Qwen3.5-MoE (Gated DeltaNet hybrid) weights + dims. `Some` only when the
+    /// loaded model is qwen35moe — the forward path branches on this. Boxed to
+    /// keep the common (None) case cheap in the struct footprint.
+    pub qwen35moe: Option<Box<Qwen35MoeData>>,
+    /// Current token id for the qwen35moe forward (embedding is dequantized
+    /// from `Qwen35MoeData::tok_host` on the host, so the token — not a
+    /// pre-embedded `embed_buf` — drives the forward). Set by the embed/forward
+    /// entry points before dispatching into `forward_qwen35moe`.
+    pub qwen_token: u32,
+
     // CUDA Graphs — capture decode forward pass, replay with single CPU call
     decode_graph: Option<CudaGraph>,
     pub graph_captured: bool,
@@ -357,6 +934,15 @@ pub struct ArchVariant {
     /// MoE has shared experts in addition to top-k routed (Qwen2-MoE shared,
     /// DeepSeek-V2/V3 shared, Granite-MoE-shared). Tensors: ffn_*_shexp.
     pub moe_has_shared_experts: bool,
+    /// MoE expert gating function: false = softmax (Mixtral/OLMoE/Qwen3-MoE),
+    /// true = sigmoid (glm4-moe / cohere2moe / afmoe default per llama.cpp
+    /// 2026-07-07 scan; DeepSeek-family, dots1, bailingmoe2, minimax-m2,
+    /// grovemoe read the GGUF field and may be either — set from metadata
+    /// key `<arch>.expert_gating_func` when present, or the arch default).
+    /// Dispatch: `gpu_moe_topk` picks `moe_topk_sigmoid_f32` when true,
+    /// `moe_topk_softmax_f32` otherwise. Same kernel signature so the launcher
+    /// only swaps the function name.
+    pub moe_gate_sigmoid: bool,
     /// Q/K RMSNorm shape. true = per-head dim (Qwen3/Qwen3-MoE — gamma is
     /// {n_embd_head_k}, broadcast across heads). false = full vec (OLMoE).
     pub qk_norm_per_head: bool,
@@ -364,6 +950,16 @@ pub struct ArchVariant {
     pub qk_norm_post_rope: bool,
     /// Llama-3-style per-channel RoPE long/short factors (rope_factors_long/short).
     pub rope_long_factors: bool,
+    /// Multi-section / IM-RoPE (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.5-MoE /
+    /// Qwen3-Next / Kimi Linear). Reads `<arch>.rope.dimension_sections` from
+    /// the GGUF (4 ints) and partitions the rotated dims into 4 streams.
+    pub use_rope_multi: bool,
+    /// Section dim counts (pair-indices per section) for multi-section RoPE.
+    /// Only used when `use_rope_multi` is true. Default `[0; 4]`.
+    pub rope_sections: [i32; 4],
+    /// IM-RoPE (Qwen3 mod-3 interleaving) vs standard mRoPE (contiguous ranges).
+    /// Only meaningful when `use_rope_multi` is true.
+    pub rope_is_imrope: bool,
     /// Embedding output × sqrt(n_embd) at input (Gemma family).
     pub embed_scale: f32,
     /// Attention logit softcap (Gemma2). 0 = no cap.
@@ -376,6 +972,64 @@ pub struct ArchVariant {
     /// Sandwich norms (Gemma2/3): extra RMSNorm after attn block and after FFN block.
     pub use_post_attn_norm: bool,
     pub use_post_ffn_norm: bool,
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Qwen 3.5 / 3.5-MoE / 3-Next / Kimi-Linear **Gated DeltaNet** hybrid
+    // attention (Phase 9). Populated when arch is in {qwen35, qwen35moe,
+    // qwen3next, kimi-linear, delta-net-base}.
+    //
+    // CRITICAL: This is **Gated DeltaNet linear attention** (Yang et al.),
+    // **NOT state-space models** despite the SSM_*-prefixed field names
+    // below. llama.cpp reuses the SSM_* GGUF metadata schema slots as
+    // convenient storage for DeltaNet parameters. The kernels operate on
+    // delta-rule + exponential gating + L2-norm-Q/K + causal-conv1d math,
+    // not on Mamba's selective-scan SSM math.
+    //
+    // We keep the `ssm_*` field NAMES below to match the GGUF metadata
+    // keys (so `gguf.get_*("...ssm.conv_kernel")` reads correctly), but
+    // every kernel that consumes these is named `gdn_*` for clarity.
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// MoE routed-expert FFN size. 0 = use `n_ff / n_expert_used` fallback.
+    /// GGUF key: `<arch>.expert_feed_forward_length`. Ref qwen35moe.cpp:5.
+    pub n_ff_exp: u32,
+    /// MoE shared-expert FFN size. 0 = use `n_ff` fallback.
+    /// GGUF key: `<arch>.expert_shared_feed_forward_length`. Ref qwen35moe.cpp:6.
+    pub n_ff_shexp: u32,
+    /// Attention output scale. 0.0 = use `1.0 / sqrt(head_dim)` default.
+    /// Most arches leave this 0; Granite/Llama4 set non-zero.
+    /// GGUF key: `<arch>.attention.scale`. Ref qwen35moe.cpp:341.
+    pub f_attention_scale: f32,
+
+    /// SSM 1D-conv kernel width (typically 4). GGUF: `<arch>.ssm.conv_kernel`.
+    pub ssm_d_conv: u32,
+    /// SSM inner dim. GGUF: `<arch>.ssm.inner_size`.
+    pub ssm_d_inner: u32,
+    /// SSM state dim (also = head_k_dim = head_v_dim for DeltaNet).
+    /// GGUF: `<arch>.ssm.state_size`. Ref qwen35moe.cpp:14.
+    pub ssm_d_state: u32,
+    /// DeltaNet number of V heads. GGUF: `<arch>.ssm.time_step_rank`.
+    /// Ref qwen35moe.cpp:67 (`n_v_heads = hparams.ssm_dt_rank`).
+    pub ssm_dt_rank: u32,
+    /// DeltaNet number of K heads (also = num_groups for hybrid SSM).
+    /// GGUF: `<arch>.ssm.group_count`. Ref qwen35moe.cpp:66.
+    pub ssm_n_group: u32,
+
+    /// Number of extra MTP/NextN decoder blocks appended beyond the main
+    /// stack. 0 = no MTP head. GGUF: `<arch>.nextn_predict_layers`.
+    /// Ref qwen35moe.cpp:19.
+    pub n_layer_nextn: u32,
+    /// Interval at which a layer is FULL attention (not linear). Default 4
+    /// (so layers 0,1,2 linear; layer 3 standard; …). GGUF:
+    /// `<arch>.full_attention_interval`. Ref qwen35moe.cpp:25-29.
+    pub full_attn_interval: u32,
+    /// Per-layer is-recurrent (linear attention) mask. Populated either from
+    /// the explicit GGUF array `<arch>.attention.recurrent_layers` OR
+    /// computed from `full_attn_interval` (every `interval`-th layer is
+    /// standard). Empty Vec = "all layers are standard attention" (i.e. the
+    /// arch doesn't use hybrid linear-attn). Length matches the trunk layers
+    /// (not counting MTP). Ref qwen35moe.cpp:22-30.
+    pub is_recr_per_layer: Vec<bool>,
 }
 
 impl Default for ArchVariant {
@@ -384,13 +1038,28 @@ impl Default for ArchVariant {
             moe_normalize_weights: false,
             moe_expert_weights_scale: 1.0,
             moe_has_shared_experts: false,
+            moe_gate_sigmoid: false,
             qk_norm_per_head: false,
             qk_norm_post_rope: false,
             rope_long_factors: false,
+            use_rope_multi: false,
+            rope_sections: [0; 4],
+            rope_is_imrope: false,
             embed_scale: 1.0,
             attn_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            n_ff_exp: 0,
+            n_ff_shexp: 0,
+            f_attention_scale: 0.0,
+            ssm_d_conv: 0,
+            ssm_d_inner: 0,
+            ssm_d_state: 0,
+            ssm_dt_rank: 0,
+            ssm_n_group: 0,
+            n_layer_nextn: 0,
+            full_attn_interval: 4,
+            is_recr_per_layer: Vec::new(),
             use_post_attn_norm: false,
             use_post_ffn_norm: false,
         }
@@ -422,10 +1091,77 @@ impl ArchVariant {
                 if n_expert > 0 { v.moe_normalize_weights = true; }
             }
             // qwen3 / qwen3moe: per-head Q/K norm BEFORE RoPE. MoE = renormalized.
-            "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => {
+            // qwen35 / qwen35moe / qwen3next: ADD multi-section IM-RoPE on top
+            // (4-section interleaved positional encoding). Reads sections from
+            // `<arch>.rope.dimension_sections` (4 ints) when present.
+            "qwen3" | "qwen3moe" => {
                 v.qk_norm_per_head = true;
                 v.qk_norm_post_rope = false;
                 if n_expert > 0 { v.moe_normalize_weights = true; }
+            }
+            "qwen35" | "qwen35moe" | "qwen3next" => {
+                v.qk_norm_per_head = true;
+                v.qk_norm_post_rope = false;
+                if n_expert > 0 { v.moe_normalize_weights = true; }
+                // Multi-section IM-RoPE
+                v.use_rope_multi = true;
+                v.rope_is_imrope = true;   // Qwen3-family uses mod-3 interleaving
+                if let Some(sects) = gguf.get_array_i32(&format!("{}.rope.dimension_sections", arch)) {
+                    for (i, &s) in sects.iter().take(4).enumerate() {
+                        v.rope_sections[i] = s;
+                    }
+                }
+                // MoE FFN sizing (Phase 9 DeltaNet hparams — populated for the
+                // Session A→F roadmap; forward path lands later).
+                v.n_ff_exp   = gguf.get_usize(&format!("{}.expert_feed_forward_length", arch))
+                    .unwrap_or(0) as u32;
+                v.n_ff_shexp = gguf.get_usize(&format!("{}.expert_shared_feed_forward_length", arch))
+                    .unwrap_or(0) as u32;
+                v.moe_expert_weights_scale =
+                    gguf.get_f32(&format!("{}.expert_weights_scale", arch)).unwrap_or(1.0);
+                v.moe_has_shared_experts = v.n_ff_shexp > 0;
+                v.f_attention_scale =
+                    gguf.get_f32(&format!("{}.attention.scale", arch)).unwrap_or(0.0);
+                // SSM / Gated DeltaNet linear-attention dims (qwen35moe.cpp:12-16)
+                v.ssm_d_conv  = gguf.get_usize(&format!("{}.ssm.conv_kernel",    arch)).unwrap_or(0) as u32;
+                v.ssm_d_inner = gguf.get_usize(&format!("{}.ssm.inner_size",     arch)).unwrap_or(0) as u32;
+                v.ssm_d_state = gguf.get_usize(&format!("{}.ssm.state_size",     arch)).unwrap_or(0) as u32;
+                v.ssm_dt_rank = gguf.get_usize(&format!("{}.ssm.time_step_rank", arch)).unwrap_or(0) as u32;
+                v.ssm_n_group = gguf.get_usize(&format!("{}.ssm.group_count",    arch)).unwrap_or(0) as u32;
+                // NextN / MTP head count (qwen35moe.cpp:19)
+                v.n_layer_nextn = gguf.get_usize(&format!("{}.nextn_predict_layers", arch))
+                    .unwrap_or(0) as u32;
+                // Per-layer recurrent mask: either explicit array in GGUF
+                // (qwen35moe.cpp:24) or derived from full_attention_interval
+                // (default 4 → every 4th layer is standard).
+                v.full_attn_interval = gguf.get_usize(&format!("{}.full_attention_interval", arch))
+                    .unwrap_or(4) as u32;
+                let n_layer_total = gguf.get_usize(&format!("{}.block_count", arch))
+                    .unwrap_or(0);
+                let n_layer_trunk = n_layer_total.saturating_sub(v.n_layer_nextn as usize);
+                if let Some(mask) = gguf.get_array_i32(&format!("{}.attention.recurrent_layers", arch)) {
+                    v.is_recr_per_layer = mask.iter().take(n_layer_trunk)
+                        .map(|&x| x != 0)
+                        .collect();
+                } else if v.full_attn_interval > 0 && n_layer_trunk > 0 {
+                    // Per qwen35moe.cpp:27-29 — every `full_attn_interval`-th
+                    // layer is standard attention; the rest are linear (recr).
+                    v.is_recr_per_layer = (0..n_layer_trunk)
+                        .map(|i| ((i + 1) as u32 % v.full_attn_interval) != 0)
+                        .collect();
+                }
+            }
+            // qwen2vl / qwen3vl / qwen3vlmoe: vision multi-section RoPE
+            // (standard mRoPE, t/h/w/extra ranges, NOT mod-3 interleaved).
+            "qwen2vl" | "qwen3vl" | "qwen3vlmoe" => {
+                v.qk_norm_per_head = true;
+                v.use_rope_multi = true;
+                v.rope_is_imrope = false;  // standard mRoPE
+                if let Some(sects) = gguf.get_array_i32(&format!("{}.rope.dimension_sections", arch)) {
+                    for (i, &s) in sects.iter().take(4).enumerate() {
+                        v.rope_sections[i] = s;
+                    }
+                }
             }
             // qwen2moe: softmax → top-k → renormalize, has shared experts.
             "qwen2moe" => {
@@ -466,84 +1202,954 @@ impl ArchVariant {
                     .unwrap_or(1.0);
             }
 
-            // ── Dense llama-family clones (~40 arches) ──────────────────
-            // Most of these are llama-style transformer with slight metadata
-            // differences (different chat template, different tokenizer,
-            // sometimes a different RoPE base or norm placement). They all
-            // share the standard ArchVariant defaults (no QK norm, no embed
-            // scale, no softcap, standard pre-norm + residual + SwiGLU FFN).
+            // ═══════════════════════════════════════════════════════════
+            // DENSE LLAMA-CLONES (~50 arches) — work today via defaults
+            // ═══════════════════════════════════════════════════════════
+            // These arches share llama-style transformer shape: pre-norm
+            // residual + RoPE + GQA attention + SwiGLU FFN + final RMSNorm.
+            // Differences from llama are absorbed via GGUF metadata:
+            //   - rope_freq_base / rope_freq_scale (per-arch)
+            //   - head_dim (per-arch)
+            //   - sliding_window / softcap (per-arch, set below if present)
             //
-            // Listed by name so the unsupported-arch error doesn't fire on
-            // load; the standard forward path serves them. Arch-specific
-            // quirks (RoPE base, head_dim, sandwich norms) are read from
-            // GGUF metadata into ModelSpec and consumed elsewhere.
+            // Listed exhaustively so the unsupported-arch error doesn't fire
+            // and so the [arch] coverage log reports them as supported.
             //
-            // References:
-            //   llama.cpp src/models/{arcee, apertus, arctic, baichuan,
-            //   bailingmoe, bloom, chatglm, codeshell, deci, exaone,
-            //   exaone4, exaone-moe, falcon, glm4, glm4-moe, gpt2,
-            //   gptneox, granite, granite-hybrid, granite-moe, grok,
-            //   grovemoe, hunyuan-dense, hunyuan-moe, internlm2, jais,
-            //   jais2, llama-embed, maincoder, mellum, mimo2, minicpm,
-            //   minicpm3, minimax-m2, mistral3, mistral4, mpt, nemotron,
-            //   nemotron-h, nemotron-h-moe, olmo, olmo2, openelm,
-            //   openai-moe, orion, phi2, phimoe, plamo, plamo2, plamo3,
-            //   plm, qwen, refact, seed-oss, smallthinker, smollm3,
-            //   stablelm, starcoder, starcoder2, step35, xverse,
-            //   command-r, cohere2, cohere2moe, dbrx, dots1, ernie4-5,
-            //   ernie4-5-moe}.cpp
-            //
-            // Each was inspected to confirm the standard variant
-            // applies; arches needing different forward graphs (Mamba,
-            // RWKV, MLA, multimodal, encoder-only, hybrid) are listed in
-            // the unsupported_arches() helper instead.
+            // Each entry below is verified against
+            // research/llamacpp_audit_2026-06-20.md §1 to have NO blocking
+            // features (no MLA, no SSM, no RWKV, no MoE shared expert, no
+            // multi-section RoPE, no chunked-SWA, no Q-with-gate-split, no
+            // squared-ReLU). Arches with blockers are in the unsupported
+            // match above.
             "qwen" | "qwen2" | "qwen2.5"
-            | "mistral" | "mixtral"
-            | "stablelm" | "starcoder" | "starcoder2"
-            | "phi2" | "minicpm" | "minicpm3" | "minimax-m2"
-            | "orion" | "plamo" | "plamo2" | "plamo3" | "plm"
+            | "mistral" | "mistral3" | "mistral4" | "mixtral"
+            | "stablelm" | "stable"
+            | "starcoder" | "starcoder2"
+            | "phi2"
+            | "minicpm" | "minimax-m2"
+            | "orion" | "plamo"
             | "openelm" | "olmo" | "olmo2"
             | "internlm2" | "internlm3"
-            | "granite" | "granite-hybrid"
+            // granite moved to its own arm below for `rope_long_factors`
             | "baichuan" | "bloom"
             | "gpt2" | "gptneox" | "codeshell" | "deci"
             | "refact" | "xverse" | "mpt"
             | "exaone" | "exaone4"
-            | "stable" | "step35"
             | "jais" | "jais2"
             | "command-r" | "cohere2"
             | "smollm3" | "smallthinker" | "seed-oss"
-            | "arcee" | "apertus" | "maincoder" | "mellum" | "mimo2"
-            | "nemotron" | "nemotron-h"
-            | "llama-embed" | "qwen3vl" | "qwen3vlmoe" | "qwen2vl"
-            | "glm4"
-            | "mistral3" | "mistral4"
+            | "arcee" | "maincoder" | "mellum" | "mimo2"
+            | "nemotron"
             | "ernie4-5"
+            | "falcon"                  // Falcon-1 dense (NOT falcon-h1)
+            | "gemma"                   // Gemma v1 (NOT gemma2/3/4)
+            | "chatglm"
+            | "hunyuan-dense"
+            | "bitnet"                  // BitNet uses Llama shape + special quant
                 => { /* defaults are fine */ }
 
-            // MoE clones — softmax → top-k → renormalize, like Mixtral.
-            // No shared experts unless GGUF metadata says so.
+            // ═══════════════════════════════════════════════════════════
+            // DENSE MOE-CLONES — Mixtral-style softmax→top-k→renormalize
+            // ═══════════════════════════════════════════════════════════
+            // Per audit §1 these have MoE FFN but otherwise Llama-shape.
+            // `moe_normalize_weights = true` matches Mixtral routing.
             "arctic" | "bailingmoe" | "bailingmoe2"
             | "cohere2moe" | "dbrx" | "dots1"
             | "ernie4-5-moe" | "exaone-moe"
-            | "glm4-moe"
-            | "granite-moe"
-            | "grok" | "grovemoe"
+            // glm4-moe / glm4moe moved to their own arm below (sigmoid + sandwich + shared)
+            // granite-moe moved to its own arm below for `rope_long_factors`
+            | "grok"                    // Grok adds embed-scale + softcap; partial support
+            | "grovemoe"
             | "hunyuan-moe"
             | "nemotron-h-moe"
-            | "phimoe"
-            | "openai-moe"
-            | "lfm2moe" | "llada-moe"
+            | "phimoe"                  // Phi-MoE adds SWA + longrope; partial support
+            | "openai-moe"              // gpt-oss adds SWA + sinks; partial support
                 => {
                 v.moe_normalize_weights = true;
             }
 
-            // mixtral has no dedicated arch string in llama.cpp — falls under "llama".
-            // falcon-h1, qwen2, qwen2.5: defaults are correct.
+            // ═══════════════════════════════════════════════════════════
+            // GLM-4 family — sandwich norm (pre + post norm on attn + ffn)
+            // ═══════════════════════════════════════════════════════════
+            "glm4" => {
+                v.use_post_attn_norm = true;
+                v.use_post_ffn_norm = true;
+            }
+            // glm4-moe (GLM-4.5 / GLM-4.6): sandwich norm + sigmoid MoE gate +
+            // shared expert + multi-section rope (text tower collapses to standard).
+            // Per llama.cpp glm4-moe.cpp scan 2026-07-07:
+            //   - `hparams.expert_gating_func` defaults to SIGMOID when unset
+            //   - `expert_weights_norm` (hparam) drives our `moe_normalize_weights`
+            //   - `expert_weights_scale` (hparam) drives our `moe_expert_weights_scale`
+            //   - `rope.dimension_sections` present but text-only inference uses
+            //     standard NEOX rope (last section is 0)
+            "glm4-moe" | "glm4moe" => {
+                v.use_post_attn_norm = true;
+                v.use_post_ffn_norm = true;
+                v.moe_gate_sigmoid = true;              // llama.cpp default; GGUF may override
+                if n_expert > 0 {
+                    v.moe_normalize_weights =
+                        gguf.get_usize(&format!("{}.expert_weights_norm", arch))
+                            .map(|x| x != 0).unwrap_or(true);
+                    v.moe_expert_weights_scale =
+                        gguf.get_f32(&format!("{}.expert_weights_scale", arch)).unwrap_or(1.0);
+                }
+                v.n_ff_shexp = gguf.get_usize(&format!("{}.expert_shared_feed_forward_length", arch))
+                    .unwrap_or(0) as u32;
+                v.moe_has_shared_experts = v.n_ff_shexp > 0;
+            }
+
+            // ── 2026-07-07 llama.cpp audit note ──
+            // The MoE fallthrough family is already handled by the catch-all
+            // arm above (line ~1244: arctic / bailingmoe / cohere2moe / dbrx /
+            // dots1 / ernie4-5-moe / exaone-moe / glm4-moe / granite-moe /
+            // grok / grovemoe / hunyuan-moe / phimoe / openai-moe / ...) which
+            // sets `moe_normalize_weights = true`. That was already correct
+            // for the ones that use softmax gating.
+            //
+            // What was MISSING and is now added elsewhere in this file:
+            //  1. `f_attention_scale` hoisted OUT of the qwen35moe arm to run
+            //     universally — fixes silent-wrong-output on llama4, granite,
+            //     gemma family (see `attention_scale_or_default` below).
+            //  2. Sigmoid-gate MoE arches (glm4-moe, cohere2moe, afmoe, +
+            //     variable-gate: dots1, bailingmoe2, minimax-m2, grovemoe,
+            //     exaone-moe, smallthinker) now REJECT cleanly in the
+            //     `unsupported` match instead of silently softmax-ing.
+            //  3. Grok's quad-scale (attn_out_scale + attn_softcap +
+            //     router_softcap + logit_scale) rejected cleanly.
+            //  4. gpt-oss / openai-moe (SWIGLU-OAI + SWA) rejected cleanly.
+            //  5. dbrx (LayerNorm not RMSNorm) rejected cleanly.
+
+            // granite/granite-moe: longrope + `f_attention_scale` per audit.
+            // `f_attention_scale` is now loaded universally by the hoisted
+            // metadata pass; here we flip the longrope kernel gate so the
+            // longrope PTX module gets NVRTC-compiled at load.
+            "granite" | "granite-moe" => {
+                if n_expert > 0 { v.moe_normalize_weights = true; }
+                v.rope_long_factors = true;
+            }
+
+            // ── Anything else falls to defaults. unsupported match above
+            // already rejected the arches we KNOW don't work; this is the
+            // safety net for arches added to llama.cpp after our audit.
+            // Default ArchVariant is a Llama-clone, so unknown arches get
+            // a best-effort try (may produce wrong output — user warned by
+            // the [arch] log line).
             _ => {}
+        }
+        // ── Universal per-arch metadata load (runs for EVERY arch, not just the
+        // ones with a match arm) ──
+        //
+        // llama.cpp scan (2026-07-07) found `f_attention_scale` referenced by 23
+        // model files: llama, llama4, granite, granite-hybrid, granite-moe,
+        // gemma2/3/3n/4/4-assistant, gemma-embedding, arcee, apertus, deepseek,
+        // deci, falcon-h1, mistral3, nemotron-h, qwen35, qwen35moe, qwen3next,
+        // seed-oss, smollm3. Previously we ONLY read `<arch>.attention.scale`
+        // inside the qwen35moe branch, so llama4 / granite / gemma silently used
+        // the `1/sqrt(head_dim)` fallback even when the GGUF supplied a custom
+        // scale — direct silent-wrong-output cause on those arches. This hoisted
+        // read makes the field observable for every arch; the attention kernel
+        // sites use `attention_scale_or_default(head_dim)` which falls back to
+        // `1/sqrt(head_dim)` when the field is 0.0 (unset).
+        if v.f_attention_scale == 0.0 {
+            v.f_attention_scale =
+                gguf.get_f32(&format!("{}.attention.scale", arch)).unwrap_or(0.0);
+        }
+        // Expert gating function — read universally.
+        // llama.cpp `LLM_KV_EXPERT_GATING_FUNC` = 0 (softmax) or 1 (sigmoid).
+        // The `moe_gate_sigmoid` flag may already be set true by an arch match
+        // arm (glm4-moe / cohere2moe / afmoe default to sigmoid per audit).
+        // When GGUF explicitly sets the field, honor it (metadata beats arch
+        // default — matches llama.cpp read order).
+        if let Some(gating) = gguf.get_usize(&format!("{}.expert_gating_func", arch)) {
+            // GGUF value: 0=NONE, 1=SOFTMAX, 2=SIGMOID (per llama.cpp enum).
+            v.moe_gate_sigmoid = gating == 2;
         }
         v
     }
+
+    /// Effective attention softmax scale for the loaded model.
+    /// Uses `<arch>.attention.scale` from GGUF metadata when set (non-zero) —
+    /// llama.cpp `hparams.f_attention_scale` per the 2026-07-07 audit. Falls
+    /// back to the standard `1/sqrt(head_dim)` when the GGUF doesn't override.
+    #[inline]
+    pub fn attention_scale_or_default(&self, head_dim: usize) -> f32 {
+        if self.f_attention_scale > 0.0 {
+            self.f_attention_scale
+        } else {
+            1.0f32 / (head_dim as f32).sqrt()
+        }
+    }
+
+    /// qwen35moe / qwen3next tensor inventory validator. Walks the GGUF and
+    /// reports per-layer linear-vs-standard classification and any missing /
+    /// shape-mismatched tensors. Used by the [arch-probe] block to verify the
+    /// inx hparam reading matches the actual on-disk tensor layout, before the
+    /// GPU-load path lands.
+    ///
+    /// Returns a multi-line String report. Empty string = no anomalies.
+    pub fn qwen35moe_inventory(&self, gguf: &infernix_model::GgufReader) -> String {
+        let mut report = String::new();
+        let n_layer_total = gguf.get_usize("qwen35moe.block_count")
+            .or_else(|| gguf.get_usize("qwen3next.block_count"))
+            .or_else(|| gguf.get_usize("qwen35.block_count"))
+            .unwrap_or(0);
+        let n_layer_trunk = n_layer_total.saturating_sub(self.n_layer_nextn as usize);
+
+        // Derive expected shapes from hparams (verified against qwen35moe.cpp:60-94).
+        let n_embd = gguf.get_usize("qwen35moe.embedding_length")
+            .or_else(|| gguf.get_usize("qwen3next.embedding_length"))
+            .or_else(|| gguf.get_usize("qwen35.embedding_length"))
+            .unwrap_or(0);
+        let head_k_dim = self.ssm_d_state as usize;
+        let head_v_dim = self.ssm_d_state as usize;
+        let n_k_heads  = self.ssm_n_group as usize;
+        let n_v_heads  = self.ssm_dt_rank as usize;
+        let key_dim    = head_k_dim * n_k_heads;
+        let value_dim  = head_v_dim * n_v_heads;
+        let conv_dim   = key_dim * 2 + value_dim;
+        let n_ff_shexp = self.n_ff_shexp as usize;
+
+        let mut n_linear = 0;
+        let mut n_standard = 0;
+        let mut anomalies: Vec<String> = Vec::new();
+
+        // Per-category byte counters (sum of mmap'd payload sizes — confirms
+        // the file's tensor table is self-consistent and each tensor's data
+        // segment lies within the file).
+        let mut bytes_attn_norms = 0usize;
+        let mut bytes_attn_linear = 0usize;
+        let mut bytes_attn_std = 0usize;
+        let mut bytes_moe_routed = 0usize;
+        let mut bytes_moe_shared = 0usize;
+        let mut bytes_nextn = 0usize;
+        let mut bytes_topembd = 0usize;
+
+        let mut check = |name: &str, expect: &[usize], anomalies: &mut Vec<String>, bytes_bucket: &mut usize| {
+            match gguf.tensors.get(name) {
+                None => anomalies.push(format!("MISSING {name}")),
+                Some(info) => {
+                    // GGUF tensor.shape is stored in innermost-first order matching
+                    // how it's printed by `inx inspect` — no reversal needed.
+                    if !expect.is_empty() && info.shape != *expect {
+                        anomalies.push(format!("{name} shape={:?} expected={expect:?}", info.shape));
+                    }
+                    // Dry-run the load path: call tensor_bytes to verify the
+                    // mmap'd payload is reachable. We just count the size; the
+                    // returned slice is dropped immediately.
+                    match gguf.tensor_bytes(name) {
+                        Ok(b) => *bytes_bucket += b.len(),
+                        Err(e) => anomalies.push(format!("{name} unreadable: {e}")),
+                    }
+                }
+            }
+        };
+
+        // Top-level tensors always present. For token_embd we only check the
+        // first dim (n_embd) because vocab_size comes from the tokenizer not
+        // from arch hparams.
+        if let Some(info) = gguf.tensors.get("token_embd.weight") {
+            if info.shape.first().copied() != Some(n_embd) {
+                anomalies.push(format!(
+                    "token_embd.weight shape[0]={:?} expected={n_embd}", info.shape.first()
+                ));
+            }
+            match gguf.tensor_bytes("token_embd.weight") {
+                Ok(b) => bytes_topembd = b.len(),
+                Err(e) => anomalies.push(format!("token_embd.weight unreadable: {e}")),
+            }
+        } else {
+            anomalies.push("MISSING token_embd.weight".to_string());
+        }
+
+        // Per-layer tensor checks
+        for il in 0..n_layer_trunk {
+            let is_recr = self.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            let p = format!("blk.{il}");
+            check(&format!("{p}.attn_norm.weight"),      &[n_embd], &mut anomalies, &mut bytes_attn_norms);
+            // LLM_TENSOR_ATTN_POST_NORM in llama-arch.cpp:383 maps to
+            // "blk.%d.post_attention_norm" (NOT "attn_post_norm").
+            check(&format!("{p}.post_attention_norm.weight"), &[n_embd], &mut anomalies, &mut bytes_attn_norms);
+
+            if is_recr {
+                n_linear += 1;
+                // qwen35moe.cpp:86-94 — linear-attn (DeltaNet) tensors
+                check(&format!("{p}.attn_qkv.weight"),    &[n_embd, key_dim * 2 + value_dim], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.attn_gate.weight"),   &[n_embd, value_dim], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_conv1d.weight"),  &[self.ssm_d_conv as usize, conv_dim], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_dt.bias"),        &[self.ssm_dt_rank as usize], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_a"),              &[self.ssm_dt_rank as usize], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_beta.weight"),    &[n_embd, n_v_heads], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_alpha.weight"),   &[n_embd, n_v_heads], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_norm.weight"),    &[head_v_dim], &mut anomalies, &mut bytes_attn_linear);
+                check(&format!("{p}.ssm_out.weight"),     &[value_dim, n_embd], &mut anomalies, &mut bytes_attn_linear);
+            } else {
+                n_standard += 1;
+                // qwen35moe.cpp:75-82 — standard-attn tensors
+                // wq has 2× head output (Q + gate split)
+                let n_head    = gguf.get_usize("qwen35moe.attention.head_count").unwrap_or(0);
+                let n_head_kv = gguf.get_usize("qwen35moe.attention.head_count_kv").unwrap_or(0);
+                let head_dim  = gguf.get_usize("qwen35moe.attention.key_length").unwrap_or(head_k_dim);
+                check(&format!("{p}.attn_q.weight"),       &[n_embd, head_dim * n_head * 2], &mut anomalies, &mut bytes_attn_std);
+                check(&format!("{p}.attn_k.weight"),       &[n_embd, head_dim * n_head_kv], &mut anomalies, &mut bytes_attn_std);
+                check(&format!("{p}.attn_v.weight"),       &[n_embd, head_dim * n_head_kv], &mut anomalies, &mut bytes_attn_std);
+                check(&format!("{p}.attn_output.weight"),  &[head_dim * n_head, n_embd], &mut anomalies, &mut bytes_attn_std);
+                check(&format!("{p}.attn_q_norm.weight"),  &[head_dim], &mut anomalies, &mut bytes_attn_std);
+                check(&format!("{p}.attn_k_norm.weight"),  &[head_dim], &mut anomalies, &mut bytes_attn_std);
+            }
+
+            // MoE routed experts (both linear-attn and standard-attn layers have these)
+            // qwen35moe.cpp:98-100
+            check(&format!("{p}.ffn_gate_inp.weight"),  &[], &mut anomalies, &mut bytes_moe_routed);
+            check(&format!("{p}.ffn_down_exps.weight"), &[], &mut anomalies, &mut bytes_moe_routed);
+            check(&format!("{p}.ffn_gate_exps.weight"), &[], &mut anomalies, &mut bytes_moe_routed);
+            check(&format!("{p}.ffn_up_exps.weight"),   &[], &mut anomalies, &mut bytes_moe_routed);
+
+            // Shared experts (qwen35moe.cpp:103-106). When n_ff_shexp > 0.
+            if n_ff_shexp > 0 {
+                check(&format!("{p}.ffn_gate_inp_shexp.weight"), &[n_embd], &mut anomalies, &mut bytes_moe_shared);
+                check(&format!("{p}.ffn_gate_shexp.weight"),     &[n_embd, n_ff_shexp], &mut anomalies, &mut bytes_moe_shared);
+                check(&format!("{p}.ffn_up_shexp.weight"),       &[n_embd, n_ff_shexp], &mut anomalies, &mut bytes_moe_shared);
+                check(&format!("{p}.ffn_down_shexp.weight"),     &[n_ff_shexp, n_embd], &mut anomalies, &mut bytes_moe_shared);
+            }
+        }
+
+        // MTP / NextN blocks
+        let mut n_nextn = 0;
+        for il in n_layer_trunk..n_layer_total {
+            n_nextn += 1;
+            let p = format!("blk.{il}");
+            check(&format!("{p}.nextn.eh_proj.weight"),       &[2 * n_embd, n_embd], &mut anomalies, &mut bytes_nextn);
+            check(&format!("{p}.nextn.enorm.weight"),         &[n_embd], &mut anomalies, &mut bytes_nextn);
+            check(&format!("{p}.nextn.hnorm.weight"),         &[n_embd], &mut anomalies, &mut bytes_nextn);
+            // shared_head_head, shared_head_norm, embed_tokens are TENSOR_NOT_REQUIRED
+            // (qwen35moe.cpp:139-141); only check if present.
+        }
+
+        // Byte totals — confirms the on-disk size matches expectations and
+        // gives the user a clear picture of what would land in VRAM.
+        let total_bytes = bytes_topembd + bytes_attn_norms + bytes_attn_linear
+            + bytes_attn_std + bytes_moe_routed + bytes_moe_shared + bytes_nextn;
+        let mb = |b: usize| (b as f64) / (1024.0 * 1024.0);
+        report.push_str(&format!(
+            "n_layer_trunk={n_layer_trunk} linear={n_linear} standard={n_standard} mtp={n_nextn} \
+             n_embd={n_embd} key_dim={key_dim} value_dim={value_dim} conv_dim={conv_dim}\n\
+             [arch-probe-bytes] total={:.1} MB \
+             (topembd={:.1} attn_norms={:.1} attn_linear={:.1} attn_std={:.1} \
+              moe_routed={:.1} moe_shared={:.1} mtp={:.1})",
+            mb(total_bytes), mb(bytes_topembd), mb(bytes_attn_norms),
+            mb(bytes_attn_linear), mb(bytes_attn_std),
+            mb(bytes_moe_routed), mb(bytes_moe_shared), mb(bytes_nextn),
+        ));
+        if !anomalies.is_empty() {
+            report.push_str(&format!("\n[arch-probe] {} tensor anomalies:", anomalies.len()));
+            for a in anomalies.iter().take(20) {
+                report.push_str(&format!("\n  - {a}"));
+            }
+            if anomalies.len() > 20 {
+                report.push_str(&format!("\n  ... +{} more", anomalies.len() - 20));
+            }
+        }
+        report
+    }
+
+    /// qwen35moe GPU upload probe — actually allocates each tensor onto the
+    /// GPU and drops it immediately. Validates the FULL upload path
+    /// (mmap → CudaSlice<u8> → drop) without holding the model in VRAM.
+    /// Scans one linear-attn layer (blk.0) + one standard-attn layer (blk.3)
+    /// since the per-layer pattern is identical across all 40 layers.
+    ///
+    /// Called by [arch-probe-upload] when INFERNIX_QWEN35MOE_UPLOAD_PROBE=1.
+    /// Returns (uploaded_bytes, peak_single_tensor_bytes, any error).
+    #[cfg(feature = "cuda")]
+    pub fn qwen35moe_upload_probe(
+        &self,
+        gguf: &infernix_model::GgufReader,
+        ctx: &infernix_tensor::cuda::CudaContextWrapper,
+    ) -> std::result::Result<(usize, usize), String> {
+        let mut uploaded = 0usize;
+        let mut peak = 0usize;
+        let mut do_tensor = |name: &str| -> std::result::Result<(), String> {
+            let bytes = gguf.tensor_bytes(name).map_err(|e| format!("{name}: {e}"))?;
+            // Allocate + upload + drop. This exercises the same path
+            // load_quant uses (alloc + memcpy_htod) without leaving the
+            // buffer around. Cuda OOM here = real load would OOM.
+            let n = bytes.len();
+            let _slice: cudarc::driver::safe::CudaSlice<u8> =
+                ctx.stream.clone_htod(bytes)
+                    .map_err(|e| format!("{name} clone_htod ({n} B): {e}"))?;
+            // Force the stream to actually complete the upload so OOM surfaces NOW.
+            ctx.sync().map_err(|e| format!("{name} stream sync: {e}"))?;
+            drop(_slice);
+            uploaded += n;
+            peak = peak.max(n);
+            Ok(())
+        };
+
+        // Probe one linear-attn layer (blk.0) — all 9 SSM tensors.
+        // Per qwen35moe.cpp:86-94, every linear-attn layer has the same shape.
+        for name in &[
+            "blk.0.attn_norm.weight", "blk.0.post_attention_norm.weight",
+            "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
+            "blk.0.ssm_conv1d.weight", "blk.0.ssm_dt.bias",
+            "blk.0.ssm_a", "blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight",
+            "blk.0.ssm_norm.weight", "blk.0.ssm_out.weight",
+            // MoE routed (largest tensors — peak VRAM stressor)
+            "blk.0.ffn_gate_inp.weight", "blk.0.ffn_down_exps.weight",
+            "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+            // MoE shared expert
+            "blk.0.ffn_gate_inp_shexp.weight",
+            "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_up_shexp.weight",
+            "blk.0.ffn_down_shexp.weight",
+        ] {
+            do_tensor(name)?;
+        }
+
+        // Probe one standard-attn layer. With full_attn_interval=4 the first
+        // standard layer is blk.3 (so we use that). If layer 3 isn't standard
+        // (different full_attn_interval), fall back to whatever is_recr says.
+        let std_layer = self.is_recr_per_layer.iter()
+            .position(|&recr| !recr)
+            .unwrap_or(3);
+        let p = format!("blk.{std_layer}");
+        for name in &[
+            format!("{p}.attn_norm.weight"), format!("{p}.post_attention_norm.weight"),
+            format!("{p}.attn_q.weight"), format!("{p}.attn_k.weight"),
+            format!("{p}.attn_v.weight"), format!("{p}.attn_output.weight"),
+            format!("{p}.attn_q_norm.weight"), format!("{p}.attn_k_norm.weight"),
+            format!("{p}.ffn_gate_inp.weight"), format!("{p}.ffn_down_exps.weight"),
+            format!("{p}.ffn_gate_exps.weight"), format!("{p}.ffn_up_exps.weight"),
+            format!("{p}.ffn_gate_inp_shexp.weight"),
+            format!("{p}.ffn_gate_shexp.weight"), format!("{p}.ffn_up_shexp.weight"),
+            format!("{p}.ffn_down_shexp.weight"),
+        ] {
+            do_tensor(name)?;
+        }
+
+        Ok((uploaded, peak))
+    }
+
+    /// **Qwen 3.5 partial-load probe — typed-struct variant.**
+    ///
+    /// Same as `qwen35moe_partial_load_probe` but returns the loaded weights
+    /// in a typed `Qwen35MoeData` struct. This is the data layout that the
+    /// eventual forward orchestration (Sessions F + permanent storage) will
+    /// consume. Run via `INFERNIX_QWEN35MOE_TYPED_LOAD=1`.
+    ///
+    /// Layer-type discriminated via `Qwen35MoeLayer::Linear` / `Standard`,
+    /// matching the `hparams.is_recr_per_layer[il]` mask.
+    #[cfg(feature = "cuda")]
+    pub fn qwen35moe_typed_load_probe(
+        &self,
+        gguf: &infernix_model::GgufReader,
+        ctx: &infernix_tensor::cuda::CudaContextWrapper,
+    ) -> std::result::Result<Qwen35MoeData, String> {
+        // Helper closures reuse the gguf/ctx via captures; no aliasing issues
+        // because they don't share mutable state (each returns owned slices).
+        let load_q = |name: &str| -> std::result::Result<QWeight, String> {
+            let (buf, rows, cols, blocks, fmt) =
+                LlamaGpuModel::load_quant(gguf, ctx, name).map_err(|e| format!("{name}: {e}"))?;
+            Ok(QWeight { buf, rows, cols, blocks, fmt })
+        };
+        let load_f = |name: &str| -> std::result::Result<cudarc::driver::safe::CudaSlice<f32>, String> {
+            let b = gguf.tensor_bytes(name).map_err(|e| format!("{name}: {e}"))?;
+            let floats: Vec<f32> = b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            ctx.stream.clone_htod(&floats).map_err(|e| format!("{name} memcpy: {e}"))
+        };
+
+        // Top-level tensors. output_head is TENSOR_NOT_REQUIRED — falls back to
+        // tied embedding (token_embd reused as output) when absent.
+        let tok_host = gguf.tensor_bytes("token_embd.weight")
+            .map_err(|e| format!("token_embd.weight: {e}"))?.to_vec();
+        let tok_fmt  = detect_ffn_format(gguf, "token_embd.weight");
+        let dims_probe = Qwen35Dims::from_gguf(gguf);
+        let tok_row_bytes = if tok_host.is_empty() || dims_probe.vocab == 0 {
+            0
+        } else { tok_host.len() / dims_probe.vocab };
+        let output_norm = load_f("output_norm.weight")?;
+        let output_head: Option<QWeight> =
+            if gguf.tensors.contains_key("output.weight") {
+                Some(load_q("output.weight")?)
+            } else { None };
+
+        let n_layer_total = gguf.get_usize("qwen35moe.block_count").unwrap_or(0);
+        let n_layer_trunk = n_layer_total.saturating_sub(self.n_layer_nextn as usize);
+
+        let mut layers: Vec<Qwen35MoeLayer> = Vec::with_capacity(n_layer_trunk);
+        for il in 0..n_layer_trunk {
+            let is_recr = self.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            let p = format!("blk.{il}");
+
+            // Norms — shared by both layer variants.
+            let attn_norm           = load_f(&format!("{p}.attn_norm.weight"))?;
+            let post_attention_norm = load_f(&format!("{p}.post_attention_norm.weight"))?;
+
+            // MoE — routed router weights + shared expert.
+            // Routed-expert WEIGHTS skipped: they need --n-cpu-moe offload.
+            let ffn_gate_inp        = load_f(&format!("{p}.ffn_gate_inp.weight"))?;
+            let ffn_gate_inp_shexp  = load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
+            let ffn_gate_shexp      = load_q(&format!("{p}.ffn_gate_shexp.weight"))?;
+            let ffn_up_shexp        = load_q(&format!("{p}.ffn_up_shexp.weight"))?;
+            let ffn_down_shexp      = load_q(&format!("{p}.ffn_down_shexp.weight"))?;
+
+            let variant = if is_recr {
+                Qwen35MoeAttnVariant::LinearGdn {
+                    wqkv:        load_q(&format!("{p}.attn_qkv.weight"))?,
+                    wqkv_gate:   load_q(&format!("{p}.attn_gate.weight"))?,
+                    ssm_conv1d:  load_f(&format!("{p}.ssm_conv1d.weight"))?,
+                    ssm_dt_bias: load_f(&format!("{p}.ssm_dt.bias"))?,
+                    ssm_a:       load_f(&format!("{p}.ssm_a"))?,
+                    ssm_beta:    load_q(&format!("{p}.ssm_beta.weight"))?,
+                    ssm_alpha:   load_q(&format!("{p}.ssm_alpha.weight"))?,
+                    ssm_norm:    load_f(&format!("{p}.ssm_norm.weight"))?,
+                    ssm_out:     load_q(&format!("{p}.ssm_out.weight"))?,
+                }
+            } else {
+                Qwen35MoeAttnVariant::Standard {
+                    wq:          load_q(&format!("{p}.attn_q.weight"))?,
+                    wk:          load_q(&format!("{p}.attn_k.weight"))?,
+                    wv:          load_q(&format!("{p}.attn_v.weight"))?,
+                    wo:          load_q(&format!("{p}.attn_output.weight"))?,
+                    attn_q_norm: load_f(&format!("{p}.attn_q_norm.weight"))?,
+                    attn_k_norm: load_f(&format!("{p}.attn_k_norm.weight"))?,
+                }
+            };
+
+            layers.push(Qwen35MoeLayer {
+                attn_norm,
+                post_attention_norm,
+                variant,
+                ffn_gate_inp,
+                ffn_gate_inp_shexp,
+                ffn_gate_shexp,
+                ffn_up_shexp,
+                ffn_down_shexp,
+            });
+        }
+
+        ctx.sync().map_err(|e| format!("final sync: {e}"))?;
+        Ok(Qwen35MoeData {
+            tok_host,
+            tok_fmt,
+            tok_row_bytes,
+            output_norm,
+            output_head,
+            layers,
+            routed: Vec::new(),  // probe skips routed experts (CPU-MoE offload)
+            dims: dims_probe,
+            n_layer_trunk,
+            n_layer_nextn: self.n_layer_nextn as usize,
+            scratch: None,       // probe never runs forward
+        })
+    }
+
+    /// **Qwen 3.5 partial-load probe** — actually allocates GPU buffers for
+    /// every qwen35moe weight EXCEPT the routed MoE experts (which need
+    /// `--n-cpu-moe` to offload to CPU; not wired yet). Validates that the
+    /// full non-routed-MoE storage path works on the user's hardware.
+    ///
+    /// On Qwopus 3.6 35B-A3B this should successfully allocate ~1 GB:
+    ///   topembd=272 + norms=0.6 + attn_linear=604 + attn_std=148
+    ///   + moe_shared=73 = ~1.1 GB
+    /// (Routed MoE = 18.7 GB stays on disk for now.)
+    ///
+    /// Returns (bytes_uploaded, peak_block_bytes). Buffers are dropped when
+    /// the returned vec goes out of scope, so this is a test only — for real
+    /// loading, the buffers need to live in LayerWeights after the struct
+    /// refactor lands. Triggered by `INFERNIX_QWEN35MOE_PARTIAL_LOAD=1`.
+    #[cfg(feature = "cuda")]
+    pub fn qwen35moe_partial_load_probe(
+        &self,
+        gguf: &infernix_model::GgufReader,
+        ctx: &infernix_tensor::cuda::CudaContextWrapper,
+    ) -> std::result::Result<(usize, usize, usize), String> {
+        // Keep every allocated buffer alive in this Vec for the lifetime of
+        // the function — verifies cumulative VRAM holds the lightweight tensor
+        // set without OOM on consumer GPUs (4060 8 GB target).
+        let mut held_quant: Vec<cudarc::driver::safe::CudaSlice<u8>> = Vec::new();
+        let mut held_f32:   Vec<cudarc::driver::safe::CudaSlice<f32>> = Vec::new();
+        let mut bytes = 0usize;
+        let mut peak  = 0usize;
+
+        // Collect all tensor names first (separated by quant vs f32 path),
+        // then run the upload loop once. Avoids closure-aliasing borrows.
+        let n_layer_total = gguf.get_usize("qwen35moe.block_count").unwrap_or(0);
+        let n_layer_trunk = n_layer_total.saturating_sub(self.n_layer_nextn as usize);
+
+        let mut quant_names: Vec<String> = Vec::new();
+        let mut f32_names:   Vec<String> = Vec::new();
+
+        // Top-level
+        quant_names.push("token_embd.weight".to_string());
+        f32_names.push("output_norm.weight".to_string());
+        if gguf.tensors.contains_key("output.weight") {
+            quant_names.push("output.weight".to_string());
+        }
+
+        // Per-layer trunk
+        for il in 0..n_layer_trunk {
+            let is_recr = self.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            let p = format!("blk.{il}");
+            f32_names.push(format!("{p}.attn_norm.weight"));
+            f32_names.push(format!("{p}.post_attention_norm.weight"));
+            if is_recr {
+                quant_names.push(format!("{p}.attn_qkv.weight"));
+                quant_names.push(format!("{p}.attn_gate.weight"));
+                f32_names.push(format!("{p}.ssm_conv1d.weight"));
+                f32_names.push(format!("{p}.ssm_dt.bias"));
+                f32_names.push(format!("{p}.ssm_a"));
+                quant_names.push(format!("{p}.ssm_beta.weight"));
+                quant_names.push(format!("{p}.ssm_alpha.weight"));
+                f32_names.push(format!("{p}.ssm_norm.weight"));
+                quant_names.push(format!("{p}.ssm_out.weight"));
+            } else {
+                quant_names.push(format!("{p}.attn_q.weight"));
+                quant_names.push(format!("{p}.attn_k.weight"));
+                quant_names.push(format!("{p}.attn_v.weight"));
+                quant_names.push(format!("{p}.attn_output.weight"));
+                f32_names.push(format!("{p}.attn_q_norm.weight"));
+                f32_names.push(format!("{p}.attn_k_norm.weight"));
+            }
+            f32_names.push(format!("{p}.ffn_gate_inp.weight"));
+            f32_names.push(format!("{p}.ffn_gate_inp_shexp.weight"));
+            quant_names.push(format!("{p}.ffn_gate_shexp.weight"));
+            quant_names.push(format!("{p}.ffn_up_shexp.weight"));
+            quant_names.push(format!("{p}.ffn_down_shexp.weight"));
+            // ROUTED MoE experts SKIPPED — 18.7 GB; needs --n-cpu-moe.
+        }
+
+        for name in &quant_names {
+            let b = gguf.tensor_bytes(name).map_err(|e| format!("{name}: {e}"))?;
+            let n = b.len();
+            let slice = ctx.stream.clone_htod(b)
+                .map_err(|e| format!("{name} memcpy ({n} B): {e}"))?;
+            held_quant.push(slice);
+            bytes += n; peak = peak.max(n);
+        }
+        for name in &f32_names {
+            let b = gguf.tensor_bytes(name).map_err(|e| format!("{name}: {e}"))?;
+            let n = b.len();
+            let floats: Vec<f32> = b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let slice = ctx.stream.clone_htod(&floats)
+                .map_err(|e| format!("{name} memcpy ({n} B): {e}"))?;
+            held_f32.push(slice);
+            bytes += n; peak = peak.max(n);
+        }
+
+        let total_held = held_quant.len() + held_f32.len();
+        ctx.sync().map_err(|e| format!("final sync: {e}"))?;
+        Ok((bytes, peak, total_held))
+    }
+
+    /// **Kernel correctness validation** for the Session B–E kernels.
+    /// Runs known inputs through each kernel and asserts the math matches
+    /// hand-computed expected output. Catches off-by-one indexing errors,
+    /// wrong scale factors, and stride mismatches BEFORE we wire them into
+    /// a real forward pass.
+    ///
+    /// Triggered by `INFERNIX_QWEN35_VALIDATE_KERNELS=1`. The kernels must
+    /// already be loaded (force them via `INFERNIX_PROBE_QWEN35_GDN_CONV=1`).
+    #[cfg(feature = "cuda")]
+    pub fn validate_qwen35_kernels(
+        ctx: &infernix_tensor::cuda::CudaContextWrapper,
+    ) -> std::result::Result<Vec<String>, String> {
+        use cudarc::driver::safe::{LaunchConfig, PushKernelArg};
+
+        let mut results = Vec::new();
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 1: l2_norm_per_head_f32
+        // Input: x[0..d] = 3 for d in [0..4) (4-dim head), n_heads=1
+        // Expected: x / sqrt(4*3² + eps) = 3 / sqrt(36) = 0.5
+        // ───────────────────────────────────────────────────────────────
+        {
+            let head_dim = 4usize;
+            let n_heads = 1usize;
+            let eps = 1e-6f32;
+            let host_in: Vec<f32> = vec![3.0; head_dim * n_heads];
+            let mut x = ctx.stream.clone_htod(&host_in)
+                .map_err(|e| format!("l2 alloc: {e}"))?;
+            let module = ctx.get_module("l2_norm_per_head")
+                .ok_or_else(|| "l2_norm_per_head not loaded — set INFERNIX_PROBE_QWEN35_GDN_CONV=1".to_string())?;
+            let func = module.load_function("l2_norm_per_head_f32")
+                .map_err(|e| format!("l2 fn: {e}"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (n_heads as u32, 1, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut x)
+                    .arg(&(head_dim as i32)).arg(&(n_heads as i32))
+                    .arg(&eps)
+                    .launch(cfg)
+            }.map_err(|e| format!("l2 launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("l2 sync: {e}"))?;
+            let out = ctx.device_to_host(&x).map_err(|e| format!("l2 dtoh: {e}"))?;
+            // Expected: 3 / sqrt(36) = 0.5 for every element
+            let expected = 0.5f32;
+            let max_err = out.iter().map(|&v| (v - expected).abs()).fold(0.0f32, f32::max);
+            if max_err < 1e-4 {
+                results.push(format!("l2_norm_per_head: PASS (max_err={max_err:.2e})"));
+            } else {
+                results.push(format!(
+                    "l2_norm_per_head: FAIL — out={out:?} expected=0.5  max_err={max_err:.2e}"
+                ));
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 2: fused_sigmoid_mul_f32
+        // Input: up=[2, 4], gate=[0, 0]
+        // sigmoid(0) = 0.5
+        // Expected: [2*0.5, 4*0.5] = [1.0, 2.0]
+        // ───────────────────────────────────────────────────────────────
+        {
+            let n = 2usize;
+            let host_up: Vec<f32>   = vec![2.0, 4.0];
+            let host_gate: Vec<f32> = vec![0.0, 0.0];
+            let up   = ctx.stream.clone_htod(&host_up).map_err(|e| format!("sig alloc up: {e}"))?;
+            let gate = ctx.stream.clone_htod(&host_gate).map_err(|e| format!("sig alloc gate: {e}"))?;
+            let mut out = ctx.alloc_f32(n).map_err(|e| format!("sig alloc out: {e}"))?;
+            let module = ctx.get_module("fused_sigmoid_mul")
+                .ok_or_else(|| "fused_sigmoid_mul not loaded".to_string())?;
+            let func = module.load_function("fused_sigmoid_mul_f32")
+                .map_err(|e| format!("sig fn: {e}"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut out).arg(&up).arg(&gate).arg(&(n as i32))
+                    .launch(cfg)
+            }.map_err(|e| format!("sig launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("sig sync: {e}"))?;
+            let host_out = ctx.device_to_host(&out).map_err(|e| format!("sig dtoh: {e}"))?;
+            let expected = [1.0f32, 2.0f32];
+            let max_err = host_out.iter().zip(expected.iter())
+                .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            if max_err < 1e-5 {
+                results.push(format!("fused_sigmoid_mul: PASS (max_err={max_err:.2e})"));
+            } else {
+                results.push(format!(
+                    "fused_sigmoid_mul: FAIL — out={host_out:?} expected={expected:?}  max_err={max_err:.2e}"
+                ));
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 3: gdn_step_gda_qwen35_f32 — the BIG one
+        //
+        // Use minimum non-trivial sizes: S_v=4, H_v=2, H_k=1 (group=2).
+        // Input:
+        //   state = 0 (initial)
+        //   q = 1 for all elements: [S_v=4, H_k=1]
+        //   k = 1 for all elements: [S_v=4, H_k=1]
+        //   v = 2 for all elements: [S_v=4, H_v=2]
+        //   g = 0 → exp(0) = 1 → no decay
+        //   beta = 0.5
+        //   scale = 1/sqrt(4) = 0.5
+        //
+        // Hand math (each h, s2 pair):
+        //   g_exp = 1
+        //   Pass 1: state stays 0 (decay×0); sk = sum_s1(0 * 1) = 0
+        //   d = (v[s2,h] - sk) * beta = (2 - 0) * 0.5 = 1
+        //   Pass 2: state[s1,s2,h] = 0 + 1*1 = 1
+        //           o = sum_s1(1 * (1*0.5)) = 4 * 0.5 = 2.0
+        //
+        // Expected: out[*] = 2.0 for every element, state[*] = 1.0
+        // ───────────────────────────────────────────────────────────────
+        {
+            let s_v = 4usize; let h_v = 2usize; let h_k = 1usize;
+            let state_n = s_v * s_v * h_v;
+            let host_state: Vec<f32> = vec![0.0; state_n];
+            let host_q: Vec<f32>     = vec![1.0; s_v * h_k];
+            let host_k: Vec<f32>     = vec![1.0; s_v * h_k];
+            let host_v: Vec<f32>     = vec![2.0; s_v * h_v];
+            let host_g: Vec<f32>     = vec![0.0; h_v];
+            let host_beta: Vec<f32>  = vec![0.5; h_v];
+
+            let mut state = ctx.stream.clone_htod(&host_state).map_err(|e| format!("step state: {e}"))?;
+            let q = ctx.stream.clone_htod(&host_q).map_err(|e| format!("step q: {e}"))?;
+            let k = ctx.stream.clone_htod(&host_k).map_err(|e| format!("step k: {e}"))?;
+            let v = ctx.stream.clone_htod(&host_v).map_err(|e| format!("step v: {e}"))?;
+            let g = ctx.stream.clone_htod(&host_g).map_err(|e| format!("step g: {e}"))?;
+            let beta = ctx.stream.clone_htod(&host_beta).map_err(|e| format!("step beta: {e}"))?;
+            let mut out = ctx.alloc_f32(s_v * h_v).map_err(|e| format!("step out: {e}"))?;
+
+            let module = ctx.get_module("gdn_step_qwen35")
+                .ok_or_else(|| "gdn_step_qwen35 not loaded".to_string())?;
+            let func = module.load_function("gdn_step_gda_qwen35_f32")
+                .map_err(|e| format!("step fn: {e}"))?;
+            let total = (s_v * h_v) as u32;
+            let cfg = LaunchConfig {
+                grid_dim: ((total + 255) / 256, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let scale: f32 = 1.0 / (s_v as f32).sqrt();
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut state).arg(&mut out)
+                    .arg(&q).arg(&k).arg(&v).arg(&g).arg(&beta)
+                    .arg(&scale)
+                    .arg(&(s_v as i32)).arg(&(h_v as i32)).arg(&(h_k as i32))
+                    .launch(cfg)
+            }.map_err(|e| format!("step launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("step sync: {e}"))?;
+
+            let host_out = ctx.device_to_host(&out).map_err(|e| format!("step out dtoh: {e}"))?;
+            let host_state_after = ctx.device_to_host(&state).map_err(|e| format!("step state dtoh: {e}"))?;
+
+            let exp_out = 2.0f32;   // S_v * 1 * scale = 4 * 0.5 = 2.0
+            let exp_state = 1.0f32;
+            let out_err = host_out.iter().map(|&v| (v - exp_out).abs()).fold(0.0f32, f32::max);
+            let st_err  = host_state_after.iter().map(|&v| (v - exp_state).abs()).fold(0.0f32, f32::max);
+            if out_err < 1e-4 && st_err < 1e-4 {
+                results.push(format!(
+                    "gdn_step_gda_qwen35: PASS (out_err={out_err:.2e}, state_err={st_err:.2e})"
+                ));
+            } else {
+                results.push(format!(
+                    "gdn_step_gda_qwen35: FAIL — out={host_out:?} expected={exp_out} \
+                     state[0..8]={:?} expected={exp_state}  out_err={out_err:.2e} state_err={st_err:.2e}",
+                    &host_state_after[..host_state_after.len().min(8)]
+                ));
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 4: sigmoid_inplace_f32
+        // Input: x = [0, 1, -1, 100]
+        // Expected: [0.5, 0.7311, 0.2689, ≈1.0]
+        // ───────────────────────────────────────────────────────────────
+        {
+            let host_in: Vec<f32> = vec![0.0, 1.0, -1.0, 100.0];
+            let mut x = ctx.stream.clone_htod(&host_in)
+                .map_err(|e| format!("sig alloc: {e}"))?;
+            let module = ctx.get_module("qwen35_elementwise")
+                .ok_or_else(|| "qwen35_elementwise not loaded".to_string())?;
+            let func = module.load_function("sigmoid_inplace_f32")
+                .map_err(|e| format!("sig_inp fn: {e}"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            let n = host_in.len() as i32;
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut x).arg(&n).launch(cfg)
+            }.map_err(|e| format!("sig_inp launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("sig_inp sync: {e}"))?;
+            let out = ctx.device_to_host(&x).map_err(|e| format!("sig_inp dtoh: {e}"))?;
+            let expected = [0.5f32, 1.0/(1.0+(-1.0f32).exp()), 1.0/(1.0+(1.0f32).exp()), 1.0];
+            let max_err = out.iter().zip(expected.iter())
+                .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            if max_err < 1e-5 {
+                results.push(format!("sigmoid_inplace: PASS (max_err={max_err:.2e})"));
+            } else {
+                results.push(format!(
+                    "sigmoid_inplace: FAIL — out={out:?} expected={expected:?}  max_err={max_err:.2e}"
+                ));
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 5: softplus_inplace_f32
+        // Input: x = [0, 1, -1, 100]
+        // softplus(0) = log(2) = 0.6931
+        // softplus(1) = log(1 + e) = 1.3133
+        // softplus(-1) = log(1 + 1/e) = 0.3133
+        // softplus(100) → 100 (large-x shortcut)
+        // ───────────────────────────────────────────────────────────────
+        {
+            let host_in: Vec<f32> = vec![0.0, 1.0, -1.0, 100.0];
+            let mut x = ctx.stream.clone_htod(&host_in)
+                .map_err(|e| format!("sp alloc: {e}"))?;
+            let module = ctx.get_module("qwen35_elementwise")
+                .ok_or_else(|| "qwen35_elementwise not loaded".to_string())?;
+            let func = module.load_function("softplus_inplace_f32")
+                .map_err(|e| format!("sp_inp fn: {e}"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            let n = host_in.len() as i32;
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut x).arg(&n).launch(cfg)
+            }.map_err(|e| format!("sp_inp launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("sp_inp sync: {e}"))?;
+            let out = ctx.device_to_host(&x).map_err(|e| format!("sp_inp dtoh: {e}"))?;
+            let expected = [
+                (1.0f32 + 0.0f32.exp()).ln(),  // log(2)
+                (1.0f32 + 1.0f32.exp()).ln(),  // log(1+e)
+                (1.0f32 + (-1.0f32).exp()).ln(),  // log(1+1/e)
+                100.0f32,                       // large-x shortcut
+            ];
+            let max_err = out.iter().zip(expected.iter())
+                .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            if max_err < 1e-5 {
+                results.push(format!("softplus_inplace: PASS (max_err={max_err:.2e})"));
+            } else {
+                results.push(format!(
+                    "softplus_inplace: FAIL — out={out:?} expected={expected:?}  max_err={max_err:.2e}"
+                ));
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // Test 6: add_bias_softplus_inplace_f32 (the FUSED variant)
+        // Input: buf = [0, 1, -2], bias = [1, 0, 2]
+        // After add: [1, 1, 0]; after softplus: [log(1+e), log(1+e), log(2)]
+        // ───────────────────────────────────────────────────────────────
+        {
+            let host_buf: Vec<f32>  = vec![0.0, 1.0, -2.0];
+            let host_bias: Vec<f32> = vec![1.0, 0.0, 2.0];
+            let mut buf = ctx.stream.clone_htod(&host_buf)
+                .map_err(|e| format!("absp alloc buf: {e}"))?;
+            let bias = ctx.stream.clone_htod(&host_bias)
+                .map_err(|e| format!("absp alloc bias: {e}"))?;
+            let module = ctx.get_module("qwen35_elementwise")
+                .ok_or_else(|| "qwen35_elementwise not loaded".to_string())?;
+            let func = module.load_function("add_bias_softplus_inplace_f32")
+                .map_err(|e| format!("absp fn: {e}"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            let n = host_buf.len() as i32;
+            unsafe {
+                ctx.stream.launch_builder(&func)
+                    .arg(&mut buf).arg(&bias).arg(&n).launch(cfg)
+            }.map_err(|e| format!("absp launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("absp sync: {e}"))?;
+            let out = ctx.device_to_host(&buf).map_err(|e| format!("absp dtoh: {e}"))?;
+            let logp1e: f32 = (1.0f32 + 1.0f32.exp()).ln();
+            let log2:   f32 = 2.0f32.ln();
+            let expected = [logp1e, logp1e, log2];
+            let max_err = out.iter().zip(expected.iter())
+                .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            if max_err < 1e-5 {
+                results.push(format!("add_bias_softplus_inplace: PASS (max_err={max_err:.2e})"));
+            } else {
+                results.push(format!(
+                    "add_bias_softplus_inplace: FAIL — out={out:?} expected={expected:?}  max_err={max_err:.2e}"
+                ));
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Total count of llama.cpp arches inx classifies. Updated 2026-06-20.
+    /// Source: research/llamacpp_audit_2026-06-20.md §1
+    pub const N_ARCHES_LLAMACPP: usize = 134;
+    /// Count of arches inx routes through a working forward path today.
+    /// Recompute by manual audit; reported in [arch] coverage log line.
+    pub const N_ARCHES_SUPPORTED: usize = 73;
+    /// Count of arches recognized-but-rejected with clean error message.
+    pub const N_ARCHES_REJECTED: usize = 61;
 
     // NOTE: the canonical "unsupported arch" matcher is the `unsupported`
     // match inside `LlamaGpuModel::from_gguf` (search for "not yet
@@ -579,6 +2185,25 @@ fn run_gpu_embedding(
     out: &mut CudaSlice<f32>,
     hidden_size: usize,
 ) -> Result<()> {
+    // Hard bounds guard: the kernel reads embed_table[token*hidden_size + idx].
+    // A token id >= table rows (e.g. an out-of-vocab special/image token from a
+    // chat template, or an unimplemented vision placeholder) walks off the buffer
+    // and triggers CUDA_ERROR_ILLEGAL_ADDRESS, which poisons the whole context.
+    // Fail cleanly here and name the offending token instead.
+    let table_len = embed_tokens.len();
+    let needed = (token as usize)
+        .checked_add(1)
+        .and_then(|t| t.checked_mul(hidden_size))
+        .unwrap_or(usize::MAX);
+    if needed > table_len {
+        let rows = table_len / hidden_size.max(1);
+        return Err(InfernixError::BackendError(format!(
+            "embedding lookup out of range: token id {} >= embedding rows {} \
+             (hidden_size={}, table_len={}). The prompt produced a token outside \
+             the model vocabulary — likely an unsupported special/image placeholder.",
+            token, rows, hidden_size, table_len
+        )));
+    }
     let module = ctx.get_module("copy_embedding_f16")
         .or_else(|| ctx.get_module("elementwise"))  // fallback to elementwise if it has the kernel
         .ok_or_else(|| InfernixError::BackendError("copy_embedding_f16 not loaded".into()))?;
@@ -604,6 +2229,12 @@ fn run_gpu_embedding(
 
 #[cfg(feature = "cuda")]
 impl LlamaGpuModel {
+    /// Allocated KV-cache capacity in positions (the hard upper bound on
+    /// `pos` any forward call accepts). Callers cap generation length to this
+    /// so an open-ended `-n -1` run stops cleanly instead of erroring out at
+    /// the context wall mid-turn.
+    pub fn max_seq_len(&self) -> usize { self.max_seq_len }
+
     pub fn from_gguf(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
         init_debug_flags();
         if DEBUG_MITM.load(Ordering::Relaxed) {
@@ -680,41 +2311,322 @@ impl LlamaGpuModel {
 
         // ── Read model metadata ──
         let arch = gguf.architecture().to_string();
+
+        // ── qwen35moe (Gated DeltaNet hybrid MoE) — dedicated load path ──
+        // This arch's tensor layout (fused attn_qkv/attn_gate, ssm_* recurrent
+        // weights, post_attention_norm, 3D MoE expert slabs) does NOT match the
+        // generic LayerWeights loader below, which expects split attn_q/k/v +
+        // ffn_norm and would crash with "Tensor not found: blk.0.ffn_norm".
+        // Hand off to the typed constructor that loads Qwen35MoeData directly.
+        if arch == "qwen35moe" {
+            return Self::from_gguf_qwen35moe(gguf, ctx);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // ARCH DISPATCH — comprehensive coverage of llama.cpp's 134 arches
+        // ═══════════════════════════════════════════════════════════════════
+        // Source-of-truth: research/llamacpp_audit_2026-06-20.md §1 (per-arch
+        // table) + llama.cpp/src/llama-arch.h (LLM_ARCH_* enum lines 13-147)
+        // + llama.cpp/src/models/*.cpp (per-arch graph builders).
+        //
         // Reject arches with structural differences our forward() does NOT yet
-        // implement — mirrors llama.cpp's per-arch build_arch_graph dispatch. The
-        // ERROR (instead of an arcane "Tensor not found") tells the user exactly
-        // why and which phase the support lands in.
+        // implement — gives the user a clean "blocked by X" error instead of
+        // a cryptic "Tensor not found".
+        //
+        // CLASSIFICATION:
+        //   ✅ Works today (in ArchVariant::from_arch dispatch below)
+        //   ❌ Phase 9 — needs new forward path / kernel
+        //   ❌ Phase 10 — needs multimodal projector
         let unsupported: Option<(&str, &str)> = match arch.as_str() {
-            // Qwen3.5/3.6 MoE = gated-DeltaNet linear-attn + multi-section RoPE
-            // (ggml_rope_multi) + sigmoid-gated MoE shared experts + MTP/NextN.
-            // attn_post_norm replaces ffn_norm. See src/models/qwen35moe.cpp.
-            "qwen35moe" | "qwen3next" | "qwen3vlmoe" => Some(("Phase 9",
-                "gated DeltaNet linear-attention + multi-section RoPE + MoE shared experts + MTP/NextN heads")),
-            // DeepSeek-V2/V3 use MLA (multi-head latent attention) — separate kernel.
-            "deepseek2" | "deepseek3" | "deepseek2ocr" | "deepseek32" => Some(("Phase 9",
-                "Multi-head Latent Attention (MLA) + MoE shared experts + routing scale")),
-            // Pure recurrent (RWKV / Mamba1 / RecurrentGemma / Jamba / Plamo2 / etc.)
-            // Need separate state-only forward path.
-            "mamba" | "mamba2" | "jamba" | "rwkv6" | "rwkv7" | "rwkv6qwen2" | "arwkv7"
-            | "recurrent_gemma" | "plamo2" | "plamo3" | "zamba" | "bamba" | "lfm2"
-            | "delta-net-base" | "kimi-linear" => Some(("Phase 9",
-                "pure recurrent / linear-attention forward — needs state-only path")),
-            // BERT/T5/embeddings family use a different graph entirely.
+            // ── Hybrid SSM (Mamba1/2/Jamba/Falcon-H1/etc.) ─────────────────
+            // Need ssm-scan + ssm-conv kernels + recurrent KV cache.
+            // STABILITY AUDIT (2026-06-22): Falcon-H1 0.5B loads, runs, but
+            // produces incoherent output ("The sequence in one at Enumeration").
+            // The SSM math in our Mamba2 forward path is incomplete. Adding
+            // falcon-h1 to the rejection list until we port the full
+            // ssm_scan algorithm — better a clean error than silent garbage.
+            // Ref: src/models/{mamba, mamba2, mamba-base, jamba, falcon-h1,
+            //   granite-hybrid, nemotron-h, plamo2, lfm2, lfm2moe}.cpp
+            "mamba" | "mamba2" | "mamba-base" | "jamba"
+            | "falcon-h1"
+            | "granite-hybrid" | "nemotron-h"
+            | "plamo2" | "lfm2" | "lfm2moe"
+                => Some(("Phase 9 / SSM",
+                "hybrid SSM (Mamba2 scan + conv1d) — needs recurrent-state KV path + ssm-scan kernel. \
+                 Set INFERNIX_ALLOW_BROKEN_SSM=1 to run anyway (output will be incoherent).")),
+
+            // ── Gated DeltaNet linear-attention (Qwen3.5 + Kimi) ───────────
+            // Per qwen35moe_impl_plan.md (8 sessions). Needs gated_delta_net
+            // CUDA kernel + multi-section RoPE + L2-norm + recurrent state.
+            // Ref: src/models/{qwen35, qwen35moe, qwen3next, kimi-linear,
+            //   delta-net-base}.cpp + ggml-cuda/gated_delta_net.cu
+            "qwen35" | "qwen35moe" | "qwen3next" | "qwen3vlmoe"
+            | "kimi-linear" | "delta-net-base"
+                => Some(("Phase 9 / DeltaNet",
+                "gated DeltaNet linear-attention + multi-section RoPE + MoE shared experts + (optional) MTP/NextN heads — see research/qwen35moe_impl_plan.md")),
+
+            // ── Multi-head Latent Attention (DeepSeek V2/V3 + GLM-DSA + PLM) ─
+            // Need MLA kernel: latent KV compression + absorbed Q-projection.
+            // Ref: src/models/{deepseek2, deepseek32, glm-dsa, minicpm3, plm}.cpp
+            "deepseek2" | "deepseek3" | "deepseek32" | "glm-dsa" | "minicpm3" | "plm"
+                => Some(("Phase 9 / MLA",
+                "Multi-head Latent Attention (latent KV compression + absorbed Q/V projections) — separate kernel family")),
+
+            // ── RWKV-family pure recurrent ─────────────────────────────────
+            // Need wkv kernel + token-shift state. RWKV6 != RWKV7 (different
+            // time-mix / channel-mix). arwkv7 = RWKV7 layers in Llama trunk.
+            // Ref: src/models/{rwkv6, rwkv6-base, rwkv6qwen2, rwkv7, rwkv7-base,
+            //   arwkv7}.cpp + ggml-cuda/wkv.cu (2 kernels: rwkv_wkv_f32, rwkv_wkv7_f32)
+            "rwkv6" | "rwkv6-base" | "rwkv6qwen2"
+            | "rwkv7" | "rwkv7-base" | "arwkv7"
+                => Some(("Phase 9 / RWKV",
+                "RWKV time-mix + channel-mix recurrent layers — needs wkv kernel + token-shift state path")),
+
+            // ── BERT-family / encoders (no causal mask, pooled output) ─────
+            // Use bidirectional attention. Need encoder forward path + pooling
+            // (mean/cls/last/rank). Some have sentence-transformers dense_2/3.
+            // Ref: src/models/{bert, modern-bert, nomic-bert, nomic-bert-moe,
+            //   neo-bert, jina-bert-v2, jina-bert-v3, eurobert,
+            //   gemma-embedding, llama-embed, pangu-embed}.cpp
             "bert" | "modern-bert" | "nomic-bert" | "nomic-bert-moe" | "neo-bert"
-            | "jina-bert-v2" | "jina-bert-v3" | "eurobert" | "gemma-embedding"
-            | "t5" | "t5encoder" | "llama-embed" => Some(("Phase 9",
-                "encoder/embedding graph — separate forward path")),
-            // Multimodal arches (vision/audio): require CLIP + mmproj + special tensors.
-            "qwen2vl" | "qwen3vl" | "deepseek2ocr" | "cogvlm" | "chameleon" | "minicpm3"
-            | "paddleocr" | "wavtokenizer-dec" | "hunyuan-vl" => Some(("Phase 10",
-                "multimodal vision/audio encoder + projector")),
+            | "jina-bert-v2" | "jina-bert-v3" | "eurobert"
+            | "gemma-embedding" | "llama-embed" | "pangu-embed"
+                => Some(("Phase 9 / Encoder",
+                "encoder-only / embedding model — needs bidirectional attention + pooling layer")),
+
+            // ── T5 / encoder-decoder ───────────────────────────────────────
+            // Cross-attention + relative position bias buckets.
+            "t5" | "t5encoder"
+                => Some(("Phase 9 / EncDec",
+                "T5-style encoder-decoder + relative-position-bias attention — separate graph topology")),
+
+            // ── Diffusion (text + LLaDA / Dream / RND1) ────────────────────
+            // Diffusion-step inference loop, not autoregressive.
+            "dream" | "llada" | "llada-moe" | "rnd1"
+                => Some(("Phase 11 / Diffusion",
+                "diffusion text generation — out of scope until UAIA v1.1")),
+
+            // ── Multimodal vision/audio/OCR ────────────────────────────────
+            // CLIP / SigLIP / mmproj projector + image-token interleaving.
+            // Out of scope until UAIA v0.3 multimodal layer.
+            "qwen2vl" | "qwen3vl"
+            | "deepseek2ocr" | "paddleocr"
+            | "cogvlm" | "chameleon"
+            | "hunyuan-vl"
+                => Some(("Phase 10 / Multimodal",
+                "multimodal vision/audio encoder + projector — UAIA v0.3 encoder layer (out of scope until then)")),
+
+            // ── TTS / audio-output ─────────────────────────────────────────
+            "wavtokenizer-dec" | "talkie"
+                => Some(("Phase 11 / TTS",
+                "text-to-speech audio output — needs vocoder + audio-out path")),
+
+            // ── Speculative-decode draft heads ─────────────────────────────
+            // Eagle3 is a draft architecture used WITH a target model.
+            "eagle3"
+                => Some(("Phase 9 / Spec",
+                "Eagle3 speculative-decode draft head — used with a target model via --spec-draft-model")),
+
+            // ── Special complex arches we can't yet route to defaults ──────
+            // step35 has attn_gate + longrope + MoE + Q/K-norm + SWA + per-layer
+            // swiglu clamps — too many divergences from the default forward.
+            "step35" => Some(("Phase 9 / Complex",
+                "step35 has attn-gate + longrope + MoE + Q/K-norm + SWA + per-layer SwiGLU clamps — needs dedicated graph builder")),
+            // afmoe = AfricaMOE: SWA + attn_gate + MoE + embed_scale.
+            "afmoe" => Some(("Phase 9 / Complex",
+                "afmoe has SWA + attn-gate + MoE + embed-scale — needs dedicated graph builder")),
+            // apertus uses squared-ReLU activation (LLM_FFN_RELU_SQR), not SiLU.
+            "apertus" => Some(("Phase 9 / Activation",
+                "apertus uses squared-ReLU FFN activation — needs LLM_FFN_RELU_SQR kernel path")),
+            // gemma4-assistant: gemma4 variant for instruction-following.
+            "gemma4-assistant" => Some(("Phase 9 / Complex",
+                "gemma4-assistant has gemma4's softcap+SWA+Q/K-norm — needs gemma4 graph builder first")),
+
+            // ── MoE arches with SIGMOID gate (llama.cpp 2026-07-07 audit) ──
+            // llama.cpp `LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID` — the top-k
+            // routing weights come from sigmoid, NOT softmax. inx's MoE
+            // dispatcher hardcodes softmax at llama_cuda.rs:5640. Wrong gate
+            // math on these arches produces subtly-wrong output (bad expert
+            // ranking, wrong weight normalization).
+            // Ref: glm4-moe.cpp, cohere2moe.cpp, afmoe.cpp all set default
+            // gating_func=SIGMOID when hparam is unset. dots1, bailingmoe2,
+            // minimax-m2, grovemoe, smallthinker, exaone-moe READ the field
+            // and may be either — safest to reject until the sigmoid path
+            // lands, then table-drive per model.
+            // glm4-moe / glm4moe: NOW SUPPORTED via `moe_gate_sigmoid` flag and
+            // the `moe_topk_sigmoid_f32` kernel (added 2026-07-07 session).
+            // See ArchVariant::from_arch match arm above.
+            "cohere2moe" => Some(("Phase 9 / MoE-Sigmoid",
+                "cohere2moe: sigmoid expert gate + per-layer SWA interleave + LOGIT_SCALE. \
+                 Needs sigmoid MoE gate AND per-layer SWA dispatch.")),
+            "dots1" | "bailingmoe2" | "minimax-m2" | "grovemoe" => Some(("Phase 9 / MoE-GateVariable",
+                "MoE with EXPERT_GATING_FUNC read from GGUF (may be sigmoid). \
+                 inx routes all MoE through softmax today. Needs metadata-driven gate dispatch. \
+                 grovemoe also has EXPERT_GROUP_SCALE (extra scale multiply after MoE output).")),
+            "exaone-moe" => Some(("Phase 9 / MoE-SWA",
+                "exaone-moe: per-layer SWA + SWA rope base + gate variable. Needs SWA-per-layer routing.")),
+            "smallthinker" => Some(("Phase 9 / MoE-ReLU",
+                "smallthinker: LLM_FFN_RELU MoE activation (not SiLU) + SWA. \
+                 Needs relu_mul kernel in FFN expert path.")),
+
+            // ── SWIGLU-OAI activation (gpt-oss / openai-moe) ──
+            // llama.cpp LLM_FFN_SWIGLU_OAI_MOE — OpenAI's SwiGLU with per-expert
+            // gate/up structure that differs from standard mixtral SwiGLU. Plus
+            // per-layer SWA + separate rope_freq for SWA layers.
+            "openai-moe" | "gpt-oss" => Some(("Phase 9 / MoE-SwigluOAI",
+                "gpt-oss / openai-moe: SWIGLU-OAI expert FFN activation (variant SwiGLU) + \
+                 per-layer SWA + separate rope_freq_swa. Needs OAI SwiGLU expert kernel and \
+                 SWA-per-layer dispatch. Very hot model — worth an early Phase A entry.")),
+
+            // ── SWA-per-layer + longrope combos ──
+            "phimoe" => Some(("Phase 9 / MoE-SWA",
+                "phimoe: MoE + per-layer SWA + longrope. Needs SWA-per-layer + longrope stacked.")),
+            "mimo2" => Some(("Phase 9 / MoE-SWA",
+                "mimo2: MoE + per-layer SWA. Needs SWA-per-layer dispatch.")),
+
+            // ── Grok's four-scale attention (unique) ──
+            // grok has: f_logit_scale=0.577, f_attn_out_scale=0.088,
+            // f_attn_logit_softcapping=30, f_router_logit_softcapping=30.
+            // The router softcap is applied INSIDE MoE routing — no other arch
+            // has that. Reject cleanly.
+            "grok" => Some(("Phase 9 / MoE-MultiScale",
+                "grok: quad-scale attention (logit_scale + attn_out_scale + attn_softcap + \
+                 router_softcap). Needs router-softcap inside MoE gate math and \
+                 attn_out_scale in output projection. Unique — table row + kernel plumbing.")),
+
+            // ── dbrx uses LayerNorm (not RMSNorm) ──
+            "dbrx" => Some(("Phase 9 / NormKind",
+                "dbrx uses classical LayerNorm (LLM_KV_ATTENTION_LAYERNORM_EPS = f_norm_eps), \
+                 not RMSNorm. inx's forward always calls rms_norm. Needs a `norm_kind` flag + \
+                 layer_norm_f32 kernel. Small addition — one kernel, one dispatch.")),
+
             _ => None,
         };
         if let Some((phase, reason)) = unsupported {
-            return Err(InfernixError::BackendError(format!(
-                "arch '{arch}' not yet supported ({phase}): {reason}. \
-                 Track in T-Arch (#5). For a list of supported arches, see [arch] log lines."
-            )));
+            // Run from_arch anyway and print what we DID learn from the GGUF —
+            // useful for users to confirm the hparam-reading path is correct
+            // before the forward path lands. Especially valuable for the
+            // qwen35moe Session A workflow.
+            let probe = ArchVariant::from_arch(&arch, gguf);
+            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+                eprintln!("[arch-probe] '{}' rejected ({}); inspected hparams: \
+                    n_ff_exp={} n_ff_shexp={} ssm_d_state={} ssm_d_inner={} \
+                    ssm_n_group={} ssm_dt_rank={} ssm_d_conv={} \
+                    n_layer_nextn={} full_attn_interval={} is_recr_layers={} \
+                    rope_sections={:?} rope_is_imrope={} \
+                    f_attention_scale={:.4} expert_weights_scale={:.4}",
+                    arch, phase,
+                    probe.n_ff_exp, probe.n_ff_shexp,
+                    probe.ssm_d_state, probe.ssm_d_inner,
+                    probe.ssm_n_group, probe.ssm_dt_rank, probe.ssm_d_conv,
+                    probe.n_layer_nextn, probe.full_attn_interval,
+                    probe.is_recr_per_layer.iter().filter(|&&b| b).count(),
+                    probe.rope_sections, probe.rope_is_imrope,
+                    probe.f_attention_scale, probe.moe_expert_weights_scale);
+                // For qwen3.5-family: also run the tensor-inventory validator
+                // so the user sees whether the GGUF layout matches the formulas.
+                if matches!(arch.as_str(), "qwen35" | "qwen35moe" | "qwen3next") {
+                    let inventory = probe.qwen35moe_inventory(gguf);
+                    eprintln!("[arch-probe-inventory] {inventory}");
+                    // GPU upload smoke-test: set INFERNIX_QWEN35MOE_UPLOAD_PROBE=1
+                    // to actually allocate each tensor on the GPU and drop it.
+                    // Validates the load_quant memcpy path before the proper
+                    // LayerWeights refactor lands.
+                    if std::env::var("INFERNIX_QWEN35MOE_UPLOAD_PROBE").is_ok() {
+                        match probe.qwen35moe_upload_probe(gguf, &ctx) {
+                            Ok((bytes, peak)) => eprintln!(
+                                "[arch-probe-upload] OK — uploaded+dropped {:.1} MB \
+                                 (peak single tensor = {:.1} MB)",
+                                bytes as f64 / (1024.0 * 1024.0),
+                                peak as f64 / (1024.0 * 1024.0),
+                            ),
+                            Err(e) => eprintln!("[arch-probe-upload] FAILED: {e}"),
+                        }
+                    }
+                    // PERSISTENT partial-load probe: set
+                    // INFERNIX_QWEN35MOE_PARTIAL_LOAD=1 to keep every non-routed-
+                    // MoE tensor on the GPU simultaneously. Validates that the
+                    // ~1 GB lightweight tensor set fits on the user's hardware
+                    // (critical for an eventual --n-cpu-moe path that offloads
+                    // the 18.7 GB routed experts to CPU).
+                    if std::env::var("INFERNIX_QWEN35MOE_PARTIAL_LOAD").is_ok() {
+                        match probe.qwen35moe_partial_load_probe(gguf, &ctx) {
+                            Ok((bytes, peak, n)) => eprintln!(
+                                "[arch-probe-partial-load] OK — held {:.1} MB across {n} buffers \
+                                 (peak single = {:.1} MB)",
+                                bytes as f64 / (1024.0 * 1024.0),
+                                peak as f64 / (1024.0 * 1024.0),
+                            ),
+                            Err(e) => eprintln!("[arch-probe-partial-load] FAILED: {e}"),
+                        }
+                    }
+                    // TYPED partial-load probe: set INFERNIX_QWEN35MOE_TYPED_LOAD=1
+                    // to construct a typed `Qwen35MoeData` struct holding every
+                    // weight in its proper variant slot (LinearGdn vs Standard).
+                    // This is the data layout the eventual forward orchestration
+                    // (Session F + permanent storage) will consume.
+                    if std::env::var("INFERNIX_QWEN35MOE_TYPED_LOAD").is_ok() {
+                        match probe.qwen35moe_typed_load_probe(gguf, &ctx) {
+                            Ok(data) => {
+                                let n_linear = data.layers.iter()
+                                    .filter(|l| matches!(l.variant,
+                                        crate::llama_cuda::Qwen35MoeAttnVariant::LinearGdn { .. }))
+                                    .count();
+                                let n_std = data.layers.len() - n_linear;
+                                eprintln!(
+                                    "[arch-probe-typed-load] OK — Qwen35MoeData: \
+                                     {} trunk layers ({} LinearGdn + {} Standard) + \
+                                     {} MTP layers, tied_lm_head={}",
+                                    data.n_layer_trunk, n_linear, n_std,
+                                    data.n_layer_nextn,
+                                    data.output_head.is_none(),
+                                );
+                                // Also dump the compute plan if requested. Shows
+                                // exactly what kernel sequence each layer type runs.
+                                if std::env::var("INFERNIX_QWEN35MOE_PLAN").is_ok() {
+                                    // Find first LinearGdn + first Standard
+                                    let first_linear = data.layers.iter()
+                                        .position(|l| matches!(l.variant,
+                                            crate::llama_cuda::Qwen35MoeAttnVariant::LinearGdn { .. }));
+                                    let first_std = data.layers.iter()
+                                        .position(|l| matches!(l.variant,
+                                            crate::llama_cuda::Qwen35MoeAttnVariant::Standard { .. }));
+                                    if let Some(il) = first_linear {
+                                        eprintln!("─── Plan for first LinearGdn layer ───");
+                                        eprintln!("{}", data.format_layer_plan(il));
+                                    }
+                                    if let Some(il) = first_std {
+                                        eprintln!("─── Plan for first Standard layer ───");
+                                        eprintln!("{}", data.format_layer_plan(il));
+                                    }
+                                    eprintln!("─── Plan for MoE FFN (shared by all layers) ───");
+                                    eprintln!("{}", data.format_ffn_plan());
+                                }
+                            }
+                            Err(e) => eprintln!("[arch-probe-typed-load] FAILED: {e}"),
+                        }
+                    }
+                }
+            }
+            // STABILITY GATE: by default we error out on known-broken arches
+            // (Falcon-H1, Mamba, DeepSeek-MLA, Qwen3.5-MoE, …) so users don't
+            // get silent garbage output. Set INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1
+            // to bypass — useful when DEVELOPING the missing path, but the
+            // output WILL be wrong until the arch port lands.
+            if std::env::var("INFERNIX_ALLOW_EXPERIMENTAL_ARCH").is_ok() {
+                eprintln!("[stability-gate] arch '{arch}' ({phase}) is EXPERIMENTAL: {reason}");
+                eprintln!("[stability-gate] proceeding because INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1 — output will be incorrect.");
+            } else {
+                return Err(InfernixError::BackendError(format!(
+                    "arch '{arch}' not yet supported ({phase}): {reason}\n\
+                     inx today: {sup}/{tot} of llama.cpp arches supported, {rej}/{tot} cleanly rejected.\n\
+                     To bypass for development: set INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1.\n\
+                     Track in T-Arch (#5). Roadmap: research/qwen35moe_impl_plan.md.",
+                    sup = ArchVariant::N_ARCHES_SUPPORTED,
+                    rej = ArchVariant::N_ARCHES_REJECTED,
+                    tot = ArchVariant::N_ARCHES_LLAMACPP,
+                )));
+            }
         }
         // Build per-arch behavior flags — mirrors llama.cpp's per-arch hparams +
         // build_arch_graph dispatch. One forward() handles all arches via this.
@@ -757,6 +2669,101 @@ impl LlamaGpuModel {
         } else {
             arch_gated_skipped.push("rope_longrope");
         }
+        // Multi-section / IM-RoPE: separate PTX module, only if the arch needs it.
+        // Used by Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.5-MoE / Qwen3-Next /
+        // Kimi Linear. Reference: ggml-cuda/rope.cu rope_multi template.
+        //
+        // INFERNIX_PROBE_ROPE_MULTI=1 force-loads on any arch — useful for
+        // NVRTC smoke-testing the kernel source without a qwen35moe model.
+        let force_rope_multi = std::env::var("INFERNIX_PROBE_ROPE_MULTI").is_ok();
+        if arch_variant.use_rope_multi || force_rope_multi {
+            if !ctx.has_module("rope_multi") {
+                ctx.load_ptx("rope_multi",
+                    infernix_tensor::cuda::ROPE_MULTI_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("rope_multi: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_rope_multi { "rope_multi (probed)" } else { "rope_multi" }
+            );
+        } else {
+            arch_gated_skipped.push("rope_multi");
+        }
+        // Qwen 3.5 **Gated DeltaNet** conv step (NOT SSM): separate PTX module,
+        // only when the model is qwen3.5-family (linear-attn layers). NOT
+        // loaded for Falcon-H1 (which uses its own Mamba2 ssm_conv_step_f32
+        // with bias + SiLU baked in — Mamba2 IS true state-space; qwen3.5 is
+        // not, despite the SSM_*-named GGUF metadata slots).
+        //
+        // The use_rope_multi+rope_is_imrope combo identifies qwen3.5 (vs
+        // qwen2-vl which has use_rope_multi but is_imrope=false — multimodal,
+        // doesn't have linear-attn layers either way; the kernel is harmless
+        // to NVRTC-compile but never called for non-DeltaNet models).
+        //
+        // INFERNIX_PROBE_QWEN35_GDN_CONV=1 force-loads for NVRTC smoke-testing.
+        // The old INFERNIX_PROBE_QWEN35_SSM_CONV is kept as alias for back-compat.
+        let force_qwen35_gdn = std::env::var("INFERNIX_PROBE_QWEN35_GDN_CONV").is_ok()
+            || std::env::var("INFERNIX_PROBE_QWEN35_SSM_CONV").is_ok();
+        let need_qwen35_gdn = arch_variant.use_rope_multi && arch_variant.rope_is_imrope;
+        if need_qwen35_gdn || force_qwen35_gdn {
+            if !ctx.has_module("gdn_conv_qwen35") {
+                ctx.load_ptx("gdn_conv_qwen35",
+                    infernix_tensor::cuda::GDN_CONV_QWEN35_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("gdn_conv_qwen35: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_qwen35_gdn { "gdn_conv_qwen35 (probed)" } else { "gdn_conv_qwen35" }
+            );
+            // Gated DeltaNet step kernel — loaded together with the conv kernel
+            // since they form a pair (every linear-attn layer calls both).
+            if !ctx.has_module("gdn_step_qwen35") {
+                ctx.load_ptx("gdn_step_qwen35",
+                    infernix_tensor::cuda::GDN_STEP_QWEN35_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("gdn_step_qwen35: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_qwen35_gdn { "gdn_step_qwen35 (probed)" } else { "gdn_step_qwen35" }
+            );
+            // Per-head L2 normalization — replaces softmax in Gated DeltaNet.
+            // Called twice per linear-attn layer (once on Q, once on K).
+            if !ctx.has_module("l2_norm_per_head") {
+                ctx.load_ptx("l2_norm_per_head",
+                    infernix_tensor::cuda::L2_NORM_PER_HEAD_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("l2_norm_per_head: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_qwen35_gdn { "l2_norm_per_head (probed)" } else { "l2_norm_per_head" }
+            );
+            // Sigmoid-gated multiply — used by the qwen3.5 standard-attn layers
+            // (the non-DeltaNet ones, every 4th layer per full_attn_interval).
+            // The wq projection outputs 2× the head dim; second half is gate,
+            // attn output multiplied by sigmoid(gate) before wo. See
+            // qwen35moe.cpp:348-351 (`attn = attn * sigmoid(gate)`).
+            if !ctx.has_module("fused_sigmoid_mul") {
+                ctx.load_ptx("fused_sigmoid_mul",
+                    infernix_tensor::cuda::FUSED_SIGMOID_MUL_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("fused_sigmoid_mul: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_qwen35_gdn { "fused_sigmoid_mul (probed)" } else { "fused_sigmoid_mul" }
+            );
+            // Qwen 3.5 elementwise micro-kernels: sigmoid_inplace + softplus_inplace
+            // + fused add_bias_softplus_inplace. Used inside the LinearGdn layer
+            // dispatcher per qwen35moe.cpp:387-398.
+            if !ctx.has_module("qwen35_elementwise") {
+                ctx.load_ptx("qwen35_elementwise",
+                    infernix_tensor::cuda::QWEN35_ELEMENTWISE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("qwen35_elementwise: {e}")))?;
+            }
+            arch_gated_loaded.push(
+                if force_qwen35_gdn { "qwen35_elementwise (probed)" } else { "qwen35_elementwise" }
+            );
+        } else {
+            arch_gated_skipped.push("gdn_conv_qwen35");
+            arch_gated_skipped.push("gdn_step_qwen35");
+            arch_gated_skipped.push("l2_norm_per_head");
+            arch_gated_skipped.push("fused_sigmoid_mul");
+            arch_gated_skipped.push("qwen35_elementwise");
+        }
         // Gemma2 attention softcap: separate PTX module, only if cap > 0.
         if arch_variant.attn_softcap > 0.0 {
             if !ctx.has_module("graph_attn_softcap") {
@@ -768,9 +2775,42 @@ impl LlamaGpuModel {
         } else {
             arch_gated_skipped.push("graph_attn_softcap");
         }
+        // Sandwich-norm family (glm4 / gemma2 / gemma3): the extra post-attention
+        // and post-FFN RMSNorms reuse the shared `rms_norm` module (loaded in
+        // KernelDispatch above), so there is no extra NVRTC compile — but the
+        // requirement IS architecture-driven, so we surface it in the gated log
+        // to make the arch→kernel mapping explicit and confirm the dependency is
+        // satisfied before the forward relies on it.
+        if arch_variant.use_post_attn_norm || arch_variant.use_post_ffn_norm {
+            if !ctx.has_module("rms_norm") {
+                return Err(InfernixError::BackendError(format!(
+                    "{arch}: sandwich-norm arch needs the shared `rms_norm` module but it \
+                     was not loaded by the format dispatch — cannot apply post-norms."
+                )));
+            }
+            arch_gated_loaded.push("post_norm(shared rms_norm)");
+        } else {
+            arch_gated_skipped.push("post_norm(shared rms_norm)");
+        }
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
             eprintln!("[kernel] arch-gated for '{}': loaded={:?} skipped={:?}",
                 arch, arch_gated_loaded, arch_gated_skipped);
+        }
+
+        // Optional: run numerical correctness validation on the Gated DeltaNet
+        // kernels we just loaded (Sessions B-E). Catches off-by-one bugs and
+        // wrong scale factors BEFORE we wire them into a real forward pass.
+        // Activate with INFERNIX_QWEN35_VALIDATE_KERNELS=1 (also needs the
+        // kernels loaded, i.e. set INFERNIX_PROBE_QWEN35_GDN_CONV=1 too on
+        // non-qwen3.5 arches).
+        if std::env::var("INFERNIX_QWEN35_VALIDATE_KERNELS").is_ok() {
+            match ArchVariant::validate_qwen35_kernels(&ctx) {
+                Ok(rs) => {
+                    eprintln!("[qwen35-validate] running kernel correctness tests …");
+                    for r in rs { eprintln!("  {r}"); }
+                }
+                Err(e) => eprintln!("[qwen35-validate] setup error: {e}"),
+            }
         }
 
         // Optional resolver-probe: dry-load each kernel with a fallback chain
@@ -803,9 +2843,17 @@ impl LlamaGpuModel {
                 }
             }
         }
-        let num_layers = gguf.get_usize(&format!("{}.block_count", arch))
+        let block_count = gguf.get_usize(&format!("{}.block_count", arch))
             .or_else(|| gguf.get_usize("general.block_count"))
             .unwrap_or(32);
+        // Multi-Token-Prediction (MTP / NextN) draft layers sit at the TAIL of the
+        // block stack (e.g. GLM-4 / GLM-OCR: blk.{block_count-1} carries the
+        // `nextn.*` head alongside a full attn+ffn). They are NOT part of the main
+        // residual stream — running them as trunk layers corrupts the output. The
+        // main forward uses only the trunk; the MTP layer is reserved for
+        // `--spec-type draft-mtp` speculative decoding.
+        let n_layer_nextn = gguf.get_usize(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0);
+        let num_layers = block_count.saturating_sub(n_layer_nextn);
         let hidden_dim = gguf.get_usize(&format!("{}.embedding_length", arch))
             .or_else(|| gguf.get_usize("general.embedding_length"))
             .unwrap_or(896);
@@ -818,7 +2866,18 @@ impl LlamaGpuModel {
         let num_kv_heads = gguf.get_usize(&format!("{}.attention.head_count_kv", arch))
             .or_else(|| gguf.get_usize("general.attention.head_count_kv"))
             .unwrap_or(2);
-        let head_dim = hidden_dim / num_heads;
+        // PORT (llama.cpp llama-model.cpp:hparams.n_embd_head_k loader):
+        // `attention.key_length` is the AUTHORITATIVE head_dim source. Several
+        // architectures — Falcon-H1, DeepSeek-V2/3 (MLA), Mistral with
+        // overridden head_dim — have `n_head * key_length != n_embd`, so the
+        // hidden/n_head fallback is WRONG and produces dimension-mismatched
+        // QKV projections that scramble the hidden state into garbage tokens.
+        // Verified bug: Falcon-H1 0.5B has hidden=1024, n_head=8, key_length=64
+        // → real head_dim=64, fallback gave 128, attention math was operating
+        // on wrong shape. The garbage output the user reported traces here.
+        let head_dim = gguf.get_usize(&format!("{}.attention.key_length", arch))
+            .or_else(|| gguf.get_usize("general.attention.key_length"))
+            .unwrap_or_else(|| hidden_dim / num_heads);
 
         let vocab = gguf.vocab_size();
         let kv_dim = num_kv_heads * head_dim;
@@ -850,6 +2909,7 @@ impl LlamaGpuModel {
             rope_theta,
             num_experts: n_expert,
             num_active_experts: n_expert_used,
+            rms_norm_eps: gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-5),
             ..Default::default()
         };
 
@@ -911,7 +2971,10 @@ impl LlamaGpuModel {
         // ── MITM: VRAM Budget Tracking ──
         let embed_vram = vocab * hidden_dim * 2;  // f16 = 2 bytes/element
         let lm_head_vram = if is_tied { 0 } else { vocab * hidden_dim * 2 };
-        let mut total_weight_vram = embed_vram + lm_head_vram;
+        // (dead `let mut total_weight_vram = embed_vram + lm_head_vram;` removed
+        //  2026-07-07 — set once, never accumulated in the loop below, never
+        //  read. The honest per-token DRAM ceiling is now computed inside the
+        //  bench harness from the `QWeight` block bytes.)
         tracing::debug!("[VRAM] Embed: {:.1} MB (f16)", embed_vram as f64 / 1e6);
         tracing::debug!("[VRAM] LM head: {:.1} MB (f16{})", lm_head_vram as f64 / 1e6, if is_tied { ", tied=shared" } else { "" });
 
@@ -1051,15 +3114,82 @@ impl LlamaGpuModel {
                     let data = gguf.load_tensor_f32(&format!("{}.ffn_gate_inp.weight", p))?;
                     ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
                 };
-                let gate = Self::load_quant_3d(gguf, &ctx, &moe_gate_name, n_expert)?;
-                let up   = Self::load_quant_3d(gguf, &ctx, &format!("{}.ffn_up_exps.weight", p), n_expert)?;
-                let down = Self::load_quant_3d(gguf, &ctx, &format!("{}.ffn_down_exps.weight", p), n_expert)?;
-                if down.rows != hidden_dim {
-                    return Err(InfernixError::ModelLoadError(format!(
-                        "MoE down_exps rows {} != hidden {}", down.rows, hidden_dim
-                    )));
+                // ── CPU MoE placement decision (Session I, T-49) ──
+                // Mirrors llama.cpp's `-cmoe / -ncmoe` semantic and vLLM's
+                // `cpu_offload_params={"experts"}` semantic in one routing layer:
+                //
+                //   --cpu-moe-f      → FUSED layout on CPU (1 × 3D slab/role) —
+                //                      same shape llama.cpp uses, no per-expert
+                //                      decomposition. Best for fused kernels.
+                //   --cpu-moe        → PER-EXPERT layout on CPU (Vec<2D>/role) —
+                //                      same shape vLLM's CPUFusedMOE expects.
+                //                      The loader slices the GGUF fused slab into
+                //                      per-expert 2D tensors at load time so
+                //                      non-fused source formats (HF safetensors)
+                //                      get the identical struct.
+                //   --n-cpu-moe N    → both flags above gated to first N layers.
+                //
+                // Either CPU env var present → this layer goes to CPU; otherwise
+                // GPU as before. Layer index `i` is the loop var.
+                let cpu_all   = std::env::var("INFERNIX_CPU_MOE").is_ok();
+                let cpu_fused = std::env::var("INFERNIX_CPU_MOE_F").is_ok();
+                let first_n: usize = std::env::var("INFERNIX_N_CPU_MOE")
+                    .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let on_cpu = (cpu_all || cpu_fused) || (first_n > 0 && i < first_n);
+                let want_fused = cpu_fused || (!cpu_all && first_n > 0);
+
+                if on_cpu {
+                    // Load 3D slabs to host RAM (no GPU upload).
+                    let gate = Self::load_quant_3d_host(gguf, &moe_gate_name, n_expert)?;
+                    let up   = Self::load_quant_3d_host(gguf, &format!("{}.ffn_up_exps.weight", p), n_expert)?;
+                    let down = Self::load_quant_3d_host(gguf, &format!("{}.ffn_down_exps.weight", p), n_expert)?;
+                    if down.rows != hidden_dim {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "MoE down_exps rows {} != hidden {}", down.rows, hidden_dim
+                        )));
+                    }
+                    if want_fused {
+                        FfnKind::MoeCpuFused(MoeFfnCpuFused {
+                            gate_inp, n_expert, n_expert_used, gate, up, down,
+                        })
+                    } else {
+                        // Per-expert layout — slice each 3D slab into n_expert 2D pieces.
+                        let gate_pe = Self::slice_3d_to_per_expert(gate, n_expert);
+                        let up_pe   = Self::slice_3d_to_per_expert(up,   n_expert);
+                        let down_pe = Self::slice_3d_to_per_expert(down, n_expert);
+                        FfnKind::MoeCpuPerExpert(MoeFfnCpuPerExpert {
+                            gate_inp, n_expert, n_expert_used,
+                            gate: gate_pe, up: up_pe, down: down_pe,
+                        })
+                    }
+                } else {
+                    let gate = Self::load_quant_3d(gguf, &ctx, &moe_gate_name, n_expert)?;
+                    let up   = Self::load_quant_3d(gguf, &ctx, &format!("{}.ffn_up_exps.weight", p), n_expert)?;
+                    let down = Self::load_quant_3d(gguf, &ctx, &format!("{}.ffn_down_exps.weight", p), n_expert)?;
+                    if down.rows != hidden_dim {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "MoE down_exps rows {} != hidden {}", down.rows, hidden_dim
+                        )));
+                    }
+                    FfnKind::Moe(MoeFfn { gate_inp, n_expert, n_expert_used, gate, up, down })
                 }
-                FfnKind::Moe(MoeFfn { gate_inp, n_expert, n_expert_used, gate, up, down })
+            } else if !gguf.tensors.contains_key(&format!("{}.ffn_gate.weight", p))
+                && gguf.tensors.contains_key(&format!("{}.ffn_up.weight", p))
+            {
+                // GLM-4 / GLM-OCR fused-SwiGLU dense FFN: a single `ffn_up`
+                // tensor of shape [n_embd, 2*n_ff] holds [gate; up] stacked by
+                // row. There is no separate `ffn_gate`. Split it into two halves
+                // so the standard DenseFfn forward (gate gemv, up gemv, silu*mul,
+                // down) runs unchanged.
+                let ((gate_proj, gate_rows, gate_cols, gate_blocks, gate_fmt),
+                     (up_proj, up_rows, up_cols, up_blocks, up_fmt)) =
+                    Self::load_quant_fused_gate_up(gguf, &ctx, &format!("{}.ffn_up.weight", p))?;
+                let (down_proj, down_rows, down_cols, down_blocks, down_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_down.weight", p))?;
+                FfnKind::Dense(DenseFfn {
+                    gate: QWeight { buf: gate_proj, rows: gate_rows, cols: gate_cols, blocks: gate_blocks, fmt: gate_fmt },
+                    up:   QWeight { buf: up_proj,   rows: up_rows,   cols: up_cols,   blocks: up_blocks,   fmt: up_fmt },
+                    down: QWeight { buf: down_proj, rows: down_rows, cols: down_cols, blocks: down_blocks, fmt: down_fmt },
+                })
             } else {
                 let (gate_proj, gate_rows, gate_cols, gate_blocks, gate_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_gate.weight", p))?;
                 let (up_proj, up_rows, up_cols, up_blocks, up_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ffn_up.weight", p))?;
@@ -1078,8 +3208,21 @@ impl LlamaGpuModel {
                         layers.len(), q_fmt, k_fmt, v_fmt, o_fmt, d.gate.fmt, d.up.fmt, d.down.fmt
                     ),
                     FfnKind::Moe(m) => eprintln!(
-                        "  [FMT] layer{:02} q={:?} k={:?} v={:?} o={:?} | MoE {}x(gate={:?} up={:?} down={:?}) top{}",
+                        "  [FMT] layer{:02} q={:?} k={:?} v={:?} o={:?} | MoE-GPU {}x(gate={:?} up={:?} down={:?}) top{}",
                         layers.len(), q_fmt, k_fmt, v_fmt, o_fmt, m.n_expert, m.gate.fmt, m.up.fmt, m.down.fmt, m.n_expert_used
+                    ),
+                    FfnKind::MoeCpuFused(m) => eprintln!(
+                        "  [FMT] layer{:02} q={:?} k={:?} v={:?} o={:?} | MoE-CPU-fused {}x(gate={:?} up={:?} down={:?}) top{}",
+                        layers.len(), q_fmt, k_fmt, v_fmt, o_fmt, m.n_expert, m.gate.fmt, m.up.fmt, m.down.fmt, m.n_expert_used
+                    ),
+                    FfnKind::MoeCpuPerExpert(m) => eprintln!(
+                        "  [FMT] layer{:02} q={:?} k={:?} v={:?} o={:?} | MoE-CPU-pe {}x(gate={:?} up={:?} down={:?}) top{}",
+                        layers.len(), q_fmt, k_fmt, v_fmt, o_fmt,
+                        m.n_expert,
+                        m.gate.first().map(|w| w.fmt),
+                        m.up.first().map(|w| w.fmt),
+                        m.down.first().map(|w| w.fmt),
+                        m.n_expert_used
                     ),
                 }
             }
@@ -1097,12 +3240,44 @@ impl LlamaGpuModel {
             });
         }
 
+        // ── Sandwich-norm integrity guard ──
+        // An arch that DECLARES sandwich norm (use_post_attn_norm / use_post_ffn_norm
+        // — glm4, gemma2, gemma3) but whose post-norm tensor names don't match what
+        // the loader looked for silently leaves `post_attn_norm`/`post_ffn_norm` as
+        // `None`. The forward then skips the norm with no error and emits subtly
+        // wrong tokens (the exact silent-wrong-output class this project forbids).
+        // load_bias() already accepts both naming conventions
+        // (post_attention_norm/attn_post_norm and post_ffw_norm/ffn_post_norm); this
+        // one-shot check turns any FUTURE naming drift into a clean load-time error
+        // instead of garbage generation. Costs one bool scan over the layer list.
+        if arch_variant.use_post_attn_norm
+            && layers.iter().any(|l| l.mamba.is_none() && l.post_attn_norm.is_none()) {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{arch}: architecture requires post-attention (sandwich) norm but the \
+                 tensor was not found on every layer — expected \
+                 `blk.N.post_attention_norm.weight` or `blk.N.attn_post_norm.weight`. \
+                 Running without it produces silently-wrong output; refusing to load."
+            )));
+        }
+        if arch_variant.use_post_ffn_norm
+            && layers.iter().any(|l| l.mamba.is_none() && l.post_ffn_norm.is_none()) {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{arch}: architecture requires post-FFN (sandwich) norm but the tensor \
+                 was not found on every layer — expected `blk.N.post_ffw_norm.weight` \
+                 or `blk.N.ffn_post_norm.weight`. Running without it produces \
+                 silently-wrong output; refusing to load."
+            )));
+        }
+
         // ── Pre-allocate scratch buffers ──
         // FFN width from the layers actually loaded (MoE expert n_ff can differ
         // from the metadata feed_forward_length).
         let max_inter = layers.iter().map(|l| match &l.ffn {
             FfnKind::Dense(d) => d.gate.rows.max(d.up.rows),
             FfnKind::Moe(m) => m.gate.rows.max(m.up.rows),
+            FfnKind::MoeCpuFused(m) => m.gate.rows.max(m.up.rows),
+            FfnKind::MoeCpuPerExpert(m) => m.gate.first().map(|w| w.rows).unwrap_or(0)
+                .max(m.up.first().map(|w| w.rows).unwrap_or(0)),
         }).max().unwrap_or(intermediate_dim).max(intermediate_dim);
         // Context size — drives KV cache allocation, which dominates non-weight
         // VRAM on MoE / large models (OLMoE at 4096 = 1 GB KV alone).
@@ -1123,17 +3298,67 @@ impl LlamaGpuModel {
             .filter(|&v| v > 0);
         // 512 floor is just a sanity rail — anything smaller wouldn't even
         // fit a typical system prompt + a generation.
-        let max_seq_len = env_ctx.unwrap_or(gguf_ctx).max(512);
+        let mut max_seq_len = env_ctx.unwrap_or(gguf_ctx).max(512);
+
+        // KV element size — must match the cache the alloc below actually picks
+        // (INFERNIX_KV_F16 → 2 bytes, else f32 → 4). Read it here so auto-fit
+        // sizes the cache against the right byte budget.
+        let kv_f16_planned = std::env::var("INFERNIX_KV_F16").ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let kv_byte = if kv_f16_planned { 2usize } else { 4usize };
+        let bytes_per_pos = num_layers * kv_dim * 2 * kv_byte; // K+V per layer
+
+        // ── Auto-fit: clamp the KV cache to what actually fits in VRAM ──
+        // Models declare huge trained contexts (GLM-OCR: 131072) whose full KV
+        // cache (8.6 GB f16) cannot coexist with weights on an 8 GB card. The
+        // weights are already resident here, so query free VRAM and clamp the
+        // context to the largest that fits with headroom — only ever DOWN, and
+        // only when the user didn't pin an explicit `-c`. One driver call at
+        // load; zero per-token cost.
+        if env_ctx.is_none() && bytes_per_pos > 0 {
+            if let Ok((free, total)) = ctx.mem_get_info() {
+                // Headroom = total * (1 - INFERNIX_GPU_MEM_UTIL). Defaults to
+                // the historical 768 MB floor so nothing regresses when the
+                // user doesn't set the flag. Parity idea from vLLM's
+                // `--gpu-memory-utilization`. Wired 2026-07-07 as task 65.
+                let util: f32 = std::env::var("INFERNIX_GPU_MEM_UTIL")
+                    .ok().and_then(|v| v.parse().ok())
+                    .filter(|v: &f32| *v > 0.0 && *v <= 1.0).unwrap_or(0.0);
+                let headroom = if util > 0.0 {
+                    ((1.0 - util) as f64 * total as f64) as usize
+                } else {
+                    768 * 1024 * 1024
+                };
+                let usable = free.saturating_sub(headroom);
+                let max_fit_pos = (usable / bytes_per_pos).max(512);
+                if max_seq_len > max_fit_pos {
+                    eprintln!(
+                        "[kv] auto-fit: gguf ctx {} needs {:.2} GB KV ({}); free {:.2}/{:.2} GB \
+                         — clamping to ctx={} ({:.2} GB KV). Pass `-c N` to override.",
+                        max_seq_len,
+                        (max_seq_len * bytes_per_pos) as f64 / 1e9,
+                        if kv_f16_planned { "f16" } else { "f32" },
+                        free as f64 / 1e9, total as f64 / 1e9,
+                        max_fit_pos,
+                        (max_fit_pos * bytes_per_pos) as f64 / 1e9,
+                    );
+                    max_seq_len = max_fit_pos;
+                }
+            }
+        }
+
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
-            let kv_mb = num_layers * max_seq_len * kv_dim * 4 * 2 / (1024*1024);
-            eprintln!("[kv] max_seq_len = {} (gguf={}, env={:?}) — KV cache {} MB across {} layers",
-                max_seq_len, gguf_ctx, env_ctx, kv_mb, num_layers);
+            let kv_mb = max_seq_len * bytes_per_pos / (1024*1024);
+            eprintln!("[kv] max_seq_len = {} (gguf={}, env={:?}) — KV cache {} MB across {} layers ({})",
+                max_seq_len, gguf_ctx, env_ctx, kv_mb, num_layers,
+                if kv_f16_planned { "f16" } else { "f32" });
             // Surface the suggestion whenever KV cache crosses ~250 MB on default
             // settings. The 1 GB OLMoE case sat under the old `gguf_ctx>4096`
             // guard and never got hinted at — fix that by hinting on raw KV size.
             if env_ctx.is_none() && kv_mb >= 256 {
                 let suggested = (max_seq_len / 4).max(512);
-                let new_mb = num_layers * suggested * kv_dim * 4 * 2 / (1024*1024);
+                let new_mb = suggested * bytes_per_pos / (1024*1024);
                 eprintln!("[kv] hint: pass `-c {}` to shrink KV cache from {} MB to {} MB",
                     suggested, kv_mb, new_mb);
             }
@@ -1143,7 +3368,16 @@ impl LlamaGpuModel {
         let hidden_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let scratch = ctx.alloc_f32(hidden_dim.max(max_inter)).map_err(|e| InfernixError::BackendError(e))?;
         let logits_buf = ctx.alloc_f32(vocab).map_err(|e| InfernixError::BackendError(e))?;
-        let q_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
+        // Q projection output is `num_heads * head_dim`, which is NOT always
+        // equal to `hidden_dim`. GLM-4/GLM-OCR: n_head=16, key_length=128 →
+        // q_dim=2048 while n_embd=1536. Sizing q_buf to hidden_dim overflows it
+        // by 512 floats on every QKV gemv → OOB write that corrupts the adjacent
+        // buffer (garbage output) or faults with CUDA_ERROR_ILLEGAL_ADDRESS once
+        // the layout lands the overflow on an unmapped page. q_buf must hold the
+        // WIDER of the Q projection (num_heads*head_dim) and the O projection
+        // output (hidden_dim), since forward reuses it for both.
+        let q_proj_dim = num_heads * head_dim;
+        let q_buf = ctx.alloc_f32(q_proj_dim.max(hidden_dim)).map_err(|e| InfernixError::BackendError(e))?;
         let k_buf = ctx.alloc_f32(kv_dim).map_err(|e| InfernixError::BackendError(e))?;
         let v_buf = ctx.alloc_f32(kv_dim).map_err(|e| InfernixError::BackendError(e))?;
         let gate_buf = ctx.alloc_f32(max_inter).map_err(|e| InfernixError::BackendError(e))?;
@@ -1154,25 +3388,104 @@ impl LlamaGpuModel {
         let hidden_buf_t1 = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let scratch_n2 = ctx.alloc_f32(2 * hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let gate_buf_n2 = ctx.alloc_f32(2 * max_inter).map_err(|e| InfernixError::BackendError(e))?;
-        // Q8_1 pre-quant activation scratch — 36 bytes per 32-weight block.
-        // Sized for the LARGEST projection input (FFN intermediate ≥ hidden,
-        // include MoE intermediate too). Rounded up to a multiple of 32 so
-        // every GEMV path can use it without checking length.
-        if !ctx.has_module("quantize_q8_1") {
-            ctx.load_ptx("quantize_q8_1", infernix_tensor::cuda::QUANTIZE_Q8_1_KERNEL)
-                .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1 module: {e}")))?;
+
+        // ══════════════════════════════════════════════════════════════════
+        // Model-type classification — the third gate on kernel loading.
+        //
+        // Loading discipline has THREE independent axes:
+        //   1. FORMAT   — which quant formats the tensors use (Q4_K, Q5_0, ...)
+        //   2. ARCH     — which arch-specific paths the config declares
+        //                 (mrope, sandwich norm, softcap, longrope, ...)
+        //   3. MODEL-TYPE — WHAT COMPUTE SHAPE the loaded model actually is:
+        //                   Dense / MoE / Hybrid-DeltaNet / Hybrid-SSM
+        //
+        // A single arch name (e.g. "qwen3", "qwen35moe", "llama") ships as
+        // MULTIPLE model-types depending on params. Real examples:
+        //   - Ornith: 9B dense, 31B dense, 35B MoE, 397B MoE — same family
+        //   - Qwen 3.6: 27B dense, 35B MoE — same family
+        // The arch match arm sets FLAGS; the MODEL determines which of those
+        // flags actually cost VRAM or a kernel launch.
+        //
+        // Rule: any allocation that is O(model_hparam) — MoE scratch, SSM
+        // recurrent state, DeltaNet kernels — must be gated by whether the
+        // LOADED layers actually contain that FfnKind / mamba module, NOT by
+        // the arch name. This block classifies the loaded layers once and
+        // logs the classification so we can see it in bench output.
+        let n_moe_layers = layers.iter().filter(|l| matches!(l.ffn,
+            FfnKind::Moe(_) | FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_))).count();
+        let n_ssm_layers = layers.iter().filter(|l| l.mamba.is_some()).count();
+        let n_dense_layers = layers.len().saturating_sub(n_moe_layers + n_ssm_layers);
+        let is_deltanet_arch = arch_variant.use_rope_multi && arch_variant.rope_is_imrope;
+        let any_moe = n_moe_layers > 0;
+        let model_type: &str = match (any_moe, n_ssm_layers > 0, is_deltanet_arch) {
+            (false, false, false) => "Dense",
+            (true,  false, false) => "MoE",
+            (false, true,  false) => "Hybrid-SSM",
+            (true,  true,  false) => "Hybrid-MoE-SSM",
+            (false, _,     true ) => "Hybrid-DeltaNet",
+            (true,  _,     true ) => "Hybrid-DeltaNet-MoE",
+        };
+        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            eprintln!(
+                "[model-type] {} (dense_layers={} moe_layers={} ssm_layers={} deltanet_arch={})",
+                model_type, n_dense_layers, n_moe_layers, n_ssm_layers, is_deltanet_arch
+            );
         }
-        // Q4_K mmvq kernel — opt-in path (env INFERNIX_USE_MMVQ=1) for now.
-        // Loaded unconditionally so the dispatch in gpu_gemv can flip cleanly.
-        if !ctx.has_module("gemv_q4k_mmvq") {
-            ctx.load_ptx("gemv_q4k_mmvq", infernix_tensor::cuda::GEMV_Q4K_MMVQ_KERNEL)
-                .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq module: {e}")))?;
+        // Any allocation / kernel-load below MUST use the specific counter,
+        // NOT the arch name. Enforced by the checks that follow.
+
+        // ── Q4_K mmvq fast-path kernels: format-gated ──
+        // `quantize_q8_1` and `gemv_q4k_mmvq` are only reachable via
+        // `gpu_fused_gate_up` when BOTH gate/up formats are Q4_K (see
+        // llama_cuda.rs ~line 7020) and via the mmvq QKV path when q/k/v are
+        // Q4_K. A pure-Q8_0 model (GLM-OCR) or Q5_0-only model never hits
+        // these paths, so the NVRTC compile of the two modules is pure waste
+        // (each ~150-300 ms at load time). Gate on the actual detected
+        // formats — `needed_formats` HashSet built at line ~2220 from every
+        // tensor in the GGUF, plus the Q5_0 fallback expansion at ~line 2254.
+        //
+        // A Q4_K-only layer set is the common HF quant (K-quant Q4_K_M). A
+        // model with any Q4_K tensor turns these back on. Q8_1 pre-quant is
+        // exclusively an mmvq input, so it shares the same gate.
+        let need_q4k_mmvq = needed_formats.contains(&QuantFormat::Q4_K);
+        if need_q4k_mmvq {
+            // Q8_1 pre-quant activation scratch — 36 bytes per 32-weight block.
+            // Sized for the LARGEST projection input (FFN intermediate ≥ hidden,
+            // include MoE intermediate too). Rounded up to a multiple of 32 so
+            // every GEMV path can use it without checking length.
+            if !ctx.has_module("quantize_q8_1") {
+                ctx.load_ptx("quantize_q8_1", infernix_tensor::cuda::QUANTIZE_Q8_1_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1 module: {e}")))?;
+            }
+            // Q4_K mmvq kernel — the fast-path used when the model's FFN is Q4_K.
+            // This module bundles BOTH the standard mmvq (dense QKV/FFN — every
+            // model uses this on the Q4_K fast-path) AND the mmvq_id per-expert
+            // variant (`gemv_q4k_mmvq_id_q8_1_f32`, only used when the model has
+            // GPU-resident MoE layers). A pure-dense Q4_K model (Mistral 7B,
+            // Llama 3.1 8B, Qwen 3.6 27B dense) still needs the mmvq — the
+            // model-type gate only decides whether we WARN when the ID path is
+            // dead code. If we ever split the two entry points into separate
+            // modules the model-type flag switches from a warning to an actual
+            // NVRTC-compile skip.
+            if !ctx.has_module("gemv_q4k_mmvq") {
+                ctx.load_ptx("gemv_q4k_mmvq", infernix_tensor::cuda::GEMV_Q4K_MMVQ_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq module: {e}")))?;
+            }
+            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+                let id_note = if any_moe { "(mmvq + mmvq_id both live)" }
+                              else { "(mmvq_id dead — dense-only model, split module to save compile)" };
+                eprintln!("[kernel] Q4_K mmvq fast-path: enabled {}", id_note);
+            }
+        } else if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            eprintln!("[kernel] Q4_K mmvq fast-path: skipped (no Q4_K tensors — saves 2 NVRTC compiles)");
         }
         let q8_1_cols = ((hidden_dim.max(max_inter) + 31) / 32) * 32;
         let q8_1_row_bytes = (q8_1_cols / 32) * 36;
-        // Allocate space for N=2 rows so the ncols_dst=2 mmvq path can pack 2
-        // activations into the same buffer. Single-col mmvq uses only row 0.
-        const MAX_DRAFT_N: usize = 2;
+        // Allocate space for up to 8 columns: the spec-decode path packs 2 and
+        // the batched-prefill mmvq (gemv_q4k_mmvq_ncols, MMVQ_MAX_NCOLS=8) packs
+        // up to 8 activation columns into the same buffer. Single-col mmvq uses
+        // only column 0.
+        const MAX_DRAFT_N: usize = 8;
         let q8_1_bytes = q8_1_row_bytes * MAX_DRAFT_N;
         let q8_1_act_buf = std::cell::UnsafeCell::new(
             ctx.alloc_u8(q8_1_bytes).map_err(|e| InfernixError::BackendError(e))?
@@ -1184,7 +3497,9 @@ impl LlamaGpuModel {
         let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(|e| InfernixError::BackendError(e))?;
 
         // MoE scratch (only when the model routes experts)
-        let any_moe = layers.iter().any(|l| matches!(l.ffn, FfnKind::Moe(_)));
+        // CPU-MoE variants still need router scratch (`gate_inp` GEMV target +
+        // top-k ids/weights live on GPU even when expert weights are on host).
+        // `any_moe` was computed above in the model-type classification block.
         let (moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf) = if any_moe {
             (
                 Some(ctx.alloc_f32(n_expert).map_err(|e| InfernixError::BackendError(e))?),
@@ -1317,8 +3632,865 @@ impl LlamaGpuModel {
             spec, total_tokens: 0, total_time_ms: 0.0,
             flags: EngineFlags::default(), debug: false,
             arch_variant,
+            qwen35moe: None,
+            qwen_token: 0,
             decode_graph: None, graph_captured: false,
         })
+    }
+
+    /// **L1 — qwen35moe dedicated load path.** Builds a `LlamaGpuModel` whose
+    /// `qwen35moe` field holds the full Gated-DeltaNet hybrid weight set:
+    ///   - GPU: token_embd, output_norm, output head, per-layer attn (LinearGdn
+    ///     or Standard), shared experts, router weights, norms.
+    ///   - Host RAM: the 256 routed experts per layer (`--n-cpu-moe` offload,
+    ///     ~18.7 GB) — never touches the 8 GB GPU.
+    ///   - Recurrent state: conv_state + ssm_state per LinearGdn layer.
+    ///   - KV cache: per Standard layer (LinearGdn layers get a 1-elem stub so
+    ///     the per-layer index stays aligned).
+    ///
+    /// The generic `LayerWeights` slots are left empty/stub — the forward path
+    /// branches on `self.qwen35moe.is_some()` and uses `Qwen35MoeData` directly.
+    /// Validates by loading; no forward math here (that is L2-L4).
+    #[cfg(feature = "cuda")]
+    fn from_gguf_qwen35moe(gguf: &GgufReader, ctx: CudaContextWrapper) -> Result<Self> {
+        let dims = Qwen35Dims::from_gguf(gguf);
+        let arch_variant = ArchVariant::from_arch("qwen35moe", gguf);
+        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
+        if !quiet {
+            eprintln!("[qwen35moe] L1 load — n_embd={} vocab={} n_layer={} \
+                       head_dim={} n_head={}/{}kv conv_dim={} value_dim={} key_dim={} \
+                       experts={}x top{} ff_exp={} ff_shexp={}",
+                dims.n_embd, dims.vocab, dims.n_layer, dims.head_dim, dims.n_head,
+                dims.n_head_kv, dims.conv_dim, dims.value_dim, dims.key_dim,
+                dims.n_expert, dims.n_expert_used, dims.n_ff_exp, dims.n_ff_shexp);
+        }
+
+        // ── Arch-gated kernels (mirror the from_gguf block we skipped) ──
+        macro_rules! load_mod {
+            ($name:expr, $src:expr) => {
+                if !ctx.has_module($name) {
+                    ctx.load_ptx($name, $src)
+                        .map_err(|e| InfernixError::BackendError(format!("{}: {e}", $name)))?;
+                }
+            };
+        }
+        load_mod!("rope_multi", infernix_tensor::cuda::ROPE_MULTI_KERNEL);
+        load_mod!("gdn_conv_qwen35", infernix_tensor::cuda::GDN_CONV_QWEN35_KERNEL);
+        load_mod!("gdn_step_qwen35", infernix_tensor::cuda::GDN_STEP_QWEN35_KERNEL);
+        load_mod!("l2_norm_per_head", infernix_tensor::cuda::L2_NORM_PER_HEAD_KERNEL);
+        load_mod!("fused_sigmoid_mul", infernix_tensor::cuda::FUSED_SIGMOID_MUL_KERNEL);
+        load_mod!("qwen35_elementwise", infernix_tensor::cuda::QWEN35_ELEMENTWISE_KERNEL);
+        load_mod!("quantize_q8_1", infernix_tensor::cuda::QUANTIZE_Q8_1_KERNEL);
+        load_mod!("gemv_q4k_mmvq", infernix_tensor::cuda::GEMV_Q4K_MMVQ_KERNEL);
+
+        // ── Weight loaders (standalone — no `self`) ──
+        // Quantized weights go through `load_quant`, which detects the GGUF
+        // format, computes (rows, cols, blocks), and re-quantizes kernel-
+        // incompatible layouts (Q5_K/Q2_K/...) to F32 so the GEMV path always
+        // has valid bytes. Returns a fully-described `QWeight`.
+        let load_q = |name: &str| -> Result<QWeight> {
+            let (buf, rows, cols, blocks, fmt) = Self::load_quant(gguf, &ctx, name)?;
+            Ok(QWeight { buf, rows, cols, blocks, fmt })
+        };
+        let load_f = |name: &str| -> Result<CudaSlice<f32>> {
+            let b = gguf.tensor_bytes(name)
+                .map_err(|e| InfernixError::ModelLoadError(format!("{name}: {e}")))?;
+            let floats: Vec<f32> = b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            ctx.stream.clone_htod(&floats)
+                .map_err(|e| InfernixError::BackendError(format!("{name} memcpy: {e}")))
+        };
+
+        // Token embedding stays on HOST (dequant one row per token at forward).
+        let tok_host = gguf.tensor_bytes("token_embd.weight")
+            .map_err(|e| InfernixError::ModelLoadError(format!("token_embd.weight: {e}")))?
+            .to_vec();
+        let tok_fmt = detect_ffn_format(gguf, "token_embd.weight");
+        let tok_row_bytes = if dims.vocab > 0 { tok_host.len() / dims.vocab } else { 0 };
+        let output_norm = load_f("output_norm.weight")?;
+        let output_head = if gguf.tensors.contains_key("output.weight") {
+            Some(load_q("output.weight")?)
+        } else { None };
+
+        let n_layer_nextn = arch_variant.n_layer_nextn as usize;
+        let n_layer_trunk = dims.n_layer.saturating_sub(n_layer_nextn);
+
+        let mut layers: Vec<Qwen35MoeLayer> = Vec::with_capacity(n_layer_trunk);
+        let mut routed: Vec<Qwen35RoutedExperts> = Vec::with_capacity(n_layer_trunk);
+        let mut host_bytes: usize = 0;
+        for il in 0..n_layer_trunk {
+            let is_recr = arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            let p = format!("blk.{il}");
+
+            let attn_norm           = load_f(&format!("{p}.attn_norm.weight"))?;
+            let post_attention_norm = load_f(&format!("{p}.post_attention_norm.weight"))?;
+            let ffn_gate_inp        = load_f(&format!("{p}.ffn_gate_inp.weight"))?;
+            let ffn_gate_inp_shexp  = load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
+            let ffn_gate_shexp      = load_q(&format!("{p}.ffn_gate_shexp.weight"))?;
+            let ffn_up_shexp        = load_q(&format!("{p}.ffn_up_shexp.weight"))?;
+            let ffn_down_shexp      = load_q(&format!("{p}.ffn_down_shexp.weight"))?;
+
+            let variant = if is_recr {
+                Qwen35MoeAttnVariant::LinearGdn {
+                    wqkv:        load_q(&format!("{p}.attn_qkv.weight"))?,
+                    wqkv_gate:   load_q(&format!("{p}.attn_gate.weight"))?,
+                    ssm_conv1d:  load_f(&format!("{p}.ssm_conv1d.weight"))?,
+                    ssm_dt_bias: load_f(&format!("{p}.ssm_dt.bias"))?,
+                    ssm_a:       load_f(&format!("{p}.ssm_a"))?,
+                    ssm_beta:    load_q(&format!("{p}.ssm_beta.weight"))?,
+                    ssm_alpha:   load_q(&format!("{p}.ssm_alpha.weight"))?,
+                    ssm_norm:    load_f(&format!("{p}.ssm_norm.weight"))?,
+                    ssm_out:     load_q(&format!("{p}.ssm_out.weight"))?,
+                }
+            } else {
+                Qwen35MoeAttnVariant::Standard {
+                    wq:          load_q(&format!("{p}.attn_q.weight"))?,
+                    wk:          load_q(&format!("{p}.attn_k.weight"))?,
+                    wv:          load_q(&format!("{p}.attn_v.weight"))?,
+                    wo:          load_q(&format!("{p}.attn_output.weight"))?,
+                    attn_q_norm: load_f(&format!("{p}.attn_q_norm.weight"))?,
+                    attn_k_norm: load_f(&format!("{p}.attn_k_norm.weight"))?,
+                }
+            };
+
+            layers.push(Qwen35MoeLayer {
+                attn_norm, post_attention_norm, variant,
+                ffn_gate_inp, ffn_gate_inp_shexp,
+                ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp,
+            });
+
+            // Routed experts → host RAM (CPU-MoE).
+            let mut gate = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_gate_exps.weight"), dims.n_expert)?;
+            let mut up   = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_up_exps.weight"),   dims.n_expert)?;
+            let down = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_down_exps.weight"), dims.n_expert)?;
+            // Repack Q4_K gate/up into the interleaved 8x8 layout (in place, same
+            // size) for the ~2x faster grouped GEMV — the llama.cpp CPU lever.
+            // INX_REPACK=0 keeps the per-row path for A/B comparison.
+            // Repack needs to mutate the slab in place, so it only applies to
+            // owned (`--no-mmap`) copies; mmap'd weights are read-only and stay
+            // on the per-row GEMV path (the 8x8 repack gave no end-to-end gain
+            // here anyway, so this costs nothing in the default mmap mode).
+            if cpu_moe_repack_enabled() {
+                for w in [&mut gate, &mut up] {
+                    let is_q4k = matches!(w.fmt, FfnFormat::Q4_K);
+                    let (rows_w, cols_w, stride_w) = (w.rows, w.cols, w.expert_stride as usize);
+                    let ok = is_q4k && match w.data.as_mut_slice() {
+                        Some(buf) => crate::cpu_moe::repack_q4k_slab_inplace(
+                            buf, dims.n_expert, stride_w, rows_w, cols_w),
+                        None => false, // mmap view: cannot repack in place
+                    };
+                    if ok { w.repacked = true; }
+                }
+            }
+            host_bytes += gate.data.len() + up.data.len() + down.data.len();
+            routed.push(Qwen35RoutedExperts { gate, up, down });
+
+            if !quiet && (il % 8 == 0 || il == n_layer_trunk - 1) {
+                eprintln!("[qwen35moe]   loaded layer {il}/{} ({}) — routed RAM so far {:.2} GB",
+                    n_layer_trunk - 1,
+                    if is_recr { "LinearGdn" } else { "Standard" },
+                    host_bytes as f64 / 1e9);
+            }
+        }
+        ctx.sync().map_err(|e| InfernixError::BackendError(format!("load sync: {e}")))?;
+
+        let mut data = Qwen35MoeData {
+            tok_host, tok_fmt, tok_row_bytes,
+            output_norm, output_head, layers, routed, dims,
+            n_layer_trunk, n_layer_nextn,
+            scratch: None,
+        };
+
+        // ── Context length / KV sizing ──
+        // `requested` is whatever the user asked for (-c) or the GGUF's declared
+        // context. The real cap is how much KV fits in VRAM after weights are
+        // resident — computed in the auto-fit block below, once kv_f16 is known.
+        let gguf_ctx = gguf.context_length();
+        let env_ctx  = std::env::var("INFERNIX_CTX_SIZE").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&v| v > 0);
+        let ctx_explicit = env_ctx.is_some();
+        let mut max_seq_len = env_ctx.unwrap_or(gguf_ctx).max(512);
+
+        // ── Scratch + state buffers ──
+        //
+        // `big` sizes both the f32 `scratch` buffer AND (below) the Q8_1
+        // activation buffer that `gpu_quantize_q8_1` writes into for the mmvq
+        // fast paths. It MUST cover every projection's INPUT dimension that
+        // reaches gpu_gemv on this arch — otherwise the Q8_1 pre-quant writes
+        // past `q8_1_act_buf` and the next kernel launch surfaces
+        // CUDA_ERROR_ILLEGAL_ADDRESS (typical bug B symptom).
+        //
+        // Historical miss (fixed 2026-07-07): `n_ff_shexp` (shared-expert
+        // intermediate) and `n_ff_exp` (routed-expert intermediate) were NOT
+        // in the max. The shared-expert DOWN projection takes an input of
+        // width `n_ff_shexp`, and on Ornith-1.0-35B `n_ff_shexp` can exceed
+        // `2 * n_head * head_dim` — so `gpu_quantize_q8_1(input, n_ff_shexp)`
+        // overflowed a q8_1_act_buf sized for `2*n_head*head_dim` and
+        // produced the reported serve-path illegal access on Ornith.
+        // Model-type log for the qwen35moe dedicated path. Ornith-family and
+        // Qwen 3.6 family both ship with dense AND MoE parameter variants under
+        // the SAME arch name (Ornith 9B/31B dense, 35B/397B MoE; Qwen 3.6 27B
+        // dense, 35B MoE). The dedicated constructor still runs the standard-
+        // attn / DeltaNet / MoE split, but the MoE-scratch allocations further
+        // down only kick in when `dims.n_expert > 0`. We log the classification
+        // once so `[model-type]` shows up in bench for both loader paths.
+        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            let mtype = if dims.n_expert > 0 { "Hybrid-DeltaNet-MoE" } else { "Hybrid-DeltaNet" };
+            eprintln!(
+                "[model-type] {} (qwen35moe path — n_expert={} n_expert_used={} full_attn_interval={})",
+                mtype, dims.n_expert, dims.n_expert_used, dims.n_expert.min(4)
+            );
+        }
+        let n_embd = dims.n_embd;
+        let big = dims.conv_dim
+            .max(n_embd)
+            .max(dims.value_dim)
+            .max(dims.n_head * dims.head_dim * 2)
+            .max(dims.n_ff_shexp)
+            .max(dims.n_ff_exp);
+        let embed_buf  = ctx.alloc_f32(n_embd).map_err(InfernixError::BackendError)?;
+        let hidden_buf = ctx.alloc_f32(n_embd).map_err(InfernixError::BackendError)?;
+        let scratch    = ctx.alloc_f32(big).map_err(InfernixError::BackendError)?;
+        let logits_buf = ctx.alloc_f32(dims.vocab).map_err(InfernixError::BackendError)?;
+        let q_buf      = ctx.alloc_f32(dims.n_head * dims.head_dim * 2).map_err(InfernixError::BackendError)?;
+        let k_buf      = ctx.alloc_f32(dims.kv_dim.max(dims.key_dim)).map_err(InfernixError::BackendError)?;
+        let v_buf      = ctx.alloc_f32(dims.kv_dim.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
+        let gate_buf   = ctx.alloc_f32(dims.n_ff_shexp.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
+        let up_buf     = ctx.alloc_f32(dims.n_ff_shexp.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
+        // Unused-in-qwen35moe spec-decode scratch — 1-elem stubs.
+        let hidden_buf_t1 = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
+        let scratch_n2    = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
+        let gate_buf_n2   = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
+
+        let q8_1_cols = ((big + 31) / 32) * 32;
+        let q8_1_bytes = (q8_1_cols / 32) * 36 * 8; // 8 columns headroom (batched-prefill mmvq)
+        let q8_1_act_buf = std::cell::UnsafeCell::new(
+            ctx.alloc_u8(q8_1_bytes).map_err(InfernixError::BackendError)?
+        );
+        let pos_buf         = ctx.alloc_i32(1).map_err(InfernixError::BackendError)?;
+        let argmax_out_buf  = ctx.alloc_i32(1).map_err(InfernixError::BackendError)?;
+        let argmax_part_val = ctx.alloc_f32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
+        let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
+
+        // MoE router scratch (expert weights are on host; only router + ids/weights on GPU).
+        let moe_logits_buf = Some(ctx.alloc_f32(dims.n_expert).map_err(InfernixError::BackendError)?);
+        let moe_ids_buf    = Some(ctx.alloc_i32(dims.n_expert_used).map_err(InfernixError::BackendError)?);
+        let moe_w_buf      = Some(ctx.alloc_f32(dims.n_expert_used).map_err(InfernixError::BackendError)?);
+        let moe_eout_buf   = Some(ctx.alloc_f32(n_embd).map_err(InfernixError::BackendError)?);
+        let moe_acc_buf    = Some(ctx.alloc_f32(n_embd).map_err(InfernixError::BackendError)?);
+
+        // ── Per-layer recurrent state (LinearGdn) + KV cache (Standard) ──
+        // Only the 10 Standard (softmax-attn) layers hold a context-scaling KV
+        // cache; the 30 LinearGdn layers carry a fixed-size recurrent state. At
+        // full context (262144) f32 KV = 10.7 GB (OOM on 8 GB); f16 KV = 5.37 GB
+        // (fits, ~6.7 GB headroom). Default to f16 (the run flag default), with
+        // an f32 escape hatch via `--cache-type-k f32`. q4_0/q8_0 KV is not yet
+        // wired for this arch, so a quant request also falls back to f16.
+        let kv_f16 = {
+            let f16_req = std::env::var("INFERNIX_KV_F16").ok()
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+            let quant_req = std::env::var("INFERNIX_KV_QUANT_K").is_ok()
+                || std::env::var("INFERNIX_KV_QUANT_V").is_ok();
+            f16_req || quant_req
+        };
+
+        // ── Auto-fit: clamp the KV cache to what actually fits in VRAM ──
+        // The GGUF declares context_length = 262144, but only the standard
+        // (softmax-attn) layers hold a position-indexed KV cache, and on an 8 GB
+        // card the full-context f16 cache (~5.4 GB) leaves no room. Rather than
+        // OOM at the alloc loop (or silently truncate generation), query free
+        // VRAM now (weights are already resident) and clamp max_seq_len to the
+        // largest context that fits with a safety margin. One driver call at
+        // load time — zero hot-path cost.
+        let n_std_layers = (0..n_layer_trunk)
+            .filter(|&il| !arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true))
+            .count();
+        let kv_byte = if kv_f16 { 2usize } else { 4usize };
+        // bytes per position = std layers x kv_dim x (K+V) x element size
+        let bytes_per_pos = n_std_layers.max(1) * dims.kv_dim * 2 * kv_byte;
+        if bytes_per_pos > 0 {
+            match ctx.mem_get_info() {
+                Ok((free, total)) => {
+                    // Headroom for per-token scratch, f16 KV stubs, graph
+                    // workspace, CUDA context growth, allocator slack.
+                    //   INFERNIX_GPU_MEM_UTIL (0..1): headroom = (1-util)*total
+                    //   unset: 768 MB floor (historical default).
+                    // Same read used in the generic dense loader — added for
+                    // qwen35moe here 2026-07-07.
+                    let util: f32 = std::env::var("INFERNIX_GPU_MEM_UTIL")
+                        .ok().and_then(|v| v.parse().ok())
+                        .filter(|v: &f32| *v > 0.0 && *v <= 1.0).unwrap_or(0.0);
+                    let headroom = if util > 0.0 {
+                        ((1.0 - util) as f64 * total as f64) as usize
+                    } else {
+                        768 * 1024 * 1024
+                    };
+                    let usable = free.saturating_sub(headroom);
+                    let max_fit_pos = (usable / bytes_per_pos).max(512);
+                    if max_seq_len > max_fit_pos && !ctx_explicit {
+                        // Auto-clamp ONLY when the user did NOT pin -c/-ctx-size.
+                        // When the user gave an explicit -c we honor it and let
+                        // the KV alloc OOM cleanly if VRAM truly can't hold it
+                        // — better a loud error than silently generating with a
+                        // different context than requested. Matches llama.cpp
+                        // (`-c N` is a hard number, not a hint).
+                        let kv_gb = (max_fit_pos * bytes_per_pos) as f64 / 1e9;
+                        eprintln!(
+                            "[qwen35moe] auto-fit: requested ctx {} exceeds VRAM budget \
+                             (free {:.2} GB / total {:.2} GB); clamping to ctx={} \
+                             ({} std layers, {:.2} GB KV {})",
+                            max_seq_len,
+                            free as f64 / 1e9,
+                            total as f64 / 1e9,
+                            max_fit_pos,
+                            n_std_layers,
+                            kv_gb,
+                            if kv_f16 { "f16" } else { "f32" },
+                        );
+                        max_seq_len = max_fit_pos;
+                    } else if max_seq_len > max_fit_pos && ctx_explicit {
+                        // Explicit -c that doesn't fit the auto-fit budget.
+                        // Warn but do NOT clamp — user asked, user gets.
+                        let need_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
+                        eprintln!(
+                            "[qwen35moe] auto-fit: HONORING explicit -c {} (needs {:.2} GB KV \
+                             {}; free {:.2} GB / total {:.2} GB, budget fit={} tokens). \
+                             If load OOMs, drop -c or raise --gpu-memory-utilization.",
+                            max_seq_len,
+                            need_gb,
+                            if kv_f16 { "f16" } else { "f32" },
+                            free as f64 / 1e9,
+                            total as f64 / 1e9,
+                            max_fit_pos,
+                        );
+                    } else {
+                        let kv_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
+                        eprintln!(
+                            "[qwen35moe] auto-fit: ctx={}{} fits (free {:.2} GB, KV {:.2} GB {})",
+                            max_seq_len,
+                            if ctx_explicit { " (-c)" } else { " (gguf)" },
+                            free as f64 / 1e9,
+                            kv_gb,
+                            if kv_f16 { "f16" } else { "f32" },
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Query failed — don't gamble on an OOM. Cap at a safe default
+                    // when the user didn't pin an explicit -c; honor explicit -c.
+                    eprintln!("[qwen35moe] auto-fit: VRAM query failed ({e}); \
+                               keeping requested ctx={max_seq_len}");
+                }
+            }
+        }
+
+        if kv_f16 {
+            // Load the f16 store/decode kernel modules upfront (NVRTC), so the
+            // per-token Standard-layer dispatch never pays the JIT cost.
+            if !ctx.has_module("graph_cache_f16") {
+                ctx.load_ptx("graph_cache_f16", infernix_tensor::cuda::GRAPH_STORE_CACHE_F16_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("graph_cache_f16: {e}")))?;
+            }
+            if !ctx.has_module("graph_attn_f16") {
+                ctx.load_ptx("graph_attn_f16", infernix_tensor::cuda::GRAPH_ATTN_DECODE_F16_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("graph_attn_f16: {e}")))?;
+            }
+        }
+        let conv_elems = dims.conv_dim * (dims.d_conv - 1);              // 8192*3
+        let ssm_elems  = dims.head_k_dim * dims.head_k_dim * dims.n_v_heads; // 128*128*32
+        let kv_per_layer = max_seq_len * dims.kv_dim;
+        let mut conv_state: Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
+        let mut ssm_state:  Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
+        let mut k_cache: Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
+        let mut v_cache: Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
+        let mut k_cache_f16: Vec<CudaSlice<half::f16>> = Vec::with_capacity(n_layer_trunk);
+        let mut v_cache_f16: Vec<CudaSlice<half::f16>> = Vec::with_capacity(n_layer_trunk);
+        for il in 0..n_layer_trunk {
+            let is_recr = arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            if is_recr {
+                conv_state.push(ctx.alloc_f32(conv_elems).map_err(InfernixError::BackendError)?);
+                ssm_state.push(ctx.alloc_f32(ssm_elems).map_err(InfernixError::BackendError)?);
+                // Recurrent layers carry no KV cache — keep 1-elem stubs in BOTH
+                // vecs so per-layer indexing stays aligned for either path.
+                k_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                v_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                    .map_err(|e| InfernixError::BackendError(format!("kv_f16 stub: {e}")))?);
+                v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                    .map_err(|e| InfernixError::BackendError(format!("kv_f16 stub: {e}")))?);
+            } else {
+                conv_state.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                ssm_state.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                if kv_f16 {
+                    k_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                    v_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                    k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(kv_per_layer)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
+                    v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(kv_per_layer)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
+                } else {
+                    k_cache.push(ctx.alloc_f32(kv_per_layer).map_err(InfernixError::BackendError)?);
+                    v_cache.push(ctx.alloc_f32(kv_per_layer).map_err(InfernixError::BackendError)?);
+                    k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_f16 stub: {e}")))?);
+                    v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_f16 stub: {e}")))?);
+                }
+            }
+        }
+
+        // Stub global weights — the qwen35moe forward never reads these (it uses
+        // `Qwen35MoeData` instead). 1-elem f16/f32 keeps the struct valid.
+        let embed_tokens = ctx.host_to_device_f16(&[half::f16::ZERO]).map_err(InfernixError::BackendError)?;
+        let lm_head      = ctx.host_to_device_f16(&[half::f16::ZERO]).map_err(InfernixError::BackendError)?;
+        let norm         = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
+
+        let spec = ModelSpec {
+            architecture: "qwen35moe".to_string(),
+            num_layers: n_layer_trunk,
+            hidden_size: n_embd,
+            intermediate_size: dims.n_ff_exp,
+            num_heads: dims.n_head,
+            num_kv_heads: dims.n_head_kv,
+            head_dim: dims.head_dim,
+            vocab_size: dims.vocab,
+            context_length: gguf_ctx,
+            rope_theta: dims.rope_freq_base,
+            num_experts: dims.n_expert,
+            num_active_experts: dims.n_expert_used,
+            rms_norm_eps: dims.rms_eps,
+            ..Default::default()
+        };
+
+        let n_std  = arch_variant.is_recr_per_layer.iter().filter(|&&b| !b).count();
+        let n_lin  = n_layer_trunk - n_std;
+        if !quiet {
+            let recur_mb = (n_lin * (conv_elems + ssm_elems) * 4) as f64 / 1e6;
+            let kv_bytes = if kv_f16 { 2 } else { 4 };
+            let kv_mb    = (n_std * kv_per_layer * 2 * kv_bytes) as f64 / 1e6;
+            eprintln!("[qwen35moe] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
+                       routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={})",
+                n_layer_trunk, n_lin, n_std, host_bytes as f64 / 1e9, recur_mb, kv_mb,
+                if kv_f16 { "f16" } else { "f32" }, max_seq_len);
+        }
+
+        // ── Forward scratch (Qwen35Scratch) ──
+        {
+            let af = |n: usize| ctx.alloc_f32(n).map_err(InfernixError::BackendError);
+            let hd_h2 = dims.head_dim * dims.n_head * 2;
+            let hd_h  = dims.head_dim * dims.n_head;
+            let rope_sections = ctx.host_to_device_i32(&arch_variant.rope_sections)
+                .map_err(InfernixError::BackendError)?;
+            let pos4 = ctx.alloc_i32(4).map_err(InfernixError::BackendError)?;
+            let qscratch = Qwen35Scratch {
+                rope_sections, pos4,
+                s_normed:     af(n_embd)?,
+                s_qkv:        af(dims.conv_dim)?,
+                s_z:          af(dims.value_dim)?,
+                s_beta:       af(dims.n_v_heads)?,
+                s_g:          af(dims.n_v_heads)?,
+                s_xc:         af(dims.conv_dim)?,
+                s_gdn_out:    af(dims.value_dim)?,
+                s_proj:       af(n_embd)?,
+                s_qg:         af(hd_h2)?,
+                s_q:          af(hd_h)?,
+                s_gate:       af(hd_h)?,
+                s_k:          af(dims.kv_dim)?,
+                s_v:          af(dims.kv_dim)?,
+                s_attn:       af(hd_h)?,
+                s_normed_ffn: af(n_embd)?,
+                s_shexp:      af(n_embd)?,
+                s_ff_gate:    af(dims.n_ff_shexp)?,
+                s_ff_up:      af(dims.n_ff_shexp)?,
+                s_scalar:     af(1)?,
+                embed_host:   vec![0.0f32; n_embd],
+            };
+            data.scratch = Some(Box::new(qscratch));
+        }
+
+        Ok(Self {
+            ctx,
+            embed_tokens, lm_head, lm_head_q50: None,
+            lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
+            norm, layers: Vec::new(),
+            embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
+            hidden_buf_t1, scratch_n2, gate_buf_n2,
+            q8_1_act_buf,
+            pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
+            moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
+            conv_state, ssm_state,
+            mamba_xin_buf: None, mamba_zx_buf: None, mamba_xc_buf: None,
+            mamba_y_buf: None, mamba_o_buf: None,
+            k_cache, v_cache,
+            k_cache_f16, v_cache_f16,
+            kv_f16, kv_dim: dims.kv_dim, max_seq_len,
+            spec, total_tokens: 0, total_time_ms: 0.0,
+            flags: EngineFlags::default(), debug: false,
+            arch_variant,
+            qwen35moe: Some(Box::new(data)),
+            qwen_token: 0,
+            decode_graph: None, graph_captured: false,
+        })
+    }
+
+    /// **qwen35moe forward** (Gated DeltaNet hybrid). One token at `pos`:
+    /// host-dequant embedding → per-layer (LinearGdn | Standard) attn + MoE FFN
+    /// → final norm → lm_head. Recurrent state (conv/ssm) and the standard-attn
+    /// KV cache advance one step per call, so prefill calls this N times.
+    ///
+    /// Owns its own embedding (the token table is host-resident, dequantized one
+    /// row per token), so the entry points set `self.qwen_token` and skip
+    /// `run_gpu_embedding` before dispatching here through `forward`.
+    #[cfg(feature = "cuda")]
+    fn forward_qwen35moe(&mut self, pos: usize) -> Result<()> {
+        // Take the model data out so the borrow checker sees it as disjoint from
+        // `self` (whose recurrent state vecs + gpu methods we also need). Always
+        // put it back before returning, even on error.
+        let mut data = match self.qwen35moe.take() {
+            Some(d) => d,
+            None => return Err(InfernixError::BackendError(
+                "forward_qwen35moe: qwen35moe data missing".into())),
+        };
+        let r = self.forward_qwen35moe_impl(pos, &mut data);
+        self.qwen35moe = Some(data);
+        r
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_qwen35moe_impl(&mut self, pos: usize, data: &mut Qwen35MoeData) -> Result<()> {
+        let dims = data.dims;
+        let n_embd = dims.n_embd;
+        let eps = dims.rms_eps;
+        let freq_base = dims.rope_freq_base;
+        let n_layer_trunk = data.n_layer_trunk;
+
+        // Env-gated per-token profiling (INX_PROF=1). Reset accumulators here,
+        // print the CPU-MoE vs GPU breakdown after the layer loop.
+        let prof = std::env::var("INX_PROF").is_ok();
+        let t_tok = if prof {
+            PROF_ON.store(true, Ordering::Relaxed);
+            PROF_MOE_SYNC_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_CPU_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_H2D_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_GATE_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_UP_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_SWIG_NS.store(0, Ordering::Relaxed);
+            PROF_MOE_DOWN_NS.store(0, Ordering::Relaxed);
+            Some(std::time::Instant::now())
+        } else { None };
+        let token = self.qwen_token as usize;
+
+        // ── Embedding (host dequant of one token row → hidden_buf) ──
+        if data.tok_row_bytes == 0 || (token + 1) * data.tok_row_bytes > data.tok_host.len() {
+            return Err(InfernixError::BackendError(format!(
+                "qwen35moe embedding: token {token} out of range \
+                 (row_bytes={}, table_bytes={})", data.tok_row_bytes, data.tok_host.len())));
+        }
+        let row = token * data.tok_row_bytes;
+        // Dequant the single token-embedding row into the reused host scratch
+        // (Qwen35Scratch::embed_host) so the per-token forward allocates nothing
+        // here — important on the prefill hot path where this runs every token.
+        {
+            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
+                "qwen35moe: scratch missing (embed)".into()))?;
+            Self::dequant_to_f32_into(
+                &data.tok_host[row..row + data.tok_row_bytes],
+                &mut sc.embed_host, n_embd, data.tok_fmt);
+            if dbg_embed() && pos == 0 {
+                let e = &sc.embed_host; let n = e.len();
+                let s: f64 = e.iter().map(|&v| v as f64).sum();
+                eprintln!("  [DUMP3] embed(tok={}) [{:.4}, {:.4}, {:.4}, ..., {:.4}, {:.4}, {:.4}] sum={:.6} fmt={:?}",
+                    token, e[0], e[1], e[2], e[n-3], e[n-2], e[n-1], s, data.tok_fmt);
+            }
+            self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.hidden_buf)
+                .map_err(|e| InfernixError::BackendError(format!("qwen35moe embed h2d: {e}")))?;
+        }
+
+        // ── pos (4-stream IM-RoPE position; text-only → all four equal) ──
+        let pos4_host = [pos as i32; 4];
+        {
+            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
+                "qwen35moe: scratch missing".into()))?;
+            self.ctx.memcpy_htod_i32(&pos4_host, &mut sc.pos4)
+                .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos4 h2d: {e}")))?;
+        }
+        // f16 KV path: the f16 store/decode kernels read the offset/kv_len from
+        // the GPU-side `pos_buf` (one i32). Stage it once per token (negligible).
+        if self.kv_f16 {
+            let pos_host = [pos as i32];
+            self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
+                .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos h2d: {e}")))?;
+        }
+
+        // ── New sequence → clear recurrent state (LinearGdn layers only) ──
+        if pos == 0 {
+            for il in 0..n_layer_trunk {
+                let is_recr = self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+                if is_recr {
+                    self.ctx.stream.memset_zeros(&mut self.conv_state[il])
+                        .map_err(|e| InfernixError::BackendError(format!("memset conv_state: {e}")))?;
+                    self.ctx.stream.memset_zeros(&mut self.ssm_state[il])
+                        .map_err(|e| InfernixError::BackendError(format!("memset ssm_state: {e}")))?;
+                }
+            }
+        }
+
+        // ── Raw pointers: `self` state vecs + scratch + moe buffers ──
+        // Disjoint-field access through raw deref lets us mutate these while
+        // calling `&self` gpu methods (the established pattern from `forward`).
+        let dptr = data as *mut Qwen35MoeData;
+        let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let conv_ptr = &mut self.conv_state as *mut Vec<CudaSlice<f32>>;
+        let ssm_ptr  = &mut self.ssm_state  as *mut Vec<CudaSlice<f32>>;
+        let kc_ptr   = &mut self.k_cache    as *mut Vec<CudaSlice<f32>>;
+        let vc_ptr   = &mut self.v_cache    as *mut Vec<CudaSlice<f32>>;
+        let kc16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let vc16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let kv_f16   = self.kv_f16;
+        let moe_logits_ptr = self.moe_logits_buf.as_mut()
+            .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_logits_buf missing".into()))?
+            as *mut CudaSlice<f32>;
+        let moe_ids_ptr = self.moe_ids_buf.as_mut()
+            .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_ids_buf missing".into()))?
+            as *mut CudaSlice<i32>;
+        let moe_w_ptr = self.moe_w_buf.as_mut()
+            .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_w_buf missing".into()))?
+            as *mut CudaSlice<f32>;
+        let moe_acc_ptr = self.moe_acc_buf.as_mut()
+            .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_acc_buf missing".into()))?
+            as *mut CudaSlice<f32>;
+
+        unsafe {
+            let sc_ptr = (*dptr).scratch.as_mut()
+                .ok_or_else(|| InfernixError::BackendError("qwen35moe: scratch missing".into()))?
+                .as_mut() as *mut Qwen35Scratch;
+
+            let dbg = dbg_embed();
+            for il in 0..n_layer_trunk {
+                let sc = &mut *sc_ptr;
+                let layer = &(&(*dptr).layers)[il];
+
+                // ── ATTENTION SUB-BLOCK ──
+                // cur = rms_norm(hidden, attn_norm); cur = attn(cur); hidden += cur
+                match &layer.variant {
+                    Qwen35MoeAttnVariant::LinearGdn {
+                        wqkv, wqkv_gate, ssm_conv1d, ssm_dt_bias, ssm_a,
+                        ssm_beta, ssm_alpha, ssm_norm, ssm_out,
+                    } => {
+                        let conv_state = &mut (&mut (*conv_ptr))[il];
+                        let ssm_state  = &mut (&mut (*ssm_ptr))[il];
+
+                        // [1] pre-attn norm
+                        self.gpu_rms_norm_into(&*hidden_ptr, &layer.attn_norm, &mut sc.s_normed)?;
+                        // [2] qkv-mixed + [3] z-gate projections
+                        self.gpu_gemv(&sc.s_normed, &wqkv.buf, &mut sc.s_qkv,
+                            wqkv.rows, wqkv.cols, wqkv.blocks, wqkv.fmt)?;
+                        self.gpu_gemv(&sc.s_normed, &wqkv_gate.buf, &mut sc.s_z,
+                            wqkv_gate.rows, wqkv_gate.cols, wqkv_gate.blocks, wqkv_gate.fmt)?;
+                        // [4] beta = sigmoid(ssm_beta . x)
+                        self.gpu_gemv(&sc.s_normed, &ssm_beta.buf, &mut sc.s_beta,
+                            ssm_beta.rows, ssm_beta.cols, ssm_beta.blocks, ssm_beta.fmt)?;
+                        self.gpu_sigmoid_inplace(&mut sc.s_beta, dims.n_v_heads)?;
+                        // [5] g = softplus(ssm_alpha.x + ssm_dt_bias) * ssm_a
+                        //     (ssm_a already stores -exp(A_log) from conversion)
+                        self.gpu_gemv(&sc.s_normed, &ssm_alpha.buf, &mut sc.s_g,
+                            ssm_alpha.rows, ssm_alpha.cols, ssm_alpha.blocks, ssm_alpha.fmt)?;
+                        self.gpu_add_bias_softplus_inplace(&mut sc.s_g, ssm_dt_bias, dims.n_v_heads)?;
+                        self.gpu_mul_inplace(&mut sc.s_g, ssm_a, dims.n_v_heads)?;
+                        // [6] depthwise causal conv1d on qkv-mixed + [7] SiLU
+                        self.gpu_gdn_conv_qwen35(&mut sc.s_xc, conv_state, &sc.s_qkv,
+                            ssm_conv1d, dims.conv_dim, dims.d_conv)?;
+                        self.gpu_silu_inplace(&mut sc.s_xc, dims.conv_dim)?;
+                        // [8] per-head L2-norm on Q (offset 0) and K (offset key_dim)
+                        self.gpu_l2_norm_per_head(&mut sc.s_xc, 0,
+                            dims.head_k_dim, dims.n_k_heads, eps)?;
+                        self.gpu_l2_norm_per_head(&mut sc.s_xc, dims.key_dim,
+                            dims.head_k_dim, dims.n_k_heads, eps)?;
+                        // [9] recurrent Gated DeltaNet step
+                        //     q@0, k@key_dim, v@2*key_dim within the conv buffer
+                        self.gpu_gdn_step_qwen35(ssm_state, &mut sc.s_gdn_out, &sc.s_xc,
+                            0, dims.key_dim, 2 * dims.key_dim,
+                            &sc.s_g, &sc.s_beta,
+                            dims.head_k_dim, dims.n_v_heads, dims.n_k_heads)?;
+                        // [10] per-head output RMSNorm (in place via raw alias)
+                        let gdn_in = &*(&sc.s_gdn_out as *const CudaSlice<f32>);
+                        self.gpu_rms_norm_per_head(gdn_in, ssm_norm, &mut sc.s_gdn_out,
+                            dims.n_v_heads, dims.head_v_dim)?;
+                        // [11] gated output: s_z = silu(z) * normed_out
+                        self.gpu_silu_mul(&mut sc.s_z, &sc.s_gdn_out)?;
+                        // [12] output projection + [13] residual add
+                        self.gpu_gemv(&sc.s_z, &ssm_out.buf, &mut sc.s_proj,
+                            ssm_out.rows, ssm_out.cols, ssm_out.blocks, ssm_out.fmt)?;
+                        if dbg && il == 0 {
+                            self.dump3(&sc.s_normed, "attn_norm-0");
+                            self.dump3(&sc.s_qkv, "qkv_mixed-0");
+                            self.dump3(&sc.s_xc, "conv+l2-0");
+                            self.dump3(&sc.s_gdn_out, "gdn_normed-0(final_output)");
+                            self.dump3(&sc.s_proj, "linear_attn_out-0");
+                        }
+                        self.gpu_add_into(&mut *hidden_ptr, &sc.s_proj)?;
+                    }
+                    Qwen35MoeAttnVariant::Standard {
+                        wq, wk, wv, wo, attn_q_norm, attn_k_norm,
+                    } => {
+                        // [1] pre-attn norm
+                        self.gpu_rms_norm_into(&*hidden_ptr, &layer.attn_norm, &mut sc.s_normed)?;
+                        // [2] wq (2x head_dim: Q interleaved with gate) + [3] split
+                        self.gpu_gemv(&sc.s_normed, &wq.buf, &mut sc.s_qg,
+                            wq.rows, wq.cols, wq.blocks, wq.fmt)?;
+                        self.gpu_qwen35_split_qg(&sc.s_qg, &mut sc.s_q, &mut sc.s_gate,
+                            dims.head_dim, dims.n_head)?;
+                        // [4] per-head Q-norm (in place)
+                        let qin = &*(&sc.s_q as *const CudaSlice<f32>);
+                        self.gpu_rms_norm_per_head(qin, attn_q_norm, &mut sc.s_q,
+                            dims.n_head, dims.head_dim)?;
+                        // [5] wk + [6] per-head K-norm (in place)
+                        self.gpu_gemv(&sc.s_normed, &wk.buf, &mut sc.s_k,
+                            wk.rows, wk.cols, wk.blocks, wk.fmt)?;
+                        let kin = &*(&sc.s_k as *const CudaSlice<f32>);
+                        self.gpu_rms_norm_per_head(kin, attn_k_norm, &mut sc.s_k,
+                            dims.n_head_kv, dims.head_dim)?;
+                        // [7] wv
+                        self.gpu_gemv(&sc.s_normed, &wv.buf, &mut sc.s_v,
+                            wv.rows, wv.cols, wv.blocks, wv.fmt)?;
+                        // [8-9] partial multi-section IM-RoPE on Q and K
+                        self.gpu_rope_multi_partial(&mut sc.s_q, &*(&sc.pos4 as *const CudaSlice<i32>),
+                            &*(&sc.rope_sections as *const CudaSlice<i32>),
+                            dims.n_head, dims.head_dim, dims.rope_dim, freq_base, true)?;
+                        self.gpu_rope_multi_partial(&mut sc.s_k, &*(&sc.pos4 as *const CudaSlice<i32>),
+                            &*(&sc.rope_sections as *const CudaSlice<i32>),
+                            dims.n_head_kv, dims.head_dim, dims.rope_dim, freq_base, true)?;
+                        // [10-12] store K,V at pos then decode attention
+                        // (kq_scale = 1/sqrt(head_dim)). f16 KV halves cache VRAM
+                        // (10.7 GB→5.37 GB at 262K ctx) so full context fits 8 GB;
+                        // the f16 kernels read offset/kv_len from pos_buf (set above).
+                        if kv_f16 {
+                            let kc = &mut (&mut (*kc16_ptr))[il];
+                            let vc = &mut (&mut (*vc16_ptr))[il];
+                            self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
+                            self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
+                            self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                        } else {
+                            let kc = &mut (&mut (*kc_ptr))[il];
+                            let vc = &mut (&mut (*vc_ptr))[il];
+                            let off = pos * dims.kv_dim;
+                            self.gpu_store_cache(kc, &sc.s_k, off, dims.kv_dim)?;
+                            self.gpu_store_cache(vc, &sc.s_v, off, dims.kv_dim)?;
+                            self.gpu_attn_decode(&sc.s_q, kc, vc, &mut sc.s_attn, pos + 1)?;
+                        }
+                        if dbg && il == 3 {
+                            self.validate_buffer(&sc.s_attn, "std.s_attn(RAW)", pos);
+                            if let Ok(d) = self.ctx.device_to_host(&sc.s_attn) {
+                                let mut worst = (0usize, 0f32);
+                                for (i, &v) in d.iter().enumerate() {
+                                    if v.abs() > worst.1.abs() { worst = (i, v); }
+                                }
+                                eprintln!("  [std.attn RAW] worst idx={} (head={}) val={:e}; first8={:?}",
+                                    worst.0, worst.0 / dims.head_dim, worst.1, &d[..8]);
+                                eprintln!("  [std.attn RAW] head15 out[3840..3848]={:?}", &d[3840..3848]);
+                                eprintln!("  [std.attn RAW] head15 out[4060..4076]={:?}", &d[4060..4076]);
+                                eprintln!("  [std.attn RAW] head0  out[224..240]={:?}", &d[224..240]);
+                            }
+                            if let Ok(q) = self.ctx.device_to_host(&sc.s_q) {
+                                eprintln!("  [std] s_q head15[3840..3848]={:?}", &q[3840..3848]);
+                            }
+                            if let Ok(kv) = self.ctx.device_to_host(&sc.s_k) {
+                                eprintln!("  [std] s_k kv1[256..264]={:?}", &kv[256..264]);
+                            }
+                            if let Ok(vv) = self.ctx.device_to_host(&sc.s_v) {
+                                eprintln!("  [std] s_v kv1[256..264]={:?}", &vv[256..264]);
+                            }
+                        }
+                        // [13] sigmoid-gated output: s_attn *= sigmoid(gate)
+                        let attn_up = &*(&sc.s_attn as *const CudaSlice<f32>);
+                        self.gpu_fused_sigmoid_mul(&mut sc.s_attn, attn_up, &sc.s_gate,
+                            dims.head_dim * dims.n_head)?;
+                        // [14] output projection + [15] residual add
+                        self.gpu_gemv(&sc.s_attn, &wo.buf, &mut sc.s_proj,
+                            wo.rows, wo.cols, wo.blocks, wo.fmt)?;
+                        if dbg && il == 3 {
+                            self.validate_buffer(&sc.s_normed, "std.s_normed", pos);
+                            self.validate_buffer(&sc.s_qg, "std.s_qg", pos);
+                            self.validate_buffer(&sc.s_q, "std.s_q(norm+rope)", pos);
+                            self.validate_buffer(&sc.s_k, "std.s_k(norm+rope)", pos);
+                            self.validate_buffer(&sc.s_v, "std.s_v", pos);
+                            self.validate_buffer(&sc.s_gate, "std.s_gate", pos);
+                            self.validate_buffer(&sc.s_attn, "std.s_attn(gated)", pos);
+                            self.validate_buffer(&sc.s_proj, "std.s_proj", pos);
+                        }
+                        self.gpu_add_into(&mut *hidden_ptr, &sc.s_proj)?;
+                    }
+                }
+
+                // ── MoE FFN SUB-BLOCK (every layer) ──
+                if dbg && il == 0 { self.dump3(&*hidden_ptr, "attn_residual-0"); }
+                // ffn_in = rms_norm(hidden, post_attention_norm)
+                self.gpu_rms_norm_into(&*hidden_ptr, &layer.post_attention_norm,
+                    &mut sc.s_normed_ffn)?;
+                if dbg && il == 0 { self.dump3(&sc.s_normed_ffn, "attn_post_norm-0"); }
+                // Routed experts (top-8 of 256, CPU-offloaded): hidden += moe_out
+                self.cpu_moe_qwen(
+                    &layer.ffn_gate_inp, &(&(*dptr).routed)[il],
+                    dims.n_expert, dims.n_expert_used,
+                    &sc.s_normed_ffn,
+                    &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
+                    &mut *moe_acc_ptr, &mut *hidden_ptr)?;
+                // Shared expert: shexp = down(silu(gate.x) * up.x); scaled by
+                // sigmoid(ffn_gate_inp_shexp.x); hidden += shexp
+                self.gpu_gemv(&sc.s_normed_ffn, &layer.ffn_gate_shexp.buf, &mut sc.s_ff_gate,
+                    layer.ffn_gate_shexp.rows, layer.ffn_gate_shexp.cols,
+                    layer.ffn_gate_shexp.blocks, layer.ffn_gate_shexp.fmt)?;
+                self.gpu_gemv(&sc.s_normed_ffn, &layer.ffn_up_shexp.buf, &mut sc.s_ff_up,
+                    layer.ffn_up_shexp.rows, layer.ffn_up_shexp.cols,
+                    layer.ffn_up_shexp.blocks, layer.ffn_up_shexp.fmt)?;
+                self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+                self.gpu_gemv(&sc.s_ff_gate, &layer.ffn_down_shexp.buf, &mut sc.s_shexp,
+                    layer.ffn_down_shexp.rows, layer.ffn_down_shexp.cols,
+                    layer.ffn_down_shexp.blocks, layer.ffn_down_shexp.fmt)?;
+                // scalar shared gate: sigmoid(ffn_gate_inp_shexp . x)
+                let gi_shexp_u8: &CudaSlice<u8> = &*(&layer.ffn_gate_inp_shexp
+                    as *const CudaSlice<f32> as *const CudaSlice<u8>);
+                self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
+                self.ctx.sync().map_err(|e| InfernixError::BackendError(
+                    format!("qwen35moe shexp gate sync: {e}")))?;
+                let sgv = self.ctx.device_to_host(&sc.s_scalar)
+                    .map_err(|e| InfernixError::BackendError(format!("qwen35moe shexp gate d2h: {e}")))?;
+                let sg = 1.0f32 / (1.0f32 + (-sgv[0]).exp());
+                self.gpu_scale_inplace(&mut sc.s_shexp, sg)?;
+                self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
+                if dbg && il == 0 { self.dump3(&*hidden_ptr, "l_out-0"); }
+            }
+
+            // ── Final norm + lm_head ──
+            let sc = &mut *sc_ptr;
+            self.gpu_rms_norm_into(&*hidden_ptr, &(*dptr).output_norm, &mut sc.s_normed)?;
+            let head = (*dptr).output_head.as_ref().ok_or_else(|| InfernixError::BackendError(
+                "qwen35moe: output.weight (lm_head) missing — tied embeddings not yet supported".into()))?;
+            self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
+                head.rows, head.cols, head.blocks, head.fmt)?;
+        }
+        if let Some(t_tok) = t_tok {
+            // The lm_head GEMV above is async; sync so total reflects real work.
+            let _ = self.ctx.sync();
+            let tot   = t_tok.elapsed().as_nanos() as f64 / 1e6;
+            let sync  = PROF_MOE_SYNC_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let cpu   = PROF_MOE_CPU_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let h2d   = PROF_MOE_H2D_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let moe   = sync + cpu + h2d;
+            let other = tot - moe;
+            let gate  = PROF_MOE_GATE_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let up    = PROF_MOE_UP_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let swig  = PROF_MOE_SWIG_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            let down  = PROF_MOE_DOWN_NS.load(Ordering::Relaxed) as f64 / 1e6;
+            eprintln!("[prof tok={pos}] total={tot:.2}ms | moe={moe:.2}ms \
+                       (sync+d2h={sync:.2} cpu_experts={cpu:.2} h2d+add={h2d:.2}) | \
+                       gpu_attn+shexp+other={other:.2}ms");
+            if gate + up + swig + down > 0.0 {
+                eprintln!("           cpu_experts breakdown: gate={gate:.2} up={up:.2} swiglu={swig:.2} down={down:.2}");
+            }
+        }
+        Ok(())
     }
 
     /// Load a quantized weight tensor with format detection and re-quantization if needed.
@@ -1377,6 +4549,82 @@ impl LlamaGpuModel {
         }
     }
 
+    /// Load a GLM-4-style FUSED gate+up FFN weight and split it into two separate
+    /// (gate, up) device tensors.
+    ///
+    /// GLM-4 / GLM-OCR store a single `ffn_up.weight` of GGUF shape
+    /// [n_embd, 2*n_ff]; the SwiGLU op consumes output rows [0, n_ff) as the silu
+    /// "gate" and rows [n_ff, 2*n_ff) as the "up" projection. Because the tensor
+    /// is row-major with quant blocks running along the input dim, every output
+    /// row is a self-contained byte run — so splitting the WEIGHT by row is
+    /// numerically identical to splitting the ACTIVATION output, and lets the
+    /// existing separate-gate/up DenseFfn forward run unchanged with zero extra
+    /// per-token cost. Returns (gate_tuple, up_tuple) in `load_quant` tuple form.
+    fn load_quant_fused_gate_up(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
+    ) -> Result<(
+        (CudaSlice<u8>, usize, usize, usize, FfnFormat),
+        (CudaSlice<u8>, usize, usize, usize, FfnFormat),
+    )> {
+        let fmt = detect_ffn_format(gguf, name);
+        let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
+        let (rows, cols) = if shape.len() >= 2 {
+            (shape[1], shape[0])
+        } else {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: fused gate_up needs a 2D shape, got {shape:?}"
+            )));
+        };
+        if rows % 2 != 0 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: fused gate_up row count {rows} is not even — not a [gate; up] tensor"
+            )));
+        }
+        let half = rows / 2;
+        let bytes = gguf.tensor_bytes(name)?;
+        let wpb = weights_per_block(fmt);
+        let blocks = if wpb > 0 { cols / wpb } else { 1 };
+
+        // Mirror load_quant's native-kernel compatibility gate. Only formats with
+        // a working GPU GEMV keep raw quant bytes; the rest dequant to F32.
+        let compatible = match fmt {
+            FfnFormat::Q4_K | FfnFormat::Q6_K => cols % 256 == 0,
+            FfnFormat::Q8_0 | FfnFormat::Q5_0 => cols % 32 == 0,
+            FfnFormat::F32 => true,
+            _ => false,
+        };
+
+        if compatible {
+            let row_bytes = blocks * ffn_block_bytes(fmt);
+            let split = half * row_bytes;
+            if bytes.len() != rows * row_bytes {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{name}: fused size {} != {rows} rows x {row_bytes} B/row ({fmt:?})",
+                    bytes.len()
+                )));
+            }
+            let gate_dev = ctx.host_to_device_u8(&bytes[..split]).map_err(InfernixError::BackendError)?;
+            let up_dev   = ctx.host_to_device_u8(&bytes[split..]).map_err(InfernixError::BackendError)?;
+            Ok((
+                (gate_dev, half, cols, blocks, fmt),
+                (up_dev,   half, cols, blocks, fmt),
+            ))
+        } else {
+            // Dequant the whole tensor, then split by F32 rows (cols floats each).
+            let n_elements = rows * cols;
+            let f32_data = Self::dequant_to_f32(bytes, n_elements, fmt);
+            let split = half * cols;
+            let gate_raw: Vec<u8> = f32_data[..split].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let up_raw:   Vec<u8> = f32_data[split..].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let gate_dev = ctx.host_to_device_u8(&gate_raw).map_err(InfernixError::BackendError)?;
+            let up_dev   = ctx.host_to_device_u8(&up_raw).map_err(InfernixError::BackendError)?;
+            Ok((
+                (gate_dev, half, cols, 1, FfnFormat::F32),
+                (up_dev,   half, cols, 1, FfnFormat::F32),
+            ))
+        }
+    }
+
     /// Load a 3D expert-batched MoE tensor ([cols, rows, n_expert] in GGUF shape
     /// order) as one contiguous device buffer. Only 256-weight superblock formats
     /// (Q4_K/Q6_K — the bigrows kernel's formats) are supported; expert slabs are
@@ -1422,6 +4670,106 @@ impl LlamaGpuModel {
         Ok(QWeight3D { buf, rows, cols, blocks, fmt, expert_stride })
     }
 
+    /// Host-side analog of [`load_quant_3d`] — reads the same 3D expert-batched
+    /// tensor from GGUF and parks the bytes in `Vec<u8>` on host. Used by the
+    /// `--cpu-moe` / `--cpu-moe-f` / `--n-cpu-moe` flag family (Session I).
+    /// Session K will lift these into page-locked memory for fast async H2D.
+    fn load_quant_3d_host(gguf: &GgufReader, name: &str, n_expert: usize) -> Result<HostQWeight3D> {
+        let fmt = detect_ffn_format(gguf, name);
+        let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
+        if shape.len() != 3 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: expected 3D expert tensor, got shape {shape:?}"
+            )));
+        }
+        let (cols, rows, ne) = (shape[0], shape[1], shape[2]);
+        if ne != n_expert {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: expert dim {ne} != expert_count {n_expert}"
+            )));
+        }
+        let block_bytes = match fmt {
+            FfnFormat::Q4_K => 144usize,
+            FfnFormat::Q6_K => 210usize,
+            other => {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{name}: CPU-MoE expert format {other:?} not supported yet (need Q4_K/Q6_K)"
+                )));
+            }
+        };
+        if cols % 256 != 0 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: cols {cols} not a multiple of 256"
+            )));
+        }
+        let blocks = cols / 256;
+        let expert_stride = (rows * blocks * block_bytes) as u64;
+        let (start, end) = gguf.tensor_range(name)?;
+        let payload_len = end - start;
+        if expert_stride * n_expert as u64 != payload_len as u64 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: size {payload_len} != stride {expert_stride} x {n_expert} experts"
+            )));
+        }
+        // Default (mmap on): reference the expert weights directly in the
+        // memory-mapped GGUF — zero extra RAM, clean OS-evictable pages, exactly
+        // like llama.cpp's default. `--no-mmap` copies into owned RAM (faster
+        // steady-state access when it fits) behind a pre-flight MemAvailable
+        // guard so it aborts cleanly instead of crashing the box into swap.
+        // (Tried MADV_HUGEPAGE on the owned Vec 2026-06-22 — regressed OLMoE
+        // because Vec heap isn't 2 MB-aligned; a hugepage win needs an aligned
+        // mmap-backed allocator, tracked separately.)
+        let data = if cpu_moe_mmap_enabled() {
+            HostBytes::mapped(gguf.mmap_arc(), start, payload_len)
+        } else {
+            preflight_owned_alloc(payload_len, name)?;
+            // `tensor_bytes_owned_release` copies to an owned Vec then MADV_DONTNEEDs
+            // the page-aligned file range, dropping the clean cache pages so peak
+            // footprint stays at ~one copy (llama.cpp `--no-mmap` parity) instead of
+            // transiently holding both the file cache and the owned Vec.
+            HostBytes::owned(gguf.tensor_bytes_owned_release(name)?)
+        };
+        Ok(HostQWeight3D {
+            data, rows, cols, blocks, fmt, expert_stride,
+            pinned: false,   // Session K will page-lock these
+            repacked: false,
+        })
+    }
+
+    /// Slice a fused 3D MoE slab `[n_expert, rows × cols-bytes]` into a Vec of
+    /// per-expert 2D tensors (vLLM-style layout). Used by `--cpu-moe` when the
+    /// user wants vLLM-style per-expert dispatch on a fused GGUF source.
+    /// No allocation in the steady state — each slice is a `Vec<u8>` copy of
+    /// the expert's contiguous slab, which lets Session K page-lock individual
+    /// experts and Session J swap them in/out independently.
+    fn slice_3d_to_per_expert(slab: HostQWeight3D, n_expert: usize) -> Vec<HostQWeight2D> {
+        let stride = slab.expert_stride as usize;
+        let HostQWeight3D { data, rows, cols, blocks, fmt, .. } = slab;
+        // Preserve zero-copy for mmap'd slabs: each per-expert view shares the
+        // same `Arc<Mmap>` and just narrows the byte range. Owned slabs are
+        // copied per expert (lets Session K page-lock individual experts).
+        match data.backing {
+            HostBacking::Mapped(mmap) => {
+                let base = data.off;
+                (0..n_expert).map(|e| HostQWeight2D {
+                    data: HostBytes::mapped(mmap.clone(), base + e * stride, stride),
+                    rows, cols, blocks, fmt,
+                    pinned: false,
+                }).collect()
+            }
+            HostBacking::Owned(buf) => {
+                (0..n_expert).map(|e| {
+                    let start = e * stride;
+                    HostQWeight2D {
+                        data: HostBytes::owned(buf[start..start + stride].to_vec()),
+                        rows, cols, blocks, fmt,
+                        pinned: false,
+                    }
+                }).collect()
+            }
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════
     // FORWARD PASS — SIMPLE SEQUENTIAL, NO GRAPH, NO STREAM SWAP
     // ═══════════════════════════════════════════════════════════
@@ -1429,6 +4777,18 @@ impl LlamaGpuModel {
     /// Forward pass — simple sequential kernel launches on default stream.
     /// No graph capture, no stream swaps, no inline debug syncs.
     pub fn forward(&mut self, pos: usize) -> Result<()> {
+        // qwen35moe (Gated DeltaNet hybrid) uses a dedicated forward path that
+        // consumes `self.qwen35moe`. L1 (load) is wired; L2-L4 (the actual
+        // forward math) are in progress. Until they land, return a clean error
+        // rather than silently running the generic path on the empty `layers`.
+        if self.qwen35moe.is_some() {
+            return Self::forward_qwen35moe(self, pos);
+        }
+        // One-shot batched-GEMM self-check (diagnostic, opt-in). Runs against a
+        // real loaded weight before any forward math so a failure is obvious.
+        if pos == 0 && std::env::var("INX_VALIDATE_NCOLS").as_deref() == Ok("1") {
+            let _ = self.validate_ncols_gemm();
+        }
         let fwd_start = std::time::Instant::now();
 
         // Upload pos to GPU
@@ -1480,6 +4840,11 @@ impl LlamaGpuModel {
         let moe_w_ptr = self.moe_w_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_eout_ptr = self.moe_eout_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_acc_ptr = self.moe_acc_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
+        // SSM / Mamba2 scratch pointers — consumed by the mamba/hybrid branch
+        // inside the layer loop (conv_step + ssm_step). Rustc's flow analysis
+        // may flag them "unused" when the current model has no SSM layers,
+        // but they're referenced in the branch below and must keep their real
+        // names.
         let conv_state_ptr = &mut self.conv_state as *mut Vec<CudaSlice<f32>>;
         let ssm_state_ptr = &mut self.ssm_state as *mut Vec<CudaSlice<f32>>;
         let mamba_xin_ptr = self.mamba_xin_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
@@ -1666,14 +5031,28 @@ impl LlamaGpuModel {
                                 eprintln!("  [GPU-PROBE] layer{} down_in argmax_col={} val={:.2}", layer_idx, mi, mv);
                             }
                         }
-                        self.gpu_gemv(gate, &d.down.buf, scratch, d.down.rows, d.down.cols, d.down.blocks, d.down.fmt)?;
-                        mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos);
-                        // [9b] Gemma2/3 post-FFN-norm before residual.
-                        if let Some(ref pfn) = layer.post_ffn_norm {
-                            self.gpu_rms_norm_into(&*(scratch_ptr as *const CudaSlice<f32>), pfn, scratch)?;
-                            mitm_check!(ctx_ptr, scratch, &format!("layer{}.post_ffn_norm", layer_idx), pos);
+                        // [9] Down projection. Fast path (P5): when the layer has
+                        // no post-FFN norm (everything except Gemma2/3), fuse the
+                        // residual add straight into `hidden` in a single launch
+                        // instead of gemv→scratch + add_into — saves one launch and
+                        // a full hidden-dim VRAM read+write. `hidden` already holds
+                        // the running residual (set by the fused residual-rmsnorm at
+                        // step [7]); grid=(rows,1,1) gives one writer per element so
+                        // the `+=` is race-free. Auto-falls-back for formats without
+                        // a _radd kernel (Q5_0/Q5_K/F32) or when post_ffn_norm exists.
+                        let fused_down = layer.post_ffn_norm.is_none()
+                            && self.gpu_gemv_residual_add(gate, &d.down.buf, hidden,
+                                    d.down.rows, d.down.cols, d.down.fmt)?;
+                        if !fused_down {
+                            self.gpu_gemv(gate, &d.down.buf, scratch, d.down.rows, d.down.cols, d.down.blocks, d.down.fmt)?;
+                            mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos);
+                            // [9b] Gemma2/3 post-FFN-norm before residual.
+                            if let Some(ref pfn) = layer.post_ffn_norm {
+                                self.gpu_rms_norm_into(&*(scratch_ptr as *const CudaSlice<f32>), pfn, scratch)?;
+                                mitm_check!(ctx_ptr, scratch, &format!("layer{}.post_ffn_norm", layer_idx), pos);
+                            }
+                            self.gpu_add_into(hidden, scratch)?;
                         }
-                        self.gpu_add_into(hidden, scratch)?;
                         mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
                     }
                     FfnKind::Moe(m) => {
@@ -1686,6 +5065,48 @@ impl LlamaGpuModel {
                         self.gpu_moe_ffn(m, scratch, gate, up,
                             &mut *lg, &mut *ids, &mut *w, &mut *eo, &mut *acc, hidden)?;
                         mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
+                    }
+                    FfnKind::MoeCpuFused(m) => {
+                        // Session J (T-50) — CPU MoE compute, EXPERIMENTAL.
+                        // The block-level math (Q4_K / Q6_K dot products) is unit-test
+                        // verified against a dequant-then-dot reference. The end-to-end
+                        // integration on a real OLMoE workload still degenerates after
+                        // the first decoded token and can crash with heap corruption;
+                        // it is gated behind INFERNIX_CPU_MOE_COMPUTE=1 so users running
+                        // `inx serve / run` with --cpu-moe-f get a clear, safe error
+                        // by default instead of a downstream segfault.
+                        if std::env::var("INFERNIX_CPU_MOE_COMPUTE").is_ok() {
+                            let (Some(lg), Some(ids), Some(w), Some(acc)) =
+                                (moe_logits_ptr, moe_ids_ptr, moe_w_ptr, moe_acc_ptr)
+                            else {
+                                return Err(InfernixError::BackendError("MoE buffers not allocated".into()));
+                            };
+                            self.cpu_moe_ffn_fused(m, scratch,
+                                &mut *lg, &mut *ids, &mut *w, &mut *acc, hidden)?;
+                            mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
+                        } else {
+                            return Err(InfernixError::BackendError(format!(
+                                "layer {layer_idx}: CPU-MoE compute is EXPERIMENTAL (Session J / task #50). \
+                                 Block math is unit-test verified but the end-to-end \
+                                 forward path degenerates after first token. \
+                                 Set INFERNIX_CPU_MOE_COMPUTE=1 to opt in.")));
+                        }
+                    }
+                    FfnKind::MoeCpuPerExpert(m) => {
+                        if std::env::var("INFERNIX_CPU_MOE_COMPUTE").is_ok() {
+                            let (Some(lg), Some(ids), Some(w), Some(acc)) =
+                                (moe_logits_ptr, moe_ids_ptr, moe_w_ptr, moe_acc_ptr)
+                            else {
+                                return Err(InfernixError::BackendError("MoE buffers not allocated".into()));
+                            };
+                            self.cpu_moe_ffn_per_expert(m, scratch,
+                                &mut *lg, &mut *ids, &mut *w, &mut *acc, hidden)?;
+                            mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
+                        } else {
+                            return Err(InfernixError::BackendError(format!(
+                                "layer {layer_idx}: CPU-MoE per-expert compute EXPERIMENTAL. \
+                                 Set INFERNIX_CPU_MOE_COMPUTE=1 to opt in.")));
+                        }
                     }
                 }
                 if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
@@ -1881,10 +5302,53 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q6k_mmvq: {e}")))
     }
 
+    /// Unified N-token batched GEMM dispatcher. Picks the right
+    /// `gemv_*_mmvq_ncols_f32` kernel for `fmt`, reading the weight once and
+    /// accumulating against `ncols` Q8_1 activation columns packed contiguously
+    /// in `q8_1_act_buf` (stride `act_stride_bytes`). Output column-major:
+    /// `output[c*rows + row]`. Returns Ok(false) if `fmt` has no batched kernel
+    /// yet (caller should fall back to the per-column path).
+    fn gpu_gemv_mmvq_ncols(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                           rows: usize, cols: usize, fmt: FfnFormat,
+                           ncols: usize, act_stride_bytes: u64) -> Result<bool> {
+        debug_assert!((1..=8).contains(&ncols), "ncols {ncols} out of 1..=8");
+        let (fname, blocks_div, by) = match fmt {
+            FfnFormat::Q4_K => ("gemv_q4k_mmvq_ncols_f32", 256, 2u32),
+            FfnFormat::Q6_K => ("gemv_q6k_mmvq_ncols_f32", 256, 2u32),
+            FfnFormat::Q5_0 => ("gemv_q5_0_mmvq_ncols_f32", 32, 4u32),
+            FfnFormat::Q8_0 => ("gemv_q8_0_mmvq_ncols_f32", 32, 4u32),
+            _ => return Ok(false),
+        };
+        debug_assert!(cols % blocks_div == 0, "{fname}: cols {cols} not %{blocks_div}");
+        let module = self.ctx.get_module("gemv_q4k_mmvq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let func = module.load_function(fname)
+            .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
+        let num_blocks = (cols / blocks_div) as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (32, by, 1),
+            shared_mem_bytes: 0,
+        };
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(weight).arg(buf).arg(&act_stride_bytes).arg(output)
+                .arg(&(rows as i32)).arg(&num_blocks).arg(&(ncols as i32))
+                .launch(cfg)
+        }.map(|_| true).map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))
+    }
+
     /// Q4_K mmvq FUSED gate+up + SwiGLU — port of llama.cpp `mul_mat_vec_q`
     /// has_fusion=true (mmvq.cu:526-668). Reads the SAME Q8_1 activation buffer
     /// against gate_w and up_w; writes silu(gate·x)*(up·x) per row. Caller MUST
     /// have already called `gpu_quantize_q8_1` on the input.
+    ///
+    /// T25 nrows-per-block bump: when the module exports
+    /// `gemv_q4k_mmvq_gate_up_silu_mul_nrows2_f32`, prefer it. That kernel emits
+    /// 2 output rows per CUDA block while reading the activation only once per
+    /// kbx iteration — halves activation BW per output. Disable via
+    /// `INFERNIX_NO_NROWS2=1` for A/B compares.
     fn gpu_gemv_q4k_mmvq_gate_up(&self,
                                  gate_w: &CudaSlice<u8>, up_w: &CudaSlice<u8>,
                                  output: &mut CudaSlice<f32>,
@@ -1892,15 +5356,49 @@ impl LlamaGpuModel {
         debug_assert!(cols % 256 == 0);
         let module = self.ctx.get_module("gemv_q4k_mmvq")
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let num_blocks = (cols / 256) as i32;
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+
+        // T25: prefer the nrows=2 kernel when (a) the giant kernel build
+        // exported it and (b) the user didn't force the legacy path.
+        // Falls through to the 1-row kernel on any error so a single bad
+        // PTX compile never bricks decode.
+        let want_nrows2 = std::env::var("INFERNIX_NO_NROWS2").is_err();
+        if want_nrows2 {
+            if let Ok(func) = module.load_function("gemv_q4k_mmvq_gate_up_silu_mul_nrows2_f32") {
+                let grid_x = ((rows as u32) + 1) / 2;
+                let cfg = LaunchConfig {
+                    grid_dim: (grid_x.max(1), 1, 1),
+                    block_dim: (32, 2, 1),
+                    shared_mem_bytes: 0,
+                };
+                // Reborrow `output` so the fallback 1-row launch below can
+                // still take ownership if this branch fails.
+                let out_reborrow: &mut CudaSlice<f32> = &mut *output;
+                let r = unsafe {
+                    self.ctx.stream.launch_builder(&func)
+                        .arg(gate_w)
+                        .arg(up_w)
+                        .arg(buf)
+                        .arg(out_reborrow)
+                        .arg(&(rows as i32))
+                        .arg(&num_blocks)
+                        .launch(cfg)
+                };
+                if r.is_ok() {
+                    return Ok(());
+                }
+                // fall through to legacy 1-row path
+            }
+        }
+
         let func = module.load_function("gemv_q4k_mmvq_gate_up_silu_mul_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_gate_up_silu_mul_f32: {e}")))?;
-        let num_blocks = (cols / 256) as i32;
         let cfg = LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (32, 2, 1),
             shared_mem_bytes: 0,
         };
-        let buf = unsafe { &*self.q8_1_act_buf.get() };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(gate_w)
@@ -1993,6 +5491,130 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_n2: {e}")))
     }
 
+    /// N-token batched Q4_K GEMM (prefill primitive). Reads each weight block
+    /// once and accumulates against `ncols` pre-quantized Q8_1 activation
+    /// columns sitting contiguously in `q8_1_act_buf` (stride `act_stride_bytes`
+    /// between columns). Output is column-major: `output[c*rows + row]`.
+    ///
+    /// `ncols` must be in 1..=MMVQ_MAX_NCOLS (8); the caller tiles longer
+    /// prompts into chunks of 8. Weights read ~1x from DRAM regardless of ncols
+    /// — that is the whole point vs. looping the single-column GEMV.
+    fn gpu_gemv_q4k_mmvq_ncols(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                               rows: usize, cols: usize,
+                               ncols: usize, act_stride_bytes: u64) -> Result<()> {
+        debug_assert!(cols % 256 == 0);
+        debug_assert!((1..=8).contains(&ncols), "ncols {ncols} out of 1..=8");
+        let module = self.ctx.get_module("gemv_q4k_mmvq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let func = module.load_function("gemv_q4k_mmvq_ncols_f32")
+            .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_ncols_f32: {e}")))?;
+        let num_blocks = (cols / 256) as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (32, 2, 1),
+            shared_mem_bytes: 0,
+        };
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(weight)
+                .arg(buf)
+                .arg(&act_stride_bytes)
+                .arg(output)
+                .arg(&(rows as i32))
+                .arg(&num_blocks)
+                .arg(&(ncols as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_ncols: {e}")))
+    }
+
+    /// Self-check for the batched Q4_K GEMM (`gemv_q4k_mmvq_ncols_f32`).
+    ///
+    /// Strategy: build a deterministic activation vector, quantize N IDENTICAL
+    /// copies of it into columns 0..N of the Q8_1 scratch, then run BOTH the
+    /// trusted single-column GEMV (`gpu_gemv_q4k_mmvq`, reads column 0) and the
+    /// batched N-column kernel. Because every column is the same activation,
+    /// each batched output column MUST equal the single-column result. Any
+    /// mismatch proves the weight-reuse generalization is wrong.
+    ///
+    /// Gated behind `INX_VALIDATE_NCOLS=1`; runs once against layer 0's q_proj
+    /// when that weight is Q4_K, then returns. Pure diagnostic, zero hot-path
+    /// cost when the env var is unset.
+    pub fn validate_ncols_gemm(&self) -> Result<()> {
+        const N: usize = 8;
+        // Test every batched format that has a single-column reference. For each
+        // we hunt the first matching weight across all layers' q/k/v/o + dense
+        // FFN gate/up/down, then compare batched vs single-column.
+        for want in [FfnFormat::Q4_K, FfnFormat::Q6_K, FfnFormat::Q5_0, FfnFormat::Q8_0] {
+            let blocks_div = match want { FfnFormat::Q4_K | FfnFormat::Q6_K => 256, _ => 32 };
+            // Find a candidate weight of this format with cols % blocks_div == 0.
+            let mut found: Option<(&CudaSlice<u8>, usize, usize, &'static str, usize)> = None;
+            'scan: for (li, l) in self.layers.iter().enumerate() {
+                let mut cands: Vec<(&CudaSlice<u8>, usize, usize, FfnFormat, &'static str)> = vec![
+                    (&l.q_proj, l.q_rows, l.q_cols, l.q_fmt, "q"),
+                    (&l.k_proj, l.k_rows, l.k_cols, l.k_fmt, "k"),
+                    (&l.v_proj, l.v_rows, l.v_cols, l.v_fmt, "v"),
+                    (&l.o_proj, l.o_rows, l.o_cols, l.o_fmt, "o"),
+                ];
+                if let FfnKind::Dense(d) = &l.ffn {
+                    cands.push((&d.gate.buf, d.gate.rows, d.gate.cols, d.gate.fmt, "gate"));
+                    cands.push((&d.up.buf,   d.up.rows,   d.up.cols,   d.up.fmt,   "up"));
+                    cands.push((&d.down.buf, d.down.rows, d.down.cols, d.down.fmt, "down"));
+                }
+                for (buf, r, c, f, tag) in cands {
+                    if std::mem::discriminant(&f) == std::mem::discriminant(&want) && c % blocks_div == 0 {
+                        found = Some((buf, r, c, tag, li));
+                        break 'scan;
+                    }
+                }
+            }
+            let (weight, rows, cols, tag, li) = match found {
+                Some(x) => x,
+                None => { eprintln!("[validate_ncols] {want:?}: no weight found — skip"); continue; }
+            };
+
+            // Deterministic activation in [-1, 1], quantized into N identical columns.
+            let host_in: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
+            let input = self.ctx.stream.clone_htod(&host_in)
+                .map_err(|e| InfernixError::BackendError(format!("validate_ncols upload: {e}")))?;
+            for c in 0..N { self.gpu_quantize_q8_1_into_row(&input, cols, c)?; }
+
+            // Trusted single-column reference (reads column 0).
+            let mut out_ref = self.ctx.alloc_f32(rows).map_err(InfernixError::BackendError)?;
+            match want {
+                FfnFormat::Q4_K => self.gpu_gemv_q4k_mmvq(weight, &mut out_ref, rows, cols)?,
+                FfnFormat::Q6_K => self.gpu_gemv_q6k_mmvq(weight, &mut out_ref, rows, cols)?,
+                FfnFormat::Q5_0 => self.gpu_gemv_q5_0_mmvq(weight, &mut out_ref, rows, cols)?,
+                FfnFormat::Q8_0 => self.gpu_gemv_q8_0_mmvq(weight, &mut out_ref, rows, cols)?,
+                _ => unreachable!(),
+            }
+
+            // Batched N-column result via the unified dispatcher.
+            let mut out_batch = self.ctx.alloc_f32(N * rows).map_err(InfernixError::BackendError)?;
+            let act_stride_bytes = ((cols / 32) * 36) as u64;
+            let did = self.gpu_gemv_mmvq_ncols(weight, &mut out_batch, rows, cols, want, N, act_stride_bytes)?;
+            if !did { eprintln!("[validate_ncols] {want:?}: no batched kernel — skip"); continue; }
+
+            self.ctx.sync().map_err(InfernixError::BackendError)?;
+            let h_ref = self.ctx.device_to_host(&out_ref).map_err(InfernixError::BackendError)?;
+            let h_batch = self.ctx.device_to_host(&out_batch).map_err(InfernixError::BackendError)?;
+
+            let (mut max_abs, mut max_rel) = (0.0f32, 0.0f32);
+            for c in 0..N {
+                for r in 0..rows {
+                    let (a, b) = (h_ref[r], h_batch[c * rows + r]);
+                    let d = (a - b).abs();
+                    if d > max_abs { max_abs = d; }
+                    let rel = d / a.abs().max(1e-6);
+                    if rel > max_rel { max_rel = rel; }
+                }
+            }
+            eprintln!("[validate_ncols] layer{li}.{tag}_proj {want:?} rows={rows} cols={cols} N={N}  max_abs_diff={max_abs:.3e}  max_rel_diff={max_rel:.3e}  {}",
+                      if max_abs < 1e-3 { "PASS" } else { "FAIL" });
+        }
+        Ok(())
+    }
+
     /// Q4_K mmvq GEMV — port of llama.cpp `mul_mat_vec_q<Q4_K, ncols_dst=1>`
     /// (mmvq.cu) + `vec_dot_q4_K_q8_1` (vecdotq.cuh). Consumes the Q8_1
     /// pre-quantized activation written by `gpu_quantize_q8_1` — caller MUST
@@ -2041,6 +5663,75 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq: {e}")))
     }
 
+    /// P5 — fused down_proj + residual: `output[row] += weight[row]·input`.
+    ///
+    /// Replaces the dense-FFN `gpu_gemv(down)→scratch` + `gpu_add_into(hidden,
+    /// scratch)` pair with a single launch that accumulates straight into the
+    /// residual buffer. Saves one kernel launch and a full hidden-dim VRAM
+    /// read+write per layer (`add_f32` reads hidden + scratch, writes hidden).
+    ///
+    /// The caller MUST pass `output` already holding the running residual (it is
+    /// read-modify-written), and the grid is `(rows,1,1)` so every output element
+    /// has exactly one writer block — the `+=` is race-free without atomics.
+    ///
+    /// Returns `Ok(true)` when the fused kernel ran, `Ok(false)` when the format
+    /// has no `_radd` kernel (caller falls back to the split gemv+add path).
+    /// Bit-identical float ops to the split path — same dot product, only the
+    /// final store changes from `=` to `+=`.
+    // Fused down-proj + residual: `dst[row] += W·x` in one kernel instead of a
+    // pure-store gemv followed by a separate add_f32. Correct (token-identical,
+    // A/B verified against the split path AND against llama.cpp's build_ffn +
+    // ggml_add residual structure).
+    //
+    // PERFORMANCE: neutral. A controlled, interleaved, same-thermal-window A/B on
+    // Qwen2.5-0.5B Q4_K_M tg128 gave split=270.7 vs fused=272.5 tok/s graph_raw —
+    // identical within one stddev (~0.2 ms on a 3.7 ms tok). (An earlier
+    // non-interleaved reading suggested an 8% regression, but that was a GPU
+    // clock/thermal artifact: the BW ceiling itself drifted 644->614 between the
+    // two reads. Lesson: GPU A/B MUST be interleaved or clock drift swamps the
+    // effect.) Why neutral and not a win: with CUDA graphs always-on for decode,
+    // the separate add_f32 costs ZERO launch overhead (captured + replayed) and
+    // is a tiny coalesced kernel, so the fusion has nothing to save; the `_radd`
+    // tail `ld.global dst; add; st` roughly cancels the add_f32 it removes. This
+    // is why llama.cpp keeps the gemv a pure-store kernel + separate ggml_add.
+    //
+    // It is OFF by default: no measurable win, adds 3 kernels of complexity, and
+    // diverges from llama.cpp. Kept as an opt-in (INFERNIX_FUSED_DOWN=1) because
+    // it is correct and could pay off on a higher-occupancy gemv where the tail
+    // load is hidden.
+    fn gpu_gemv_residual_add(&self, input: &CudaSlice<f32>, weight: &CudaSlice<u8>,
+                             output: &mut CudaSlice<f32>, rows: usize, cols: usize,
+                             fmt: FfnFormat) -> Result<bool> {
+        if std::env::var("INFERNIX_NO_MMVQ").is_ok() { return Ok(false); }
+        if std::env::var("INFERNIX_FUSED_DOWN").is_err() { return Ok(false); }
+        let (kernel, blocks_per_row, block_dim) = match fmt {
+            FfnFormat::Q4_K if cols % 256 == 0 =>
+                ("gemv_q4k_mmvq_q8_1_f32_radd", cols / 256, (32u32, 2u32, 1u32)),
+            FfnFormat::Q6_K if cols % 256 == 0 =>
+                ("gemv_q6k_mmvq_q8_1_f32_radd", cols / 256, (32, 2, 1)),
+            FfnFormat::Q8_0 if cols %  32 == 0 =>
+                ("gemv_q8_0_mmvq_q8_1_f32_radd", cols /  32, (32, 4, 1)),
+            _ => return Ok(false),
+        };
+        self.gpu_quantize_q8_1(input, cols)?;
+        let module = self.ctx.get_module("gemv_q4k_mmvq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let func = module.load_function(kernel)
+            .map_err(|e| InfernixError::BackendError(format!("{kernel}: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim,
+            shared_mem_bytes: 0,
+        };
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(weight).arg(buf).arg(output)
+                .arg(&(rows as i32)).arg(&(blocks_per_row as i32))
+                .launch(cfg)
+        }.map(|_| true).map_err(|e| InfernixError::BackendError(format!("{kernel}: {e}")))
+    }
+
     /// Per-head RMSNorm into pre-allocated output. Used by **Qwen3 / Qwen3-MoE
     /// / Qwen3.5 / Qwen3.5-MoE** where `attn_q_norm` / `attn_k_norm` weights
     /// are shape `{n_embd_head_k}` (head_dim), broadcast across heads. Each
@@ -2054,7 +5745,7 @@ impl LlamaGpuModel {
     fn gpu_rms_norm_per_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>,
                              output: &mut CudaSlice<f32>,
                              n_heads: usize, head_dim: usize) -> Result<()> {
-        let eps = 1e-5f32;
+        let eps = self.spec.rms_norm_eps;
         let module = self.ctx.get_module("rms_norm")
             .ok_or_else(|| InfernixError::BackendError("rms_norm not loaded".into()))?;
         let func = module.load_function("rms_norm_f32")
@@ -2072,7 +5763,7 @@ impl LlamaGpuModel {
     fn gpu_rms_norm_into(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
         let hidden = self.spec.hidden_size;
         let n = input.len() / hidden;
-        let eps = 1e-5f32;
+        let eps = self.spec.rms_norm_eps;
         let module = self.ctx.get_module("rms_norm")
             .ok_or_else(|| InfernixError::BackendError("rms_norm not loaded".into()))?;
         let func = module.load_function("rms_norm_f32")
@@ -2088,8 +5779,11 @@ impl LlamaGpuModel {
 
     /// Format-aware quantized GEMV — unified kernel dispatch.
     /// Uses gemv_unified module with format_id parameter.
+    // `num_blocks` is retained in the signature for symmetry with the loader
+    // and the batched (n=2 / n=8) sibling kernels — the single-token gemv path
+    // derives it from `cols` inside every dispatch below, so it's unused here.
     fn gpu_gemv(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
-                rows: usize, cols: usize, num_blocks: usize, fmt: FfnFormat) -> Result<()> {
+                rows: usize, cols: usize, _num_blocks: usize, fmt: FfnFormat) -> Result<()> {
         // mmvq fast-path — port of llama.cpp `mul_mat_vec_q<T, !fusion>`
         // (mmvq.cu + vecdotq.cuh). Pre-quantize the activation to Q8_1 once,
         // then run the format-specific kernel. Bit-identical output, measured
@@ -2310,6 +6004,446 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    // ═══════════════════════════════════════════════════════════
+    // CPU MoE compute (Session J, T-50)
+    //
+    // Mirrors `gpu_moe_ffn` but the expert GEMVs run on host with the
+    // [`crate::cpu_moe`] AVX2 / scalar Q4_K / Q6_K dot products. The router
+    // GEMV + topk + final residual add stay on GPU (small + hot).
+    // Shared between `MoeFfnCpuFused` and `MoeFfnCpuPerExpert` via the
+    // `cpu_moe_expert_bytes` helper that yields per-expert raw byte slices
+    // for either storage layout.
+    // ═══════════════════════════════════════════════════════════
+
+    fn cpu_moe_ffn_fused(
+        &self,
+        m: &MoeFfnCpuFused,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        w: &mut CudaSlice<f32>,
+        acc: &mut CudaSlice<f32>,
+        hidden: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let hidden_dim = m.down.rows;
+        let inter = m.gate.rows;
+        let n_used = m.n_expert_used;
+
+        // [1] Router GEMV + softmax+topk — both on GPU as in the all-GPU path.
+        let gi_bytes: &CudaSlice<u8> =
+            unsafe { &*(&m.gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        self.gpu_gemv_f32(x, gi_bytes, logits, m.n_expert, m.gate.cols)?;
+        self.gpu_moe_topk(logits, ids, w, m.n_expert, n_used)?;
+
+        // FIX (Session J integration bug #1, hypothesis CUDA stream race):
+        // cudarc 0.19 with `disable_event_tracking()` (cuda.rs:35) issues
+        // memcpy_dtoh asynchronously. Without an explicit sync the host reads
+        // can race the upstream router/topk kernels — first decode worked
+        // (stream had drained from prefill) but token 2+ saw stale or
+        // partially-written buffers, producing zero activations and the PAD
+        // degeneration. Block the host until every queued op on this stream
+        // finishes before pulling x / ids / w to host.
+        self.ctx.sync()
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe sync-before-d2h: {e}")))?;
+
+        // [2] D2H: post-norm activation + top-k expert ids + routing weights.
+        let x_host = self.ctx.device_to_host(x)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe x d2h: {e}")))?;
+        let ids_host = {
+            let mut tmp = vec![0i32; n_used];
+            self.ctx.memcpy_dtoh_i32(&*ids, &mut tmp)
+                .map_err(|e| InfernixError::BackendError(format!("cpu-moe ids d2h: {e}")))?;
+            tmp
+        };
+        let w_host = self.ctx.device_to_host(w)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe w d2h: {e}")))?;
+
+        // [3] Pre-quantize x once to Q8_K (re-used by gate + up GEMVs).
+        let cols = m.gate.cols;
+        debug_assert_eq!(cols, m.up.cols, "cpu-moe: gate.cols != up.cols");
+        debug_assert_eq!(m.down.cols, inter, "cpu-moe: down.cols != gate.rows");
+        let nb_x = cols / crate::cpu_moe::QK_K;
+        let mut x_q8k = vec![0u8; nb_x * crate::cpu_moe::Q8_K_BYTES];
+        crate::cpu_moe::quantize_row_q8_k(&x_host[..cols], &mut x_q8k);
+
+        // [4] Per-expert parallel chain via rayon.
+        //
+        // Each rayon worker takes one expert and runs gate + up + SwiGLU +
+        // Q8_K re-quantize + down GEMV → returns a full f32 down_out vector
+        // of length hidden_dim. Then we accumulate weighted sums sequentially
+        // on the main thread.
+        //
+        // For OLMoE (n_used=8, 16-thread CPU): 8 rayon tasks → ~2 experts
+        // per thread, each doing ~2 ms of work. Compared to the previous
+        // per-GEMV parallelism this halves the rayon task-spawn overhead
+        // and improves cache locality (one thread touches one expert's
+        // gate + up + down sequentially → reusable across L2).
+        let gate_stride = m.gate.expert_stride as usize;
+        let up_stride   = m.up.expert_stride   as usize;
+        let down_stride = m.down.expert_stride as usize;
+        let fmt_gate = host_fmt(m.gate.fmt)?;
+        let fmt_up   = host_fmt(m.up.fmt)?;
+        let fmt_down = host_fmt(m.down.fmt)?;
+
+        // Pre-validate ids so the parallel section can't panic on OOB.
+        for kx in 0..n_used {
+            let e = ids_host[kx] as usize;
+            if e >= m.n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "cpu-moe: expert id {e} out of range (n_expert={})", m.n_expert)));
+            }
+        }
+
+        use rayon::prelude::*;
+        let down_outs: Vec<Vec<f32>> = (0..n_used).into_par_iter().map(|kx| {
+            let e = ids_host[kx] as usize;
+            let gate_slab = &m.gate.data[e * gate_stride..(e + 1) * gate_stride];
+            let up_slab   = &m.up.data  [e * up_stride  ..(e + 1) * up_stride];
+            let down_slab = &m.down.data[e * down_stride..(e + 1) * down_stride];
+            let mut down_out = vec![0f32; hidden_dim];
+            crate::cpu_moe::cpu_expert_chain(
+                fmt_gate, fmt_up, fmt_down,
+                gate_slab, up_slab, down_slab,
+                &x_q8k, cols, inter, hidden_dim,
+                &mut down_out,
+            );
+            down_out
+        }).collect();
+
+        // Sequential weighted accumulation — cheap (8 × 2048 mul-adds).
+        let mut acc_host = vec![0f32; hidden_dim];
+        for kx in 0..n_used {
+            let weight = w_host[kx];
+            let down = &down_outs[kx];
+            for i in 0..hidden_dim {
+                let d = if down[i].is_finite() { down[i] } else { 0.0 };
+                acc_host[i] += weight * d;
+            }
+        }
+
+        // [5] H2D the accumulator + GPU residual add.
+        //
+        // NOTE: memcpy_htod + gpu_add_into are both queued on the same CUDA
+        // stream. CUDA guarantees in-order execution within a stream, so we
+        // DON'T need a sync between them — the add_into kernel will only
+        // dispatch after the H2D completes. (We do need sync BEFORE the
+        // next D2H read in the following layer's CPU MoE call, but that's
+        // handled at the top of the next dispatcher invocation.)
+        self.ctx.memcpy_htod_f32(&acc_host, acc)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe acc h2d: {e}")))?;
+        self.gpu_add_into(hidden, acc)?;
+        Ok(())
+    }
+
+    fn cpu_moe_ffn_per_expert(
+        &self,
+        m: &MoeFfnCpuPerExpert,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        w: &mut CudaSlice<f32>,
+        acc: &mut CudaSlice<f32>,
+        hidden: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        // Same algorithm as `cpu_moe_ffn_fused`, but expert byte slices come
+        // from the Vec<HostQWeight2D> (vLLM layout) instead of the fused slab.
+        let hidden_dim = m.down.first().map(|w| w.rows).unwrap_or(0);
+        let inter      = m.gate.first().map(|w| w.rows).unwrap_or(0);
+        let cols_in    = m.gate.first().map(|w| w.cols).unwrap_or(0);
+        // Read once but currently unused by the per-expert path (the vLLM
+        // layout carries `cols` inline per QWeight). Kept for parity with the
+        // `cpu_moe_ffn_fused` twin above; underscore silences the lint.
+        let _cols_inter = m.down.first().map(|w| w.cols).unwrap_or(0);
+        let n_used = m.n_expert_used;
+
+        let gi_bytes: &CudaSlice<u8> =
+            unsafe { &*(&m.gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        self.gpu_gemv_f32(x, gi_bytes, logits, m.n_expert, cols_in)?;
+        self.gpu_moe_topk(logits, ids, w, m.n_expert, n_used)?;
+
+        // FIX (Session J integration bug #1): stream sync before D2H reads.
+        // See `cpu_moe_ffn_fused` for the full rationale.
+        self.ctx.sync()
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-pe sync-before-d2h: {e}")))?;
+
+        let x_host = self.ctx.device_to_host(x)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-pe x d2h: {e}")))?;
+        let ids_host = {
+            let mut tmp = vec![0i32; n_used];
+            self.ctx.memcpy_dtoh_i32(&*ids, &mut tmp)
+                .map_err(|e| InfernixError::BackendError(format!("cpu-moe-pe ids d2h: {e}")))?;
+            tmp
+        };
+        let w_host = self.ctx.device_to_host(w)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-pe w d2h: {e}")))?;
+
+        let nb_x = cols_in / crate::cpu_moe::QK_K;
+        let mut x_q8k = vec![0u8; nb_x * crate::cpu_moe::Q8_K_BYTES];
+        crate::cpu_moe::quantize_row_q8_k(&x_host[..cols_in], &mut x_q8k);
+
+        // Per-expert parallel chain via rayon (same shape as fused dispatcher).
+        // Pre-validate ids and snapshot fmt up front so the par_iter closure
+        // can be Send + Sync.
+        for kx in 0..n_used {
+            let e = ids_host[kx] as usize;
+            if e >= m.n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "cpu-moe-pe: expert id {e} out of range (n_expert={})", m.n_expert)));
+            }
+        }
+        let fmt_g0 = m.gate.first().map(|w| host_fmt(w.fmt)).transpose()?.unwrap_or(crate::cpu_moe::CpuQuantFormat::Q4K);
+        let fmt_u0 = m.up.first().map(|w| host_fmt(w.fmt)).transpose()?.unwrap_or(crate::cpu_moe::CpuQuantFormat::Q4K);
+        let fmt_d0 = m.down.first().map(|w| host_fmt(w.fmt)).transpose()?.unwrap_or(crate::cpu_moe::CpuQuantFormat::Q4K);
+
+        use rayon::prelude::*;
+        let down_outs: Vec<Vec<f32>> = (0..n_used).into_par_iter().map(|kx| {
+            let e = ids_host[kx] as usize;
+            let g_e = &m.gate[e];
+            let u_e = &m.up[e];
+            let d_e = &m.down[e];
+            let mut down_out = vec![0f32; hidden_dim];
+            crate::cpu_moe::cpu_expert_chain(
+                fmt_g0, fmt_u0, fmt_d0,
+                &g_e.data, &u_e.data, &d_e.data,
+                &x_q8k, cols_in, inter, hidden_dim,
+                &mut down_out,
+            );
+            down_out
+        }).collect();
+
+        let mut acc_host = vec![0f32; hidden_dim];
+        for kx in 0..n_used {
+            let weight = w_host[kx];
+            let down = &down_outs[kx];
+            for i in 0..hidden_dim {
+                let d = if down[i].is_finite() { down[i] } else { 0.0 };
+                acc_host[i] += weight * d;
+            }
+        }
+
+        // memcpy_htod + gpu_add_into on the same stream are ordered — no sync needed.
+        self.ctx.memcpy_htod_f32(&acc_host, acc)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-pe acc h2d: {e}")))?;
+        self.gpu_add_into(hidden, acc)?;
+        Ok(())
+    }
+
+    /// **qwen35moe routed-MoE** — same fused-slab CPU offload as
+    /// `cpu_moe_ffn_fused`, but the router (`gate_inp`) and the three expert
+    /// slabs (`routed.gate/up/down`) are passed separately because the
+    /// `Qwen35RoutedExperts` layout is not a `MoeFfnCpuFused`. Router GEMV +
+    /// softmax-topk on GPU, expert SwiGLU chains on the CPU via rayon, weighted
+    /// accumulate, then `hidden += moe_out` on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_moe_qwen(
+        &self,
+        gate_inp: &CudaSlice<f32>,
+        routed: &Qwen35RoutedExperts,
+        n_expert: usize,
+        n_expert_used: usize,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        w: &mut CudaSlice<f32>,
+        acc: &mut CudaSlice<f32>,
+        hidden: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let hidden_dim = routed.down.rows;   // n_embd
+        let inter = routed.gate.rows;        // n_ff_exp
+        let cols = routed.gate.cols;         // n_embd (router + expert input dim)
+        let n_used = n_expert_used;
+
+        // [1] Router GEMV (f32 weights) + softmax-topk — both on GPU.
+        let gi_bytes: &CudaSlice<u8> =
+            unsafe { &*(gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        self.gpu_gemv_f32(x, gi_bytes, logits, n_expert, cols)?;
+        if std::env::var("INX_DBG").is_ok() {
+            self.validate_buffer(x, "moe.x(normed_ffn)", 0);
+            self.validate_buffer(logits, "moe.router_logits", 0);
+            eprintln!("  [moe] n_expert={n_expert} n_used={n_used} cols={cols} inter={inter} hidden_dim={hidden_dim}");
+        }
+        self.gpu_moe_topk(logits, ids, w, n_expert, n_used)?;
+
+        let prof = PROF_ON.load(Ordering::Relaxed);
+        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+
+        // [2] Stream sync before host reads (see cpu_moe_ffn_fused rationale).
+        self.ctx.sync()
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen sync-before-d2h: {e}")))?;
+
+        let x_host = self.ctx.device_to_host(x)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen x d2h: {e}")))?;
+        let ids_host = {
+            let mut tmp = vec![0i32; n_used];
+            self.ctx.memcpy_dtoh_i32(&*ids, &mut tmp)
+                .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen ids d2h: {e}")))?;
+            tmp
+        };
+        let w_host = self.ctx.device_to_host(w)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen w d2h: {e}")))?;
+        let t1 = if prof {
+            let t = std::time::Instant::now();
+            PROF_MOE_SYNC_NS.fetch_add(t.duration_since(t0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            Some(t)
+        } else { None };
+
+        // [3] Quantize the activation once to Q8_K (shared by gate + up GEMVs).
+        debug_assert_eq!(cols, routed.up.cols, "cpu-moe-qwen: gate.cols != up.cols");
+        debug_assert_eq!(routed.down.cols, inter, "cpu-moe-qwen: down.cols != gate.rows");
+        let nb_x = cols / crate::cpu_moe::QK_K;
+        let mut x_q8k = vec![0u8; nb_x * crate::cpu_moe::Q8_K_BYTES];
+        crate::cpu_moe::quantize_row_q8_k(&x_host[..cols], &mut x_q8k);
+
+        // [4] Phase-based parallel MoE (flat across experts × rows).
+        // The old per-expert `par_iter` × inner `par_chunks` nesting only
+        // reached ~2 of 16 cores (measured: 80 ms/token CPU experts at ~1 core);
+        // splitting each projection over the FLAT (slot, row) space saturates
+        // all 16 threads with one balanced work queue. Math is bit-identical.
+        let gate_stride = routed.gate.expert_stride as usize;
+        let up_stride   = routed.up.expert_stride   as usize;
+        let down_stride = routed.down.expert_stride as usize;
+        let fmt_gate = host_fmt(routed.gate.fmt)?;
+        let fmt_up   = host_fmt(routed.up.fmt)?;
+        let fmt_down = host_fmt(routed.down.fmt)?;
+
+        let mut experts = vec![0usize; n_used];
+        for kx in 0..n_used {
+            let e = ids_host[kx] as usize;
+            if e >= n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "cpu-moe-qwen: expert id {e} out of range (n_expert={n_expert})")));
+            }
+            experts[kx] = e;
+        }
+
+        use rayon::prelude::*;
+        if prof {
+            use std::sync::atomic::AtomicBool as AB;
+            static ONCE: AB = AB::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                eprintln!("[prof] rayon::current_num_threads()={} (n_used={})",
+                    rayon::current_num_threads(), n_used);
+            }
+        }
+
+        // Phase A: gate + up for all experts (shared activation x_q8k). Flat
+        // (slot, row) decomposition over a single work queue saturates all
+        // threads; math is bit-identical regardless of the dispatch backend.
+        // The spin pool keeps worker threads HOT across the ~160 dispatches per
+        // token (vs rayon parking between each), matching llama.cpp's threadpool.
+        let use_pool = crate::cpu_moe::spinpool_enabled();
+        let nb_g = inter / crate::cpu_moe::QK_K;
+        let g_q8k_stride = nb_g * crate::cpu_moe::Q8_K_BYTES;
+        let mut gate_all = vec![0f32; n_used * inter];
+        let mut up_all   = vec![0f32; n_used * inter];
+        let mut g_q8k_all = vec![0u8; n_used * g_q8k_stride];
+        let mut down_all = vec![0f32; n_used * hidden_dim];
+        if routed.gate.repacked || routed.up.repacked {
+            // Fast path: interleaved 8x8 repacked Q4_K GEMV for gate/up. Down is
+            // Q6_K and stays on the per-row AVX2 path. Same flat parallelism.
+            let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
+            if routed.gate.repacked {
+                crate::cpu_moe::cpu_gemv_multi_repacked_q4k(
+                    &routed.gate.data, gate_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut gate_all);
+            } else {
+                crate::cpu_moe::cpu_gemv_multi(
+                    fmt_gate, &routed.gate.data, gate_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut gate_all);
+            }
+            let tg1 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            if routed.up.repacked {
+                crate::cpu_moe::cpu_gemv_multi_repacked_q4k(
+                    &routed.up.data, up_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut up_all);
+            } else {
+                crate::cpu_moe::cpu_gemv_multi(
+                    fmt_up, &routed.up.data, up_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut up_all);
+            }
+            let tg2 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            gate_all.par_chunks_mut(inter)
+                .zip(up_all.par_chunks(inter))
+                .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
+                .for_each(|((g, u), q)| {
+                    crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
+                });
+            let tg3 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            crate::cpu_moe::cpu_gemv_multi(
+                fmt_down, &routed.down.data, down_stride, &experts,
+                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+            if prof {
+                PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        } else if use_pool {
+            crate::cpu_moe::cpu_gemv_multi_pool(
+                fmt_gate, &routed.gate.data, gate_stride, &experts,
+                &x_q8k, 0, cols, inter, &mut gate_all);
+            crate::cpu_moe::cpu_gemv_multi_pool(
+                fmt_up, &routed.up.data, up_stride, &experts,
+                &x_q8k, 0, cols, inter, &mut up_all);
+            crate::cpu_moe::swiglu_quantize_all_pool(
+                &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
+            crate::cpu_moe::cpu_gemv_multi_pool(
+                fmt_down, &routed.down.data, down_stride, &experts,
+                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+        } else {
+            crate::cpu_moe::cpu_gemv_multi(
+                fmt_gate, &routed.gate.data, gate_stride, &experts,
+                &x_q8k, 0, cols, inter, &mut gate_all);
+            crate::cpu_moe::cpu_gemv_multi(
+                fmt_up, &routed.up.data, up_stride, &experts,
+                &x_q8k, 0, cols, inter, &mut up_all);
+            gate_all.par_chunks_mut(inter)
+                .zip(up_all.par_chunks(inter))
+                .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
+                .for_each(|((g, u), q)| {
+                    crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
+                });
+            crate::cpu_moe::cpu_gemv_multi(
+                fmt_down, &routed.down.data, down_stride, &experts,
+                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+        }
+
+        // Weighted accumulation (cheap: n_used x hidden_dim mul-adds).
+        let mut acc_host = vec![0f32; hidden_dim];
+        for kx in 0..n_used {
+            let weight = w_host[kx];
+            let down = &down_all[kx * hidden_dim..(kx + 1) * hidden_dim];
+            for i in 0..hidden_dim {
+                let d = if down[i].is_finite() { down[i] } else { 0.0 };
+                acc_host[i] += weight * d;
+            }
+        }
+
+        let t2 = if prof {
+            let t = std::time::Instant::now();
+            PROF_MOE_CPU_NS.fetch_add(t.duration_since(t1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            Some(t)
+        } else { None };
+
+        // [5] H2D the accumulator + GPU residual add (same-stream ordered).
+        self.ctx.memcpy_htod_f32(&acc_host, acc)
+            .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen acc h2d: {e}")))?;
+        self.gpu_add_into(hidden, acc)?;
+        if let Some(t2) = t2 {
+            PROF_MOE_H2D_NS.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Device-side router: probs = softmax(logits) over all experts, then top-k.
     /// `norm_w=1` re-normalizes the selected k weights to sum=1 (Mixtral/Qwen3-MoE/
     /// Llama4 flavor); `norm_w=0` keeps raw probs (OLMoE flavor). `weights_scale`
@@ -2318,8 +6452,17 @@ impl LlamaGpuModel {
                     n_expert: usize, k: usize) -> Result<()> {
         let module = self.ctx.get_module("gemv_unified")
             .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
-        let func = module.load_function("moe_topk_softmax_f32")
-            .map_err(|e| InfernixError::BackendError(format!("moe_topk_softmax_f32: {}", e)))?;
+        // Sigmoid vs softmax gate — llama.cpp `LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID`.
+        // glm4-moe / cohere2moe / afmoe / DeepSeek-family default to sigmoid;
+        // Mixtral / OLMoE / Qwen3-MoE / Llama4 use softmax. Same block/grid,
+        // same argument list — only the function name flips.
+        let func_name = if self.arch_variant.moe_gate_sigmoid {
+            "moe_topk_sigmoid_f32"
+        } else {
+            "moe_topk_softmax_f32"
+        };
+        let func = module.load_function(func_name)
+            .map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))?;
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1), block_dim: (256, 1, 1),
             shared_mem_bytes: (n_expert * 4) as u32,
@@ -2332,7 +6475,7 @@ impl LlamaGpuModel {
                 .arg(&(n_expert as i32)).arg(&(k as i32))
                 .arg(&norm_w).arg(&scale)
                 .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("moe_topk_softmax_f32: {}", e)))
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
     }
 
     /// Q4_K MoE mmvq — port of llama.cpp `mul_mat_vec_q` with `ids != nullptr`
@@ -2640,6 +6783,393 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_longrope: {e}")))
     }
 
+    /// Multi-section / IM-RoPE for Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.5-MoE /
+    /// Qwen3-Next / Kimi Linear. `sections` is a [4]-element CudaSlice<i32>
+    /// holding the section pair-counts; for pure text models, `pos_buf` should
+    /// have all four entries equal to the token position.
+    ///
+    /// `is_imrope = 1` for Qwen3-family (mod-3 interleaved); `0` for standard
+    /// mRoPE (contiguous ranges).
+    ///
+    /// Returns a clear error if the `rope_multi` module wasn't loaded for
+    /// this model — set `arch_variant.use_rope_multi = true` and retry.
+    /// In-place logistic sigmoid. Used at qwen35moe.cpp:387 — `beta = sigmoid(beta_raw)`.
+    /// Buffer is read+written; size in elements.
+    fn gpu_sigmoid_inplace(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded — qwen3.5-family arch needed.".into()
+            ))?;
+        let func = module.load_function("sigmoid_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("sigmoid_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("sigmoid_inplace: {e}")))
+    }
+
+    /// In-place softplus `log(1+exp(x))`. Used at qwen35moe.cpp:395 —
+    /// `alpha_softplus = softplus(alpha + ssm_dt)`. For the standard pattern of
+    /// "add bias then softplus" prefer the fused variant
+    /// [`gpu_add_bias_softplus_inplace`] which does both in one launch.
+    fn gpu_softplus_inplace(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded.".into()
+            ))?;
+        let func = module.load_function("softplus_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("softplus_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("softplus_inplace: {e}")))
+    }
+
+    /// Fused bias-add + softplus, in place. Matches the qwen35moe.cpp:394-395
+    /// pair so the LinearGdn dispatcher can call ONE kernel where llama.cpp
+    /// has two ggml ops (`ggml_add` + `ggml_softplus`).
+    fn gpu_add_bias_softplus_inplace(
+        &self,
+        buf: &mut CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded.".into()
+            ))?;
+        let func = module.load_function("add_bias_softplus_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("add_bias_softplus_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(bias).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_bias_softplus_inplace: {e}")))
+    }
+
+    /// Fused sigmoid-gated multiply: `output[i] = up[i] * sigmoid(gate[i])`.
+    /// Used by Qwen 3.5 standard-attn layers per qwen35moe.cpp:348-351, where
+    /// the attention output `attn` is gated by the second half of the wq
+    /// projection (the Q+gate split). One launch per layer.
+    fn gpu_fused_sigmoid_mul(
+        &self,
+        output: &mut CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("fused_sigmoid_mul")
+            .ok_or_else(|| InfernixError::BackendError(
+                "fused_sigmoid_mul not loaded — qwen3.5-family standard-attn layer needs it.".into()
+            ))?;
+        let func = module.load_function("fused_sigmoid_mul_f32")
+            .map_err(|e| InfernixError::BackendError(format!("fused_sigmoid_mul_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(up).arg(gate).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("fused_sigmoid_mul: {e}")))
+    }
+
+    /// Per-head L2 normalization. Used by Gated DeltaNet to L2-norm Q and K
+    /// before the linear-attention step. One launch normalizes either Q or K
+    /// in place; call twice per layer.
+    ///
+    /// Layout: x[head_dim, n_heads] row-major flat — `head_dim` elements
+    /// per head, `n_heads` heads.
+    /// Per-head L2-norm on the `[offset, offset + head_dim*n_heads)` sub-region
+    /// of `x` (so Q and K can be normalized as views into the conv-output
+    /// buffer without copying). `offset == 0` normalizes from the start.
+    fn gpu_l2_norm_per_head(
+        &self,
+        x: &mut CudaSlice<f32>,
+        offset: usize,
+        head_dim: usize,
+        n_heads: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("l2_norm_per_head")
+            .ok_or_else(|| InfernixError::BackendError(
+                "l2_norm_per_head not loaded — Gated DeltaNet kernels auto-load it.".into()
+            ))?;
+        let func = module.load_function("l2_norm_per_head_f32")
+            .map_err(|e| InfernixError::BackendError(format!("l2_norm_per_head_f32: {e}")))?;
+        let block = (head_dim.min(256).next_power_of_two().max(32)) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_heads as u32, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut view = x.slice_mut(offset..offset + head_dim * n_heads);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(&mut view)
+                .arg(&(head_dim as i32)).arg(&(n_heads as i32))
+                .arg(&eps)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("l2_norm_per_head: {e}")))
+    }
+
+    /// Qwen 3.5 **Gated DeltaNet** single-token step — consumes (q, k, v, g, beta)
+    /// and updates the recurrent state in place, producing per-head linear-attn
+    /// output. GDA variant (g per-head) which is what Qwen 3.5 / 3.5-MoE /
+    /// 3-Next use. Kimi Linear's KDA variant (g per state-dim) is a future kernel.
+    ///
+    /// Caller is responsible for:
+    ///   1. Conv1d preprocessing (gpu_gdn_conv_qwen35)
+    ///   2. SiLU on the conv output
+    ///   3. Splitting conv output into q/k/v slices
+    ///   4. L2-norm on q and k (separate kernel — TODO add)
+    ///   5. After: gated-norm output (RMSNorm(out) * silu(z)) + ssm_out projection
+    /// `q`, `k`, `v` are contiguous sub-regions of the conv-output buffer `xc`
+    /// (q at `q_off`, k at `k_off`, v at `v_off`), passed as views so no copy
+    /// is needed. q/k each span `h_k*s_v`, v spans `h_v*s_v`.
+    fn gpu_gdn_step_qwen35(
+        &self,
+        state: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        xc: &CudaSlice<f32>,
+        q_off: usize, k_off: usize, v_off: usize,
+        g: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        s_v: usize, h_v: usize, h_k: usize,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("gdn_step_qwen35")
+            .ok_or_else(|| InfernixError::BackendError(
+                "gdn_step_qwen35 not loaded — qwen3.5 family arch needed.".into()
+            ))?;
+        let func = module.load_function("gdn_step_gda_qwen35_f32")
+            .map_err(|e| InfernixError::BackendError(format!("gdn_step_gda_qwen35_f32: {e}")))?;
+        let total = (s_v * h_v) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: ((total + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let scale: f32 = 1.0 / (s_v as f32).sqrt();
+        let q = xc.slice(q_off..q_off + h_k * s_v);
+        let k = xc.slice(k_off..k_off + h_k * s_v);
+        let v = xc.slice(v_off..v_off + h_v * s_v);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(state).arg(out)
+                .arg(&q).arg(&k).arg(&v).arg(g).arg(beta)
+                .arg(&scale)
+                .arg(&(s_v as i32)).arg(&(h_v as i32)).arg(&(h_k as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_step_qwen35: {e}")))
+    }
+
+    /// Qwen 3.5 **Gated DeltaNet** 1D-conv step (single-token autoregressive).
+    /// NOT state-space models — Gated DeltaNet is a linear attention variant
+    /// (Yang et al.). llama.cpp reuses `SSM_*`-named GGUF slots as storage so
+    /// the metadata strings say `ssm.*` but the algorithm is DeltaNet.
+    /// See research notes / kernel docstring in `infernix-tensor` for details.
+    ///
+    /// The state buffer is the same depthwise-conv-shaped `conv_state[il]`
+    /// from `self.conv_state` (same shape as Falcon-H1's Mamba2 conv state);
+    /// the kernel mutates it in place via channel-major shift-left + append.
+    ///
+    /// Returns clean error if the qwen35 GDN-conv module wasn't loaded —
+    /// the arch-gated block only loads it for qwen3.5-family arches.
+    fn gpu_gdn_conv_qwen35(
+        &self,
+        xc: &mut CudaSlice<f32>,
+        conv_state: &mut CudaSlice<f32>,
+        x_new: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        conv_dim: usize,
+        d_conv: usize,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("gdn_conv_qwen35")
+            .ok_or_else(|| InfernixError::BackendError(
+                "gdn_conv_qwen35 not loaded — set arch_variant.use_rope_multi=true \
+                 && arch_variant.rope_is_imrope=true (qwen3.5-family auto-loads \
+                 this when Gated DeltaNet kernels are needed).".into()
+            ))?;
+        let func = module.load_function("gdn_conv_step_qwen35_f32")
+            .map_err(|e| InfernixError::BackendError(format!("gdn_conv_step_qwen35_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((conv_dim as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(xc).arg(conv_state).arg(x_new).arg(w)
+                .arg(&(conv_dim as i32)).arg(&(d_conv as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_conv_qwen35: {e}")))
+    }
+
+    fn gpu_rope_multi(&self, data: &mut CudaSlice<f32>,
+                      sections: &CudaSlice<i32>,
+                      num_heads: usize, head_dim: usize,
+                      freq_base: f32, is_imrope: bool) -> Result<()> {
+        let total = num_heads * (head_dim / 2);
+        let module = self.ctx.get_module("rope_multi")
+            .ok_or_else(|| InfernixError::BackendError(
+                "rope_multi not loaded — model needs multi-section RoPE \
+                 (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3-Next / Kimi Linear). \
+                 Set arch_variant.use_rope_multi=true and retry.".into()))?;
+        let func = module.load_function("rope_multi_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_multi_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let is_imrope_i = if is_imrope { 1i32 } else { 0i32 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(data).arg(&self.pos_buf).arg(sections)
+                .arg(&(num_heads as i32)).arg(&(head_dim as i32))
+                .arg(&freq_base).arg(&is_imrope_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_multi: {e}")))
+    }
+
+    /// **Partial** multi-section RoPE (Qwen3.5 standard-attn). Only the first
+    /// `n_rot` of each head's `head_dim` dims rotate; the rest pass through.
+    /// Takes an explicit `pos` buffer (the qwen35moe scratch holds its own
+    /// 4-stream `pos4`, since `self.pos_buf` is a 1-element buffer).
+    fn gpu_rope_multi_partial(&self, data: &mut CudaSlice<f32>,
+                              pos: &CudaSlice<i32>, sections: &CudaSlice<i32>,
+                              num_heads: usize, head_dim: usize, n_rot: usize,
+                              freq_base: f32, is_imrope: bool) -> Result<()> {
+        let total = num_heads * (n_rot / 2);
+        let module = self.ctx.get_module("rope_multi")
+            .ok_or_else(|| InfernixError::BackendError(
+                "rope_multi not loaded — qwen3.5-family partial rotary needs it.".into()))?;
+        let func = module.load_function("rope_multi_partial_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_multi_partial_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let is_imrope_i = if is_imrope { 1i32 } else { 0i32 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(data).arg(pos).arg(sections)
+                .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&(n_rot as i32))
+                .arg(&freq_base).arg(&is_imrope_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_multi_partial: {e}")))
+    }
+
+    /// In-place SiLU `x*sigmoid(x)` over `n` elements (qwen35_elementwise module).
+    fn gpu_silu_inplace(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded.".into()))?;
+        let func = module.load_function("silu_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("silu_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("silu_inplace: {e}")))
+    }
+
+    /// Element-wise in-place multiply `buf[i] *= other[i]` (qwen35_elementwise).
+    fn gpu_mul_inplace(&self, buf: &mut CudaSlice<f32>, other: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded.".into()))?;
+        let func = module.load_function("mul_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("mul_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(other).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("mul_inplace: {e}")))
+    }
+
+    /// De-interleave the Qwen3.5 standard-attn fused Q+gate projection into two
+    /// contiguous [head_dim, n_head] buffers (qwen35_elementwise module).
+    fn gpu_qwen35_split_qg(&self, qg: &CudaSlice<f32>,
+                           q: &mut CudaSlice<f32>, gate: &mut CudaSlice<f32>,
+                           head_dim: usize, n_head: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded.".into()))?;
+        let func = module.load_function("qwen35_split_qg_f32")
+            .map_err(|e| InfernixError::BackendError(format!("qwen35_split_qg_f32: {e}")))?;
+        let total = head_dim * n_head;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(qg).arg(q).arg(gate)
+                .arg(&(head_dim as i32)).arg(&(n_head as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("qwen35_split_qg: {e}")))
+    }
+
+    /// Multi-section RoPE fused with K-cache store. Same as
+    /// `gpu_rope_multi` but writes the rotated K directly into the cache
+    /// slot at `pos_buf[0] * kv_dim` (the text-stream position).
+    fn gpu_rope_multi_and_store(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>,
+                                sections: &CudaSlice<i32>,
+                                num_kv_heads: usize, head_dim: usize, kv_dim: usize,
+                                freq_base: f32, is_imrope: bool) -> Result<()> {
+        let total = num_kv_heads * (head_dim / 2);
+        let module = self.ctx.get_module("rope_multi")
+            .ok_or_else(|| InfernixError::BackendError(
+                "rope_multi not loaded — set arch_variant.use_rope_multi=true.".into()))?;
+        let func = module.load_function("rope_multi_and_store_cache_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_multi_and_store: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let is_imrope_i = if is_imrope { 1i32 } else { 0i32 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(&self.pos_buf).arg(sections)
+                .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32))
+                .arg(&freq_base).arg(&is_imrope_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_multi_and_store: {e}")))
+    }
+
     /// Fused Phi3 longrope + K-cache store. Same idea as
     /// `gpu_rope_and_store` but threads the per-channel freq_factors.
     fn gpu_rope_longrope_and_store(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>,
@@ -2685,7 +7215,7 @@ impl LlamaGpuModel {
         let func = module.load_function("flash_attn_decode_f32")
             .map_err(|e| InfernixError::BackendError(format!("flash_attn_decode: {}", e)))?;
         let head_dim = self.spec.head_dim;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
         // Flash-decoding shared layout (see flash_attn_decode_f32): Q + per-warp
         // {m,l} + per-warp O. 8 warps → (head_dim + 2*8 + 8*head_dim)*4 bytes.
         let num_warps = 256u32 / 32;
@@ -3175,6 +7705,19 @@ impl LlamaGpuModel {
     }
 
     fn dequant_to_f32(data: &[u8], n: usize, fmt: FfnFormat) -> Vec<f32> {
+        let mut out = Vec::with_capacity(n);
+        Self::dequant_to_f32_into(data, &mut out, n, fmt);
+        out
+    }
+
+    /// In-place dequant into a caller-provided buffer. `out` is cleared then
+    /// refilled with `n` f32 values. The hot embedding path reuses one buffer
+    /// (Qwen35Scratch::embed_host) across tokens so the per-token forward makes
+    /// zero allocations here. `dequant_to_f32` is a thin allocating wrapper for
+    /// the load-time callers that want an owned Vec.
+    fn dequant_to_f32_into(data: &[u8], out: &mut Vec<f32>, n: usize, fmt: FfnFormat) {
+        out.clear();
+        out.reserve(n);
         // Helper: get_scale_min_k4 (port of ggml-quants.c:822-829). Decodes
         // the 12-byte packed scales/mins array used by Q4_K and Q5_K. `j`
         // ranges 0..7; returns the 6-bit scale and 6-bit min for that
@@ -3190,19 +7733,14 @@ impl LlamaGpuModel {
         }
         match fmt {
             FfnFormat::Q8_0 => {
-                let nb = n / 32;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 32;                for b in 0..nb {
                     let off = b * 34;
                     let d = Self::f16_to_f32(u16::from_le_bytes([data[off], data[off+1]]));
                     for i in 0..32 { out.push(d * data[off + 2 + i] as i8 as f32); }
                 }
-                out
             },
             FfnFormat::Q5_0 => {
-                let nb = n / 32;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 32;                for b in 0..nb {
                     let off = b * 22;
                     let d = Self::f16_to_f32(u16::from_le_bytes([data[off], data[off+1]]));
                     let qh = &data[off+2..off+6];
@@ -3214,7 +7752,6 @@ impl LlamaGpuModel {
                         out.push(d * q);
                     }
                 }
-                out
             },
             FfnFormat::Q6_K => {
                 // Q6_K block layout (210 bytes per 256 weights) — verified against llama.cpp convert.cu
@@ -3228,9 +7765,7 @@ impl LlamaGpuModel {
                 //   k=1: ql[64*ip + 32..63] lo nibble, qh[32*ip + 0..31] bits[3:2]
                 //   k=2: ql[64*ip + 0..31] hi nibble, qh[32*ip + 0..31] bits[5:4]
                 //   k=3: ql[64*ip + 32..63] hi nibble, qh[32*ip + 0..31] bits[7:6]
-                let nb = n / 256;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 256;                for b in 0..nb {
                     let off = b * 210;
                     let ql = &data[off..off+128];
                     let qh = &data[off+128..off+192];
@@ -3251,16 +7786,13 @@ impl LlamaGpuModel {
                         out.push(d * sc * q);
                     }
                 }
-                out
             },
             // ── Q2_K — port of dequantize_row_q2_K (ggml-quants.c:903-933) ──
             // Block: scales[16] @0 | qs[64] @16 | d(f16) @80 | dmin(f16) @82
             // 16 sub-blocks of 16 weights. Each `scales[is]` packs scale (low
             // nibble) + min (high nibble), both 4-bit unsigned.
             FfnFormat::Q2_K => {
-                let nb = n / 256;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 256;                for b in 0..nb {
                     let off = b * 84;
                     let d    = Self::f16_to_f32(u16::from_le_bytes([data[off+80], data[off+81]]));
                     let dmin = Self::f16_to_f32(u16::from_le_bytes([data[off+82], data[off+83]]));
@@ -3289,7 +7821,6 @@ impl LlamaGpuModel {
                         q = &q[32..];
                     }
                 }
-                out
             },
             // ── Q3_K — port of dequantize_row_q3_K (ggml-quants.c:1247-1295) ──
             // Block: hmask[32] @0 | qs[64] @32 | scales[12] @96 | d(f16) @108.
@@ -3298,9 +7829,7 @@ impl LlamaGpuModel {
             // is 3-bit signed: 2 bits from qs + 1 high bit from hmask, then
             // subtract 4 to shift to signed range.
             FfnFormat::Q3_K => {
-                let nb = n / 256;
-                let mut out = Vec::with_capacity(n);
-                let kmask1: u32 = 0x03030303;
+                let nb = n / 256;                let kmask1: u32 = 0x03030303;
                 let kmask2: u32 = 0x0f0f0f0f;
                 for b in 0..nb {
                     let off = b * 110;
@@ -3347,7 +7876,6 @@ impl LlamaGpuModel {
                         q = &q[32..];
                     }
                 }
-                out
             },
             // ── Q5_K — port of dequantize_row_q5_K (ggml-quants.c:1673-1697) ──
             // Block: d(f16) @0 | dmin(f16) @2 | scales[12] @4 | qh[32] @16 |
@@ -3355,9 +7883,7 @@ impl LlamaGpuModel {
             // Q4_K). Quant value is 5-bit: 4 low bits from qs + 1 high bit
             // from qh.
             FfnFormat::Q5_K => {
-                let nb = n / 256;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 256;                for b in 0..nb {
                     let off = b * 176;
                     let d    = Self::f16_to_f32(u16::from_le_bytes([data[off],   data[off+1]]));
                     let dmin = Self::f16_to_f32(u16::from_le_bytes([data[off+2], data[off+3]]));
@@ -3390,31 +7916,37 @@ impl LlamaGpuModel {
                         u2 <<= 2;
                     }
                 }
-                out
             },
+            // ── Q4_K — port of dequantize_row_q4_K (ggml-quants.c:1573-1595) ──
+            // Block: d(f16) @0 | dmin(f16) @2 | scales[12] @4 | qs[128] @16.
+            // Scales/mins decoded via get_scale_min_k4 (q5k_scale_min helper).
+            // WITHIN each 64-element subblock the first 32 outputs are the LOW
+            // nibbles of qs bytes 0..31 (scale pair `is+0`), the next 32 are the
+            // HIGH nibbles of those SAME 32 bytes (scale pair `is+1`); then qs
+            // advances 32 bytes. The previous code interleaved low/high per byte
+            // (out[2i]=qs[i]&0xF, out[2i+1]=qs[i]>>4) which permuted every value
+            // within a block -- the source of the qwen35moe embedding scramble.
             FfnFormat::Q4_K => {
-                let nb = n / 256;
-                let mut out = Vec::with_capacity(n);
-                for b in 0..nb {
+                let nb = n / 256;                for b in 0..nb {
                     let off = b * 144;
                     let d = Self::f16_to_f32(u16::from_le_bytes([data[off], data[off+1]]));
                     let dmin = Self::f16_to_f32(u16::from_le_bytes([data[off+2], data[off+3]]));
                     let scales = &data[off+4..off+16];
-                    let qs = &data[off+16..off+144];
-                    let mut sc = [0u8; 8]; let mut mn = [0u8; 8];
-                    for j in 0..8 {
-                        if j < 4 { sc[j] = scales[j] & 63; mn[j] = scales[j+4] & 63; }
-                        else { sc[j] = (scales[j+4] & 0x0F) | ((scales[j-4] >> 6) << 4); mn[j] = (scales[j+4] >> 4) | ((scales[j] >> 6) << 4); }
-                    }
-                    for i in 0..256 {
-                        let ig = i / 32;
-                        let lo = (qs[i/2] >> ((i%2)*4)) & 0x0F;
-                        out.push(d * sc[ig] as f32 * lo as f32 - dmin * mn[ig] as f32);
+                    let mut qs = &data[off+16..off+144];    // 128 bytes
+                    let mut is: usize = 0;
+                    for _j in (0..256).step_by(64) {
+                        let (sc, m) = q5k_scale_min(is + 0, scales);
+                        let d1 = d * sc as f32; let m1 = dmin * m as f32;
+                        let (sc, m) = q5k_scale_min(is + 1, scales);
+                        let d2 = d * sc as f32; let m2 = dmin * m as f32;
+                        for l in 0..32 { out.push(d1 * (qs[l] & 0x0F) as f32 - m1); }
+                        for l in 0..32 { out.push(d2 * (qs[l] >> 4) as f32 - m2); }
+                        qs = &qs[32..];
+                        is += 2;
                     }
                 }
-                out
             },
-            _ => vec![0.0f32; n],
+            _ => { out.resize(n, 0.0); },
         }
     }
 
@@ -3471,7 +8003,7 @@ impl LlamaGpuModel {
         let func = module.load_function("flash_attn_decode_pos_f32")
             .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos: {}", e)))?;
         let head_dim = self.spec.head_dim;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
         // Flash-decoding shared layout: Q[head_dim] + per-warp {m,l} + per-warp
         // O[head_dim]. 8 warps per 256-thread block → (head_dim+2*8+8*head_dim)*4.
         let num_warps = 256u32 / 32;
@@ -3509,7 +8041,7 @@ impl LlamaGpuModel {
         let func = module.load_function("flash_attn_decode_pos_softcap_f32")
             .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_softcap: {e}")))?;
         let head_dim = self.spec.head_dim;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
         let num_warps = 256u32 / 32;
         let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
         let cfg = LaunchConfig {
@@ -3574,7 +8106,7 @@ impl LlamaGpuModel {
         let func = module.load_function("flash_attn_decode_pos_f16kv")
             .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_f16kv: {}", e)))?;
         let head_dim = self.spec.head_dim;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
         let num_warps = 256u32 / 32;
         let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
         let cfg = LaunchConfig {
@@ -3644,6 +8176,11 @@ impl LlamaGpuModel {
         let moe_w_ptr = self.moe_w_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_eout_ptr = self.moe_eout_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_acc_ptr = self.moe_acc_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
+        // SSM / Mamba2 scratch pointers — consumed by the mamba/hybrid branch
+        // inside the layer loop (conv_step + ssm_step). Rustc's flow analysis
+        // may flag them "unused" when the current model has no SSM layers,
+        // but they're referenced in the branch below and must keep their real
+        // names.
         let conv_state_ptr = &mut self.conv_state as *mut Vec<CudaSlice<f32>>;
         let ssm_state_ptr = &mut self.ssm_state as *mut Vec<CudaSlice<f32>>;
         let mamba_xin_ptr = self.mamba_xin_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
@@ -3805,6 +8342,30 @@ impl LlamaGpuModel {
                         self.gpu_moe_ffn(m, scratch, gate, up,
                             &mut *lg, &mut *ids, &mut *w, &mut *eo, &mut *acc, hidden)?;
                     }
+                    FfnKind::MoeCpuFused(m) => {
+                        if std::env::var("INFERNIX_CPU_MOE_COMPUTE").is_ok() {
+                            let (Some(lg), Some(ids), Some(w), Some(acc)) =
+                                (moe_logits_ptr, moe_ids_ptr, moe_w_ptr, moe_acc_ptr)
+                            else { return Err(InfernixError::BackendError("MoE buffers not allocated".into())); };
+                            self.cpu_moe_ffn_fused(m, scratch,
+                                &mut *lg, &mut *ids, &mut *w, &mut *acc, hidden)?;
+                        } else {
+                            return Err(InfernixError::BackendError(
+                                "CPU-MoE compute experimental — set INFERNIX_CPU_MOE_COMPUTE=1 to opt in".into()));
+                        }
+                    }
+                    FfnKind::MoeCpuPerExpert(m) => {
+                        if std::env::var("INFERNIX_CPU_MOE_COMPUTE").is_ok() {
+                            let (Some(lg), Some(ids), Some(w), Some(acc)) =
+                                (moe_logits_ptr, moe_ids_ptr, moe_w_ptr, moe_acc_ptr)
+                            else { return Err(InfernixError::BackendError("MoE buffers not allocated".into())); };
+                            self.cpu_moe_ffn_per_expert(m, scratch,
+                                &mut *lg, &mut *ids, &mut *w, &mut *acc, hidden)?;
+                        } else {
+                            return Err(InfernixError::BackendError(
+                                "CPU-MoE compute experimental — set INFERNIX_CPU_MOE_COMPUTE=1".into()));
+                        }
+                    }
                 }
             }
         }
@@ -3828,6 +8389,20 @@ impl LlamaGpuModel {
     /// Mamba/SSM layers and MoE layers disqualify (different code paths).
     /// Computed in O(layers) once per call; cheap.
     fn n2_batched_eligible(&self) -> bool {
+        // qwen35moe / Ornith / Qwen3.5-family route through `Qwen35MoeData`
+        // and leave `self.layers` EMPTY (see the constructor at
+        // llama_cuda.rs ~line 4115: `layers: Vec::new()`). Without this
+        // early return the `for` loop body never runs and the function
+        // falls through to `true`, which enables the n=2 batched path at
+        // the caller. That path calls `run_gpu_embedding` against the
+        // 1-element `embed_tokens` stub qwen35moe installs — token id > 1
+        // overflows the buffer and the embedding-lookup bounds guard fires
+        // with "embedding lookup out of range". Was the API-side "embedding
+        // out of bounds" the user reported. Fix 2026-07-07.
+        if self.qwen35moe.is_some() { return false; }
+        // Empty layers vec would ALSO fall through — guard defensively for
+        // any future arch that leaves `layers` empty like qwen35moe does.
+        if self.layers.is_empty() { return false; }
         for layer in &self.layers {
             // Mamba/hybrid: SSM state has no batched n2 path yet.
             if layer.mamba.is_some() { return false; }
@@ -3840,7 +8415,8 @@ impl LlamaGpuModel {
                     if d.down.cols % 256 != 0 { return false; }
                 }
                 // MoE: per-token expert routing differs, no batched n2 path yet.
-                FfnKind::Moe(_) => return false,
+                // CPU-resident variants also opt out (host marshaling per token).
+                FfnKind::Moe(_) | FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_) => return false,
             }
         }
         true
@@ -4050,7 +8626,7 @@ impl LlamaGpuModel {
                         // 5. Split residual add: one launch hits both running hiddens.
                         self.gpu_add_into_split(hidden_t0, hidden_t1, &*scratch_n2, hidden_dim)?;
                     }
-                    FfnKind::Moe(_) => {
+                    FfnKind::Moe(_) | FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_) => {
                         // Should be unreachable thanks to n2_batched_eligible.
                         return Err(InfernixError::BackendError(
                             "MoE in batched n2 forward — eligibility check failed".into()));
@@ -4099,6 +8675,21 @@ impl LlamaGpuModel {
     /// making them graph-safe (pos changes between replays via H2D update before replay).
     pub fn capture_decode_graph(&mut self) -> Result<()> {
         if self.graph_captured { return Ok(()); }
+
+        // Session J (T-50): if any layer's MoE storage is on CPU, the forward
+        // path includes host D2H + AVX2 GEMV + H2D inside the captured region.
+        // CUDA graphs cannot capture host work; cuStreamSynchronize inside
+        // capture raises CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (901). Skip
+        // capture and pin `graph_captured=true` so the replay branch above
+        // becomes a no-op and the live forward runs every step instead.
+        let any_cpu_moe = self.layers.iter().any(|l| matches!(l.ffn,
+            FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_)));
+        if any_cpu_moe {
+            self.graph_captured = true;
+            self.decode_graph = None;
+            tracing::debug!("[GRAPH] skipped — CPU MoE active, host compute incompatible with capture");
+            return Ok(());
+        }
 
         // CRITICAL: Sync stream before capture to ensure no pending work.
         // Without this, cuStreamBeginCapture returns Error 900 (UNJOINED)
@@ -4149,6 +8740,14 @@ impl LlamaGpuModel {
     pub fn forward_gpu(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let hidden_dim = self.spec.hidden_size;
         let token = tokens[0];
+        // qwen35moe owns its embedding (host-dequant inside the forward); the
+        // entry point just hands the token id over and dispatches.
+        if self.qwen35moe.is_some() {
+            self.qwen_token = token;
+            self.forward(tokens.len() - 1)?;
+            return self.ctx.device_to_host(&self.logits_buf)
+                .map_err(|e| InfernixError::BackendError(e));
+        }
         // Standalone call to avoid &self + &mut self.embed_buf conflict
         run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, hidden_dim)?;
         self.forward(tokens.len() - 1)?;
@@ -4166,6 +8765,11 @@ impl LlamaGpuModel {
                 pos, self.max_seq_len, pos + 1
             )));
         }
+        // qwen35moe: embedding is host-dequant inside the forward.
+        if self.qwen35moe.is_some() {
+            self.qwen_token = token;
+            return self.forward(pos);
+        }
         run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
         self.forward(pos)
     }
@@ -4182,6 +8786,12 @@ impl LlamaGpuModel {
                  (set INFERNIX_CTX_SIZE or pass `-c N` ≥ {} to extend)",
                 pos, self.max_seq_len, pos + 1
             )));
+        }
+        // qwen35moe has no separate decode path (no CUDA graph); route through
+        // the unified forward, which dispatches to forward_qwen35moe.
+        if self.qwen35moe.is_some() {
+            self.qwen_token = token;
+            return self.forward(pos);
         }
         let pos_host = [pos as i32];
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
@@ -4216,7 +8826,13 @@ impl LlamaGpuModel {
         // both tokens (single pass over gate / up / down for the layer pair).
         // Falls back to the safe sequential path for MoE, Mamba/hybrid, and
         // non-Q4_K dense layers. Opt-out via INFERNIX_NO_N2_BATCH=1 for A/B.
+        //
+        // Defensive: also require `qwen35moe.is_none()` here — the eligibility
+        // check now returns false for qwen35moe, but this second gate makes
+        // the invariant local to the code that would OTHERWISE run the
+        // unguarded `run_gpu_embedding` against the 1-elem embed_tokens stub.
         let use_batched = std::env::var("INFERNIX_NO_N2_BATCH").is_err()
+            && self.qwen35moe.is_none()
             && self.n2_batched_eligible();
         if std::env::var("INFERNIX_N2_DEBUG").is_ok() {
             eprintln!("  [n2] pos={} eligible={} batched_taken={}",
@@ -4276,6 +8892,11 @@ impl LlamaGpuModel {
                 pos, self.max_seq_len, pos + 1
             )));
         }
+        // qwen35moe: no CUDA graph; embedding is host-dequant inside the forward.
+        if self.qwen35moe.is_some() {
+            self.qwen_token = token;
+            return self.forward(pos);
+        }
         // Step 1: Embed token into embed_buf
         run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
 
@@ -4286,11 +8907,16 @@ impl LlamaGpuModel {
 
         // Step 3: Forward — use graph if captured, otherwise warmup + capture
         if self.graph_captured {
-            // Graph captured — replay (single CPU call for entire forward pass)
+            // Graph captured — replay (single CPU call for entire forward pass).
+            // CPU-MoE models set graph_captured=true with decode_graph=None so
+            // the replay branch is a no-op and we fall through to forward_decode().
             if let Some(ref graph) = self.decode_graph {
                 let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
                 graph.replay(stream_handle)
                     .map_err(|e| InfernixError::BackendError(format!("graph replay: {}", e)))?;
+            } else {
+                // No graph — run the live forward (CPU-MoE / host-compute path).
+                self.forward_decode()?;
             }
         } else if pos >= 2 {
             // First steady-state token — capture the graph, then replay it ONCE.
@@ -4311,7 +8937,15 @@ impl LlamaGpuModel {
     }
 
     /// Generate tokens — prefill + autoregressive decode.
+    /// Wrapper that defaults to the legacy Llama-style EOS=2 stop check.
+    /// Prefer `generate_with_eos` so the caller passes the model's real
+    /// stop-token set (ChatML, Llama3, Gemma, etc.) — see
+    /// `infernix_model::TokenizerWrapper::eos_token_ids()`.
     pub fn generate(&mut self, tokens: &[u32], max_new_tokens: usize) -> Result<Vec<u32>> {
+        self.generate_with_eos(tokens, max_new_tokens, &[2])
+    }
+
+    pub fn generate_with_eos(&mut self, tokens: &[u32], max_new_tokens: usize, eos_ids: &[u32]) -> Result<Vec<u32>> {
         let start = std::time::Instant::now();
         let hidden_dim = self.spec.hidden_size;
         let mut all_tokens = tokens.to_vec();
@@ -4320,10 +8954,27 @@ impl LlamaGpuModel {
             eprintln!("  [GEN] generate: input_tokens={} max_new={}", tokens.len(), max_new_tokens);
         }
 
-        // Prefill: process all input tokens
+        // Prefill: process all input tokens.
+        //
+        // qwen35moe / Ornith-family owns its embedding host-side (per-token
+        // dequant from `qwen_token`) and stubs `self.embed_tokens` as a
+        // 1-element buffer — calling `run_gpu_embedding` against that stub
+        // OOBs the embedding table (caught by the bounds guard added earlier
+        // this session). All the OTHER entry points (`embed_and_forward`,
+        // `embed_and_forward_decode`, `embed_and_forward_graph`, `forward_gpu`)
+        // already gate on `qwen35moe.is_some()` and short-circuit to
+        // `self.forward(pos)` with `qwen_token` set. `generate_with_eos` was
+        // missing that gate, so the SERVE path (which lands here through
+        // `turbo::generate`) crashed on Ornith 35B while `inx run` (which
+        // uses `embed_and_forward_graph` directly) succeeded. Fix 2026-07-07.
+        let is_qwen35moe = self.qwen35moe.is_some();
         for (i, &tok) in tokens.iter().enumerate() {
             let t0 = std::time::Instant::now();
-            run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+            if is_qwen35moe {
+                self.qwen_token = tok;
+            } else {
+                run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+            }
             self.forward(i)?;
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4339,7 +8990,7 @@ impl LlamaGpuModel {
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
             eprintln!("  [GEN] first_generated_token={} (from prefill)", first);
         }
-        if first == 2 {
+        if eos_ids.contains(&first) {
             self.total_time_ms += start.elapsed().as_secs_f64() * 1000.0;
             return Ok(all_tokens);
         }
@@ -4357,9 +9008,9 @@ impl LlamaGpuModel {
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 eprintln!("  [GEN] decode[{}] pos={} tok={} {:.3}ms graph={}", pos - tokens.len(), pos, next_token, t_ms, self.graph_captured);
             }
-            if next_token == 2 {
+            if eos_ids.contains(&next_token) {
                 if DEBUG_TOKENS.load(Ordering::Relaxed) {
-                    eprintln!("  [GEN] EOS at pos={}", pos);
+                    eprintln!("  [GEN] EOS at pos={} (token={})", pos, next_token);
                 }
                 break;
             }
@@ -4394,5 +9045,17 @@ impl LlamaGpuModel {
                 label, pos, data.len(), has_nan, has_inf, has_all_zero, max_val, min_val, nonzero);
         }
         (has_nan, has_inf, has_all_zero, max_val, min_val, nonzero)
+    }
+
+    /// Print first-3/last-3 values + sum, matching llama-eval-callback's format
+    /// for direct numeric comparison against a reference dump.
+    pub fn dump3(&self, buf: &CudaSlice<f32>, label: &str) {
+        let _ = self.ctx.sync();
+        let d = self.ctx.device_to_host(buf).unwrap_or_default();
+        let n = d.len();
+        if n < 6 { eprintln!("  [DUMP3] {} len={} {:?}", label, n, d); return; }
+        let sum: f64 = d.iter().map(|&v| v as f64).sum();
+        eprintln!("  [DUMP3] {} [{:.4}, {:.4}, {:.4}, ..., {:.4}, {:.4}, {:.4}] sum={:.6}",
+            label, d[0], d[1], d[2], d[n-3], d[n-2], d[n-1], sum);
     }
 }

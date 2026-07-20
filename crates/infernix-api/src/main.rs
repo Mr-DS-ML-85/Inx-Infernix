@@ -20,6 +20,7 @@ use infernix_core::InfernixConfig;
 use infernix_engine::{InfernixEngine, FlagOverrides};
 
 mod server;
+mod parsers;
 
 #[derive(Parser)]
 #[command(name = "inx", version,
@@ -95,7 +96,11 @@ struct SamplingArgs {
     seed: i64,
 
     /// Max new tokens to generate (-1 = until EOS/ctx). [-n/--n-predict / vLLM max_tokens]
-    #[arg(short = 'n', long = "n-predict", visible_aliases = ["max-tokens", "predict"], default_value_t = 512)]
+    // Default -1 matches llama.cpp `llama-cli` (generate until EOS or the
+    // context wall). The old 512 cap silently truncated reasoning models
+    // mid-`<think>` block on any non-trivial prompt; the loop clamps to the
+    // KV-cache capacity so -1 still stops cleanly.
+    #[arg(short = 'n', long = "n-predict", visible_aliases = ["max-tokens", "predict"], default_value_t = -1)]
     n_predict: i32,
 
     // ── Sampler ordering (llama-server) ─────────────────────────────────
@@ -140,9 +145,17 @@ struct SamplingArgs {
     #[arg(long = "dry-penalty-last-n", default_value_t = -1)]
     dry_penalty_last_n: i32,
 
-    /// DRY sequence breakers (comma-separated; "none" disables defaults).
-    /// [llama-server --dry-sequence-breaker]
-    #[arg(long = "dry-sequence-breaker", value_delimiter = ',')]
+    // Audit fix 2026-06-20: per llama.cpp arg.cpp:1776-1800, --dry-sequence-breaker
+    // is **NOT** comma-split. It is repeatable; each pass appends ONE breaker; the
+    // first pass clears the defaults `["\n", ":", "\"", "*"]`; passing `"none"`
+    // clears all. We were CSV-splitting which mishandles e.g. `","` as a literal
+    // breaker. Switched to plain Vec<String> (clap's `Vec` appends on each `--flag`
+    // occurrence). Engine-side handling (first-call-clears + "none" semantics)
+    // is a separate work-item — see audit doc Section 6.C item 5.
+    /// DRY sequence breakers. Repeatable; each `--dry-sequence-breaker X` appends one.
+    /// First user-supplied call clears defaults `["\n", ":", "\"", "*"]`. Special value
+    /// `"none"` clears all. [llama-server --dry-sequence-breaker]
+    #[arg(long = "dry-sequence-breaker")]
     dry_sequence_breakers: Vec<String>,
 
     // ── Adaptive-P sampler (llama.cpp PR #17927) ────────────────────────
@@ -258,8 +271,13 @@ struct ModelLoadArgs {
     #[arg(long = "main-gpu", short = 'g', default_value_t = 0)]
     main_gpu: usize,
 
-    /// Per-GPU tensor split fractions, comma-separated. [llama.cpp -ts/--tensor-split]
-    /// (Note: llama.cpp uses `-r` for `--reverse-prompt`; we follow that.)
+    /// Per-GPU tensor split fractions. [llama.cpp -ts/--tensor-split]
+    ///
+    /// Audit note 2026-06-20: llama.cpp arg.cpp:2408 accepts BOTH `,` and `/`
+    /// as separators via regex `[,/]+`. e.g. `3,1` and `3/1` both work. Engine
+    /// must call a parser that splits on either. We keep the field as
+    /// `Option<String>` and document the contract; downstream parser handles
+    /// the regex.
     #[arg(long = "tensor-split", visible_aliases = ["ts"])]
     tensor_split: Option<String>,
 
@@ -283,9 +301,17 @@ struct ModelLoadArgs {
     #[arg(long = "override-kv")]
     override_kv: Option<String>,
 
-    /// Keep all MoE expert weights on CPU. [llama-server -cmoe/--cpu-moe]
+    /// Keep all MoE expert weights on CPU (format-agnostic, vLLM-style per-expert
+    /// dispatch when the source format is per-expert; fused when source is fused).
+    /// [llama-server -cmoe/--cpu-moe]
     #[arg(long = "cpu-moe", visible_aliases = ["cmoe"])]
     cpu_moe: bool,
+
+    /// Force fused-layout CPU MoE storage (llama.cpp `*_exps` regex semantic).
+    /// Use this when you want the engine to fuse per-expert source tensors into a
+    /// single 3D slab on load, or to keep GGUF fused experts as-is on CPU.
+    #[arg(long = "cpu-moe-f", visible_aliases = ["cmoe-f", "cpu-moe-fused"])]
+    cpu_moe_fused: bool,
 
     /// Keep MoE expert weights of first N layers on CPU. [llama-server -ncmoe/--n-cpu-moe]
     #[arg(long = "n-cpu-moe", visible_aliases = ["ncmoe"], default_value_t = 0)]
@@ -386,7 +412,14 @@ struct ModelLoadArgs {
     hf_file_v: Option<String>,
 
     // ── Extra RoPE knobs ────────────────────────────────────────────────
-    /// Generic RoPE context scale (alternative to --rope-freq-scale). [llama-server --rope-scale]
+    // Audit note 2026-06-20: per llama.cpp arg.cpp:1962, `--rope-scale N` stores
+    // `params.rope_freq_scale = 1.0 / N` (INVERTED!). e.g. `--rope-scale 4`
+    // means `rope_freq_scale = 0.25` (context expanded by factor 4).
+    // To match upstream, engine must INVERT this value before passing to the
+    // RoPE kernel. 0.0 = unset / not specified.
+    /// Generic RoPE context scale (the value N from `--rope-scale N`). Stored as
+    /// `rope_freq_scale = 1.0/N` per llama.cpp convention. 0.0 = unset.
+    /// [llama-server --rope-scale]
     #[arg(long = "rope-scale", default_value_t = 0.0)]
     rope_scale: f32,
 
@@ -458,12 +491,20 @@ struct ModelLoadArgs {
     numa: String,
 
     // ── KV cache format (llama.cpp + vLLM) ──────────────────────────────
-    /// K cache type: f32|f16|q8_0|q4_0. [llama.cpp --cache-type-k / vLLM --kv-cache-dtype]
-    #[arg(long = "cache-type-k", visible_aliases = ["kv-cache-dtype-k"], default_value = "f32")]
+    // Audit fix 2026-06-20: defaults changed f32 → f16 to match llama.cpp
+    // (`common_params.cache_type_k = cache_type_v = GGML_TYPE_F16`).
+    // Allowed values from llama.cpp arg.cpp:390-400 `kv_cache_types`:
+    //   f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1
+    //
+    // f16 halves KV bandwidth vs f32 with negligible quality loss.
+    /// K cache type. Allowed: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1.
+    /// [llama.cpp -ctk/--cache-type-k / vLLM --kv-cache-dtype]
+    #[arg(long = "cache-type-k", visible_aliases = ["kv-cache-dtype-k", "ctk"], default_value = "f16")]
     cache_type_k: String,
 
-    /// V cache type: f32|f16|q8_0|q4_0. [llama.cpp --cache-type-v]
-    #[arg(long = "cache-type-v", default_value = "f32")]
+    /// V cache type. Same allowed set as --cache-type-k.
+    /// [llama.cpp -ctv/--cache-type-v]
+    #[arg(long = "cache-type-v", visible_aliases = ["ctv"], default_value = "f16")]
     cache_type_v: String,
 
     /// Number of slots per KV block (paged attention). [vLLM --block-size]
@@ -685,8 +726,20 @@ struct RuntimeArgs {
     #[arg(long = "no-context-shift")]
     no_context_shift: bool,
 
-    /// Process escapes \\n, \\t, \\u… [llama.cpp -e/--escape]
-    #[arg(short = 'e', long = "escape")]
+    // Audit fix 2026-06-20: default changed false → true per common.h:541
+    // (`common_params.escape = true`). Pairs with `--no-escape` (in InteractiveArgs).
+    //
+    // When true, llama.cpp runs `string_process_escapes()` on:
+    //   - params.prompt
+    //   - params.input_prefix
+    //   - params.input_suffix
+    //   - every params.antiprompt[]
+    //   - every params.sampling.dry_sequence_breakers[]
+    // (See arg.cpp:649-658.) inx does NOT yet wire this processing chain —
+    // see audit doc Section 6.C item 1 / Phase 3 work-item.
+    /// Process escape sequences (\\n, \\r, \\t, \\', \\", \\\\) in prompt + prefix + suffix
+    /// + antiprompts + dry sequence breakers. Default ON. [llama.cpp -e/--escape]
+    #[arg(short = 'e', long = "escape", default_value_t = true)]
     escape: bool,
 
     /// ANSI color output (TTY only). [llama.cpp --color]
@@ -724,6 +777,63 @@ struct RuntimeArgs {
     /// Backend for guided decoding: outlines|xgrammar|gbnf. [vLLM --guided-decoding-backend]
     #[arg(long = "guided-decoding-backend", default_value = "gbnf")]
     guided_decoding_backend: String,
+
+    // ─── Args added 2026-06-20: VERIFIED against llama.cpp common/arg.cpp ───
+    // Bugs in earlier draft were reverted per research/llamacpp_audit_2026-06-20.md
+    // §6.A. Notes inline reference verified scope/default from source.
+
+    // NOTE: --warmup paired-toggle. Kept the existing `no_warmup: bool` (RuntimeArgs)
+    // as the *single source of truth* for `params.warmup`. inx's clap layout doesn't
+    // support paired toggles cleanly without restructuring; documentation aligned.
+
+    // --attention: REMOVED from RuntimeArgs. Per arg.cpp:1939 it's LLAMA_EXAMPLE_EMBEDDING
+    // only and has NO default (uses model's choice). Will re-add to a future `inx embed`
+    // subcommand or EmbeddingArgs struct.
+
+    // --pos: REMOVED. Per arg.cpp:2703 it's LLAMA_EXAMPLE_PASSKEY-only.
+
+    /// Group-attention factor for Self-Extend context expansion (env: LLAMA_ARG_GRP_ATTN_N).
+    /// Scope: llama.cpp COMPLETION + PASSKEY only.
+    #[arg(long = "grp-attn-n", visible_aliases = ["gan"], default_value_t = 1)]
+    grp_attn_n: i32,
+
+    /// Group-attention window for Self-Extend (env: LLAMA_ARG_GRP_ATTN_W).
+    /// Scope: llama.cpp COMPLETION only.
+    #[arg(long = "grp-attn-w", visible_aliases = ["gaw"], default_value_t = 512)]
+    grp_attn_w: i32,
+
+    // --models-dir: MOVED to ServerExtraArgs. Per arg.cpp:3126 it's LLAMA_EXAMPLE_SERVER only.
+    // --tensor-filter: MOVED to a debug-args struct (TODO). Per arg.cpp:3968 it's DBG-only
+    // AND repeatable Vec<String> (push_back), not Option<String>.
+
+    /// Comma-separated RPC server endpoints for distributed inference (env: LLAMA_ARG_RPC).
+    /// Per arg.cpp:2255 conditionally registered when `llama_supports_rpc()`.
+    #[arg(long = "rpc")]
+    rpc: Option<String>,
+
+    /// Disable direct-IO model load. Per arg.cpp:2280 paired-toggle with `--direct-io` (`-dio`).
+    /// Default `use_direct_io = false`. Keep as one-shot bool for back-compat.
+    #[arg(long = "no-direct-io")]
+    no_direct_io: bool,
+
+    // --show-timings / --no-show-timings: per arg.cpp:1422 paired toggle on
+    // `params.show_timings` (default true), CLI-only scope. inx tracks both forms
+    // for argv compat; engine resolves by precedence (no-show wins).
+    /// Print bench-style timings at the end. Default true; scope CLI.
+    #[arg(long = "show-timings", default_value_t = true)]
+    show_timings: bool,
+
+    /// Suppress timing printout (paired with --show-timings).
+    #[arg(long = "no-show-timings")]
+    no_show_timings: bool,
+
+    // --show-statistics: REMOVED. Per arg.cpp:2763 it's LLAMA_EXAMPLE_IMATRIX only.
+
+    // --jinja: handled by ServerExtraArgs.jinja_on (which already exists with
+    // default_value_t = true). `--jinja` is added as a visible_alias on jinja_on
+    // below — see line ~1290. Audit note: in COMP/MTMD examples llama.cpp sets
+    // use_jinja=false, in SERVER it's true; inx currently defaults true
+    // everywhere for back-compat.
 }
 
 /// Interactive-mode knobs (llama.cpp `main` interactive flags).
@@ -768,6 +878,72 @@ struct InteractiveArgs {
     /// Cache the full conversation, not just prompt. [llama.cpp --prompt-cache-all]
     #[arg(long = "prompt-cache-all")]
     prompt_cache_all: bool,
+
+    /// Open the prompt-cache file read-only. [llama.cpp --prompt-cache-ro]
+    #[arg(long = "prompt-cache-ro")]
+    prompt_cache_ro: bool,
+
+    /// Run in conversation mode (chat-template applied; turn separation). [llama.cpp -cnv/--conversation]
+    #[arg(long = "conversation", visible_aliases = ["cnv"])]
+    conversation: bool,
+
+    /// Disable conversation mode (force completion). [llama.cpp --no-conversation]
+    #[arg(long = "no-conversation")]
+    no_conversation: bool,
+
+    /// One round-trip then exit. [llama.cpp -st/--single-turn]
+    #[arg(long = "single-turn", visible_aliases = ["st"])]
+    single_turn: bool,
+
+    /// Wait for input immediately on start. [llama.cpp -if/--interactive-first]
+    #[arg(long = "interactive-first", visible_aliases = ["if"])]
+    interactive_first: bool,
+
+    /// Static system prompt (prepended once). [llama.cpp -sys/--system-prompt]
+    #[arg(long = "system-prompt", visible_aliases = ["sys"])]
+    system_prompt: Option<String>,
+
+    /// Read system prompt from file. [llama.cpp -sysf/--system-prompt-file]
+    #[arg(long = "system-prompt-file", visible_aliases = ["sysf"])]
+    system_prompt_file: Option<String>,
+
+    /// Echo the prompt back to stdout before generating. [llama.cpp --display-prompt]
+    #[arg(long = "display-prompt", default_value_t = true)]
+    display_prompt: bool,
+
+    /// Suppress echo of the input prompt. [llama.cpp --no-display-prompt]
+    #[arg(long = "no-display-prompt")]
+    no_display_prompt: bool,
+
+    /// Print processed/generated token count every N tokens (env: none).
+    /// Per llama.cpp arg.cpp:1489 short alias `-ptc`, default **-1** (disabled),
+    /// scope LLAMA_EXAMPLE_COMPLETION only.
+    #[arg(short = 'P', long = "print-token-count", visible_aliases = ["ptc"], default_value_t = -1)]
+    print_token_count: i32,
+
+    // --parse-special: REMOVED. Per arg.cpp:2770 it's LLAMA_EXAMPLE_IMATRIX only
+    // (parses <special> tokens during imatrix tokenization).
+
+    /// Treat escape sequences literally instead of processing them.
+    /// Per arg.cpp:1481 paired-toggle with `--escape`, `params.escape` default **true**.
+    /// Setter is `params.escape = !value` (i.e. `--no-escape` sets escape=false).
+    /// Existing `--escape` flag (line 689) already exists; this is the negation.
+    #[arg(long = "no-escape")]
+    no_escape: bool,
+
+    /// Prepend BOS to the in-prefix.
+    /// Per arg.cpp:1572 ALSO sets `enable_chat_template = false` as a side-effect.
+    #[arg(long = "in-prefix-bos")]
+    in_prefix_bos: bool,
+
+    // --in-file: REMOVED from InteractiveArgs. Per arg.cpp:1452 it's LLAMA_EXAMPLE_IMATRIX
+    // only (not for run/serve) AND parses CSV-inside-one-arg via parse_csv_row, not
+    // clap's repeatable Vec. Will re-add to an ImatrixArgs struct if/when we ship imatrix.
+
+    /// Print the formatted prompt before generation.
+    /// Per arg.cpp:1122 scope is COMP+CLI+EMB+RETR, default `verbose_prompt = false`.
+    #[arg(long = "verbose-prompt")]
+    verbose_prompt: bool,
 }
 
 /// Speculative-decode knobs (llama-server `--spec-*` family).
@@ -955,6 +1131,24 @@ struct SpeculativeArgs {
     /// Enable default spec config. [llama-server --spec-default]
     #[arg(long = "spec-default")]
     spec_default: bool,
+
+    // ─── 2026-06-20 audit: REMOVED flags — DO NOT re-add as parseable ───
+    //
+    // Per `llama.cpp common/arg.cpp:3798-3832` (`arg_removed()` throws on use):
+    //   --draft, --draft-n, --draft-max     → use --spec-draft-n-max or --spec-ngram-mod-n-max
+    //   --draft-min, --draft-n-min          → use --spec-draft-n-min or --spec-ngram-mod-n-min
+    //   --spec-ngram-size-n                 → use respective --spec-ngram-*-size-n
+    //   --spec-ngram-size-m                 → use respective --spec-ngram-*-size-m
+    //   --spec-ngram-min-hits               → use respective --spec-ngram-*-min-hits
+    //
+    // We previously added these as live; they are now dropped. Users wanting the legacy
+    // forms get a clean clap error pointing at the new flags.
+
+    /// Draft CPU range (batch). Valid current llama.cpp flag.
+    /// Per arg.cpp:3500 scope is SPEC; we expose it for argv compat.
+    #[arg(long = "spec-draft-cpu-range-batch",
+          visible_aliases = ["cpu-range-batch-draft", "Crbd"])]
+    spec_draft_cpu_range_batch: Option<String>,
 }
 
 /// Server-specific extras (llama-server `----- example-specific params -----`).
@@ -1104,14 +1298,27 @@ struct ServerExtraArgs {
     /// Enable built-in tools (comma-separated or `all`). [llama-server --tools]
     #[arg(long = "tools", value_delimiter = ',')]
     tools: Vec<String>,
-    /// Use Jinja chat template. [llama-server --jinja, default on]
-    #[arg(long = "jinja-on", default_value_t = true)]
+    /// Use Jinja chat template. Default on.
+    /// Per llama.cpp arg.cpp:3155 paired-toggle with `--no-jinja`.
+    /// [llama-server --jinja / -j alias removed; long forms only]
+    #[arg(long = "jinja-on", visible_aliases = ["jinja", "jinja-template"], default_value_t = true)]
     jinja_on: bool,
     /// Disable Jinja. [llama-server --no-jinja]
     #[arg(long = "no-jinja")]
     no_jinja: bool,
-    /// Reasoning format: none|deepseek|deepseek-legacy. [llama-server --reasoning-format]
-    #[arg(long = "reasoning-format", default_value = "auto")]
+    // Audit fix 2026-06-20: default changed "auto" → "deepseek" per common.h:613
+    // (`common_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK`).
+    //
+    // Important: llama.cpp does NOT accept `"auto"` as a valid value for
+    // `--reasoning-format` (arg.cpp:3163-3172). Allowed values are:
+    //   none | deepseek-legacy | deepseek
+    //
+    // The `auto` value belongs to `-rea/--reasoning` (separate flag, on/off/auto).
+    // We previously conflated the two. Live parser still accepts "auto" for
+    // back-compat (treated as `deepseek`) but new help text matches upstream.
+    /// Reasoning format: `none`, `deepseek-legacy`, or `deepseek` (default).
+    /// Per llama.cpp arg.cpp:3163 — note `auto` is NOT valid here (use `--reasoning auto` instead).
+    #[arg(long = "reasoning-format", default_value = "deepseek")]
     reasoning_format: String,
     /// Reasoning mode: on|off|auto. [llama-server -rea/--reasoning]
     #[arg(long = "reasoning", visible_aliases = ["rea"], default_value = "auto")]
@@ -1163,6 +1370,12 @@ struct ServerExtraArgs {
     #[arg(long = "media-path")]
     media_path: Option<String>,
 
+    // ── 2026-06-20 audit: moved from RuntimeArgs (correct SERVER scope) ─────
+    /// Directory containing models for the router server.
+    /// Per llama.cpp arg.cpp:3126 it's LLAMA_EXAMPLE_SERVER only.
+    #[arg(long = "models-dir")]
+    models_dir: Option<String>,
+
     // ── Vocoder / TTS ─────────────────────────────────────────────────
     /// Vocoder model file. [llama-server -mv/--model-vocoder]
     #[arg(long = "model-vocoder", visible_aliases = ["mv"])]
@@ -1193,12 +1406,20 @@ struct MultimodalArgs {
     /// Disable multimodal projector GPU offload. [llama-server --no-mmproj-offload]
     #[arg(long = "no-mmproj-offload")]
     no_mmproj_offload: bool,
-    /// Min tokens per image. [llama-server --image-min-tokens, model default if 0]
-    #[arg(long = "image-min-tokens", default_value_t = 0)]
-    image_min_tokens: usize,
-    /// Max tokens per image. [llama-server --image-max-tokens]
-    #[arg(long = "image-max-tokens", default_value_t = 0)]
-    image_max_tokens: usize,
+    // Audit fix 2026-06-20: defaults changed 0 → -1 per arg.cpp:2233,2240
+    // (`common_params.image_{min,max}_tokens = -1`).
+    // -1 is the "read from model" sentinel; 0 was incorrectly treated as "unset"
+    // but llama.cpp distinguishes 0 (zero tokens, valid value) from -1 (use model).
+    //
+    // Type changed usize → i32 because -1 is meaningful.
+    /// Minimum tokens per image (dynamic-resolution vision models). -1 = use model default.
+    /// [llama-server --image-min-tokens, env LLAMA_ARG_IMAGE_MIN_TOKENS]
+    #[arg(long = "image-min-tokens", default_value_t = -1)]
+    image_min_tokens: i32,
+    /// Maximum tokens per image. -1 = use model default.
+    /// [llama-server --image-max-tokens, env LLAMA_ARG_IMAGE_MAX_TOKENS]
+    #[arg(long = "image-max-tokens", default_value_t = -1)]
+    image_max_tokens: i32,
     /// Max image tokens per encode batch. [llama-server --mtmd-batch-max-tokens]
     #[arg(long = "mtmd-batch-max-tokens", default_value_t = 1024)]
     mtmd_batch_max_tokens: usize,
@@ -1353,6 +1574,7 @@ impl ModelLoadArgs {
         if let Some(ref o) = self.override_tensor{ std::env::set_var("INFERNIX_OVERRIDE_TENSOR", o); }
         if let Some(ref o) = self.override_kv    { std::env::set_var("INFERNIX_OVERRIDE_KV", o); }
         if self.cpu_moe                          { std::env::set_var("INFERNIX_CPU_MOE", "1"); }
+        if self.cpu_moe_fused                    { std::env::set_var("INFERNIX_CPU_MOE_F", "1"); }
         if self.n_cpu_moe > 0 { std::env::set_var("INFERNIX_N_CPU_MOE", self.n_cpu_moe.to_string()); }
         std::env::set_var("INFERNIX_FIT",         &self.fit);
         if let Some(ref t) = self.fit_target     { std::env::set_var("INFERNIX_FIT_TARGET", t); }
@@ -1428,12 +1650,13 @@ impl ModelLoadArgs {
 enum Commands {
     /// Start the inference server (OpenAI-compatible REST API).
     Serve {
-        /// Bind host
+        /// Bind host. Default matches llama-server: `127.0.0.1` (`common_params.hostname`).
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
-        /// Bind port
-        #[arg(short, long, default_value_t = 8000)]
+        /// Bind port. Default 8080 matches llama-server (`common_params.port`).
+        /// Audit fix 2026-06-20: was 8000, corrected per arg.cpp:2850.
+        #[arg(short, long, default_value_t = 8080)]
         port: u16,
 
         /// Model GGUF file path (or use --hf to download).
@@ -1723,7 +1946,27 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
         ("-jf",  "--json-schema-file"),
     ];
     args.into_iter().map(|a| {
-        if a.starts_with("--") || !a.starts_with('-') || a.len() < 3 { return a; }
+        // Audit fix 2026-06-20: replicate llama.cpp arg.cpp:545 normalization —
+        // long-flag forms have `_` → `-` translated so `--model_url` and
+        // `--model-url` both work. Apply only to `--…` forms (single-dash short
+        // flags are not affected upstream).
+        if a.starts_with("--") {
+            if a.contains('_') {
+                // Translate underscores up to the first `=` (preserve value as-is).
+                return match a.find('=') {
+                    Some(eq) => {
+                        let head: String = a[..eq].chars()
+                            .map(|c| if c == '_' { '-' } else { c }).collect();
+                        format!("{head}{}", &a[eq..])
+                    }
+                    None => a.chars()
+                        .map(|c| if c == '_' { '-' } else { c })
+                        .collect(),
+                };
+            }
+            return a;
+        }
+        if !a.starts_with('-') || a.len() < 3 { return a; }
         // a starts with single `-` and is multi-char. Check map.
         // Also handle `-XYZ=value` form by splitting on `=`.
         let (head, tail) = match a.find('=') {
@@ -2055,7 +2298,14 @@ async fn main() -> Result<()> {
                     // Mirrors llama.cpp/common/common.cpp build of `params.antiprompt`.
                     let mut stop_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
                     stop_ids.insert(eos_id);
-                    stop_ids.insert(0);
+                    // Historically `stop_ids.insert(0)` sat here. For BPE families
+                    // whose token 0 is `<pad>` it was harmless, but Qwen-2.5 /
+                    // Qwen-3 / Qwen-3.5 (Ornith) family map token 0 to a real
+                    // byte-fallback tile (`!` on Qwen 2.5) — generation stopped on
+                    // every occurrence of that ordinary char. Removed 2026-07-07;
+                    // GGUF's own `eos_token_id` + the named-tokens loop below are
+                    // sufficient and correct. If a future model genuinely uses
+                    // token 0 as EOS the GGUF should declare it there.
                     for name in ["<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<|endoftext|>",
                                   "<|end|>", "<end_of_turn>", "</s>", "<|eom_id|>"] {
                         if let Some(id) = tokenizer.token_to_id(name) {
@@ -2220,7 +2470,12 @@ async fn main() -> Result<()> {
                     // 1-gram fallback when we don't have 2 history tokens yet.
                     let mut ngram2: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
                     let mut ngram1: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-                    let target_end = token_ids.len() + max_tokens;
+                    // Clamp to the allocated KV capacity so an open-ended
+                    // `-n -1` run (max_tokens = 1<<20) stops one position short
+                    // of the context wall instead of aborting the turn with a
+                    // "context length exceeded" error from forward().
+                    let target_end =
+                        (token_ids.len() + max_tokens).min(gpu_model.max_seq_len().saturating_sub(1));
                     let mut pos = tokens.len();
                     let mut spec_attempts = 0u64;
                     let mut spec_accepts  = 0u64;
@@ -2846,6 +3101,18 @@ fn argmax(v: &[f32]) -> u32 {
 /// --chat-template (inline) > --jinja (embedded GGUF template). Returns `None`
 /// so the caller falls back to a built-in arch template.
 #[allow(dead_code)]
+/// Resolve which chat template to use, matching llama.cpp's order of precedence:
+///   1. `--chat-template-file <path>` (highest priority — explicit user override)
+///   2. `--chat-template "<jinja source>"` inline override
+///   3. GGUF-embedded `tokenizer.chat_template` (the model's OWN template)
+///   4. `None` → caller falls back to per-arch hardcoded built-in
+///
+/// Behavior change 2026-06-22: step 3 used to require `--jinja` to opt in,
+/// which meant every Qwen/OLMoE/Phi3/Gemma GGUF got the per-arch fallback
+/// even though it shipped a perfectly good Jinja template. llama.cpp uses
+/// the embedded template by default; we now do too. The `--jinja` flag is
+/// kept around so a user can FORCE step 3 to fire and warn loudly if the
+/// GGUF doesn't ship one.
 fn resolve_chat_template(
     gguf: &infernix_model::GgufReader,
     targs: &TemplateArgs,
@@ -2853,17 +3120,46 @@ fn resolve_chat_template(
     use infernix_model::chat_template::ChatTemplate;
     let bos = gguf.bos_token_str().unwrap_or_default();
     let eos = gguf.eos_token_str().unwrap_or_default();
+    // Precedence (task 66 wiring, 2026-07-07):
+    //   1. CLI `--chat-template-file` (targs)
+    //   2. env `INFERNIX_CHAT_TEMPLATE_FILE`
+    //   3. CLI `--chat-template`
+    //   4. env `INFERNIX_CHAT_TEMPLATE`
+    //   5. GGUF `tokenizer.chat_template`
+    // The env fallbacks let the user override without re-running the CLI
+    // (Docker-style) and keep the CLI export loop non-dead — before this
+    // fix the env vars parsed and printed then vanished.
     if let Some(f) = &targs.chat_template_file {
         match ChatTemplate::from_file(f) {
             Ok(t) => return Some(t.with_tokens(bos, eos)),
             Err(e) => eprintln!("warning: --chat-template-file {f}: {e}"),
         }
     }
+    if let Ok(f) = std::env::var("INFERNIX_CHAT_TEMPLATE_FILE") {
+        if !f.is_empty() {
+            match ChatTemplate::from_file(&f) {
+                Ok(t) => return Some(t.with_tokens(bos, eos)),
+                Err(e) => eprintln!("warning: INFERNIX_CHAT_TEMPLATE_FILE={f}: {e}"),
+            }
+        }
+    }
     if let Some(s) = &targs.chat_template {
         return Some(ChatTemplate::from_source(s.clone()).with_tokens(bos, eos));
     }
+    if let Ok(s) = std::env::var("INFERNIX_CHAT_TEMPLATE") {
+        if !s.is_empty() {
+            return Some(ChatTemplate::from_source(s).with_tokens(bos, eos));
+        }
+    }
+    // Default path: use the GGUF's OWN chat template. Every HF-uploaded GGUF
+    // ships one in `tokenizer.chat_template`; using it means Qwen2 gets ChatML
+    // with Qwen's exact special tokens, Qwen2.5 gets the updated system-prompt
+    // placement, Mistral gets the right variant of [INST], Phi3 gets
+    // `<|user|>...<|end|>`, etc. — without us re-encoding every quirk per arch.
+    if let Some(t) = ChatTemplate::from_gguf(gguf) {
+        return Some(t.with_tokens(bos, eos));
+    }
     if targs.jinja {
-        if let Some(t) = ChatTemplate::from_gguf(gguf) { return Some(t); }
         eprintln!("warning: --jinja set but the model has no embedded chat_template; using built-in");
     }
     None

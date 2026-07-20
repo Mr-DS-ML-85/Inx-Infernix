@@ -195,6 +195,29 @@ impl CudaContextWrapper {
             .map_err(|e| format!("H2D memcpy failed: {}", e))
     }
 
+    /// Copy f32 host data into a pre-allocated device buffer (no allocation).
+    /// Used by the CPU MoE compute path (Session J) to push the accumulator
+    /// back to GPU after the per-expert host GEMVs complete.
+    pub fn memcpy_htod_f32(&self, data: &[f32], dst: &mut CudaSlice<f32>) -> Result<(), String> {
+        self.stream.memcpy_htod(data, dst)
+            .map_err(|e| format!("H2D memcpy f32 failed: {}", e))
+    }
+
+    /// Copy i32 device data into a host slice (no allocation).
+    /// Mirrors `memcpy_htod_i32`; used by the CPU MoE path to pull the
+    /// top-k expert ids back to host.
+    pub fn memcpy_dtoh_i32(&self, src: &CudaSlice<i32>, dst: &mut [i32]) -> Result<(), String> {
+        self.stream.memcpy_dtoh(src, dst)
+            .map_err(|e| format!("D2H memcpy i32 failed: {}", e))
+    }
+
+    /// Copy f32 device data into a host slice (no allocation). Used by CPU MoE
+    /// to avoid a per-token `Vec<f32>` allocation churn — caller owns the dst buf.
+    pub fn memcpy_dtoh_f32(&self, src: &CudaSlice<f32>, dst: &mut [f32]) -> Result<(), String> {
+        self.stream.memcpy_dtoh(src, dst)
+            .map_err(|e| format!("D2H memcpy f32 failed: {}", e))
+    }
+
     pub fn host_to_device(&self, data: &[f32]) -> Result<CudaSlice<f32>, String> {
         self.stream.clone_htod(data)
             .map_err(|e| format!("H2D copy failed: {}", e))
@@ -253,6 +276,23 @@ impl CudaContextWrapper {
             // The Drop impl on CudaStream will call cuStreamDestroy for non-null handles.
             let stream: CudaStream = std::mem::transmute((raw_stream, self.ctx.clone()));
             Ok(Arc::new(stream))
+        }
+    }
+
+    /// Query free and total device memory in bytes via the CUDA driver.
+    /// One-time call (used at model load to size the KV cache to fit VRAM);
+    /// never on the hot path, so the FFI round-trip cost is irrelevant.
+    /// Returns (free_bytes, total_bytes).
+    pub fn mem_get_info(&self) -> Result<(usize, usize), String> {
+        use cudarc::driver::sys;
+        unsafe {
+            let mut free: usize = 0;
+            let mut total: usize = 0;
+            let res = sys::cuMemGetInfo_v2(&mut free, &mut total);
+            if res != sys::CUresult::CUDA_SUCCESS {
+                return Err(format!("cuMemGetInfo_v2 failed: CUDA error {:?}", res));
+            }
+            Ok((free, total))
         }
     }
 }
@@ -467,6 +507,420 @@ extern "C" __global__ void rope_longrope_and_store_cache_f32(
     int offset = pos * kv_dim;
     cache[offset + kbase]            = x0 * cos_val - x1 * sin_val;
     cache[offset + kbase + half_dim] = x0 * sin_val + x1 * cos_val;
+}
+"#;
+
+/// **Multi-section / IM-RoPE** — used by Qwen 2-VL / Qwen 3-VL / Qwen 3.5 /
+/// Qwen 3.5-MoE / Qwen3-Next / Kimi Linear. Partitions the rotated dimensions
+/// into up to 4 sections (`sections[4]`), each section reading its own
+/// position stream from `pos_buf[0..4]`. For pure text models all 4 streams
+/// hold the same value (just the token position); vision models pass
+/// (t, h, w, extra) per-image-patch positions.
+///
+/// Two variants:
+///   * **Standard mRoPE** (`is_imrope = 0`): each section is a contiguous
+///     range of pair indices (sections.v[0] then v[1] then v[2] then v[3]).
+///   * **IM-RoPE** (`is_imrope = 1`, Qwen3): interleaves t/h/w in modulo-3
+///     fashion within their caps; everything past the caps is the "extra"
+///     stream.
+///
+/// References (algorithm shape — independent reimplementation, no source copy):
+///   - llama.cpp `ggml/src/ggml-cuda/rope.cu:184-268` (rope_multi template)
+///   - llama.cpp `src/models/qwen35moe.cpp:324` (Qcur = ggml_rope_multi …)
+///
+/// inx single-token decode layout matches `rope_f32` above: data is
+/// `[num_heads, head_dim]` flattened; this kernel rotates each head's
+/// half-dim pair in place.
+#[cfg(feature = "cuda")]
+pub const ROPE_MULTI_KERNEL: &str = r#"
+extern "C" __global__ void rope_multi_f32(
+    float* __restrict__ data,
+    const int* __restrict__ pos_buf,    // [4] position streams (text: all equal)
+    const int* __restrict__ sections,   // [4] section pair-counts (sum == n_dims/2 typically)
+    int num_heads, int head_dim,
+    float freq_base,
+    int is_imrope                       // 0 = standard mrope, 1 = Qwen3 IMRoPE
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+
+    int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    if (sect_dims <= 0) sect_dims = half_dim;   // safety: treat as single section
+    int sec_w = sections[0] + sections[1];
+
+    int sector = d % sect_dims;
+    int pos_stream;
+    if (is_imrope != 0) {
+        // Qwen3 IMRoPE: modulo-3 interleaving within section caps
+        int mod3 = sector % 3;
+        if (mod3 == 0 && sector < 3 * sections[0])      pos_stream = 0;  // t
+        else if (mod3 == 1 && sector < 3 * sections[1]) pos_stream = 1;  // h
+        else if (mod3 == 2 && sector < 3 * sections[2]) pos_stream = 2;  // w
+        else                                            pos_stream = 3;  // extra
+    } else {
+        // Standard mRoPE: contiguous ranges
+        if (sector < sections[0])                   pos_stream = 0;
+        else if (sector < sec_w)                    pos_stream = 1;
+        else if (sector < sec_w + sections[2])      pos_stream = 2;
+        else                                        pos_stream = 3;
+    }
+
+    int pos = pos_buf[pos_stream];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = data[base];
+    float x1 = data[base + half_dim];
+    data[base]            = x0 * cos_val - x1 * sin_val;
+    data[base + half_dim] = x0 * sin_val + x1 * cos_val;
+}
+
+// Same as `rope_multi_f32` but writes the rotated K vector directly into the
+// KV cache slot at `pos * kv_dim` — fused K-projection-output flow used by
+// `gpu_rope_multi_and_store` to avoid the round-trip through scratch.
+//
+// Layout note: src is `[num_heads, head_dim]` (Kcur after the K projection),
+// cache is `[max_seq, kv_dim]` row-major where kv_dim = num_kv_heads*head_dim.
+extern "C" __global__ void rope_multi_and_store_cache_f32(
+    float* __restrict__ cache,
+    const float* __restrict__ src,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ sections,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base,
+    int is_imrope
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    int total = num_heads * half_dim;
+    if (idx >= total) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+
+    int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    if (sect_dims <= 0) sect_dims = half_dim;
+    int sec_w = sections[0] + sections[1];
+
+    int sector = d % sect_dims;
+    int pos_stream;
+    if (is_imrope != 0) {
+        int mod3 = sector % 3;
+        if (mod3 == 0 && sector < 3 * sections[0])      pos_stream = 0;
+        else if (mod3 == 1 && sector < 3 * sections[1]) pos_stream = 1;
+        else if (mod3 == 2 && sector < 3 * sections[2]) pos_stream = 2;
+        else                                            pos_stream = 3;
+    } else {
+        if (sector < sections[0])                   pos_stream = 0;
+        else if (sector < sec_w)                    pos_stream = 1;
+        else if (sector < sec_w + sections[2])      pos_stream = 2;
+        else                                        pos_stream = 3;
+    }
+
+    int pos = pos_buf[pos_stream];
+    // For KV-cache writes, the cache slot index is the TEXT position (stream 0).
+    int kv_slot = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int kbase = head_idx * head_dim + d;
+    float x0 = src[kbase];
+    float x1 = src[kbase + half_dim];
+    int offset = kv_slot * kv_dim;
+    cache[offset + kbase]            = x0 * cos_val - x1 * sin_val;
+    cache[offset + kbase + half_dim] = x0 * sin_val + x1 * cos_val;
+}
+
+// **Partial multi-section rotary** for Qwen3.5-MoE Standard attention layers.
+//
+// Critical difference vs `rope_multi_f32`: only the first `n_rot` dims of each
+// `head_dim`-wide head rotate; dims [n_rot, head_dim) pass through untouched
+// (partial rotary, n_rot < head_dim). Pairing follows ggml NEOX:
+//   pair (d, d + n_rot/2) for d in [0, n_rot/2)
+// theta_scale uses n_rot (not head_dim) as the exponent base period.
+//
+// Multi-section / IMRoPE sector logic is identical to rope_multi_f32 but the
+// section pair-counts sum to n_rot/2 (e.g. [11,11,10,0] -> 32 == 64/2).
+extern "C" __global__ void rope_multi_partial_f32(
+    float* __restrict__ data,
+    const int* __restrict__ pos_buf,    // [4] position streams (text: all equal)
+    const int* __restrict__ sections,   // [4] section pair-counts (sum == n_rot/2)
+    int num_heads, int head_dim, int n_rot,
+    float freq_base,
+    int is_imrope
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_rot = n_rot / 2;
+    int total = num_heads * half_rot;
+    if (idx >= total) return;
+
+    int d = idx % half_rot;
+    int head_idx = idx / half_rot;
+
+    int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    if (sect_dims <= 0) sect_dims = half_rot;
+    int sec_w = sections[0] + sections[1];
+
+    int sector = d % sect_dims;
+    int pos_stream;
+    if (is_imrope != 0) {
+        int mod3 = sector % 3;
+        if (mod3 == 0 && sector < 3 * sections[0])      pos_stream = 0;
+        else if (mod3 == 1 && sector < 3 * sections[1]) pos_stream = 1;
+        else if (mod3 == 2 && sector < 3 * sections[2]) pos_stream = 2;
+        else                                            pos_stream = 3;
+    } else {
+        if (sector < sections[0])                   pos_stream = 0;
+        else if (sector < sec_w)                    pos_stream = 1;
+        else if (sector < sec_w + sections[2])      pos_stream = 2;
+        else                                        pos_stream = 3;
+    }
+
+    int pos = pos_buf[pos_stream];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = data[base];
+    float x1 = data[base + half_rot];
+    data[base]           = x0 * cos_val - x1 * sin_val;
+    data[base + half_rot] = x0 * sin_val + x1 * cos_val;
+}
+"#;
+
+/// **Qwen 3.5 / 3.5-MoE / 3-Next Gated DeltaNet 1D-conv step** —
+/// single-token autoregressive depthwise causal conv1d for the **linear
+/// attention** layers (NOT SSM / NOT Mamba — `LLM_TENSOR_SSM_A_NOSCAN`
+/// in llama-arch.h:446 says "MUL instead of SSM_SCAN").
+///
+/// Naming note: llama.cpp reuses `SSM_*`-prefixed GGUF schema slots (KV
+/// keys like `<arch>.ssm.conv_kernel`, tensor names like `blk.N.ssm_conv1d`)
+/// as convenient storage for Gated DeltaNet parameters. **The algorithm
+/// is `Gated DeltaNet` (Yang et al.), NOT state-space models.** We follow
+/// the GGUF naming for metadata reads but call the kernel `gdn_*` for
+/// clarity.
+///
+/// Differs from `ssm_conv_step_f32` (Falcon-H1 / Mamba2) in two ways:
+///   1. **No bias term** — qwen35moe.cpp:88 loads `ssm_conv1d.weight` only,
+///      no `.bias` sibling exists in the GGUF.
+///   2. **No SiLU inside** — `delta-net-base.cpp:419-420` applies `ggml_silu`
+///      separately AFTER the conv, so the kernel emits the raw linear sum.
+///
+/// State layout: `conv_state[conv_dim][d_conv-1]` channel-major, the same
+/// shape Mamba2 uses for ITS conv state — we can re-use the existing
+/// `conv_state: Vec<CudaSlice<f32>>` allocation slot on LlamaGpuModel.
+///
+/// Algorithm (per channel `c`):
+///   xc[c] = sum_{j=0..d_conv-1} st[j] * w[c,j]  +  xnew[c] * w[c, d_conv-1]
+///   st    = st[1..] || xnew[c]
+///
+/// Reference: ggml/src/ggml-cuda/ssm-conv.cu (which llama.cpp shares between
+/// Mamba2 and Gated DeltaNet — same arithmetic, different bias/silu options).
+/// Independent reimplementation — no source copied.
+#[cfg(feature = "cuda")]
+pub const GDN_CONV_QWEN35_KERNEL: &str = r#"
+extern "C" __global__ void gdn_conv_step_qwen35_f32(
+    float* __restrict__ xc,            // [conv_dim] output
+    float* __restrict__ conv_state,    // [conv_dim * (d_conv - 1)] rolling history
+    const float* __restrict__ x_new,   // [conv_dim] new input (qkv_mixed for this token)
+    const float* __restrict__ w,       // [conv_dim * d_conv] channel-major kernel
+    int conv_dim, int d_conv
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const float xnew = x_new[c];
+    const float* wc  = w + c * d_conv;
+    float*       st  = conv_state + c * (d_conv - 1);
+
+    // The new sample contributes via the last kernel tap; history taps multiply
+    // the (d_conv-1) cached values. No bias, no activation — caller applies SiLU.
+    float acc = xnew * wc[d_conv - 1];
+    for (int j = 0; j < d_conv - 1; j++) {
+        acc += st[j] * wc[j];
+    }
+    xc[c] = acc;
+
+    // Shift state left, append the new sample. For d_conv=4 this is 3 stores.
+    for (int j = 0; j < d_conv - 2; j++) {
+        st[j] = st[j + 1];
+    }
+    st[d_conv - 2] = xnew;
+}
+"#;
+
+/// **Qwen 3.5 Gated DeltaNet single-token step** — the linear-attention
+/// "core" that updates the recurrent state and produces the per-head output
+/// for one decode token. This is the autoregressive (n_tokens=1) path from
+/// `delta-net-base.cpp:289-371` (`build_delta_net_autoregressive`).
+///
+/// Variant: **GDA (Gated Delta Attention)** — g is per V-head `[H_v]`. Qwen
+/// 3.5 / 3.5-MoE / 3-Next use this. Kimi Linear uses KDA (g is per state-dim
+/// `[S_v, H_v]`) — that's a separate kernel for a later session.
+///
+/// Inputs (single-token decode, n_seqs=1):
+///   - q, k:    `[S_v, H_k]` post-L2-normed (S_k == S_v in DeltaNet)
+///   - v:       `[S_v, H_v]`
+///   - g:       `[H_v]` — per-head gate (already includes the softplus·A)
+///   - beta:    `[H_v]` — sigmoid(beta_raw)
+///   - state:   `[S_v, S_v, H_v]` — recurrent state, modified in place
+///   - out:     `[S_v, H_v]` — output, written
+///   - scale:   `1/sqrt(S_v)` applied to q inside the kernel
+///
+/// Grouped K: `H_v % H_k == 0`. Each V head h reads K from head
+/// `hk = h * H_k / H_v` (V heads grouped by `H_v/H_k`).
+///
+/// State layout: `state[s1, s2, h] = state[s1 * S_v * H_v + s2 * H_v + h]`.
+/// One thread = one (s2, h) pair. 4096 threads for Qwopus 3.6 (S_v=128, H_v=32).
+///
+/// Algorithm (5 fused steps per (s2, h)):
+///   1. g_exp = exp(g[h])
+///   2. for s1: state[s1,s2,h] *= g_exp; sk += state[s1,s2,h] * k[s1,hk]
+///   3. d = (v[s2,h] - sk) * beta[h]
+///   4. for s1: state[s1,s2,h] += k[s1,hk] * d;  (update state)
+///   5. for s1: o += state[s1,s2,h] * (q[s1,hk] * scale);   out[s2,h] = o
+///
+/// Reference: delta-net-base.cpp:289-371 (build_delta_net_autoregressive).
+/// Independent reimplementation — no source copied.
+#[cfg(feature = "cuda")]
+pub const GDN_STEP_QWEN35_KERNEL: &str = r#"
+extern "C" __global__ void gdn_step_gda_qwen35_f32(
+    float* __restrict__ state,         // [H_v][S_v*S_v] head-major, modified in place
+    float* __restrict__ out,           // [H_v][S_v] head-major  (out[h*S_v + s2])
+    const float* __restrict__ q,       // [H_k][S_v] head-major post-L2-norm (q[hk*S_v + s1])
+    const float* __restrict__ k,       // [H_k][S_v] head-major post-L2-norm
+    const float* __restrict__ v,       // [H_v][S_v] head-major  (v[h*S_v + s2])
+    const float* __restrict__ g,       // [H_v] per-head gate (log-decay; kernel exps it)
+    const float* __restrict__ beta,    // [H_v] per-head beta
+    float scale,                       // 1/sqrt(S_v)
+    int S_v, int H_v, int H_k
+) {
+    // HEAD-MAJOR layout throughout to match the conv output (per-head contiguous),
+    // gpu_l2_norm_per_head, and gpu_rms_norm_per_head. One thread = one (h, s2).
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = S_v * H_v;
+    if (idx >= total) return;
+
+    const int h  = idx / S_v;              // V-head (slow, head-major)
+    const int s2 = idx % S_v;              // value/state column for this head
+    // GQA grouping matches llama.cpp's ggml_repeat (block-tiling => modulo).
+    // qwen35moe.cpp:466-467 repeats k_conv from H_k to H_v heads, so V-head h
+    // reads K/Q head (h % H_k), NOT (h / (H_v/H_k)).
+    const int hk = h % H_k;
+
+    const float  g_exp  = __expf(g[h]);
+    const float  beta_h = beta[h];
+    const float* qh = q + (long)hk * S_v;      // head hk's S_v contiguous q components
+    const float* kh = k + (long)hk * S_v;      // head hk's S_v contiguous k components
+    float*       sh = state + (long)h * S_v * S_v; // head h's S_v x S_v state matrix
+
+    // ── Pass 1: decay column s2, sk = sum_s1 state[s1,s2]*k[s1]
+    float sk = 0.0f;
+    for (int s1 = 0; s1 < S_v; s1++) {
+        const int sidx = s1 * S_v + s2;
+        float sval = sh[sidx] * g_exp;
+        sh[sidx] = sval;                       // write decayed state
+        sk += sval * kh[s1];
+    }
+
+    // ── Residual delta
+    const float d = (v[(long)h * S_v + s2] - sk) * beta_h;
+
+    // ── Pass 2: state += k * d  AND  out = sum_s1 (state · (q * scale))
+    float o = 0.0f;
+    for (int s1 = 0; s1 < S_v; s1++) {
+        const int sidx = s1 * S_v + s2;
+        const float kv = kh[s1];
+        float new_state = sh[sidx] + kv * d;
+        sh[sidx] = new_state;
+        o += new_state * (qh[s1] * scale);
+    }
+
+    out[(long)h * S_v + s2] = o;
+}
+"#;
+
+/// **Per-head L2 normalization** — used by Gated DeltaNet to replace softmax.
+/// Normalizes each head's vector to unit L2 norm (with epsilon for stability).
+/// `delta-net-base.cpp:453-454` calls `ggml_l2_norm` on q and k right before
+/// the linear-attention step:
+///   ```cpp
+///   q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
+///   k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
+///   ```
+///
+/// Layout: `x[head_dim × n_heads]` row-major where `x[h*head_dim + d]` is the
+/// d-th component of head h's vector. One block per head; warp-shuffle reduction.
+///
+/// Algorithm:
+///   inv_norm = rsqrt(sum_d(x[h, d]²) + eps)
+///   x[h, d] *= inv_norm   for every d
+///
+/// Independent reimplementation — no source copied.
+#[cfg(feature = "cuda")]
+pub const L2_NORM_PER_HEAD_KERNEL: &str = r#"
+extern "C" __global__ void l2_norm_per_head_f32(
+    float* __restrict__ x,
+    int head_dim, int n_heads,
+    float eps
+) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+
+    const int tid = threadIdx.x;
+    float* xh = x + (long long)h * head_dim;
+
+    // Per-thread partial sum of squares.
+    float sumsq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        const float v = xh[d];
+        sumsq += v * v;
+    }
+    // Intra-warp reduce.
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sumsq += __shfl_xor_sync(0xffffffff, sumsq, o);
+    }
+    // Cross-warp reduce: warp leaders stage into shared, warp 0 finalizes.
+    // Without this the block only sums warp 0's lanes (32 of head_dim elems),
+    // silently truncating the L2 norm when blockDim.x > 32 (e.g. head_dim=128).
+    __shared__ float s_warp[32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) s_warp[warp] = sumsq;
+    __syncthreads();
+
+    __shared__ float s_inv_norm;
+    if (tid == 0) {
+        const int nwarps = (blockDim.x + 31) >> 5;
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) tot += s_warp[w];
+        s_inv_norm = rsqrtf(tot + eps);
+    }
+    __syncthreads();
+
+    const float inv_norm = s_inv_norm;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        xh[d] *= inv_norm;
+    }
 }
 "#;
 
@@ -907,9 +1361,15 @@ extern "C" __global__ void flash_attn_decode_f32(
                       + (size_t)kv_head_idx * head_dim;
 
     float m_w = -1e30f, l_w = 0.0f;
+    // o_w holds this warp's running output for its slot-strided dims. head_dim up
+    // to 256 -> ceil(256/32)=8 slots. IMPORTANT: initialize with a *runtime*-bounded
+    // loop (not #pragma unroll). Unrolled constant-index init keeps o_w in registers,
+    // but the variable-`slot`-indexed accumulation/write-back below forces o_w into
+    // local memory -> the two storages alias differently and idle warps (kv_len <
+    // num_warps) write uninitialized local memory into s_O, corrupting the combine.
     float o_w[8];
-    #pragma unroll
-    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+    const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+    for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
 
     for (int j = warp_id; j < kv_len; j += num_warps) {
         const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
@@ -1772,9 +2232,15 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv(
                       + (size_t)kv_head_idx * head_dim;
 
     float m_w = -1e30f, l_w = 0.0f;
+    // Runtime-bounded init keeps o_w in local memory consistently with the
+    // variable-`slot`-indexed accumulation/write-back (see flash_attn_decode_f32:
+    // unrolled constant-index init would alias to registers and leak uninitialized
+    // local memory into s_O for idle warps when kv_len < num_warps).
     float o_w[8];
-    #pragma unroll
-    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+    {
+        const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+        for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
+    }
 
     for (int j = warp_id; j < kv_len; j += num_warps) {
         const unsigned short* k_j = k + kv_base + (size_t)j * kv_seq_stride;
@@ -2034,6 +2500,124 @@ extern "C" __global__ void fused_silu_mul_f32(
 }
 "#;
 
+/// **Qwen 3.5 Gated DeltaNet small in-place activations** — two micro-kernels
+/// used inside the LinearGdn layer dispatcher per qwen35moe.cpp:387-398.
+///
+/// `sigmoid_inplace_f32` is the standard logistic: `x = 1 / (1 + exp(-x))`.
+/// Used at qwen35moe.cpp:387 (`beta = sigmoid(beta_raw)`).
+///
+/// `softplus_inplace_f32` is the smooth ReLU: `x = log(1 + exp(x))`. Used at
+/// qwen35moe.cpp:395 (`alpha_softplus = softplus(alpha + ssm_dt)`). Numerically
+/// stable for large x via the `x > 20 ? x : log1p(exp(x))` shortcut.
+///
+/// Independent reimplementation. No source copied.
+#[cfg(feature = "cuda")]
+pub const QWEN35_ELEMENTWISE_KERNEL: &str = r#"
+extern "C" __global__ void sigmoid_inplace_f32(
+    float* __restrict__ buf, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx];
+    // Standard logistic sigmoid; tolerant of large negative x via expf.
+    buf[idx] = 1.0f / (1.0f + expf(-x));
+}
+
+extern "C" __global__ void softplus_inplace_f32(
+    float* __restrict__ buf, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx];
+    // Numerical stability: for large x, softplus(x) ≈ x so skip exp.
+    // log1pf is exp-free path log(1+y) which is accurate when y is small.
+    buf[idx] = (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+// Bias-add then softplus, both in place. Used at qwen35moe.cpp:394-395:
+//   alpha_biased   = alpha + ssm_dt_bias
+//   alpha_softplus = softplus(alpha_biased)
+// One launch instead of two saves a kernel-launch round trip on the
+// per-token decode path.
+extern "C" __global__ void add_bias_softplus_inplace_f32(
+    float* __restrict__ buf,           // [n] read+write
+    const float* __restrict__ bias,    // [n] add-in
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx] + bias[idx];
+    buf[idx] = (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+// Plain SiLU in place: buf[i] = x * sigmoid(x). Used after the Gated DeltaNet
+// conv1d (delta-net-base.cpp:421 `ggml_silu(conv_output)`) — a standalone SiLU,
+// NOT the gated silu*up fusion. Also used elsewhere a raw SiLU is needed.
+extern "C" __global__ void silu_inplace_f32(
+    float* __restrict__ buf, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float x = buf[idx];
+    buf[idx] = x / (1.0f + expf(-x));
+}
+
+// Element-wise in-place multiply: buf[i] *= other[i]. Used at qwen35moe.cpp:400
+//   gate = softplus(alpha + ssm_dt) * ssm_a   (ssm_a == -exp(A_log), len n_v_heads)
+extern "C" __global__ void mul_inplace_f32(
+    float* __restrict__ buf, const float* __restrict__ other, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    buf[idx] *= other[idx];
+}
+
+// De-interleave the Qwen3.5 standard-attn fused Q+gate projection. `wq` outputs
+// `head_dim*2` per head, interleaved [q_head0 | gate_head0 | q_head1 | ...]
+// (qwen35moe.cpp:296-320 — Qcur view at offset 0, gate view at offset head_dim,
+// both with nb1 = 2*head_dim). This splits it into two contiguous
+// [head_dim, n_head] buffers so the per-head RMSNorm / RoPE / attention kernels
+// (which assume a contiguous head-major layout) can consume them directly.
+extern "C" __global__ void qwen35_split_qg_f32(
+    const float* __restrict__ qg,   // [head_dim*2 * n_head] interleaved
+    float* __restrict__ q,          // [head_dim * n_head] contiguous
+    float* __restrict__ gate,       // [head_dim * n_head] contiguous
+    int head_dim, int n_head
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = head_dim * n_head;
+    if (idx >= total) return;
+    int h = idx / head_dim;
+    int d = idx % head_dim;
+    int src = h * 2 * head_dim + d;
+    q[idx]    = qg[src];
+    gate[idx] = qg[src + head_dim];
+}
+"#;
+
+/// **Fused Sigmoid+Mul** — single kernel: `output = up * sigmoid(gate)`.
+/// Used by Qwen 3.5 standard-attn layers (qwen35moe.cpp:348-351):
+///   `attn = attn * ggml_sigmoid(gate)`
+/// where `gate` is the second half of the wq projection (per-head Q+gate
+/// split, see Session E orchestration).
+///
+/// Sigmoid is `1 / (1 + exp(-x))`. Independent reimplementation.
+#[cfg(feature = "cuda")]
+pub const FUSED_SIGMOID_MUL_KERNEL: &str = r#"
+extern "C" __global__ void fused_sigmoid_mul_f32(
+    float* __restrict__ output,
+    const float* __restrict__ up,    // the attention output
+    const float* __restrict__ gate,  // the gate input (becomes sigmoid'd)
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float g = gate[idx];
+    float u = up[idx];
+    output[idx] = u * (1.0f / (1.0f + expf(-g)));
+}
+"#;
+
 /// Graph-compatible decode attention — reads kv_len from GPU-side pos_buf.
 /// Identical to flash_attn_decode_f32 but takes pos_buf instead of kv_len.
 /// Required for CUDA graph capture (pos changes each call, must be read from GPU memory).
@@ -2095,9 +2679,15 @@ extern "C" __global__ void flash_attn_decode_pos_f32(
     // Each warp owns the strided KV subset j = warp_id, warp_id+8, ... ; each
     // lane owns head-dim components d = lane_id, lane_id+32, ... (<=8 for D<=256).
     float m_w = -1e30f, l_w = 0.0f;
+    // o_w holds this warp's running output for its slot-strided dims. head_dim up
+    // to 256 -> ceil(256/32)=8 slots. IMPORTANT: initialize with a *runtime*-bounded
+    // loop (not #pragma unroll). Unrolled constant-index init keeps o_w in registers,
+    // but the variable-`slot`-indexed accumulation/write-back below forces o_w into
+    // local memory -> the two storages alias differently and idle warps (kv_len <
+    // num_warps) write uninitialized local memory into s_O, corrupting the combine.
     float o_w[8];
-    #pragma unroll
-    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+    const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+    for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
 
     for (int j = warp_id; j < kv_len; j += num_warps) {
         const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
@@ -2223,9 +2813,15 @@ extern "C" __global__ void flash_attn_decode_pos_softcap_f32(
 
     const float inv_cap = 1.0f / softcap;
     float m_w = -1e30f, l_w = 0.0f;
+    // Runtime-bounded init keeps o_w in local memory consistently with the
+    // variable-`slot`-indexed accumulation/write-back (see flash_attn_decode_f32:
+    // unrolled constant-index init would alias to registers and leak uninitialized
+    // local memory into s_O for idle warps when kv_len < num_warps).
     float o_w[8];
-    #pragma unroll
-    for (int s = 0; s < 8; s++) o_w[s] = 0.0f;
+    {
+        const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+        for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
+    }
 
     for (int j = warp_id; j < kv_len; j += num_warps) {
         const float* k_j = k + kv_base + (size_t)j * kv_seq_stride;
@@ -2286,6 +2882,27 @@ extern "C" __global__ void flash_attn_decode_pos_softcap_f32(
 
 /// Dynamic loading for CUDA graph APIs (not exposed by cudarc 0.19 safe wrappers).
 #[cfg(feature = "cuda")]
+/// Lazy libcuda.so loader for CUDA-graph symbols not exposed by `cudarc`.
+///
+/// SAFETY invariant (`static_mut_refs` lint suppressed at module scope):
+///   1. `ensure_loaded()` is called at the top of EVERY public function before
+///      any `FN_*.as_ref()` access, so the statics are always fully initialised
+///      by the time they're read.
+///   2. The statics are written EXACTLY ONCE inside `ensure_loaded()` and
+///      guarded by the `LOADED` flag which is set last.
+///   3. All public entry points require `unsafe fn` — the caller upholds the
+///      condition that no two threads call an entry point during initialisation
+///      (in practice inx serialises CUDA-graph capture on the single stream-
+///      owning thread that also owns `CudaContextWrapper`).
+///   4. Once initialised, all reads through `as_ref()` observe an immutable
+///      `Option<fn>` — the fn pointer itself is `Copy`, so no aliased mutation.
+///
+/// The proper fix is to migrate this module to `std::sync::OnceLock<Fns>` with
+/// a single struct holding every fn pointer. That's a mechanical refactor and
+/// is tracked as follow-up (~40 LOC). Until then the lint is silenced at
+/// module scope with the invariants above making the safety explicit rather
+/// than hidden in a per-line attribute.
+#[allow(static_mut_refs)]
 pub mod cuda_graph_sys {
     use std::os::raw::{c_char, c_uint};
 
@@ -3377,6 +3994,103 @@ extern "C" __global__ void gemv_q4k_mmvq_n2_gate_up_silu_mul_f32(
     }
 }
 
+// ─── T25 ───────────────────────────────────────────────────────────────────
+// Q4_K mmvq fused gate+up + SwiGLU with **nrows_per_block=2**.
+//
+// Independent reimplementation of llama.cpp's mmvq.cu `rows_per_cuda_block=2`
+// dispatch for Q4_K fused gate+up. See repo NOTICE — algorithm referenced,
+// no source copied.
+//
+// Why this exists:
+//   The 1-row-per-block fused kernel above launches one block per output
+//   row. Every block re-reads the SAME activation row from L2 (or DRAM if
+//   evicted). On Qwen 2.5 0.5B (intermediate=4864, hidden=896) that's
+//   4864 redundant 1 KB activation reads = ~4.8 MB wasted DRAM per FFN.
+//   At 24 layers × 297 tok/s baseline the savings show up as ~+10% tps
+//   when each block instead handles 2 weight rows from the same activation.
+//
+// Per thread we now carry FOUR partial sums:
+//   g0 = gate_row0 · act,    g1 = gate_row1 · act
+//   u0 = up_row0   · act,    u1 = up_row1   · act
+// The activation read inside `vec_dot_q4_K_q8_1_lane` is identical across
+// the four calls — the L1 cache amortizes it (and on Ada the second/third/
+// fourth `vec_dot` call hits in registers after the first iteration warmups).
+//
+// Grid: (ceil(rows/2), 1, 1)
+// Block: (32, 2, 1) — same nwarps=2 layout as the 1-row kernel
+//
+// Inputs/outputs match `gemv_q4k_mmvq_gate_up_silu_mul_f32`; just `dst`
+// gets two writes per block instead of one.
+extern "C" __global__ void gemv_q4k_mmvq_gate_up_silu_mul_nrows2_f32(
+    const char*  __restrict__ gate_w,
+    const char*  __restrict__ up_w,
+    const char*  __restrict__ q8_1_act,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x * 2;
+    if (row0 >= rows) return;
+    const bool have_row1 = (row0 + 1) < rows;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* g_row0 = gate_w + (long long)(row0    ) * num_blocks * 144;
+    const char* g_row1 = gate_w + (long long)(row0 + 1) * num_blocks * 144;
+    const char* u_row0 = up_w   + (long long)(row0    ) * num_blocks * 144;
+    const char* u_row1 = up_w   + (long long)(row0 + 1) * num_blocks * 144;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        const char* bq8 = q8_1_act + (long long)kby * 36;
+        // Activation chunk `bq8` is reused FOUR times here — each
+        // `vec_dot_q4_K_q8_1_lane` re-reads the same q8_1 bytes from
+        // L1 after the first call warms it.
+        g0 += vec_dot_q4_K_q8_1_lane(g_row0, kbx, bq8, kqs);
+        u0 += vec_dot_q4_K_q8_1_lane(u_row0, kbx, bq8, kqs);
+        if (have_row1) {
+            g1 += vec_dot_q4_K_q8_1_lane(g_row1, kbx, bq8, kqs);
+            u1 += vec_dot_q4_K_q8_1_lane(u_row1, kbx, bq8, kqs);
+        }
+    }
+
+    // Cross-warp partial-sum reduction — same nwarps=2 layout as the
+    // 1-row kernel; we just have four sums instead of two.
+    __shared__ float sg0[32], sg1[32], su0[32], su1[32];
+    if (threadIdx.y == 1) {
+        sg0[threadIdx.x] = g0;
+        sg1[threadIdx.x] = g1;
+        su0[threadIdx.x] = u0;
+        su1[threadIdx.x] = u1;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+    g0 += sg0[threadIdx.x];
+    g1 += sg1[threadIdx.x];
+    u0 += su0[threadIdx.x];
+    u1 += su1[threadIdx.x];
+
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        g0 += __shfl_down_sync(0xffffffff, g0, o);
+        g1 += __shfl_down_sync(0xffffffff, g1, o);
+        u0 += __shfl_down_sync(0xffffffff, u0, o);
+        u1 += __shfl_down_sync(0xffffffff, u1, o);
+    }
+    if (threadIdx.x == 0) {
+        const float silu_g0 = g0 / (1.0f + __expf(-g0));
+        dst[row0] = silu_g0 * u0;
+        if (have_row1) {
+            const float silu_g1 = g1 / (1.0f + __expf(-g1));
+            dst[row0 + 1] = silu_g1 * u1;
+        }
+    }
+}
+
 // ─── P1.4 Q5_0 mmvq ──────────────────────────────────────────────────────
 //
 // Reference:
@@ -3729,13 +4443,369 @@ extern "C" __global__ void gemv_q6k_mmvq_q8_1_f32(
     for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
     if (threadIdx.x == 0) dst[row0] = tmp;
 }
+
+// ─── P5 Persistent FFN — down_proj + residual fused into one launch ──────────
+//
+// Identical dot-product math to the dense gemv_*_mmvq_q8_1_f32 kernels above,
+// but the final write is `dst[row] += tmp` instead of `dst[row] = tmp`. This
+// lets the dense-FFN down projection write straight into the residual buffer
+// (`hidden`), eliminating the separate add_f32 launch + its full hidden-dim
+// read+write of VRAM. Each CUDA block owns one output row (grid = rows), so the
+// `+=` has a single writer per element — no atomics, no race. Used only when
+// the layer has no post-FFN norm (Gemma2/3 sandwich norm keeps the split path).
+extern "C" __global__ void gemv_q4k_mmvq_q8_1_f32_radd(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+    const char* vx_row = vx + (long long)row0 * num_blocks * 144;
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        tmp += vec_dot_q4_K_q8_1_lane(vx_row, kbx, vy + (long long)kby * 36, kqs);
+    }
+    __shared__ float tmp_shared[1][1][32];
+    if (threadIdx.y > 0) tmp_shared[threadIdx.y - 1][0][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l = 0; l < 1; ++l) tmp += tmp_shared[l][0][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] += tmp;
+}
+
+extern "C" __global__ void gemv_q6k_mmvq_q8_1_f32_radd(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 2;
+    const int kbx_init = tid / 32;
+    const int kqs      = tid % 32;
+    const char* vx_row = vx + (long long)row0 * num_blocks * 210;
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+        tmp += vec_dot_q6_K_q8_1_lane(vx_row, kbx, vy + (long long)kby * 36, kqs);
+    }
+    __shared__ float sm[1][32];
+    if (threadIdx.y > 0) sm[0][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tmp += sm[0][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] += tmp;
+}
+
+extern "C" __global__ void gemv_q8_0_mmvq_q8_1_f32_radd(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 32;
+    const int kbx_init = tid / 4;
+    const int kqs      = 2 * (tid % 4);
+    const char* vx_row = vx + (long long)row0 * num_blocks * 34;
+    float tmp = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx;
+        tmp += vec_dot_q8_0_q8_1_lane(vx_row, kbx, vy + (long long)kby * 36, kqs);
+    }
+    __shared__ float sm[3][32];
+    if (threadIdx.y > 0) sm[threadIdx.y - 1][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l = 0; l < 3; ++l) tmp += sm[l][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) tmp += __shfl_down_sync(0xffffffff, tmp, o);
+    if (threadIdx.x == 0) dst[row0] += tmp;
+}
+
+// ─── MMQ-style batched prefill primitive ─────────────────────────────────────
+// gemv_q4k_mmvq_ncols_f32 — N-token batched Q4_K GEMM.
+//
+// Generalizes the n2 kernel to an arbitrary column count (1..MMVQ_MAX_NCOLS).
+// The decisive change vs. calling the GEMV N times: each Q4_K weight block's
+// decoded components (v[2], 6-bit scales sc[2]/mins m[2], dm.x/dm.y) are
+// extracted ONCE per kbx iteration and then reused across every activation
+// column. So an N-token prompt reads each weight byte from DRAM ~1x instead of
+// ~Nx — this is the prefill win (weights read once, not once per token).
+//
+//   vx                : Q4_K weights  [rows × num_blocks × 144]
+//   vy                : N packed Q8_1 columns, base of column 0
+//   act_stride_bytes  : byte stride between consecutive activation columns
+//   dst               : [ncols × rows] f32, column-major over rows
+//                       (dst[c*rows + row] = weight_row · activation_col_c)
+//   rows, num_blocks  : geometry; num_blocks = cols/256
+//   ncols             : live column count, 1..MMVQ_MAX_NCOLS
+//
+// Launch: grid = (rows,1,1)  block = (32, 2, 1)   (nwarps=2, blocks_per_iter=4)
+#ifndef MMVQ_MAX_NCOLS
+#define MMVQ_MAX_NCOLS 8
+#endif
+
+// Activation-only half of the Q4_K·Q8_1 dot: weight-derived v/sc/m/dm are
+// passed in (extracted once by the caller); this only touches the Q8_1 column.
+//   vbq8_1 : already shifted to (column base + kby*36) by the caller.
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_act(
+    const int* v, const unsigned char* sc, const unsigned char* m,
+    float dm_x, float dm_y, int bq8_offset,
+    const char* vbq8_1, int iqs
+) {
+    int u[4];
+    float d8[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const char* bq8i = vbq8_1 + (bq8_offset + i) * 36;
+        const unsigned short* ds = (const unsigned short*)(bq8i + 32);
+        d8[i] = f16_to_f32_mmvq(ds[0]);
+        const int* q8 = (const int*)bq8i + ((iqs/2) % 4);
+        u[2*i+0] = q8[0];
+        u[2*i+1] = q8[4];
+    }
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm_x, dm_y, d8);
+}
+
+extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    unsigned long long act_stride_bytes,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks,
+    int          ncols
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* vx_row = vx + (long long)row0 * num_blocks * 144;
+
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] = 0.0f;
+
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+
+        // ---- weight decode: ONCE per block, reused across all columns ----
+        const char* bq4_K = vx_row + kbx * 144;
+        const int bq8_offset = 2 * ((kqs/2) / 4);
+        const int* q4 = (const int*)(bq4_K + 16 + 16*bq8_offset + 4*((kqs/2) % 4));
+        int v[2]; v[0] = q4[0]; v[1] = q4[4];
+        const unsigned short* scales = (const unsigned short*)(bq4_K + 4);
+        unsigned short aux[2];
+        const int j = bq8_offset / 2;
+        if (j < 2) {
+            aux[0] = scales[j+0] & 0x3f3f;
+            aux[1] = scales[j+2] & 0x3f3f;
+        } else {
+            aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
+            aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j  ] & 0xc0c0) >> 2);
+        }
+        const unsigned char* sc = (const unsigned char*)aux;
+        const unsigned char* m  = sc + 2;
+        const unsigned short* dm = (const unsigned short*)bq4_K;
+        const float dm_x = f16_to_f32_mmvq(dm[0]);
+        const float dm_y = f16_to_f32_mmvq(dm[1]);
+
+        // ---- accumulate against each activation column ----
+        for (int c = 0; c < ncols; ++c) {
+            const char* vy_col = vy + (long long)c * act_stride_bytes
+                                    + (long long)kby * 36;
+            tmp[c] += vec_dot_q4_K_q8_1_act(v, sc, m, dm_x, dm_y,
+                                            bq8_offset, vy_col, kqs);
+        }
+    }
+
+    // 2-warp reduce → warp 0 → lane 0 writes all columns for this row.
+    __shared__ float sm[MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) sm[c][threadIdx.x] = tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] += sm[c][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c)
+            tmp[c] += __shfl_down_sync(0xffffffff, tmp[c], o);
+    }
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < ncols; ++c)
+            dst[(long long)c * rows + row0] = tmp[c];
+    }
+}
+
+// ─── N-token batched GEMM for the remaining stable formats ───────────────────
+// Same weights-read-~1x-via-L1 strategy as the n2 kernel, generalized to
+// MMVQ_MAX_NCOLS columns. Each reuses the exact, already-validated single-column
+// vec_dot_*_lane helper, looped over the activation columns. Output is
+// column-major: dst[c*rows + row]. Reduction width matches each format's
+// single-column kernel (Q5_0/Q8_0 nwarps=4, Q6_K nwarps=2).
+
+extern "C" __global__ void gemv_q5_0_mmvq_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 64;
+    const int kbx_init = tid/2;
+    const int kqs = 2*(tid%2);
+    const char* vx_row = vx + (long long)row0*num_blocks*22;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q5_0_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[3][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[threadIdx.y-1][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l=0;l<3;++l)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[l][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+extern "C" __global__ void gemv_q8_0_mmvq_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 32;
+    const int kbx_init = tid/4;
+    const int kqs = 2*(tid%4);
+    const char* vx_row = vx + (long long)row0*num_blocks*34;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q8_0_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[3][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[threadIdx.y-1][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l=0;l<3;++l)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[l][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+extern "C" __global__ void gemv_q6k_mmvq_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 2;
+    const int kbx_init = tid/32;
+    const int kqs = tid%32;
+    const char* vx_row = vx + (long long)row0*num_blocks*210;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx*8;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q6_K_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[1][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[0][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[0][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
 "#;
 
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
 /// Formats with `has_dedicated_kernel() == true` get custom CUDA GEMV.
 /// Others fall through to f32 dequant at load time.
+// GGUF quantization format identifiers (Q4_K / Q5_0 / IQ2_XXS / FP8_E4M3 / etc.)
+// are named EXACTLY as they appear in the GGUF file-format spec and on
+// HuggingFace model cards. Renaming them to CamelCase would break every user's
+// mental model + require translation at every log line and every quant table.
+// Suppressing the lint at the enum level is the honest choice — this is a
+// file-format identifier list, not application-domain code.
 #[cfg(feature = "cuda")]
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuantFormat {
     // ── GGUF K-quants (dp4a kernels, 256-weight blocks) ──

@@ -100,12 +100,20 @@ impl Backend for TurboBackend {
         let prompt_ids = tokenizer.encode(&request.prompt, true)?;
         let prompt_tokens = prompt_ids.len();
 
-        // Generate tokens via GPU forward pass
-        let all_token_ids = model.generate(&prompt_ids, request.max_tokens)?;
+        // Generation: pass the model's REAL stop-token set so we cut off at
+        // `<|im_end|>` / `<|eot_id|>` / `<end_of_turn>` / `<|end|>` /
+        // `<|endoftext|>` — not just at the legacy Llama EOS=2. Without this
+        // the chat completion API runs to `max_tokens` and the response keeps
+        // emitting "Human: ..." continuation patterns past the assistant turn.
+        let eos_ids = tokenizer.eos_token_ids();
+        let all_token_ids = model.generate_with_eos(&prompt_ids, request.max_tokens, &eos_ids)?;
 
-        // Detokenize generated tokens (skip prompt tokens)
+        // Extract the newly-generated ids. Per-token detokenize happens in the
+        // TokenOutput loop below, so we do NOT decode the whole span here — a
+        // dead `let text = tokenizer.decode(...)` used to sit here and paid a
+        // full-response detokenize on every request whose result was thrown
+        // away. Removed 2026-07-07 (dead code + wasted work in one).
         let generated_ids = &all_token_ids[prompt_tokens..];
-        let text = tokenizer.decode(generated_ids)?;
 
         let completion_tokens = generated_ids.len();
         let total_tokens = prompt_tokens + completion_tokens;

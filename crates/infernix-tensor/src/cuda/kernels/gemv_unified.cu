@@ -828,6 +828,85 @@ extern "C" __global__ void moe_topk_softmax_f32(
     }
 }
 
+// ─── MoE router: SIGMOID gate variant (glm4-moe / cohere2moe / afmoe / DeepSeek-family) ───
+//
+// Ported from llama.cpp topk-moe.cu semantics (LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID).
+// Fresh 2026-07-07 scan of llama.cpp confirms these arches default gating_func to
+// SIGMOID when the GGUF metadata field is unset:
+//   - glm4-moe.cpp:  hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+//   - cohere2moe.cpp: same default
+//   - afmoe.cpp: same default
+// Additionally READ from GGUF (may be sigmoid): dots1, bailingmoe2, minimax-m2,
+// grovemoe, exaone-moe, smallthinker.
+//
+// Math difference from `moe_topk_softmax_f32`:
+//   • probs[i] = sigmoid(logits[i])  — no max reduction, no sum reduction, no
+//     shared normalization across experts. Each expert scores independently.
+//   • Top-k selection is identical.
+//   • Weight normalization (norm_w=1) still divides by top-k sum.
+// Same block/grid layout as the softmax version so the launcher stays identical
+// modulo the module/function name.
+extern "C" __global__ void moe_topk_sigmoid_f32(
+    const float * __restrict__ logits,
+    int   * __restrict__ ids,
+    float * __restrict__ weights,
+    int n_expert, int k, int norm_w, float expert_weights_scale
+) {
+    extern __shared__ float s_probs[];   // [n_expert]
+    __shared__ float s_red[256];
+    __shared__ int   s_red_i[256];
+    const int tid = threadIdx.x;
+
+    // 1. sigmoid over ALL experts (independent — no cross-expert reduction).
+    for (int i = tid; i < n_expert; i += blockDim.x) {
+        s_probs[i] = 1.0f / (1.0f + __expf(-logits[i]));
+    }
+    __syncthreads();
+
+    // 2. top-k by repeated block-wide argmax (identical to the softmax version).
+    for (int sel = 0; sel < k; sel++) {
+        float best = -1.0f; int best_i = 0x7fffffff;
+        for (int i = tid; i < n_expert; i += blockDim.x) {
+            const float p = s_probs[i];
+            if (p > best || (p == best && i < best_i)) { best = p; best_i = i; }
+        }
+        s_red[tid] = best; s_red_i[tid] = best_i;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_red[tid + s] > s_red[tid] ||
+                    (s_red[tid + s] == s_red[tid] && s_red_i[tid + s] < s_red_i[tid])) {
+                    s_red[tid] = s_red[tid + s]; s_red_i[tid] = s_red_i[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ids[sel]     = s_red_i[0];
+            weights[sel] = s_red[0];
+            s_probs[s_red_i[0]] = -1.0f;
+        }
+        __syncthreads();
+    }
+
+    // 3. Normalize + scale.
+    //   norm_w==1: renormalize the k selected sigmoid probs to sum to 1, then
+    //     multiply by expert_weights_scale (GLM-4.5/DeepSeek convention).
+    //   norm_w==0: raw sigmoid probs, optionally scaled.
+    if (norm_w == 1) {
+        if (tid == 0) {
+            float s = 0.0f;
+            for (int j = 0; j < k; j++) s += weights[j];
+            const float inv = (s > 0.0f) ? (expert_weights_scale / s) : 0.0f;
+            for (int j = 0; j < k; j++) weights[j] *= inv;
+        }
+    } else if (expert_weights_scale != 1.0f) {
+        if (tid == 0) {
+            for (int j = 0; j < k; j++) weights[j] *= expert_weights_scale;
+        }
+    }
+}
+
 // MoE combine: out[i] = (k_idx==0 ? 0 : out[i]) + weights[k_idx] * in[i].
 // k_idx==0 doubles as the zero-init so no separate memset is needed in the graph.
 extern "C" __global__ void moe_scale_accum_f32(

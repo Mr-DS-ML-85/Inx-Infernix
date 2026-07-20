@@ -85,7 +85,13 @@ impl Backend for LiteBackend {
         let prompt_tokens = token_ids.len();
         let mut generated_tokens = Vec::new();
         let mut generated_text = String::new();
-        let sampler = Sampler::new(request.temperature, request.top_p, request.top_k, request.repetition_penalty);
+        // Wire ALL sampling knobs from the request (min_p / typical_p /
+        // presence / frequency / seed / repeat_last_n) — the old 4-arg
+        // `Sampler::new` constructor silently dropped them, so the CLI env
+        // defaults exported by `inx serve --temp X --min-p Y ...` never
+        // reached the sampler. Fixed 2026-07-07 as part of task 63.
+        let sampler = Sampler::from_params(
+            crate::sampler::SamplingParams::from_request(request));
 
         let ttft_start = std::time::Instant::now();
         let mut ttft_ms = 0.0;
