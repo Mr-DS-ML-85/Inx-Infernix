@@ -310,6 +310,13 @@ impl Default for ModelSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
+    /// OpenAI clients (opencode, openclaw, the official SDKs) send `content` as
+    /// a plain string, but ALSO as `null` (assistant turns that only carry
+    /// `tool_calls`) and as an array of typed parts (`[{"type":"text",...}]` for
+    /// multimodal). A bare `content: String` field rejects the latter two and
+    /// 400s the request mid-tool-loop. `de_content` accepts all three and
+    /// flattens to a string so the chat template always has something to render.
+    #[serde(default, deserialize_with = "de_content")]
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -317,6 +324,30 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+/// Deserialize OpenAI `content`: string | null | array-of-parts -> String.
+/// Null -> "". Array -> the concatenation of every part's `text` field (other
+/// part kinds, e.g. image_url, are skipped — text models can't consume them).
+fn de_content<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            Ok(out)
+        }
+        // Any other scalar (number/bool) — stringify so we never hard-fail.
+        other => Ok(other.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,7 +361,22 @@ pub struct RequestContext {
     pub top_p: f32,
     pub top_k: i32,
     pub min_p: f32,
+    /// Typical-p sampling threshold (1.0 = disabled).
+    pub typical_p: f32,
     pub repetition_penalty: f32,
+    /// OpenAI-style presence penalty. 0.0 = disabled.
+    pub presence_penalty: f32,
+    /// OpenAI-style frequency penalty. 0.0 = disabled.
+    pub frequency_penalty: f32,
+    /// Window (in recent tokens) that repetition / presence / frequency
+    /// penalties apply to. `-1` = whole context, `0` = penalties off.
+    pub repeat_last_n: i32,
+    /// RNG seed. `None` = non-deterministic.
+    pub seed: Option<u64>,
+    /// When true, EOS-family tokens are not treated as a stop condition
+    /// (llama.cpp `--ignore-eos`). Forces the generation to run to
+    /// `max_tokens` unless a `stop` string matches.
+    pub ignore_eos: bool,
     pub stop: Option<Vec<String>>,
     pub stream: bool,
     pub lora_adapter: Option<String>,
@@ -348,7 +394,13 @@ impl Default for RequestContext {
             top_p: 1.0,
             top_k: -1,
             min_p: 0.0,
+            typical_p: 1.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_last_n: 64,
+            seed: None,
+            ignore_eos: false,
             stop: None,
             stream: false,
             lora_adapter: None,

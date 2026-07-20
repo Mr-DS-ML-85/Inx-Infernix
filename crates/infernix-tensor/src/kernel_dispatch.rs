@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cudarc::driver::safe::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::safe::{CudaSlice, LaunchConfig, PushKernelArg};
 
 use super::cuda::{CudaContextWrapper, QuantFormat};
 
@@ -87,14 +87,10 @@ impl KernelEntry {
         }
     }
 
-    const fn with_smem(module: &'static str, function: &'static str, smem: u32) -> Self {
-        Self {
-            module,
-            function,
-            block_dim: (256, 1, 1),
-            smem_bytes: smem,
-        }
-    }
+    // `with_smem` used to build entries with non-zero shared-memory. Every
+    // current entry uses `new` (smem = 0) and the shared-mem sites open-code
+    // their config (mmvq stages need dynamic smem = f(cols)). Removed as dead
+    // code 2026-07-07; re-add when a REGISTRY entry actually needs static smem.
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -405,7 +401,11 @@ impl KernelDispatch {
         output: &mut CudaSlice<f32>,
         rows: usize,
         cols: usize,
-        num_blocks: usize,
+        // Retained in the signature for future kernels whose grid/smem depend
+        // on the block count (currently we derive it from `cols` inside each
+        // dispatch — `num_blocks` is redundant). Prefix keeps the public API
+        // unchanged while silencing the unused-var warning honestly.
+        _num_blocks: usize,
     ) -> Result<(), String> {
         let entry = self.get(format, KernelOp::Gemv)
             .ok_or_else(|| format!("no GEMV kernel for {:?}", format))?;

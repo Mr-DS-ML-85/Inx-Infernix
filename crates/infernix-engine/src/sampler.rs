@@ -49,6 +49,30 @@ impl SamplingParams {
     pub fn greedy() -> Self {
         SamplingParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, ..Default::default() }
     }
+
+    /// Build sampling params from a `RequestContext`. Wires ALL the per-request
+    /// knobs — this is the canonical conversion used by every backend so the
+    /// server-side defaults (populated by CLI `INFERNIX_*` env vars in
+    /// `crates/infernix-api/src/server.rs`) reach the sampler.
+    ///
+    /// The old 3-4 arg `Sampler::new` constructor is preserved for backwards
+    /// compatibility but drops min_p / typical_p / presence / frequency /
+    /// seed / repeat_last_n — anything going through `RequestContext` should
+    /// call this instead.
+    pub fn from_request(req: &infernix_core::RequestContext) -> Self {
+        SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            min_p: req.min_p,
+            typical_p: req.typical_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
+            repeat_last_n: req.repeat_last_n,
+            seed: req.seed,
+        }
+    }
 }
 
 #[derive(Clone)]
