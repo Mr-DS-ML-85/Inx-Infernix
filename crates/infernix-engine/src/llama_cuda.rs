@@ -5577,6 +5577,43 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_gate_up: {e}")))
     }
 
+    /// Q5_0 mmvq FUSED gate+up + SwiGLU — Q5_0 instantiation of the mmvq
+    /// has_fusion=true path (see `gpu_gemv_q4k_mmvq_gate_up` above). Caller
+    /// MUST have already called `gpu_quantize_q8_1` on the input.
+    ///
+    /// Only the nrows=2 kernel exists for Q5_0 (no 1-row fallback): on any
+    /// error the caller's own fallback — two dense mmvq launches + silu_mul,
+    /// the measured 407 tok/s path — takes over, so a bad PTX compile costs
+    /// throughput, never correctness.
+    fn gpu_gemv_q5_0_mmvq_gate_up(&self,
+                                  gate_w: &CudaSlice<u8>, up_w: &CudaSlice<u8>,
+                                  output: &mut CudaSlice<f32>,
+                                  rows: usize, cols: usize) -> Result<()> {
+        debug_assert!(cols % 32 == 0);
+        let module = self.ctx.get_module("gemv_q4k_mmvq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let func = module.load_function("gemv_q5_0_mmvq_gate_up_silu_mul_nrows2_f32")
+            .map_err(|e| InfernixError::BackendError(
+                format!("gemv_q5_0_mmvq_gate_up_silu_mul_nrows2_f32: {e}")))?;
+        let num_blocks = (cols / 32) as i32;
+        let grid_x = ((rows as u32) + 1) / 2;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_x.max(1), 1, 1),
+            block_dim: (32, 2, 1),
+            shared_mem_bytes: 0,
+        };
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(gate_w)
+                .arg(up_w)
+                .arg(buf)
+                .arg(output)
+                .arg(&(rows as i32))
+                .arg(&num_blocks)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q5_0_mmvq_gate_up: {e}")))
+    }
 
     /// Q4_K mmvq FUSED gate+up + SwiGLU with **ncols_dst=2** — port of the
     /// has_fusion=true branch of `mul_mat_vec_q<Q4_K, ncols_dst=2>`
@@ -7664,19 +7701,39 @@ impl LlamaGpuModel {
             return self.gpu_gemv_q4k_mmvq_gate_up(gate_data, up_data, output, rows, cols);
         }
 
-        // Q5_0 gate/up: DECLINE fusion. The caller's fallback (two gpu_gemv
-        // calls + gpu_silu_mul) is dramatically faster here, so returning Err
-        // is the fast path, not a degradation.
+        // Q5_0 mmvq fused gate+up — the follow-up the decline below asked for.
+        // Quantizes the activation ONCE and streams it ONCE against gate and
+        // up (the unfused route did both twice: quantize_q8_1 ran 132×/token,
+        // gemv_q5_0_mmvq 96×/token), and drops the silu_mul launch.
+        // A/B: INFERNIX_NO_FUSED_Q5_0_MMVQ=1 re-enters the unfused decline.
+        if std::env::var("INFERNIX_NO_MMVQ").is_err()
+            && std::env::var("INFERNIX_NO_FUSED_Q5_0_MMVQ").is_err()
+            && std::env::var("INFERNIX_FORCE_FUSED_Q5_0").is_err()
+            && cols % 32 == 0
+            && matches!(gate_fmt, FfnFormat::Q5_0)
+            && matches!(up_fmt,   FfnFormat::Q5_0)
+        {
+            self.gpu_quantize_q8_1(input, cols)?;
+            if self.gpu_gemv_q5_0_mmvq_gate_up(gate_data, up_data, output, rows, cols).is_ok() {
+                return Ok(());
+            }
+            // Kernel missing/failed → fall through to the decline below,
+            // which routes to the fast unfused path. Never the legacy kernel.
+        }
+
+        // Q5_0 gate/up without the mmvq kernel: DECLINE fusion. The caller's
+        // fallback (two gpu_gemv calls + gpu_silu_mul) is dramatically faster
+        // than the legacy fused kernel, so returning Err is a fast path, not
+        // a degradation.
         //
-        // Why: the mmvq gate+up fusion above is Q4_K-only, and
-        // gemv_bigrows_256_gate_up_f32 only implements format_id 0 (Q4_K,
-        // 144 B/256w) and 3 (Q6_K, 210 B/256w). Q5_0 is 176 B/256w with a
-        // scale every 32 weights, so it matches neither and fell through to
-        // gemv_fused_gate_up_unified_f32 — the legacy one-warp-per-row design.
-        // That kernel does not have enough weight loads in flight to saturate
-        // DRAM, and the two launches fusion saves are worth far less than the
-        // bandwidth it gives up. Unfusing lets both projections use the
-        // already-efficient gemv_q5_0_mmvq_q8_1_f32.
+        // Why: gemv_bigrows_256_gate_up_f32 only implements format_id 0
+        // (Q4_K, 144 B/256w) and 3 (Q6_K, 210 B/256w). Q5_0 is 176 B/256w
+        // with a scale every 32 weights, so it matches neither and fell
+        // through to gemv_fused_gate_up_unified_f32 — the legacy
+        // one-warp-per-row design. That kernel does not have enough weight
+        // loads in flight to saturate DRAM, and the two launches fusion saves
+        // are worth far less than the bandwidth it gives up. Unfusing lets
+        // both projections use the already-efficient gemv_q5_0_mmvq_q8_1_f32.
         //
         // Measured, RTX 4060 / qwen2.5-0.5b-instruct-q4_k_m (Q5_0 gate+up),
         // tg128 graph_raw:  fused 278.9 tok/s  ->  unfused 414.5 tok/s (+49%).
@@ -7684,12 +7741,7 @@ impl LlamaGpuModel {
         // ~77 GB/s against the card's 272 GB/s peak (28%), while
         // gemv_q5_0_lmhead on the same run reached ~220 GB/s (81%).
         //
-        // This is a routing fix, not the end state: a proper Q5_0 arm in
-        // gemv_bigrows_256_gate_up_f32 (persistent grid, activation quantized
-        // once per block into shared memory) should beat both. Any such kernel
-        // MUST be benchmarked against the 414.5 tok/s unfused baseline above,
-        // not against the 278.9 fused number it replaces. Set
-        // INFERNIX_FORCE_FUSED_Q5_0=1 to re-enter the old path for that A/B.
+        // Set INFERNIX_FORCE_FUSED_Q5_0=1 to re-enter the legacy path for A/B.
         if matches!(gate_fmt, FfnFormat::Q5_0)
             && matches!(up_fmt, FfnFormat::Q5_0)
             && std::env::var("INFERNIX_FORCE_FUSED_Q5_0").is_err()

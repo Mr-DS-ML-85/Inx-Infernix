@@ -4260,6 +4260,93 @@ extern "C" __global__ void gemv_q5_0_mmvq_q8_1_f32(
     if (threadIdx.x == 0) dst[row0] = tmp;
 }
 
+// ─── Q5_0 mmvq fused gate+up (nrows_per_block=2) ─────────────────────────
+//
+// Same has_fusion=true SwiGLU fusion as the Q4_K kernels above (mmvq.cu
+// 526-668), instantiated for Q5_0. Exists because unfusing Q5_0 gate/up
+// (two dense mmvq launches + silu_mul) beat the legacy one-warp-per-row
+// fused kernel by +46% — but paid for it by quantizing and streaming the
+// SAME activation twice per FFN (quantize_q8_1 went to 132 launches/token,
+// gemv_q5_0_mmvq to 96). This kernel keeps the mmvq dot path that made the
+// unfused route fast while going back to ONE quantize + ONE activation
+// stream + ONE launch, and drops the separate silu_mul launch too.
+//
+// Layout: nwarps=2 (64 threads), NOT the dense Q5_0 kernel's nwarps=4.
+// blocks_per_iter = vdr*nwarps*warp/qi = 2*2*32/4 = 32. Gate/up cols on
+// models that hit this path are small (Qwen2.5-0.5B: 896 → 28 q5_0
+// blocks) — at nwarps=4 half of the 128 threads would never see a block;
+// at nwarps=2, 56 of 64 lanes are live.
+//
+// nrows_per_block=2 (T25 pattern): one block emits rows (2b, 2b+1), so
+// each activation chunk is reused FOUR times (gate/up × row0/row1) from
+// L1 after the first vec_dot warms it.
+extern "C" __global__ void gemv_q5_0_mmvq_gate_up_silu_mul_nrows2_f32(
+    const char*  __restrict__ gate_w,
+    const char*  __restrict__ up_w,
+    const char*  __restrict__ q8_1_act,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks       // = cols / 32
+) {
+    const int row0 = blockIdx.x * 2;
+    if (row0 >= rows) return;
+    const bool have_row1 = (row0 + 1) < rows;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;   // [0..63]
+    constexpr int blocks_per_iter = 32;               // vdr*nwarps*warp/qi
+    const int kbx_init = tid / 2;
+    const int kqs      = 2 * (tid % 2);               // 0 or 2
+
+    const char* g_row0 = gate_w + (long long)(row0    ) * num_blocks * 22;
+    const char* g_row1 = gate_w + (long long)(row0 + 1) * num_blocks * 22;
+    const char* u_row0 = up_w   + (long long)(row0    ) * num_blocks * 22;
+    const char* u_row1 = up_w   + (long long)(row0 + 1) * num_blocks * 22;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        // kby = kbx (qk/QK8_1 = 32/32 = 1), 36 B per q8_1 block.
+        const char* bq8 = q8_1_act + (long long)kbx * 36;
+        g0 += vec_dot_q5_0_q8_1_lane(g_row0, kbx, bq8, kqs);
+        u0 += vec_dot_q5_0_q8_1_lane(u_row0, kbx, bq8, kqs);
+        if (have_row1) {
+            g1 += vec_dot_q5_0_q8_1_lane(g_row1, kbx, bq8, kqs);
+            u1 += vec_dot_q5_0_q8_1_lane(u_row1, kbx, bq8, kqs);
+        }
+    }
+
+    // Cross-warp partial-sum reduce — same nwarps=2 layout as the Q4_K
+    // nrows2 kernel above.
+    __shared__ float sg0[32], sg1[32], su0[32], su1[32];
+    if (threadIdx.y == 1) {
+        sg0[threadIdx.x] = g0;
+        sg1[threadIdx.x] = g1;
+        su0[threadIdx.x] = u0;
+        su1[threadIdx.x] = u1;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+    g0 += sg0[threadIdx.x];
+    g1 += sg1[threadIdx.x];
+    u0 += su0[threadIdx.x];
+    u1 += su1[threadIdx.x];
+
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        g0 += __shfl_down_sync(0xffffffff, g0, o);
+        g1 += __shfl_down_sync(0xffffffff, g1, o);
+        u0 += __shfl_down_sync(0xffffffff, u0, o);
+        u1 += __shfl_down_sync(0xffffffff, u1, o);
+    }
+    if (threadIdx.x == 0) {
+        const float silu_g0 = g0 / (1.0f + __expf(-g0));
+        dst[row0] = silu_g0 * u0;
+        if (have_row1) {
+            const float silu_g1 = g1 / (1.0f + __expf(-g1));
+            dst[row0 + 1] = silu_g1 * u1;
+        }
+    }
+}
+
 // ─── P1.4 Q6_K mmvq ──────────────────────────────────────────────────────
 //
 // Reference:
