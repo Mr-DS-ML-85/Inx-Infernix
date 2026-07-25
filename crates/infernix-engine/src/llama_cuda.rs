@@ -6952,18 +6952,28 @@ impl LlamaGpuModel {
     /// This eliminates the block scheduling overhead for 151936 rows.
     fn gpu_lm_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<half::f16>, output: &mut CudaSlice<f32>,
                    rows: usize, cols: usize) -> Result<()> {
+        // Every kernel below stages the whole activation row in shared memory, so
+        // each is only launchable while that staging fits the 48 KB per-block
+        // default. Check the budget UP FRONT rather than launching and testing
+        // the result: `launch()` surfaces synchronous config errors, but a kernel
+        // that actually faults returns Ok here and only reports at the next sync.
+        // So `if res.is_ok()` cannot be relied on to trigger a fallback — an
+        // explicit precondition can. Without this, a model with hidden > 7864
+        // silently fails the Q5_0 head (smem = cols*6.25) on every token.
+        const LM_SMEM_LIMIT: u32 = 48 * 1024;
+
         // Prefer the Q5_0 LM head: 2.9× less DRAM than f16 (the LM head is the
         // single largest weight read per token). Same many-rows-per-block design
         // as gemv_f16_v3, but dp4a over Q5_0 with a once-per-block activation
         // quantize. Falls through to the f16 kernels if unavailable.
-        if let Some(q50) = self.lm_head_q50.as_ref() {
+        let q50_smem = (cols as u32) * 4 + (self.lm_head_blocks as u32) * 72;
+        if let Some(q50) = self.lm_head_q50.as_ref().filter(|_| q50_smem <= LM_SMEM_LIMIT) {
             if let Some(module) = self.ctx.get_module("gemv_unified") {
                 if let Ok(func) = module.load_function("gemv_q5_0_lmhead") {
                     let num_blocks = self.lm_head_blocks;            // cols/32
-                    let smem = (cols as u32) * 4 + (num_blocks as u32) * 72;
                     let rows_per_block = 8u32 * 100u32;              // 8 warps × ROWS_PER_WARP
                     let nblocks = ((rows as u32 + rows_per_block - 1) / rows_per_block).max(1);
-                    let cfg = LaunchConfig { grid_dim: (nblocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+                    let cfg = LaunchConfig { grid_dim: (nblocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: q50_smem };
                     let output_raw = output as *mut CudaSlice<f32>;
                     let res = unsafe {
                         self.ctx.stream.launch_builder(&func)
@@ -6975,6 +6985,29 @@ impl LlamaGpuModel {
                 }
             }
         }
+
+        // Everything past this point reads `rows * cols` f16 elements straight
+        // out of `weight`. Some constructors (qwen35moe) deliberately install a
+        // ONE-ELEMENT stub here because their forward uses a different head, so
+        // reaching this code with such a buffer is a multi-hundred-MB
+        // out-of-bounds read — garbage logits if it lands in mapped memory, an
+        // illegal-address fault far from the real cause if it does not. Nothing
+        // in the type system distinguishes a stub from a real tensor, so check
+        // the length and fail loudly instead of producing silent nonsense.
+        let need = rows * cols;
+        if weight.len() < need {
+            return Err(InfernixError::BackendError(format!(
+                "lm_head f16 fallback needs {} elements ({}x{}) but the weight buffer holds {}. \
+                 This architecture installs a stub lm_head and must not reach gpu_lm_head — \
+                 its forward path is expected to use its own output head.",
+                need, rows, cols, weight.len())));
+        }
+        if (cols * 4) as u32 > LM_SMEM_LIMIT {
+            return Err(InfernixError::BackendError(format!(
+                "lm_head f16 needs {} B of shared memory for a {}-wide activation row, \
+                 over the {} B per-block limit.", cols * 4, cols, LM_SMEM_LIMIT)));
+        }
+
         // Try v3 kernel first (800 rows/block, 100 per warp, hides memory latency)
         if let Some(module) = self.ctx.get_module("lm_head_persistent") {
             if let Ok(func) = module.load_function("gemv_f16_v3") {
