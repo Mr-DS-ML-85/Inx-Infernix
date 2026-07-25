@@ -7,6 +7,294 @@ use cudarc::nvrtc::safe::compile_ptx_with_opts;
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+// ─────────────────────── MITM kernel-launch tracer ───────────────────────
+//
+// Every kernel launch in the engine is preceded by
+// `ctx.get_module(m)?.load_function(k)?`, so hooking `load_function` catches
+// every launch without touching the ~85 launch sites. `get_module` returns a
+// `TracedModule` whose inherent `load_function` records the (module, kernel)
+// pair and then delegates; `Deref` keeps every other `CudaModule` method
+// available, so the wrapper is source-compatible with the raw Arc.
+//
+// This exists because nsys cannot answer "which kernels does THIS model fire,
+// and how many times per token" without a profiling run, and because inside a
+// captured CUDA graph the launch is replayed rather than re-issued — the trace
+// records the capture, which is exactly what you want when verifying that
+// arch/format-gated kernel loading pruned what it claimed to prune.
+//
+//   INFERNIX_TRACE_LAUNCH=1       counts per (module, kernel)
+//   INFERNIX_TRACE_LAUNCH=order   counts + the ordered launch sequence
+//
+// Disabled cost is one relaxed atomic load per launch.
+
+/// Set once at startup from the env; a relaxed load gates the whole tracer.
+#[cfg(feature = "cuda")]
+pub static TRACE_LAUNCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "cuda")]
+static TRACE_ORDER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub struct LaunchTrace {
+    /// (phase, module, kernel) -> times the function was resolved for launch.
+    ///
+    /// Phase matters more than it looks. Decode runs from a captured CUDA
+    /// graph, so `load_function` fires only while the graph is being CAPTURED,
+    /// never on replay. That makes the `decode-graph` phase count exactly the
+    /// per-token kernel budget — the number this engine is trying to drive
+    /// down — while `prefill` and `decode-warmup` counts scale with prompt
+    /// length and would otherwise swamp it.
+    pub counts: std::collections::HashMap<(String, String, String), u64>,
+    /// Ordered launch sequence; only populated under `=order`.
+    pub order: Vec<(String, String, String)>,
+    /// Per-phase invocation counts, for dividing into a per-step budget.
+    pub steps: std::collections::HashMap<String, u64>,
+    /// Every module brought online: (phase, module, nvrtc?, cost).
+    ///
+    /// The point of recording the phase is that a compile outside `startup` is
+    /// a stall charged to a live token. Arch/format/model gating is supposed to
+    /// decide the whole module set before the first forward pass; anything that
+    /// shows up later means a gate was missed and the resolver fell back to a
+    /// lazy NVRTC invocation mid-generation.
+    pub compiles: Vec<(String, String, bool, std::time::Duration)>,
+}
+
+/// Note a module coming online. `nvrtc` distinguishes a real source compile
+/// from loading a pre-built PTX file.
+#[cfg(feature = "cuda")]
+pub fn mitm_record_compile(name: &str, cost: std::time::Duration, nvrtc: bool) {
+    use std::sync::atomic::Ordering;
+    if !TRACE_LAUNCH.load(Ordering::Relaxed) { return; }
+    let phase = cur_phase();
+    trace_cell().lock().unwrap()
+        .compiles.push((phase, name.to_string(), nvrtc, cost));
+}
+
+#[cfg(feature = "cuda")]
+static TRACE: std::sync::OnceLock<std::sync::Mutex<LaunchTrace>> = std::sync::OnceLock::new();
+
+#[cfg(feature = "cuda")]
+fn trace_cell() -> &'static std::sync::Mutex<LaunchTrace> {
+    TRACE.get_or_init(|| std::sync::Mutex::new(LaunchTrace::default()))
+}
+
+/// Read `INFERNIX_TRACE_LAUNCH` and arm the tracer. Idempotent.
+#[cfg(feature = "cuda")]
+pub fn mitm_init_from_env() {
+    use std::sync::atomic::Ordering;
+    match std::env::var("INFERNIX_TRACE_LAUNCH") {
+        Ok(v) if !v.is_empty() && v != "0" => {
+            TRACE_LAUNCH.store(true, Ordering::Relaxed);
+            if v == "order" {
+                TRACE_ORDER.store(true, Ordering::Relaxed);
+            }
+            eprintln!("[mitm] kernel-launch trace armed (mode={v})");
+        }
+        _ => {}
+    }
+}
+
+/// The phase launches are currently attributed to.
+#[cfg(feature = "cuda")]
+static PHASE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[cfg(feature = "cuda")]
+fn cur_phase() -> String {
+    let p = PHASE.lock().unwrap();
+    if p.is_empty() { "startup".to_string() } else { p.clone() }
+}
+
+/// While pinned, `mitm_phase` is ignored — used to hold one label across a
+/// region (CUDA graph capture) whose inner code sets its own phase.
+#[cfg(feature = "cuda")]
+static PHASE_PINNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Attribute subsequent launches to `phase` and count one step of it.
+/// Cheap no-op unless the tracer is armed, and ignored while pinned.
+#[cfg(feature = "cuda")]
+pub fn mitm_phase(phase: &str) {
+    use std::sync::atomic::Ordering;
+    if !TRACE_LAUNCH.load(Ordering::Relaxed) { return; }
+    if PHASE_PINNED.load(Ordering::Relaxed) { return; }
+    *PHASE.lock().unwrap() = phase.to_string();
+    *trace_cell().lock().unwrap().steps.entry(phase.to_string()).or_insert(0) += 1;
+}
+
+/// Phase that was current when `mitm_phase_pin` was called, restored on unpin.
+/// Without this the pinned label leaks forward and every subsequent launch
+/// (per-token embedding lookup, argmax) is misattributed to the pinned phase.
+#[cfg(feature = "cuda")]
+static PHASE_SAVED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Force `phase` and ignore nested `mitm_phase` calls until `mitm_phase_unpin`.
+#[cfg(feature = "cuda")]
+pub fn mitm_phase_pin(phase: &str) {
+    use std::sync::atomic::Ordering;
+    if !TRACE_LAUNCH.load(Ordering::Relaxed) { return; }
+    let mut cur = PHASE.lock().unwrap();
+    *PHASE_SAVED.lock().unwrap() = cur.clone();
+    *cur = phase.to_string();
+    drop(cur);
+    *trace_cell().lock().unwrap().steps.entry(phase.to_string()).or_insert(0) += 1;
+    PHASE_PINNED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(feature = "cuda")]
+pub fn mitm_phase_unpin() {
+    use std::sync::atomic::Ordering;
+    if !TRACE_LAUNCH.load(Ordering::Relaxed) { return; }
+    PHASE_PINNED.store(false, Ordering::Relaxed);
+    *PHASE.lock().unwrap() = PHASE_SAVED.lock().unwrap().clone();
+}
+
+/// Mark a forward-pass boundary so per-token counts can be derived.
+#[cfg(feature = "cuda")]
+pub fn mitm_mark_step() {
+    mitm_phase("decode");
+}
+
+/// Consume the trace and print a per-kernel report. `label` names the phase.
+#[cfg(feature = "cuda")]
+pub fn mitm_report(label: &str) {
+    use std::sync::atomic::Ordering;
+    if !TRACE_LAUNCH.load(Ordering::Relaxed) { return; }
+    let t = trace_cell().lock().unwrap();
+    eprintln!("\n[mitm] === launch trace: {label} ===");
+    eprintln!("[mitm] NOTE: counts are kernels ISSUED to the driver. Decode replays a\n\
+               [mitm]       captured CUDA graph, so the 'decode-graph' phase below is one\n\
+               [mitm]       full token's kernel budget; replayed tokens re-issue nothing.");
+
+    // Phases in a fixed, meaningful order; unknown phases appended.
+    let mut phases: Vec<String> = t.counts.keys().map(|(p, _, _)| p.clone()).collect();
+    phases.sort();
+    phases.dedup();
+    let rank = |p: &str| match p {
+        "startup" => 0, "prefill" => 1, "decode-warmup" => 2,
+        "decode-graph" => 3, "decode-replay" => 4, "decode" => 5, _ => 6,
+    };
+    phases.sort_by_key(|p| (rank(p), p.clone()));
+
+    for phase in &phases {
+        let steps = t.steps.get(phase).copied().unwrap_or(0);
+        let mut rows: Vec<_> = t.counts.iter()
+            .filter(|((p, _, _), _)| p == phase)
+            .map(|((_, m, k), n)| (m, k, *n))
+            .collect();
+        // Heaviest launch count first — that is the thing worth fusing away.
+        rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)).then(a.1.cmp(b.1)));
+        let total: u64 = rows.iter().map(|r| r.2).sum();
+        eprintln!("[mitm]");
+        eprintln!("[mitm] -- phase '{phase}' ({steps} invocations, {} distinct kernels) --",
+                  rows.len());
+        if steps > 0 {
+            eprintln!("[mitm] {:>9}  {:>9}  {:<26} {}", "launches", "per-inv", "module", "kernel");
+        } else {
+            eprintln!("[mitm] {:>9}  {:>9}  {:<26} {}", "launches", "", "module", "kernel");
+        }
+        for (m, k, n) in &rows {
+            if steps > 0 {
+                eprintln!("[mitm] {:>9}  {:>9.2}  {:<26} {}", n, *n as f64 / steps as f64, m, k);
+            } else {
+                eprintln!("[mitm] {:>9}  {:>9}  {:<26} {}", n, "", m, k);
+            }
+        }
+        if steps > 0 {
+            eprintln!("[mitm] {:>9}  {:>9.2}  {:<26} TOTAL", total, total as f64 / steps as f64, "");
+        } else {
+            eprintln!("[mitm] {:>9}  {:>9}  {:<26} TOTAL", total, "", "");
+        }
+    }
+    // --- Module gating audit -------------------------------------------
+    // Two failure modes the arch/format/model gates are supposed to prevent:
+    //   1. a module compiled but never launched  -> wasted NVRTC at load
+    //   2. a module compiled outside 'startup'   -> NVRTC stall on a live token
+    // Both are "kernel overhead" in the sense that matters; neither shows up
+    // in a timing profile as anything but unexplained latency.
+    if !t.compiles.is_empty() {
+        let launched: std::collections::HashSet<&String> =
+            t.counts.keys().map(|(_, m, _)| m).collect();
+        let mut wasted: Vec<(&String, std::time::Duration)> = Vec::new();
+        let mut late: Vec<(&String, &String, std::time::Duration)> = Vec::new();
+        let mut total = std::time::Duration::ZERO;
+        for (phase, name, _nvrtc, cost) in &t.compiles {
+            total += *cost;
+            if !launched.contains(name) { wasted.push((name, *cost)); }
+            if phase != "startup" { late.push((phase, name, *cost)); }
+        }
+        eprintln!("[mitm]");
+        eprintln!("[mitm] -- module gating audit ({} modules, {:.1} ms total compile) --",
+                  t.compiles.len(), total.as_secs_f64() * 1e3);
+        if late.is_empty() {
+            eprintln!("[mitm]   OK: every module compiled during 'startup' \
+                       (no NVRTC stall on a live token)");
+        } else {
+            late.sort_by(|a, b| b.2.cmp(&a.2));
+            eprintln!("[mitm]   LATE COMPILES ({}) -- these stall a live token:", late.len());
+            for (phase, name, cost) in &late {
+                eprintln!("[mitm]     {:>8.1} ms  [{}] {}", cost.as_secs_f64() * 1e3, phase, name);
+            }
+        }
+        if wasted.is_empty() {
+            eprintln!("[mitm]   OK: every compiled module was launched \
+                       (gating pruned exactly what it should)");
+        } else {
+            wasted.sort_by(|a, b| b.1.cmp(&a.1));
+            let sum: std::time::Duration = wasted.iter().map(|w| w.1).sum();
+            eprintln!("[mitm]   COMPILED BUT NEVER LAUNCHED ({}, {:.1} ms wasted at load):",
+                      wasted.len(), sum.as_secs_f64() * 1e3);
+            for (name, cost) in &wasted {
+                eprintln!("[mitm]     {:>8.1} ms  {}", cost.as_secs_f64() * 1e3, name);
+            }
+        }
+    }
+
+    if TRACE_ORDER.load(Ordering::Relaxed) && !t.order.is_empty() {
+        eprintln!("[mitm] --- ordered sequence ({} entries) ---", t.order.len());
+        for (i, (p, m, k)) in t.order.iter().enumerate() {
+            eprintln!("[mitm] {:>6}  [{}] {}::{}", i, p, m, k);
+        }
+    }
+}
+
+/// A `CudaModule` that records which kernels get resolved for launch.
+#[cfg(feature = "cuda")]
+pub struct TracedModule {
+    inner: Arc<cudarc::driver::safe::CudaModule>,
+    name: String,
+}
+
+#[cfg(feature = "cuda")]
+impl TracedModule {
+    /// Resolve a kernel, recording the launch. Shadows the inherent
+    /// `CudaModule::load_function` reached through `Deref` (inherent methods
+    /// win over deref), so existing call sites are traced unchanged.
+    pub fn load_function(&self, kernel: &str)
+        -> Result<cudarc::driver::safe::CudaFunction, cudarc::driver::DriverError>
+    {
+        use std::sync::atomic::Ordering;
+        if TRACE_LAUNCH.load(Ordering::Relaxed) {
+            let phase = cur_phase();
+            let mut t = trace_cell().lock().unwrap();
+            *t.counts.entry((phase.clone(), self.name.clone(), kernel.to_string()))
+                .or_insert(0) += 1;
+            if TRACE_ORDER.load(Ordering::Relaxed) {
+                t.order.push((phase, self.name.clone(), kernel.to_string()));
+            }
+        }
+        self.inner.load_function(kernel)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl std::ops::Deref for TracedModule {
+    type Target = Arc<cudarc::driver::safe::CudaModule>;
+    fn deref(&self) -> &Self::Target { &self.inner }
+}
+
 /// CUDA device context.
 #[cfg(feature = "cuda")]
 pub struct CudaContextWrapper {
@@ -33,6 +321,9 @@ impl CudaContextWrapper {
         // and record_err() swallows the error, silently invalidating the capture (Error 901).
         // Since we only use ONE stream for everything, cross-stream sync is unnecessary.
         unsafe { ctx.disable_event_tracking(); }
+        // Arm the MITM launch tracer before any module is loaded, so the very
+        // first kernel resolution is recorded.
+        mitm_init_from_env();
         // Non-blocking stream — stream 0 is forbidden for graph capture (Error 900).
         let stream = ctx.new_stream()
             .map_err(|e| format!("Failed to create non-blocking CUDA stream: {}", e))?;
@@ -60,10 +351,12 @@ impl CudaContextWrapper {
             use_fast_math: Some(true),
             ..Default::default()
         };
+        let t0 = std::time::Instant::now();
         let ptx = compile_ptx_with_opts(ptx_source, opts)
             .map_err(|e| format!("PTX compile failed for {}: {}", name, e))?;
         let module = self.ctx.load_module(ptx)
             .map_err(|e| format!("Load PTX failed for {}: {}", name, e))?;
+        mitm_record_compile(name, t0.elapsed(), true);
         self.modules.write().unwrap().insert(name.to_string(), module);
         Ok(())
     }
@@ -72,9 +365,11 @@ impl CudaContextWrapper {
     pub fn load_ptx_file(&self, name: &str, path: &str) -> Result<(), String> {
         let ptx_src = std::fs::read_to_string(path)
             .map_err(|e| format!("Read PTX file {}: {}", path, e))?;
+        let t0 = std::time::Instant::now();
         let ptx = cudarc::nvrtc::safe::Ptx::from_src(&ptx_src);
         let module = self.ctx.load_module(ptx)
             .map_err(|e| format!("Load PTX module {}: {}", path, e))?;
+        mitm_record_compile(name, t0.elapsed(), false);
         self.modules.write().unwrap().insert(name.to_string(), module);
         Ok(())
     }
@@ -84,7 +379,18 @@ impl CudaContextWrapper {
         self.modules.read().unwrap().contains_key(name)
     }
 
-    pub fn get_module(&self, name: &str) -> Option<Arc<cudarc::driver::safe::CudaModule>> {
+    /// Fetch a module for launching. Returns a `TracedModule` so that the
+    /// `.load_function(k)` every call site already performs is recorded by the
+    /// MITM tracer. `Deref` exposes the underlying `CudaModule` unchanged.
+    pub fn get_module(&self, name: &str) -> Option<TracedModule> {
+        self.modules.read().unwrap().get(name).cloned()
+            .map(|inner| TracedModule { inner, name: name.to_string() })
+    }
+
+    /// Untraced module fetch. Used by `try_load_kernel`'s availability probe,
+    /// which resolves a function only to test that it exists — counting that
+    /// as a launch would inflate every traced kernel by its probe count.
+    pub fn get_module_raw(&self, name: &str) -> Option<Arc<cudarc::driver::safe::CudaModule>> {
         self.modules.read().unwrap().get(name).cloned()
     }
 
@@ -127,7 +433,7 @@ impl CudaContextWrapper {
         for (mod_name, ptx) in effective_chain {
             // Already loaded? Verify the kernel is callable from it, then done.
             if self.has_module(mod_name) {
-                if let Some(module) = self.get_module(mod_name) {
+                if let Some(module) = self.get_module_raw(mod_name) {
                     if module.load_function(kernel_name).is_ok() {
                         return Ok((*mod_name).to_string());
                     }
@@ -136,7 +442,7 @@ impl CudaContextWrapper {
             // Try to compile + load.
             match self.load_ptx(mod_name, ptx) {
                 Ok(()) => {
-                    if let Some(module) = self.get_module(mod_name) {
+                    if let Some(module) = self.get_module_raw(mod_name) {
                         if module.load_function(kernel_name).is_ok() {
                             if !quiet {
                                 eprintln!("[kernel] resolved '{}' → {}",
@@ -5266,6 +5572,21 @@ pub fn load_standard_kernels_for_formats(
     // A/B benchmarking the load-time savings and as a fallback if a format's dispatch
     // ever needs a kernel the need-based gating skipped. Mirrors INFERNIX_NO_FUSED_FFN.
     let load_all = std::env::var("INFERNIX_LOAD_ALL_KERNELS").is_ok();
+    // KV-dtype gate. The f32 and f16 KV paths are mutually exclusive: the model
+    // populates exactly one of `k_cache` / `k_cache_f16`, and every dispatch site
+    // is a hard `if kv_f16 {..} else {..}` branch whose f32 arm takes a
+    // `CudaSlice<f32>` cache that is empty under f16. So the four f32 KV modules
+    // (graph_attn, graph_cache, fused_rope_store, kv_cache) are unreachable when
+    // the cache is f16 — and f16 is what the CLI selects by default. Compiling
+    // them anyway cost ~124 ms of NVRTC on every load, which the MITM module
+    // gating audit surfaced as "compiled but never launched".
+    //
+    // Read the same env var the engine reads (infernix-api sets it from
+    // --cache-type-k/v) rather than threading a parameter through, so the two
+    // decisions cannot drift apart.
+    let kv_f16 = !load_all && std::env::var("INFERNIX_KV_F16").ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
     // ── Model-agnostic kernels (always loaded — only what the forward pass actually calls) ──
@@ -5315,8 +5636,8 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("lm_head_persistent", LM_HEAD_PERSISTENT_KERNEL)?;
     }
 
-    // KV cache kernel — always needed
-    if !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
+    // KV cache kernel — f32 cache only (see kv_f16 gate above).
+    if !kv_f16 && !ctx.has_module("kv_cache") { ctx.load_ptx("kv_cache", KV_CACHE_KERNEL)?; }
 
     // F16 embedding lookup — always needed (embedding table is f16)
     if !ctx.has_module("copy_embedding_f16") { ctx.load_ptx("copy_embedding_f16", COPY_EMBEDDING_F16_KERNEL)?; }
@@ -5326,17 +5647,20 @@ pub fn load_standard_kernels_for_formats(
     // decode step (and printing the resolver line into the token stream).
     if !ctx.has_module("add_bias3") { ctx.load_ptx("add_bias3", ADD_BIAS3_KERNEL)?; }
 
-    // Fused RoPE + cache store — always needed (saves 1 launch/layer)
-    if !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
+    // Fused RoPE + cache store — f32 cache only; f16 uses fused_rope_store_f16.
+    if !kv_f16 && !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
 
     // Fused residual+RMSNorm — always needed (used in forward pass)
     if !ctx.has_module("fused_residual_norm") { ctx.load_ptx("fused_residual_norm", FUSED_RESIDUAL_RMSNORM_KERNEL)?; }
     // Fused SiLU+mul — always needed (used in FFN SwiGLU path)
     if !ctx.has_module("fused_silu_mul_mod") { ctx.load_ptx("fused_silu_mul_mod", FUSED_SILU_MUL_KERNEL)?; }
 
-    // Graph-compatible kernels — read pos/kv_len from GPU pos_buf instead of CPU
-    if !ctx.has_module("graph_attn") { ctx.load_ptx("graph_attn", GRAPH_ATTN_DECODE_KERNEL)?; }
-    if !ctx.has_module("graph_cache") { ctx.load_ptx("graph_cache", GRAPH_STORE_CACHE_KERNEL)?; }
+    // Graph-compatible kernels — read pos/kv_len from GPU pos_buf instead of CPU.
+    // f32 cache only; the f16 cache loads graph_attn_f16 / graph_cache_f16.
+    if !kv_f16 {
+        if !ctx.has_module("graph_attn") { ctx.load_ptx("graph_attn", GRAPH_ATTN_DECODE_KERNEL)?; }
+        if !ctx.has_module("graph_cache") { ctx.load_ptx("graph_cache", GRAPH_STORE_CACHE_KERNEL)?; }
+    }
 
     // ── Format-dependent GEMV kernels ──
     // Only compile quant kernels if the model actually uses quantized formats
@@ -5434,7 +5758,11 @@ pub fn load_standard_kernels_for_formats(
         let mut fmt_str: Vec<String> = formats.iter().map(|f| format!("{:?}", f)).collect();
         fmt_str.sort();
         // Catalog of disable-able modules so the user sees the auto-detect choices.
-        let disable_catalog: [(&str, bool); 8] = [
+        let disable_catalog: [(&str, bool); 12] = [
+            ("graph_attn",               !kv_f16),
+            ("graph_cache",              !kv_f16),
+            ("fused_rope_store",         !kv_f16),
+            ("kv_cache",                 !kv_f16),
             ("gemv_q4k",                 need_k_quant),
             ("gemv_fused_gate_up_q4k",   load_all || !has_unified_formats),
             ("gemv_unified",             has_unified_formats),

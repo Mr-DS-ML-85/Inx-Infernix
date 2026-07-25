@@ -2584,6 +2584,8 @@ async fn main() -> Result<()> {
                         eprintln!("\n  [{} tokens in {:.1}s, {:.1} tok/s]",
                             generated, elapsed, generated as f64 / elapsed);
                     }
+                    // MITM: no-op unless INFERNIX_TRACE_LAUNCH is set.
+                    infernix_tensor::cuda::mitm_report("run");
                 }
             }
             #[cfg(not(feature = "cuda"))]
