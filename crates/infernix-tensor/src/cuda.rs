@@ -5627,6 +5627,17 @@ pub fn load_standard_kernels_for_formats(
 
     // F16 GEMV v2 — optimized: __half2 intrinsics, 8 rows/block.
     // Exports the `gemv_f16` entry point the LM head uses (gpu_lm_head loads it from here).
+    //
+    // These next two show up in the MITM module gating audit as "compiled but
+    // never launched" (~71 ms combined), and they are deliberately NOT gated.
+    // `gpu_lm_head` prefers the Q5_0 head and returns early, so on a normal
+    // model neither fires — but the Q5_0 arm is `if res.is_ok() { return res; }`,
+    // i.e. it FALLS THROUGH to these on a launch failure, and the second
+    // engine constructor sets `lm_head_q50: None` outright. They are the
+    // recovery path, not dead weight; gating them would convert a recoverable
+    // launch error into a hard failure to produce logits at all. Unlike the
+    // gemv_q4k/q5_0/q8_0 trio above, their non-use is a runtime property, not
+    // a structural one.
     if !ctx.has_module("gemv_f16_v2") {
         ctx.load_ptx("gemv_f16_v2", GEMV_F16_V2_KERNEL)?;
     }
@@ -5690,8 +5701,18 @@ pub fn load_standard_kernels_for_formats(
         || formats.contains(&QuantFormat::Q8_0)
         || formats.contains(&QuantFormat::Q6_K);
 
-    // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family)
-    if need_k_quant && !ctx.has_module("gemv_q4k") {
+    // Q4_K inline kernel — also handles Q5_K/Q2_K/Q3_K (same block layout family).
+    //
+    // Gated on `!has_unified_formats` for the same structural reason as the
+    // standalone fused gate+up modules below. Its ONLY consumer is the legacy
+    // fallback arm in `gpu_gemv`, which is reached solely when
+    // `get_module("gemv_unified")` returns None. That arm matches
+    // Q4_K|Q5_K|Q2_K|Q3_K, but Q5_K/Q2_K/Q3_K return earlier to `gpu_gemv_f32`
+    // (they are dequantized at load), so Q4_K is the only format that can
+    // actually arrive there — and Q4_K is itself a unified format, so its
+    // presence guarantees `gemv_unified` is loaded and the fallback is dead.
+    // Confirmed by the MITM module gating audit: compiled, never launched.
+    if need_k_quant && (load_all || !has_unified_formats) && !ctx.has_module("gemv_q4k") {
         tracing::debug!("Loading Q4_K GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
         // Standalone fused gate+up variant — only as a fallback when unified is absent.
@@ -5705,14 +5726,21 @@ pub fn load_standard_kernels_for_formats(
         ctx.load_ptx("gemv_unified", GEMV_UNIFIED_KERNEL)?;
     }
 
-    // Per-format NVRTC kernels — only compile what the model needs
-    if formats.contains(&QuantFormat::Q8_0) && !ctx.has_module("gemv_q8_0") {
+    // Per-format NVRTC kernels — only compile what the model needs.
+    // The bare `gemv_q8_0` / `gemv_q5_0` modules are the same dead legacy
+    // fallback as `gemv_q4k` above: reachable only when `gemv_unified` is
+    // absent, but Q8_0 and Q5_0 are both unified formats, so having the format
+    // is exactly what guarantees unified is loaded. Gate them together.
+    if formats.contains(&QuantFormat::Q8_0) && (load_all || !has_unified_formats)
+       && !ctx.has_module("gemv_q8_0") {
         tracing::debug!("Loading Q8_0 GEMV kernel (NVRTC)");
         ctx.load_ptx("gemv_q8_0", GEMV_Q8_0_KERNEL)?;
     }
-    if formats.contains(&QuantFormat::Q5_0) && !ctx.has_module("gemv_q5_0") {
-        tracing::debug!("Loading Q5_0 GEMV kernel (NVRTC)");
-        ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
+    if formats.contains(&QuantFormat::Q5_0) {
+        if (load_all || !has_unified_formats) && !ctx.has_module("gemv_q5_0") {
+            tracing::debug!("Loading Q5_0 GEMV kernel (NVRTC)");
+            ctx.load_ptx("gemv_q5_0", GEMV_Q5_0_KERNEL)?;
+        }
         // Standalone fused gate+up variant — only as a fallback when unified is absent.
         if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q5_0") {
             ctx.load_ptx("gemv_fused_gate_up_q5_0", GEMV_FUSED_GATE_UP_Q5_0_KERNEL)?;
@@ -5763,11 +5791,11 @@ pub fn load_standard_kernels_for_formats(
             ("graph_cache",              !kv_f16),
             ("fused_rope_store",         !kv_f16),
             ("kv_cache",                 !kv_f16),
-            ("gemv_q4k",                 need_k_quant),
+            ("gemv_q4k",                 need_k_quant && (load_all || !has_unified_formats)),
             ("gemv_fused_gate_up_q4k",   load_all || !has_unified_formats),
             ("gemv_unified",             has_unified_formats),
-            ("gemv_q8_0",                formats.contains(&QuantFormat::Q8_0)),
-            ("gemv_q5_0",                formats.contains(&QuantFormat::Q5_0)),
+            ("gemv_q8_0",                formats.contains(&QuantFormat::Q8_0) && (load_all || !has_unified_formats)),
+            ("gemv_q5_0",                formats.contains(&QuantFormat::Q5_0) && (load_all || !has_unified_formats)),
             ("gemv_fused_gate_up_q5_0",  formats.contains(&QuantFormat::Q5_0) && (load_all || !has_unified_formats)),
             ("gemv_q6k",                 false), // never loaded — Q6_K dequant-to-Q5_0 at load
             ("gemv_quant",               need_gemv_quant_fallback),
