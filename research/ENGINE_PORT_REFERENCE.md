@@ -484,7 +484,7 @@ interesting the technique is.
 |---|---|---|---|---|
 | 1 | Batched multi-token forward | own gap, see 1.2 | **DONE — pp512 218 -> 726 tok/s, 3.33x measured** | high |
 | ~~2~~ | ~~FutureMap-style CPU/GPU overlap~~ | SGLang 3.2 | **measured moot: `decode_real` == `graph_raw`, CPU is already fully hidden (see 4.1)** | medium |
-| 1b | Q5_0 gate/up kernel routing | own gap, see 4.1 | **DONE — tg128 280 -> 408 tok/s, +45.6% measured** | low |
+| 1b | Q5_0 gate/up kernel routing + mmvq fused gate+up | own gap, see 4.1 | **DONE — tg128 280 -> 408 (routing) -> ~430 tok/s (fused mmvq), +54% cumulative measured** | low |
 | 3 | CUDA graph bucket ladder + pad-to-bucket | SGLang 3.1 + vLLM 2.2 | removes per-launch CPU cost | medium |
 | ~~4~~ | ~~Raise `MMVQ_MAX_NCOLS` past 8~~ | llama.cpp 1.2 | **tried: no gain, reverted (see 1.2 "Step 2 result")** | low |
 | 5 | Unified token-budget scheduler | vLLM 2.1 | enables chunked prefill and continuous batching at once | medium |
@@ -591,13 +591,31 @@ amplifies any single logit flip into a completely different continuation, so
 comparing generated TEXT past the first divergence is uninformative by
 construction — compare implementations pairwise, or compare logits.
 
-### Still open
+### Resolved: Q5_0 mmvq fused gate+up (was "Still open")
 
-Q5_0 has no tier-2 kernel. A proper Q5_0 arm in
-`gemv_bigrows_256_gate_up_f32` should beat the unfused path, because it keeps
-fusion AND the persistent-grid bandwidth. The baseline it must beat is the
-**407.5 tok/s unfused** number, not the 278.9 it replaced. `INFERNIX_FORCE_FUSED_Q5_0=1`
-restores the old path for that comparison.
+The follow-up shipped as `gemv_q5_0_mmvq_gate_up_silu_mul_nrows2_f32` in the
+`gemv_q4k_mmvq` module — the mmvq fusion (quantize activation once, stream it
+once against gate AND up, silu*mul inline), not the bigrows arm originally
+sketched. Rationale: post-fix profiling showed the unfused route's cost was
+duplicated activation work (`quantize_q8_1` at 132 launches/token,
+`gemv_q5_0_mmvq` at 96), which is exactly what mmvq has_fusion removes; a
+bigrows arm would have been a third dot-product implementation to validate.
+
+Design notes: nwarps=2 (64 threads), NOT the dense Q5_0 kernel's nwarps=4 —
+blocks_per_iter = 2*2*32/4 = 32, and gate/up cols on the models hitting this
+path are small (Qwen2.5-0.5B: 896 cols → 28 q5_0 blocks), so at nwarps=4 half
+the block would never see a q5_0 block. nrows_per_block=2 per the T25 pattern.
+
+Measured against the acceptance bar (RTX 4060, qwen2.5-0.5b q4_k_m, tg128
+graph_raw, 4 alternating A/B pairs): fused 421.6/432.1/430.1/433.2 (mean
+429.3) vs unfused 407.1-423.3 (mean 413.9). Fused won every pair: **+3.7%
+over unfused, +5.4% over the 407.5 bar, 279.9 → ~430 tok/s cumulative**
+(+54% for the whole Q5_0 gate/up campaign). Correctness: greedy output is
+byte-identical to the unfused path over 48 tokens — stronger than the
+float-noise pairwise test needed for the routing fix.
+
+A/B levers: `INFERNIX_NO_FUSED_Q5_0_MMVQ=1` → unfused mmvq;
+`INFERNIX_FORCE_FUSED_Q5_0=1` → legacy one-warp-per-row kernel (278.9).
 
 The general lesson: rank decode work by profile, not by architecture
 literature. Two of the top three decode kernels here are not what any of the
