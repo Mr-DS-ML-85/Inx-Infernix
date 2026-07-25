@@ -485,6 +485,7 @@ interesting the technique is.
 | 1 | Batched multi-token forward | own gap, see 1.2 | **DONE — pp512 218 -> 726 tok/s, 3.33x measured** | high |
 | ~~2~~ | ~~FutureMap-style CPU/GPU overlap~~ | SGLang 3.2 | **measured moot: `decode_real` == `graph_raw`, CPU is already fully hidden (see 4.1)** | medium |
 | 1b | Q5_0 gate/up kernel routing + mmvq fused gate+up | own gap, see 4.1 | **DONE — tg128 280 -> 408 (routing) -> ~430 tok/s (fused mmvq), +54% cumulative measured** | low |
+| 1c | Lane-parallel decode attention (`_v2`) | own gap, see 4.1 | **DONE — kernel 10.46 -> 5.47 us (1.91x), tg128 ~437 -> ~463 tok/s, +5.9% measured (6/6 A/B pairs)** | low |
 | 3 | CUDA graph bucket ladder + pad-to-bucket | SGLang 3.1 + vLLM 2.2 | removes per-launch CPU cost | medium |
 | ~~4~~ | ~~Raise `MMVQ_MAX_NCOLS` past 8~~ | llama.cpp 1.2 | **tried: no gain, reverted (see 1.2 "Step 2 result")** | low |
 | 5 | Unified token-budget scheduler | vLLM 2.1 | enables chunked prefill and continuous batching at once | medium |
@@ -620,6 +621,61 @@ A/B levers: `INFERNIX_NO_FUSED_Q5_0_MMVQ=1` → unfused mmvq;
 The general lesson: rank decode work by profile, not by architecture
 literature. Two of the top three decode kernels here are not what any of the
 three reference engines would have pointed at.
+
+### Resolved: lane-parallel decode attention (`flash_attn_decode_pos_f16kv_v2`)
+
+After the gate+up fix, `flash_attn_decode_pos_f16kv` was the #3 decode kernel
+at 10.46 us median / 11.2% of decode GPU time while touching only ~33 KB of
+KV — nowhere near bandwidth-bound. Cause: v1 gives one KV position to a whole
+WARP per iteration, so every position pays a 5-step shfl reduction chain plus
+two serial `expf`; grid is num_heads only (14 blocks on 24 SMs). Pure
+dependent-chain latency.
+
+v2 gives one KV position to each LANE: 32 positions retire per warp iteration
+behind ONE `__shfl_xor_sync` max-reduce, ONE sum-reduce and 32 parallel
+`expf`. V is then accumulated by broadcasting each lane's `p_j` with
+`__shfl_sync` while lanes span `d` (coalesced). Same smem layout, signature
+and cross-warp combine as v1, so the launcher only swaps the function name.
+
+Two corrections were needed after the first working version, both found by
+profiling rather than by reading the code:
+
+1. **Position map.** The obvious "warp w owns the contiguous tile
+   `[32w, 32w+32)`" is wrong for decode: at short contexts only `ceil(kv/32)`
+   of the 8 warps have any work, so v2 initially measured *worse* than v1
+   (21.47 us median). The fix is a warp-strided map,
+   `j = warp + num_warps*(32*iter + lane)` — a complete partition of
+   `[0, kv_len)` in which every warp is live from `kv_len >= num_warps`.
+   That alone took the kernel to 8.74 us.
+2. **Load width.** Both inner loops read f16 one `unsigned short` at a time.
+   Widening K to `uint4` (8 halves/load, plus a second accumulator to break
+   the serial FMA chain) and V to `unsigned int` (2 halves/load) took it to
+   5.47 us. Guarded on `head_dim % 8 == 0` — a warp-uniform branch on a
+   kernel arg, with the scalar loop kept as the general path. The V rewrite
+   changes the `o_w` slot layout, so the `s_O` scatter is branched to match;
+   getting that wrong is silent-wrong-output, which is why the numerical test
+   below covers head_dim 128 (2 slots per lane) specifically.
+
+Correctness: v2's greedy output diverges from v1 at token ~24 on the smoke
+prompt, and the usual mutual-divergence triangle came back INCONCLUSIVE (an
+unrelated FFN perturbation flipped nothing over the same horizon), so the
+divergence could not be dismissed as float noise by text comparison. Settled
+instead by `crates/infernix-tensor/tests/attn_decode_v2.rs`: an f64 CPU
+online-softmax reference evaluated on the SAME f16 bits the kernels read, so
+quantization error cancels and only summation order remains. Across
+geometries (14q/2kv/64, 8/8/64, 8/2/128) x kv_len (1, 31, 32, 33, 255, 256,
+257, 300) both kernels sit at 2e-8..9e-8 max abs error — the f32 rounding
+floor — and v2 is within a small factor of v1 everywhere. A real indexing or
+masking bug lands at O(0.1..1); the token-24 flip is noise.
+
+Measured (RTX 4060, qwen2.5-0.5b q4_k_m, tg128 graph_raw, 6 alternating A/B
+pairs, both orders): v2 mean 463.3 vs v1 mean 437.4, **v2 won 6/6, +5.9%**.
+Kernel level, same build: **10.46 -> 5.47 us median (1.91x), 11.2% -> 5.7% of
+decode GPU time.** Cumulative decode 279.9 -> ~463 tok/s.
+
+A/B lever: `INFERNIX_NO_FA_V2=1` → v1. The launcher also falls back to v1 if
+`flash_attn_decode_pos_f16kv_v2` is missing from the module, so a stale PTX
+cache costs speed, never correctness.
 
 ## Deliberately not ported
 
