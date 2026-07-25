@@ -112,6 +112,21 @@ fn resolve_redirect(base: &str, loc: &str) -> Result<String> {
 
 // ── TLS / socket ─────────────────────────────────────────────────────────
 
+/// Install RustCrypto as the process-wide rustls crypto provider.
+///
+/// `tls_config` below names its provider explicitly and so does not need this.
+/// Consumers that let rustls pick — notably `reqwest`, which we build with the
+/// `-no-provider` feature precisely so it cannot drag in `ring` (C plus hand
+/// written assembly) — will panic on first use unless a default is installed.
+/// Call this once, early, before any outbound HTTPS.
+///
+/// Idempotent: `install_default` returns `Err` when a provider is already set,
+/// which is not a failure for our purposes, so the result is discarded. That
+/// also makes the function safe to call from several entry points.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+}
+
 /// Process-wide rustls client config built on the pure-Rust RustCrypto provider
 /// with the Mozilla root set. Built once.
 fn tls_config() -> Arc<rustls::ClientConfig> {

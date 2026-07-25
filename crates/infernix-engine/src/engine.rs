@@ -44,6 +44,11 @@ pub struct InfernixEngine {
     /// Wall-clock seconds since epoch when the model finished loading. Replaces
     /// the hardcoded 0 in /v1/models' `created` field (OpenAI parity).
     loaded_model_created: i64,
+    /// Chat template resolved at load time (from GGUF metadata or CLI override).
+    /// `None` until `load_model` populates it; `render_messages` handles None by
+    /// falling back to an arch-specific built-in. Exposed via
+    /// `loaded_chat_template()` for the server request handler.
+    loaded_chat_template: Option<infernix_model::chat_template::ChatTemplate>,
 }
 
 impl InfernixEngine {
@@ -90,6 +95,7 @@ impl InfernixEngine {
             loaded_model_path: None,
             loaded_model_arch: None,
             loaded_model_created: 0,
+            loaded_chat_template: None,
         }
     }
 
@@ -122,6 +128,7 @@ impl InfernixEngine {
             loaded_model_path: None,
             loaded_model_arch: None,
             loaded_model_created: 0,
+            loaded_chat_template: None,
         }
     }
 
@@ -421,5 +428,25 @@ impl InfernixEngine {
     /// Absolute path of the loaded GGUF. None before load.
     pub fn loaded_model_path(&self) -> Option<&str> {
         self.loaded_model_path.as_deref()
+    }
+
+    /// Chat template resolved at load time (GGUF metadata or CLI override).
+    /// `None` before load or when no template was configured — the server
+    /// request handler passes this straight to `render_messages`, which
+    /// falls back to an arch-specific built-in when `None`.
+    pub fn loaded_chat_template(&self)
+        -> Option<&infernix_model::chat_template::ChatTemplate>
+    {
+        self.loaded_chat_template.as_ref()
+    }
+
+    /// Set the chat template after load (called by the CLI-driver code path
+    /// that owns `resolve_chat_template`). Kept as a plain setter — no side
+    /// effects, no re-tokenization.
+    pub fn set_loaded_chat_template(
+        &mut self,
+        tmpl: Option<infernix_model::chat_template::ChatTemplate>,
+    ) {
+        self.loaded_chat_template = tmpl;
     }
 }

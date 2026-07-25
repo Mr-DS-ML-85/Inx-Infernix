@@ -1986,6 +1986,13 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive("infernix=info".parse()?))
         .init();
 
+    // reqwest is built with rustls' `-no-provider` feature so that `ring` (C +
+    // assembly) stays out of the dependency tree, which means nothing has set a
+    // process-level crypto provider yet. rustls panics rather than errors when
+    // it needs one and finds none, so install the pure-Rust RustCrypto backend
+    // here, before any subcommand can issue an HTTPS request.
+    infernix_model::hf::install_crypto_provider();
+
     // Translate `-ngl`, `-cmoe`, `-ctk` … into `--ngl`, `--cpu-moe`,
     // `--cache-type-k` … BEFORE clap sees argv. Makes pasted llama-server
     // commands run unchanged.
@@ -2333,17 +2340,22 @@ async fn main() -> Result<()> {
                         }
                     }
 
-                    // Prefill: process all input tokens (forward without argmax)
-                    for i in 0..tokens.len() {
-                        gpu_model.embed_and_forward(tokens[i], i)?;
-
-                        // Check logits after first token to detect NaN early
-                        if debug && i == 0 {
-                            let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
-                            let has_nan = logits.iter().any(|v| v.is_nan());
-                            let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                            eprintln!("  [DEBUG] After pos=0: logits nan={}, max={:.4}", has_nan, max_val);
-                        }
+                    // Prefill: process all input tokens (forward without argmax).
+                    // `prefill_prompt` picks the batched multi-token path when
+                    // the model's shape allows it and falls back to the
+                    // per-token loop otherwise; either way it leaves the LAST
+                    // token's logits in `logits_buf`.
+                    let pf0 = std::time::Instant::now();
+                    gpu_model.prefill_prompt(&tokens, 0)?;
+                    if debug {
+                        let pf_ms = pf0.elapsed().as_secs_f64() * 1000.0;
+                        let logits = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
+                        let has_nan = logits.iter().any(|v| v.is_nan());
+                        let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        eprintln!("  [DEBUG] prefill {} tokens in {:.1} ms ({}), logits nan={}, max={:.4}",
+                            tokens.len(), pf_ms,
+                            if gpu_model.prefill_is_batched() { "batched" } else { "per-token" },
+                            has_nan, max_val);
                     }
 
                     // Optional logits validity dump (gated; downloads the full vocab).
@@ -2911,7 +2923,11 @@ async fn main() -> Result<()> {
                         gap, 100.0 * best / ceiling_tps);
                     println!("  ► When achieved% < 50%: kernels under-utilize DRAM. Fixes that close the gap:");
                     println!("    • F16 activations end-to-end (halves activation BW)");
-                    println!("    • Marlin/CUTLASS INT4 tensor-core GEMM (Ada TC vs DP4A)");
+                    // Named as the mma PTX instruction rather than "Marlin/CUTLASS":
+                    // those are C++ template libraries, and inx links no C or C++
+                    // at all — every kernel here is CUDA C compiled by NVRTC at
+                    // runtime. The algorithm is portable; the library is not.
+                    println!("    • INT4 tensor-core GEMM via mma.m16n8k32 (Ada TC vs DP4A)");
                     println!("    • WMMA tensor-core attention (F32 flash → F16/BF16 TC)");
                     println!("    • Persistent decode kernels (one launch for the whole layer stack)");
                 }
@@ -3643,25 +3659,37 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     model.debug = false;
     let _ = model.spec.hidden_size;
 
-    // ── PREFILL (pp) — feed n_prompt tokens through forward(pos) and time
-    //    every steady-state token individually. We collect a sample vector
-    //    so we can report p50/p95/p99 — not just the mean. Same semantics as
-    //    llama-bench's pp{N}. ──
+    // ── PREFILL (pp) — feed n_prompt tokens through the real prefill path and
+    //    time it. llama-bench's pp{N} is wall-clock over the whole prompt, so
+    //    that is what we report; the per-token sample vector (for p50/p95/p99)
+    //    is the CHUNK time divided by the chunk length, which is the honest
+    //    amortized per-token latency when the batched path is active.
+    //
+    //    Timing a chunk, not a token, is the whole point: the batched path
+    //    reads each weight tile once for PREFILL_MAX_N tokens, so per-token
+    //    timing of a batched run would attribute the entire chunk's cost to
+    //    its first token and none to the rest.
+    let pp_batched = model.prefill_is_batched();
     let (pp_tps, pp_ms_mean) = if n_prompt > 0 {
+        let step = if pp_batched { infernix_engine::llama_cuda::prefill_width() } else { 1 };
         let pp_warm = (n_prompt / 16).clamp(2, 8).min(n_prompt.saturating_sub(1));
-        let mut pp_tok = 1u32;
-        let mut samples = Vec::with_capacity(n_prompt - pp_warm);
-        for i in 0..n_prompt {
+        let prompt: Vec<u32> = (0..n_prompt).map(|i| (i % 256) as u32 + 1).collect();
+        let mut samples = Vec::with_capacity(n_prompt);
+        let mut i = 0usize;
+        while i < n_prompt {
+            let end = (i + step).min(n_prompt);
             let t0 = std::time::Instant::now();
-            model.embed_and_forward(pp_tok, i)?;
+            model.prefill_prompt(&prompt[i..end], i)?;
             model.sync_gpu()?;
-            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if i >= pp_warm { samples.push(dt_ms); }
-            pp_tok = (pp_tok + 1) % 256;
+            let per_tok_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (end - i) as f64;
+            if i >= pp_warm { for _ in i..end { samples.push(per_tok_ms); } }
+            i = end;
         }
         let s = LatencyStats::from_samples(samples);
         (s.tps(), s.mean_ms)
     } else { (0.0, 0.0) };
+    eprintln!("  prefill: {} ({:.2} ms/tok, {:.1} tok/s)",
+        if pp_batched { "batched multi-token" } else { "per-token" }, pp_ms_mean, pp_tps);
 
     // Steady-state window for the decode passes. We re-issue forward at the
     // SAME positions in each pass — kernels read pos from pos_buf so the KV

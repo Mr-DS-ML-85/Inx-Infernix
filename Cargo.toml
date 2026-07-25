@@ -39,8 +39,14 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 # HTTP client — used by `inx conformance --against <url>` to bench any
 # OpenAI-compatible server (vLLM, llama-server, ollama, TGI, sglang, …).
-# rustls-tls keeps the dep tree pure-Rust; no openssl-sys.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+#
+# `rustls-tls` would pull `ring`, which is C plus hand-written assembly. The
+# `-no-provider` variant keeps the rustls protocol code and the webpki trust
+# anchors (both pure Rust) but leaves the crypto backend unset, so we supply
+# `rustls-rustcrypto` instead via infernix_model::hf::install_crypto_provider.
+# That installer MUST run before the first request or rustls panics with "no
+# process-level CryptoProvider". Net effect: no C, no C++, no assembly in TLS.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -54,8 +60,19 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Tokenization (HuggingFace, written in Rust)
-tokenizers = "0.21"
+# Tokenization (HuggingFace).
+#
+# The crate is Rust, but its DEFAULT features are not: `onig` links Oniguruma
+# (C) via onig_sys, and `esaxx_fast` turns on esaxx-rs/cpp (C++ suffix arrays,
+# used only by SentencePiece-style trainers, which we never call — inx loads
+# pre-trained tokenizers from GGUF/tokenizer.json and does not train).
+#
+# Turning defaults off and selecting `fancy-regex` swaps the regex backend for
+# the pure-Rust one; tokenizers requires exactly one of `onig`/`fancy-regex`
+# and fails to compile with neither. `progressbar` (indicatif) is dropped too:
+# it only decorates training progress. This is what removes libstdc++ from the
+# linked binary.
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 
 # Memory-mapped files for GGUF
 memmap2 = "0.9"

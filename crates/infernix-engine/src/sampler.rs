@@ -157,9 +157,54 @@ impl Sampler {
         }
     }
 
+    /// True when this sampler is provably equivalent to a plain argmax over
+    /// the raw logits: no distribution reshaping (temperature/top-k collapse
+    /// to argmax) AND no penalty that could reorder the logits.
+    ///
+    /// This is what lets the CUDA decode loop keep its on-device argmax — it
+    /// only pays the vocab-sized device-to-host copy when a sampler actually
+    /// changes the outcome. `repeat_last_n == 0` also disables penalties, and
+    /// a penalty is only a no-op at its identity value (1.0 multiplicative,
+    /// 0.0 additive).
+    pub fn is_greedy(&self) -> bool {
+        let distribution_is_argmax = self.temperature <= 0.0 || self.top_k == 1;
+        let penalties_off = self.repeat_last_n == 0
+            || (self.repetition_penalty == 1.0
+                && self.presence_penalty == 0.0
+                && self.frequency_penalty == 0.0);
+        distribution_is_argmax && penalties_off
+    }
+
     /// Apply penalties and return the chosen token id.
     pub fn sample(&self, logits: &mut [f32], previous_tokens: &[u32]) -> usize {
+        self.sample_constrained(logits, previous_tokens, None)
+    }
+
+    /// Grammar-constrained sampling (SGLang §4 / structured output).
+    ///
+    /// Grammar state is per-sequence and mutable; sampler config is
+    /// per-request and shared. Keeping the grammar out of `Sampler` is what
+    /// lets `Sampler` stay `Clone` and lets one sampler drive many sequences.
+    /// The caller owns the `GrammarBackend` and is responsible for calling
+    /// `accept_token()` on it with the decoded text of the returned token.
+    ///
+    /// When `grammar` is `None` this is exactly the old `sample()` path —
+    /// one `Option` check, no allocation, no measurable overhead.
+    pub fn sample_constrained(
+        &self,
+        logits: &mut [f32],
+        previous_tokens: &[u32],
+        grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+    ) -> usize {
         self.apply_penalties(logits, previous_tokens);
+
+        // Mask AFTER penalties so a penalised-but-legal token still beats an
+        // illegal one, and BEFORE the greedy fast-path so argmax can only
+        // land on a grammar-valid token.
+        if let Some(g) = grammar {
+            let vocab_size = logits.len();
+            g.apply_constraint(logits, previous_tokens, vocab_size);
+        }
 
         // Greedy fast-path.
         if self.temperature <= 0.0 || self.top_k == 1 {
@@ -174,13 +219,32 @@ impl Sampler {
             .collect();
         if cand.is_empty() { return argmax(logits); }
 
-        // Sort by logit desc (needed for top-k / top-p).
-        cand.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Descending by logit, ties broken by ascending token id.
+        //
+        // The tie-break is what makes this a total order, so partitioning and
+        // sorting agree on which token wins a tie. Without it the two routes
+        // below could pick different tokens for the same seed.
+        let by_logit_desc = |a: &(usize, f32), b: &(usize, f32)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+        };
 
-        // top-k
+        // top-k: isolate the k best, THEN sort just those.
+        //
+        // Sorting the whole candidate list first is how this used to work, and
+        // it cost a ~152k-element sort per token to keep the default k = 40.
+        // `select_nth_unstable_by` partitions in linear time and leaves the k
+        // largest in the first k slots, so the sort that follows is over k
+        // elements rather than the vocabulary. Same result, since everything
+        // past k is discarded either way.
         if self.top_k > 0 && (self.top_k as usize) < cand.len() {
-            cand.truncate(self.top_k as usize);
+            let k = self.top_k as usize;
+            cand.select_nth_unstable_by(k - 1, by_logit_desc);
+            cand.truncate(k);
         }
+
+        // Sort by logit desc — top-p, min-p and typical-p all walk the
+        // candidates in descending probability order.
+        cand.sort_unstable_by(by_logit_desc);
 
         // Softmax over remaining candidates (numerically stable).
         let max_l = cand[0].1;
@@ -255,6 +319,79 @@ fn default_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_greedy` gates the CUDA decode loop's on-device argmax fast path.
+    /// If it ever returns true for a sampler that would reorder the logits,
+    /// the request's sampling params get silently dropped — which is exactly
+    /// the bug this predicate exists to prevent.
+    #[test]
+    fn is_greedy_only_when_argmax_equivalent() {
+        assert!(Sampler::from_params(SamplingParams::greedy()).is_greedy());
+
+        // temperature 0 collapses to argmax regardless of top_p.
+        let p = SamplingParams { temperature: 0.0, top_k: 40, repetition_penalty: 1.0, ..Default::default() };
+        assert!(Sampler::from_params(p).is_greedy());
+
+        // Real sampling is not greedy.
+        let p = SamplingParams { temperature: 0.8, top_k: 40, ..Default::default() };
+        assert!(!Sampler::from_params(p).is_greedy());
+
+        // Penalties reorder logits even under an argmax distribution.
+        let p = SamplingParams { temperature: 0.0, top_k: 1, repetition_penalty: 1.1, repeat_last_n: 64, ..Default::default() };
+        assert!(!Sampler::from_params(p).is_greedy());
+        let p = SamplingParams { temperature: 0.0, top_k: 1, presence_penalty: 0.5, repeat_last_n: 64, ..Default::default() };
+        assert!(!Sampler::from_params(p).is_greedy());
+        let p = SamplingParams { temperature: 0.0, top_k: 1, frequency_penalty: 0.5, repeat_last_n: 64, ..Default::default() };
+        assert!(!Sampler::from_params(p).is_greedy());
+
+        // repeat_last_n == 0 disables penalties entirely, so it is greedy again.
+        let p = SamplingParams { temperature: 0.0, top_k: 1, repetition_penalty: 1.1, repeat_last_n: 0, ..Default::default() };
+        assert!(Sampler::from_params(p).is_greedy());
+    }
+
+    /// top-k partitions the candidates instead of sorting all of them. If the
+    /// partition disagreed with a full sort, sampling would silently draw from
+    /// outside the requested top-k — a distribution change that no output
+    /// inspection would catch, since the tokens would still look plausible.
+    #[test]
+    fn top_k_partition_selects_the_same_set_as_a_full_sort() {
+        const VOCAB: usize = 4096;
+        const K: i32 = 40;
+
+        // Deterministic pseudo-random logits, including exact ties (the values
+        // repeat every 977 entries) so the tie-break is exercised too.
+        let logits: Vec<f32> = (0..VOCAB)
+            .map(|i| ((i * 7919 % 977) as f32) / 97.0 - 5.0)
+            .collect();
+
+        // Ground truth: full sort, same total order the sampler uses.
+        let mut ranked: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+        });
+        let expected: std::collections::HashSet<usize> =
+            ranked.iter().take(K as usize).map(|&(i, _)| i).collect();
+
+        // Every draw, across many seeds, must land inside that set.
+        for seed in 0..64u64 {
+            let p = SamplingParams {
+                temperature: 1.0,
+                top_k: K,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: Some(seed),
+                ..Default::default()
+            };
+            let s = Sampler::from_params(p);
+            let mut l = logits.clone();
+            let got = s.sample(&mut l, &[]);
+            assert!(
+                expected.contains(&got),
+                "seed {} drew token {} from outside the true top-{}",
+                seed, got, K
+            );
+        }
+    }
 
     #[test]
     fn greedy_picks_argmax() {

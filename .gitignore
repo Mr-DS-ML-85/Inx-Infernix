@@ -1,2 +1,26 @@
-
 /target
+
+# Vendored upstream engines, cloned for algorithm study only.
+# ~480 MB of third-party source, each with its own .git dir. These are READ
+# references: inx ports algorithms, never source text, so this tree must never
+# carry their code. Ignored explicitly rather than left to chance, because a
+# stray `git add -A` would otherwise commit all three.
+/research/llama.cpp/
+/research/sglang/
+/research/vllm/
+/research/inference-engines/
+
+# Tooling scratch — agent caches, session state, generated dumps.
+/.aider.chat.history.md
+/.aider.input.history
+/.aider.tags.cache.v4/
+/.claude-flow/
+/.mimocode/
+/graphify-out/
+/.claude/proven-config.json
+/.claude/.proven-config-version
+
+# Local profiling / run artifacts.
+*.nsys-rep
+*.qdstrm
+*.sqlite
