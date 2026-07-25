@@ -8477,8 +8477,18 @@ impl LlamaGpuModel {
                                    pos: &CudaView<'_, i32>) -> Result<()> {
         let module = self.ctx.get_module("graph_attn_f16")
             .ok_or_else(|| InfernixError::BackendError("graph_attn_f16 not loaded".into()))?;
-        let func = module.load_function("flash_attn_decode_pos_f16kv")
-            .map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_f16kv: {}", e)))?;
+        // v2 (lane-parallel positions) by default: v1 serialized one online
+        // softmax step per KV position per warp and profiled at 11 us median
+        // for ~33 KB of reads — dependent-chain latency, not bandwidth.
+        // Identical signature and smem layout, so only the name switches.
+        // INFERNIX_NO_FA_V2=1 restores v1 for A/B.
+        let want_v2 = std::env::var("INFERNIX_NO_FA_V2").is_err();
+        let func = if want_v2 {
+            module.load_function("flash_attn_decode_pos_f16kv_v2")
+                .or_else(|_| module.load_function("flash_attn_decode_pos_f16kv"))
+        } else {
+            module.load_function("flash_attn_decode_pos_f16kv")
+        }.map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_f16kv: {}", e)))?;
         let head_dim = self.spec.head_dim;
         let scale = self.arch_variant.attention_scale_or_default(head_dim);
         let num_warps = 256u32 / 32;

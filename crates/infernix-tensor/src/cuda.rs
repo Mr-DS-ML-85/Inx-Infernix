@@ -2294,6 +2294,210 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv(
         out[out_base + d] = num * inv;
     }
 }
+
+// ── v2: lane-parallel positions ────────────────────────────────────────────
+//
+// Same math, inverted parallelism. The kernel above assigns one KV position
+// per WARP per iteration: the dot product is spread across 32 lanes, so every
+// single position pays a 5-shfl reduction chain plus two expf, serially. At
+// decode kv_len (tens to hundreds) with tiny per-position work, nsys showed
+// it at 11 us median / 11.4% of decode GPU time while touching ~33 KB — pure
+// dependent-chain latency, not bandwidth.
+//
+// Here each LANE owns one position, so a warp retires 32 positions per
+// iteration with ONE max-reduce, ONE sum-reduce, and 32 expf running in
+// parallel. Layout consequences, both favorable on this cache:
+//   - dot: lane j reads K[j][0..head_dim) serially. One K row is
+//     head_dim*2 B (128 B at head_dim=64) = one cache line per lane; after
+//     the d=0 touch the rest is L1.
+//   - accumulate: p_j is broadcast lane-to-lane via __shfl_sync (no smem),
+//     and V[j][d] is read with lanes spanning d — fully coalesced.
+//
+// Cross-warp combine, smem layout, and the launch signature are IDENTICAL to
+// the kernel above, so the host side swaps only the function name
+// (INFERNIX_NO_FA_V2=1 restores v1 for A/B).
+extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
+    float*                __restrict__ out,
+    const float*          __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    const int*            __restrict__ pos_buf,
+    const int num_heads,
+    const int num_kv_heads,
+    const int head_dim,
+    const float scale
+) {
+    const int kv_len = pos_buf[0] + 1;
+    const int bh        = blockIdx.x;
+    const int batch_idx = bh / num_heads;
+    const int head_idx  = bh % num_heads;
+    const int group_size  = num_heads / num_kv_heads;
+    const int kv_head_idx = head_idx / group_size;
+
+    const int tid       = threadIdx.x;
+    const int warp_id   = tid / WARP_SIZE;
+    const int lane_id   = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m    = Q_smem + head_dim;
+    float* s_l    = s_m + num_warps;
+    float* s_O    = s_l + num_warps;
+
+    const int q_seq_stride = num_heads * head_dim;
+    const int q_base = (size_t)batch_idx * q_seq_stride
+                     + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS)
+        Q_smem[d] = q[q_base + d];
+    __syncthreads();
+
+    const int kv_seq_stride = num_kv_heads * head_dim;
+    const size_t kv_base = (size_t)batch_idx * (size_t)kv_len * kv_seq_stride
+                         + (size_t)kv_head_idx * head_dim;
+
+    float m_w = -1e30f, l_w = 0.0f;
+    // Runtime-bounded init: same local-memory-consistency reasoning as v1.
+    float o_w[8];
+    {
+        const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+        for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
+    }
+
+    // Warp-strided position map: warp w, lane l, iter it handles
+    //   j = w + num_warps*(32*it + l)
+    // Complete partition of [0, kv_len). Unlike a contiguous 32-tile per
+    // warp, ALL warps have work from kv_len >= num_warps — critical at
+    // short contexts where a tile map leaves 6-7 of 8 warps idle.
+    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+        const int my_j = j0 + num_warps * lane_id;
+
+        // Per-lane dot: full Q.K for ONE position. K row read is this
+        // lane's own contiguous line; Q_smem[d] is a broadcast (no bank
+        // conflicts). Fast path: uint4 loads (8 halves each) + dual
+        // accumulators to break the serial FMA chain. head_dim % 8 == 0
+        // guarantees 16-byte row alignment (rows are head_dim-multiples
+        // from a cudaMalloc base). Warp-uniform branch: head_dim is a
+        // kernel arg, so no divergence.
+        float s_j = -1e30f;
+        if (my_j < kv_len) {
+            const unsigned short* k_j = k + kv_base + (size_t)my_j * kv_seq_stride;
+            float acc = 0.0f;
+            if ((head_dim & 7) == 0) {
+                const uint4* k4 = reinterpret_cast<const uint4*>(k_j);
+                float acc1 = 0.0f;
+                const int n4 = head_dim >> 3;
+                for (int i = 0; i < n4; i++) {
+                    const uint4 kk = __ldg(&k4[i]);
+                    const int d = i << 3;
+                    acc  += Q_smem[d+0] * f16_to_f32_kv((unsigned short)(kk.x & 0xffff));
+                    acc1 += Q_smem[d+1] * f16_to_f32_kv((unsigned short)(kk.x >> 16));
+                    acc  += Q_smem[d+2] * f16_to_f32_kv((unsigned short)(kk.y & 0xffff));
+                    acc1 += Q_smem[d+3] * f16_to_f32_kv((unsigned short)(kk.y >> 16));
+                    acc  += Q_smem[d+4] * f16_to_f32_kv((unsigned short)(kk.z & 0xffff));
+                    acc1 += Q_smem[d+5] * f16_to_f32_kv((unsigned short)(kk.z >> 16));
+                    acc  += Q_smem[d+6] * f16_to_f32_kv((unsigned short)(kk.w & 0xffff));
+                    acc1 += Q_smem[d+7] * f16_to_f32_kv((unsigned short)(kk.w >> 16));
+                }
+                acc += acc1;
+            } else {
+                for (int d = 0; d < head_dim; d++)
+                    acc += Q_smem[d] * f16_to_f32_kv(__ldg(&k_j[d]));
+            }
+            s_j = acc * scale;
+        }
+
+        // One online-softmax step for all 32 positions at once.
+        float bmax = s_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, off));
+        const float m_new = fmaxf(m_w, bmax);
+        const float p_j   = expf(s_j - m_new);       // 0 for masked lanes
+        float psum = p_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            psum += __shfl_xor_sync(0xffffffff, psum, off);
+        const float alpha = expf(m_w - m_new);
+        l_w = alpha * l_w + psum;
+        {
+            const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+            for (int s = 0; s < n_slots; s++) o_w[s] *= alpha;
+        }
+        m_w = m_new;
+
+        // V accumulate: broadcast each lane's p_j, read V[j][d] with lanes
+        // spanning d (coalesced). Warp-uniform bound on the kv_len tail:
+        // lane jj's position j0 + num_warps*jj is valid iff < kv_len.
+        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        if ((head_dim & 7) == 0) {
+            // uint loads: 2 halves per load, lanes span uint index d2.
+            // Slot layout: slot 2s   <-> d = 2*(lane + 32s)
+            //              slot 2s+1 <-> d = 2*(lane + 32s) + 1
+            const int hd2 = head_dim >> 1;
+            for (int jj = 0; jj < jn; jj++) {
+                const float pj = __shfl_sync(0xffffffff, p_j, jj);
+                const unsigned int* v_j2 = reinterpret_cast<const unsigned int*>(
+                    v + kv_base + (size_t)(j0 + num_warps * jj) * kv_seq_stride);
+                int slot = 0;
+                for (int d2 = lane_id; d2 < hd2; d2 += WARP_SIZE) {
+                    const unsigned int vv = __ldg(&v_j2[d2]);
+                    o_w[slot]     += pj * f16_to_f32_kv((unsigned short)(vv & 0xffff));
+                    o_w[slot + 1] += pj * f16_to_f32_kv((unsigned short)(vv >> 16));
+                    slot += 2;
+                }
+            }
+        } else {
+            for (int jj = 0; jj < jn; jj++) {
+                const float pj = __shfl_sync(0xffffffff, p_j, jj);
+                const unsigned short* v_j = v + kv_base + (size_t)(j0 + num_warps * jj) * kv_seq_stride;
+                int slot = 0;
+                for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+                    o_w[slot] += pj * f16_to_f32_kv(__ldg(&v_j[d]));
+                    slot++;
+                }
+            }
+        }
+    }
+
+    // Cross-warp combine — identical to v1, but the s_O scatter must match
+    // whichever o_w slot layout the V loop used.
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    if ((head_dim & 7) == 0) {
+        const int hd2 = head_dim >> 1;
+        int slot = 0;
+        for (int d2 = lane_id; d2 < hd2; d2 += WARP_SIZE) {
+            s_O[warp_id * head_dim + 2 * d2]     = o_w[slot];
+            s_O[warp_id * head_dim + 2 * d2 + 1] = o_w[slot + 1];
+            slot += 2;
+        }
+    } else {
+        int slot = 0;
+        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+            s_O[warp_id * head_dim + d] = o_w[slot];
+            slot++;
+        }
+    }
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
+    const int out_base = (size_t)batch_idx * q_seq_stride
+                       + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++)
+            num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
+}
 "#;
 
 /// Fused RoPE + KV Cache Store — applies RoPE to K in-place, then stores to cache.
