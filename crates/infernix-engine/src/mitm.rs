@@ -37,6 +37,85 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("INFERNIX_MITM").is_ok())
 }
 
+/// Position selected by `INFERNIX_DUMP_ACT`, if the activation dump is armed.
+///
+/// This is the third MITM mode and it exists for the case the other two miss.
+/// `INFERNIX_DEBUG_MITM` catches NaN/inf/all-zero — corruption loud enough to
+/// announce itself. `INFERNIX_MITM` compares against the CPU oracle — but that
+/// oracle is `llama.rs`, which only covers the dense Llama-family forward, so
+/// an arch it does not implement (qwen35's gated DeltaNet, multi-section RoPE,
+/// MoE routing) has no reference to compare against and `compare_at` silently
+/// finds nothing.
+///
+/// That is exactly the regime where output is wrong but finite: a norm applied
+/// twice, a RoPE section mis-sliced, a residual added on the wrong side. None
+/// of it produces a NaN. What it does produce is a discontinuity in activation
+/// MAGNITUDE at one specific op, which a per-op absmax/RMS profile makes
+/// obvious by eye — the layers march along at a steady scale and then one op
+/// steps by an order of magnitude.
+///
+/// Cached after first read.
+pub fn dump_pos() -> Option<usize> {
+    static DUMP: OnceLock<Option<usize>> = OnceLock::new();
+    *DUMP.get_or_init(|| {
+        std::env::var("INFERNIX_DUMP_ACT").ok().map(|v| v.trim().parse().unwrap_or(0))
+    })
+}
+
+/// True when the activation-magnitude dump is armed.
+pub fn dump_enabled() -> bool {
+    dump_pos().is_some()
+}
+
+/// Print one summary line for this op's output. No-op unless armed and `pos`
+/// matches the requested position.
+///
+/// Deliberately reports absmax and RMS rather than raw min/max: RMS is the
+/// scale a norm is supposed to hold roughly constant across layers, so a jump
+/// in it localises the offending op, while absmax catches a single blown
+/// element that RMS would average away.
+pub fn dump_at(label: &str, data: &[f32], pos: usize) {
+    let Some(want) = dump_pos() else { return };
+    if pos != want { return; }
+
+    let n = data.len();
+    if n == 0 {
+        eprintln!("  [ACT] {:28} EMPTY", label);
+        return;
+    }
+    let mut absmax = 0.0f32;
+    let mut sumsq = 0.0f64;
+    let mut sum = 0.0f64;
+    let mut nan = 0usize;
+    let mut inf = 0usize;
+    let mut zero = 0usize;
+    for &v in data {
+        if v.is_nan() { nan += 1; continue; }
+        if v.is_infinite() { inf += 1; continue; }
+        if v == 0.0 { zero += 1; }
+        let a = v.abs();
+        if a > absmax { absmax = a; }
+        sumsq += (v as f64) * (v as f64);
+        sum += v as f64;
+    }
+    let finite = n - nan - inf;
+    let rms = if finite > 0 { (sumsq / finite as f64).sqrt() } else { 0.0 };
+    let mean = if finite > 0 { sum / finite as f64 } else { 0.0 };
+
+    let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let flag = if nan > 0 || inf > 0 {
+        "  <-- NaN/Inf"
+    } else if zero == n {
+        "  <-- ALL ZERO"
+    } else {
+        ""
+    };
+    eprintln!(
+        "  [ACT] #{:03} {:28} n={:<6} rms={:>11.5} absmax={:>11.5} mean={:>11.5} zero={}/{}{}",
+        seq, label, n, rms, absmax, mean, zero, n, flag
+    );
+}
+
 /// Position the GPU should compare against — the CPU captures only this position.
 pub fn set_target_pos(pos: usize) {
     TARGET_POS.store(pos, Ordering::Relaxed);

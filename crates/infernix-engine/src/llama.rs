@@ -258,6 +258,14 @@ impl LlamaModel {
             stat!("q_postbias", (&q_data as &[f32]));
             stat!("v_postbias", (&v_data as &[f32]));
             cap(&format!("layer{}.q_bias_added", _li), &q_data, hidden);
+            // Post-bias K/V refs. The GPU fused-QKV kernel folds the bias into
+            // its lane-0 store, so on fused layers its k/v buffers are already
+            // post-bias and have no matching pre-bias ref. Without these two
+            // captures a wrong k or v lane in that hand-written kernel stays
+            // invisible until it shows up mixed into `attn_out`, which is too
+            // late to localize.
+            cap(&format!("layer{}.k_bias_added", _li), &k_data, num_kv_heads * head_dim);
+            cap(&format!("layer{}.v_bias_added", _li), &v_data, num_kv_heads * head_dim);
 
             // Apply RoPE to each position
             for pos in 0..seq_len {
