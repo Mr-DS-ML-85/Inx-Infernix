@@ -8607,6 +8607,10 @@ impl LlamaGpuModel {
 
     /// Graph-compatible forward decode — no MITM, no timing, reads pos from GPU.
     pub fn forward_decode(&mut self) -> Result<()> {
+        // MITM: attribute this pass's launches. The caller re-labels the phase
+        // to "decode-graph" around graph capture, since that single pass is the
+        // one whose launch count equals the steady-state per-token budget.
+        infernix_tensor::cuda::mitm_phase("decode-warmup");
         self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut self.hidden_buf)
             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
         // Gemma family: scale the input embedding by sqrt(n_embd).
@@ -9319,6 +9323,10 @@ impl LlamaGpuModel {
     /// of them silently did nothing for the other two.
     pub fn prefill_prompt(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         if tokens.is_empty() { return Ok(()); }
+        // MITM: bucket prompt-processing launches separately from decode. Prefill
+        // is one-shot per request, so its counts must not be averaged into the
+        // per-token budget.
+        infernix_tensor::cuda::mitm_phase("prefill");
         let hidden_dim = self.spec.hidden_size;
         let is_qwen35moe = self.qwen35moe.is_some();
 
@@ -9733,6 +9741,12 @@ impl LlamaGpuModel {
         // RELAXED mode captures only ops on this stream, avoiding Error 900.
         let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
 
+        // MITM: pin the phase across capture. Every kernel issued between
+        // BeginCapture and EndCapture is exactly the set each replayed token
+        // executes, so this phase's count IS the per-token kernel budget.
+        // Pinning (rather than relabelling afterwards) keeps the pos 0/1
+        // warmup passes in their own bucket.
+        infernix_tensor::cuda::mitm_phase_pin("decode-graph");
         let self_ptr = self as *mut LlamaGpuModel;
         let graph = unsafe {
             CudaGraph::capture(stream_handle, || {
@@ -9742,6 +9756,7 @@ impl LlamaGpuModel {
                 }
             }).map_err(|e| InfernixError::BackendError(format!("graph capture: {}", e)))?
         };
+        infernix_tensor::cuda::mitm_phase_unpin();
 
         self.decode_graph = Some(graph);
         self.graph_captured = true;
@@ -9930,6 +9945,12 @@ impl LlamaGpuModel {
             self.qwen_token = token;
             return self.forward(pos);
         }
+        // MITM: everything issued from here until forward_decode re-labels is
+        // per-token work that lives OUTSIDE the captured graph (embedding
+        // lookup, and later the sampler's argmax). Bucketing it separately is
+        // what keeps the 'decode-graph' total equal to the true graph body.
+        infernix_tensor::cuda::mitm_phase("decode-replay");
+
         // Step 1: Embed token into embed_buf
         run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
 
