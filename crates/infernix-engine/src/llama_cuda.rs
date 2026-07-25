@@ -59,14 +59,29 @@ fn init_debug_flags() {
 // Uses raw pointer to ctx to avoid borrow conflicts with in-place ops
 // ═══════════════════════════════════════════════════════════
 macro_rules! mitm_check {
+    // Default arm: the buffer's full length is the op's logical length.
     ($ctx_ptr:expr, $buf:expr, $label:expr, $pos:expr) => {
-        // Run when either NaN-watch (DEBUG_MITM) or correctness MITM is enabled.
-        if DEBUG_MITM.load(Ordering::Relaxed) || crate::mitm::enabled() {
+        mitm_check!($ctx_ptr, $buf, $label, $pos, usize::MAX)
+    };
+    // Explicit-length arm. Shared scratch buffers are sized to the LARGEST op
+    // (intermediate_size), so a hidden-dim op writes only the first
+    // hidden_size elements and the tail is stale from a previous op. Analysing
+    // the whole allocation then reports the stale tail as real data: RMS is
+    // dragged toward zero (by sqrt(n_logical/n_alloc)) and absmax can pick up
+    // a value this op never wrote. `compare_at` already dodges this by
+    // truncating to the CPU reference length; the dump has no reference, so
+    // the true length has to be passed in.
+    ($ctx_ptr:expr, $buf:expr, $label:expr, $pos:expr, $n:expr) => {
+        // Run when NaN-watch (DEBUG_MITM), correctness MITM, or the activation
+        // magnitude dump is enabled.
+        if DEBUG_MITM.load(Ordering::Relaxed) || crate::mitm::enabled()
+            || crate::mitm::dump_enabled() {
             let ctx: &CudaContextWrapper = &*$ctx_ptr;
             match ctx.sync() {
                 Ok(_) => {
                     match ctx.device_to_host($buf) {
                         Ok(data) => {
+                            let data: &[f32] = &data[..$n.min(data.len())];
                             // NaN/inf/all-zero watch (only loud under DEBUG_MITM).
                             if DEBUG_MITM.load(Ordering::Relaxed) {
                                 let has_nan = data.iter().any(|v| v.is_nan());
@@ -89,6 +104,10 @@ macro_rules! mitm_check {
                                         $label, $pos, data.len(), max_val, min_val, nz, data.len());
                                 }
                             }
+                            // Per-op activation magnitude profile. Runs before
+                            // the oracle compare so the dump is still emitted
+                            // for arches the CPU oracle does not implement.
+                            crate::mitm::dump_at($label, &data, $pos);
                             // Per-op correctness compare vs CPU oracle (the instant bug catch).
                             crate::mitm::compare_at($label, &data, $pos);
                         }
@@ -5040,7 +5059,7 @@ impl LlamaGpuModel {
 
                 // [1] Pre-norm
                 self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
-                mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_norm", layer_idx), pos);
+                mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_norm", layer_idx), pos, self.spec.hidden_size);
 
                 // [1b] Hybrid (falcon-h1): stash the norm output for the SSM
                 // branch — attention overwrites scratch at [5].
@@ -5062,9 +5081,17 @@ impl LlamaGpuModel {
                                             layer.q_bias.as_ref(), layer.k_bias.as_ref(), layer.v_bias.as_ref(),
                                             layer.q_rows, layer.k_rows, layer.q_cols,
                                             layer.q_blocks, layer.k_blocks)?;
-                    mitm_check!(ctx_ptr, q, &format!("layer{}.q_proj", layer_idx), pos);
-                    mitm_check!(ctx_ptr, k, &format!("layer{}.k_proj", layer_idx), pos);
-                    mitm_check!(ctx_ptr, v, &format!("layer{}.v_proj", layer_idx), pos);
+                    // MITM: this kernel folds bias into the store, so these
+                    // buffers are POST-bias. Comparing them against the CPU
+                    // oracle's pre-bias `*_proj` refs reported a false DIVERGE
+                    // on exactly the layers taking the optimized path (the
+                    // cosine then "recovered" one op later at q_bias_added,
+                    // which is the signature of a label mismatch rather than a
+                    // real bug). Compare against the post-bias refs instead.
+                    // (q is checked below at the shared `q_bias_added` site,
+                    // which both paths reach.)
+                    mitm_check!(ctx_ptr, k, &format!("layer{}.k_bias_added", layer_idx), pos);
+                    mitm_check!(ctx_ptr, v, &format!("layer{}.v_bias_added", layer_idx), pos);
                 } else {
                     self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
                     mitm_check!(ctx_ptr, q, &format!("layer{}.q_proj", layer_idx), pos);
@@ -5076,6 +5103,11 @@ impl LlamaGpuModel {
                     if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
                     if let Some(ref kb) = layer.k_bias { self.gpu_add_into(k, kb)?; }
                     if let Some(ref vb) = layer.v_bias { self.gpu_add_into(v, vb)?; }
+                    // Same post-bias checkpoints as the fused path, so both
+                    // branches are observed at the same points and a profile
+                    // taken on one is directly comparable to the other.
+                    mitm_check!(ctx_ptr, k, &format!("layer{}.k_bias_added", layer_idx), pos);
+                    mitm_check!(ctx_ptr, v, &format!("layer{}.v_bias_added", layer_idx), pos);
                 }
                 mitm_check!(ctx_ptr, q, &format!("layer{}.q_bias_added", layer_idx), pos);
 
@@ -5134,7 +5166,7 @@ impl LlamaGpuModel {
                     let kv_len = pos + 1;
                     self.gpu_attn_decode(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, kv_len)?;
                 }
-                mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_out", layer_idx), pos);
+                mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_out", layer_idx), pos, self.spec.hidden_size);
 
                 // [6] O-projection
                 self.gpu_gemv(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
@@ -5167,7 +5199,7 @@ impl LlamaGpuModel {
                 // [7] Fused residual + FFN norm
                 self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
                 mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_residual", layer_idx), pos);
-                mitm_check!(ctx_ptr, scratch, &format!("layer{}.ffn_norm", layer_idx), pos);
+                mitm_check!(ctx_ptr, scratch, &format!("layer{}.ffn_norm", layer_idx), pos, self.spec.hidden_size);
 
                 // [8] FFN: dense fused Gate+Up+SiLU*mul + Down, or MoE expert routing
                 match &layer.ffn {
@@ -5211,11 +5243,11 @@ impl LlamaGpuModel {
                                     d.down.rows, d.down.cols, d.down.fmt)?;
                         if !fused_down {
                             self.gpu_gemv(gate, &d.down.buf, scratch, d.down.rows, d.down.cols, d.down.blocks, d.down.fmt)?;
-                            mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos);
+                            mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos, self.spec.hidden_size);
                             // [9b] Gemma2/3 post-FFN-norm before residual.
                             if let Some(ref pfn) = layer.post_ffn_norm {
                                 self.gpu_rms_norm_into(&*(scratch_ptr as *const CudaSlice<f32>), pfn, scratch)?;
-                                mitm_check!(ctx_ptr, scratch, &format!("layer{}.post_ffn_norm", layer_idx), pos);
+                                mitm_check!(ctx_ptr, scratch, &format!("layer{}.post_ffn_norm", layer_idx), pos, self.spec.hidden_size);
                             }
                             self.gpu_add_into(hidden, scratch)?;
                         }
@@ -5296,7 +5328,7 @@ impl LlamaGpuModel {
             let logits = &mut *logits_ptr;
             let lm_head = &*lm_head_ptr;
             self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
-            mitm_check!(ctx_ptr, scratch, "final_norm", pos);
+            mitm_check!(ctx_ptr, scratch, "final_norm", pos, self.spec.hidden_size);
             let lm_start = std::time::Instant::now();
             self.gpu_lm_head(scratch, lm_head, logits, self.spec.vocab_size, self.spec.hidden_size)?;
             // Gemma2 final-logit softcap (tanh-based).
@@ -8904,6 +8936,15 @@ impl LlamaGpuModel {
     /// diagnosable — "why is my prompt still slow" has one answer, printed under
     /// `INFERNIX_DEBUG_TOKENS`, instead of requiring a bisect through the screen.
     fn prefill_batch_reject_reason(&self) -> Option<String> {
+        // Observability gate. The per-op MITM hooks live in `forward()`, which
+        // the batched prefill chunker bypasses entirely — so with batching on,
+        // arming the dump produces silence rather than data. Batched prefill is
+        // also the wrong thing to inspect: it folds many positions into one
+        // pass, and the dump reports a single position. Fall back to the
+        // per-token path so every op is observable.
+        if crate::mitm::dump_enabled() || crate::mitm::enabled() {
+            return Some("MITM/activation dump armed — per-token path is the observable one".into());
+        }
         // Same two structural guards as `n2_batched_eligible`: qwen35moe leaves
         // `self.layers` EMPTY and owns its own forward, and an empty `layers`
         // would otherwise fall through the loop below and report eligible.
