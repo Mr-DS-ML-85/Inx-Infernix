@@ -55,6 +55,12 @@ pub enum InfernixError {
     #[error("Request timeout after {0}ms")]
     Timeout(u64),
 
+    /// The caller asked for something the server understands but cannot do.
+    /// Distinct from the internal-fault variants above so the HTTP layer can
+    /// answer 400 rather than 500.
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
+
     #[error("{0}")]
     Other(String),
 }

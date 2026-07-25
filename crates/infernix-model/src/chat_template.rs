@@ -81,6 +81,68 @@ impl ChatTemplate {
     }
 }
 
+/// Prepend a system message describing the available `tools` (OpenAI JSON
+/// schema) so the model knows to emit `<tool_call>` blocks. Returns a NEW
+/// `Vec<ChatMessage>` — the caller's `req.messages` is untouched.
+///
+/// If the first message is already `role=="system"`, we APPEND the tool
+/// contract to that system's content so we don't duplicate the leading system
+/// turn (which some chat templates handle poorly). Otherwise we insert a new
+/// system message at index 0.
+///
+/// Called by the /v1/chat/completions handler when `req.tools` is non-empty
+/// and `tool_choice != "none"` (see `ChatCompletionRequest::tools_enabled`).
+/// Kept intentionally simple — it emits a stable minimal contract; heavier
+/// tool-calling formats (Hermes / Functionary / Qwen-Agent) can be added as
+/// separate helpers keyed off the arch string.
+pub fn inject_tools(
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+) -> Vec<ChatMessage> {
+    if tools.is_empty() {
+        return messages.to_vec();
+    }
+    // Render the tool list as a JSON array in a fenced block. This matches
+    // the "<tools>[...]</tools>" contract used by Qwen-Agent, Hermes, and
+    // most modern OpenAI-compat function-calling chat templates.
+    let tools_json = serde_json::Value::Array(tools.to_vec());
+    let tools_str = serde_json::to_string(&tools_json)
+        .unwrap_or_else(|_| "[]".to_string());
+    let contract = format!(
+        "You have access to the following tools. Call one by emitting exactly:\n\
+         <tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>\n\
+         <tools>{}</tools>",
+        tools_str
+    );
+
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    match messages.first() {
+        Some(m) if m.role == "system" => {
+            // Fold into the existing system turn to avoid two leading systems.
+            let combined = format!("{}\n\n{}", m.content, contract);
+            out.push(ChatMessage {
+                role: "system".into(),
+                content: combined,
+                name: m.name.clone(),
+                tool_calls: m.tool_calls.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+            });
+            out.extend(messages.iter().skip(1).cloned());
+        }
+        _ => {
+            out.push(ChatMessage {
+                role: "system".into(),
+                content: contract,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            });
+            out.extend(messages.iter().cloned());
+        }
+    }
+    out
+}
+
 /// Top-level helper: render via a Jinja [`ChatTemplate`] when available,
 /// falling back to a built-in arch template on absence or error. This never
 /// fails — generation always gets *some* prompt.

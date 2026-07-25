@@ -74,6 +74,21 @@ struct ChatCompletionRequest {
     tool_choice: Option<serde_json::Value>,
     #[serde(default = "default_n")]
     n: usize,
+    /// OpenAI structured output:
+    ///   `{"type": "json_object"}`
+    ///   `{"type": "json_schema", "json_schema": {"schema": {...}}}`
+    ///   `{"type": "text"}`  (no constraint)
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+    /// vLLM / SGLang extension — JSON schema, as an object or a string.
+    #[serde(default)]
+    guided_json: Option<serde_json::Value>,
+    /// vLLM / SGLang extension — regex the completion must match.
+    #[serde(default)]
+    guided_regex: Option<String>,
+    /// vLLM / SGLang extension — GBNF source (llama.cpp compatible).
+    #[serde(default)]
+    guided_grammar: Option<String>,
 }
 
 impl ChatCompletionRequest {
@@ -83,6 +98,52 @@ impl ChatCompletionRequest {
         let has_tools = self.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
         let disabled = matches!(self.tool_choice.as_ref().and_then(|v| v.as_str()), Some("none"));
         has_tools && !disabled
+    }
+
+    /// Resolve the constrained-decoding request, if any.
+    ///
+    /// Precedence follows vLLM: the explicit `guided_*` extensions beat
+    /// `response_format`, since a caller sending both is using the more
+    /// specific API deliberately. Inside `response_format`, `type: "text"`
+    /// and any unknown type mean "no constraint", so clients that always send
+    /// the field stay on the zero-overhead path.
+    fn grammar_spec(&self) -> Option<infernix_core::GrammarSpec> {
+        use infernix_core::GrammarSpec;
+
+        if let Some(g) = &self.guided_grammar {
+            return Some(GrammarSpec::Gbnf(g.clone()));
+        }
+        if let Some(r) = &self.guided_regex {
+            return Some(GrammarSpec::Regex(r.clone()));
+        }
+        if let Some(j) = &self.guided_json {
+            // Accept either a JSON object or a pre-serialized schema string.
+            let schema = match j {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            return Some(GrammarSpec::JsonSchema(schema));
+        }
+
+        let rf = self.response_format.as_ref()?;
+        match rf.get("type").and_then(|t| t.as_str()) {
+            Some("json_object") => Some(GrammarSpec::JsonObject),
+            Some("json_schema") => {
+                // OpenAI nests the schema at response_format.json_schema.schema,
+                // but several clients flatten it by a level. Accept both, and
+                // degrade to unconstrained JSON rather than rejecting the
+                // request outright.
+                let schema = rf
+                    .get("json_schema")
+                    .and_then(|js| js.get("schema").or(Some(js)))
+                    .or_else(|| rf.get("schema"));
+                match schema {
+                    Some(s) => Some(GrammarSpec::JsonSchema(s.to_string())),
+                    None => Some(GrammarSpec::JsonObject),
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -309,6 +370,10 @@ async fn chat_completions(
     //                  separate `reasoning_content` field (serve-time flags).
     let do_tools = req.tools_enabled();
     let do_reasoning = reasoning_enabled();
+    // Resolve constrained decoding before `req.messages` is moved below.
+    // `None` is the common case and keeps generation on the unconstrained
+    // fast path.
+    let grammar = req.grammar_spec();
 
     // When tools are active, inject the function signatures into the message
     // list (merged into the leading system turn, or prepended) BEFORE applying
@@ -351,6 +416,7 @@ async fn chat_completions(
         ignore_eos: req.ignore_eos,
         stop: req.stop,
         stream: req.stream,
+        grammar,
         ..Default::default()
     };
 
@@ -523,8 +589,19 @@ async fn chat_completions(
             Err(e) => {
                 // Map common backend errors to specific status codes so
                 // clients can decide retry vs abort (WP-09 amplification).
+                // `InvalidRequest` is matched on the variant, not on the
+                // rendered string: it means the caller asked for something we
+                // understand but cannot do (e.g. guided_regex), which is a 400,
+                // not a server fault. Checked first so it cannot be shadowed by
+                // a substring heuristic below.
+                let invalid_request = matches!(
+                    e,
+                    infernix_core::error::InfernixError::InvalidRequest(_)
+                );
                 let msg = e.to_string();
-                let (status, code, type_) = if msg.contains("context length exceeded") {
+                let (status, code, type_) = if invalid_request {
+                    (StatusCode::BAD_REQUEST, "invalid_request", "invalid_request_error")
+                } else if msg.contains("context length exceeded") {
                     (StatusCode::BAD_REQUEST, "context_length_exceeded", "invalid_request_error")
                 } else if msg.contains("CUDA_ERROR_OUT_OF_MEMORY") || msg.contains("out of memory") {
                     (StatusCode::SERVICE_UNAVAILABLE, "out_of_memory", "service_unavailable")

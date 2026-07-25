@@ -8,7 +8,7 @@
 //! 5. All buffers pre-allocated, zero alloc in hot path
 
 #[cfg(feature = "cuda")]
-use cudarc::driver::safe::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::safe::{CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 
 #[cfg(feature = "cuda")]
 use infernix_core::{ModelSpec, Result, InfernixError};
@@ -788,6 +788,148 @@ struct MoeFfnCpuPerExpert {
 
 struct DenseFfn { gate: QWeight, up: QWeight, down: QWeight }
 
+/// Columns the batched prefill path processes per forward call.
+///
+/// Hard-capped by `MMVQ_MAX_NCOLS` in the CUDA sources: `gemv_*_mmvq_ncols_f32`
+/// accumulates into a `float tmp[MMVQ_MAX_NCOLS]` register array, so asking for
+/// more columns than that silently drops them. Raising this requires raising
+/// the kernel-side constant first (see research/ENGINE_PORT_REFERENCE.md, the
+/// llama.cpp MMVQ section).
+pub const PREFILL_MAX_N: usize = 8;
+
+/// Columns per batched-prefill call, `INFERNIX_PREFILL_N` overriding the default.
+///
+/// Resolved once and cached: the buffers are sized for `PREFILL_MAX_N`, so a
+/// value that changed mid-run could outgrow them. Clamped rather than rejected
+/// because this is a tuning knob, not an API.
+#[cfg(feature = "cuda")]
+pub fn prefill_width() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("INFERNIX_PREFILL_N").ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(PREFILL_MAX_N)
+            .clamp(1, PREFILL_MAX_N)
+    })
+}
+
+/// Print how far the batched prefill's final logits drift from the per-token
+/// path's. Used by `INFERNIX_PREFILL_VERIFY=1` only.
+///
+/// The two paths are not expected to be bit-identical: they run different
+/// kernels for the same math (per-token takes the fused QKV / fused gate-up /
+/// fused down+residual fast paths, batched goes through `gemv_*_mmvq_ncols_f32`
+/// uniformly), so activation re-quantization points and dp4a accumulation order
+/// both differ. What matters is whether the drift is float noise or a bug, so
+/// report absolute scale, relative scale, and whether the argmax still agrees.
+#[cfg(feature = "cuda")]
+fn report_logit_delta(reference: &[f32], batched: &[f32], n_tokens: usize, label: &str) {
+    if reference.len() != batched.len() || reference.is_empty() {
+        eprintln!("  [PREFILL-VERIFY] length mismatch: ref={} batched={}",
+            reference.len(), batched.len());
+        return;
+    }
+    let argmax = |v: &[f32]| -> usize {
+        let mut best = 0usize;
+        for (i, x) in v.iter().enumerate() {
+            if *x > v[best] { best = i; }
+            let _ = x;
+        }
+        best
+    };
+    let ref_top = argmax(reference);
+    let bat_top = argmax(batched);
+
+    let mut max_abs = 0.0f32;
+    let mut max_abs_at = 0usize;
+    let mut sum_sq = 0.0f64;
+    let mut ref_absmax = 0.0f32;
+    for (i, (&r, &b)) in reference.iter().zip(batched.iter()).enumerate() {
+        let d = (r - b).abs();
+        if d > max_abs { max_abs = d; max_abs_at = i; }
+        sum_sq += (d as f64) * (d as f64);
+        if r.abs() > ref_absmax { ref_absmax = r.abs(); }
+    }
+    let rms = (sum_sq / reference.len() as f64).sqrt();
+
+    // Margin between the winner and the runner-up in the reference. A drift far
+    // below this margin cannot flip the greedy choice at this step; a drift near
+    // or above it means divergence is a matter of when, not if.
+    let mut runner_up = f32::NEG_INFINITY;
+    for (i, &r) in reference.iter().enumerate() {
+        if i != ref_top && r > runner_up { runner_up = r; }
+    }
+    let margin = reference[ref_top] - runner_up;
+
+    eprintln!(
+        "  [PREFILL-VERIFY] {label}, {n_tokens} tokens, vocab {}: max|d|={max_abs:.6} (idx {max_abs_at}), \
+         rms={rms:.6}, |a|max={ref_absmax:.4}, top1 a={ref_top} b={bat_top} ({}), \
+         a top1-top2 margin={margin:.6}",
+        reference.len(),
+        if ref_top == bat_top { "agree" } else { "DIFFER" },
+    );
+}
+
+/// Column-major N-token activation set for the batched prefill forward
+/// (`forward_prefill_chunk`).
+///
+/// Layout contract — every buffer stores `PREFILL_MAX_N` columns of a fixed row
+/// dimension `dim`, with token `c` occupying the contiguous range
+/// `[c*dim, (c+1)*dim)`. That single choice makes three things line up:
+///
+///   1. `quantize_q8_1_f32_blocks` handed `n*dim` elements as ONE logical row
+///      emits `n*dim/32` back-to-back 36-byte Q8_1 blocks — i.e. exactly `n`
+///      quantized columns at a stride of `(dim/32)*36` bytes. No new kernel.
+///   2. That stride is precisely the `act_stride_bytes` argument
+///      `gpu_gemv_mmvq_ncols` forwards to the ncols GEMM kernels.
+///   3. Those kernels write `output[c*rows + row]`, which is the same
+///      column-major layout again — so the output of one projection is a legal
+///      input to the next with zero repacking.
+///
+/// Elementwise ops (residual add, SiLU*mul) therefore cover all `n` columns in
+/// ONE launch over `n*dim` elements. Only RMSNorm needs a per-row grid, and
+/// only RoPE / KV-store / attention stay per-token (they are position-dependent
+/// and read `pos` from device memory).
+///
+/// Allocated lazily by `ensure_prefill_batch` so models that never take the
+/// batched path (MoE, hybrid-SSM, unsupported quant formats) pay no VRAM.
+#[cfg(feature = "cuda")]
+struct PrefillBatch {
+    /// Columns the buffers are sized for (always `PREFILL_MAX_N`). Kept as a
+    /// field so a short tail chunk can assert it fits.
+    max_n: usize,
+    hidden_dim: usize,
+    /// `num_heads * head_dim` — rows of q_proj, and the attention output width.
+    q_rows: usize,
+    /// `num_kv_heads * head_dim` — rows of k_proj / v_proj.
+    kv_rows: usize,
+    /// Widest FFN intermediate across layers.
+    inter: usize,
+
+    /// Running residual stream. `max_n * hidden_dim`.
+    hidden: CudaSlice<f32>,
+    /// Pre-attention RMSNorm output (q/k/v projection input). `max_n * hidden_dim`.
+    norm: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    /// Attention output = o_proj input. `max_n * q_rows`.
+    attn: CudaSlice<f32>,
+    /// o_proj output. `max_n * hidden_dim`.
+    o: CudaSlice<f32>,
+    /// Post-attention RMSNorm output (FFN input). `max_n * hidden_dim`.
+    ffn: CudaSlice<f32>,
+    /// gate_proj output, then silu(gate)*up in place. `max_n * inter`.
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    /// down_proj output. `max_n * hidden_dim`.
+    down: CudaSlice<f32>,
+    /// Absolute position of each column. Uploaded once per chunk; the per-token
+    /// RoPE / cache-store / attention launches address column `c` with
+    /// `pos.slice(c..c+1)`, so no per-token host-to-device round trip.
+    pos: CudaSlice<i32>,
+}
+
 enum FfnKind {
     Dense(DenseFfn),
     Moe(MoeFfn),
@@ -844,6 +986,11 @@ pub struct LlamaGpuModel {
     // Separate from `scratch_n2` because both buffers are alive when the
     // gate_up output is re-quantized for the down GEMV.
     gate_buf_n2: CudaSlice<f32>,
+    /// Column-major N-token activation set for the batched prefill forward
+    /// (`forward_prefill_chunk`). Allocated lazily on first use so models that
+    /// never take the batched path (MoE, hybrid-SSM, unsupported quant formats)
+    /// pay nothing. See `PrefillBatch`.
+    prefill_batch: Option<PrefillBatch>,
     /// Q8_1 pre-quantized activation buffer. Sized for the LARGEST projection
     /// input we'll ever need (FFN intermediate ≥ hidden). 36 bytes per 32
     /// weights. Filled once per FFN by `gpu_quantize_q8_1`; consumed by every
@@ -2318,7 +2465,20 @@ impl LlamaGpuModel {
         // generic LayerWeights loader below, which expects split attn_q/k/v +
         // ffn_norm and would crash with "Tensor not found: blk.0.ffn_norm".
         // Hand off to the typed constructor that loads Qwen35MoeData directly.
-        if arch == "qwen35moe" {
+        //
+        // ALL qwen3.5-family arches (dense qwen35, MoE qwen35moe, qwen3next,
+        // kimi-linear, delta-net-base) share the SAME layer structure
+        // (alternating LinearGdn + Standard attn, fused attn_qkv, ssm_* tensors,
+        // post_attention_norm sandwich) so they all need the dedicated typed
+        // constructor. The distinction is purely n_expert>0 vs n_expert==0
+        // (dense). Fix 2026-07-20 — Ornith 9B (dense qwen35, no experts) was
+        // being REJECTED at the "Phase 9 / DeltaNet" match arm below because
+        // the special-case here only matched "qwen35moe". Dense qwen35 could
+        // never load. Now every DeltaNet-family arch routes through the same
+        // typed constructor which handles n_expert=0 gracefully (Qwen35MoeData
+        // sets moe_logits_buf = None when there are no experts).
+        if matches!(arch.as_str(),
+            "qwen35" | "qwen35moe" | "qwen3next" | "kimi-linear" | "delta-net-base") {
             return Self::from_gguf_qwen35moe(gguf, ctx);
         }
 
@@ -2355,15 +2515,19 @@ impl LlamaGpuModel {
                 "hybrid SSM (Mamba2 scan + conv1d) — needs recurrent-state KV path + ssm-scan kernel. \
                  Set INFERNIX_ALLOW_BROKEN_SSM=1 to run anyway (output will be incoherent).")),
 
-            // ── Gated DeltaNet linear-attention (Qwen3.5 + Kimi) ───────────
-            // Per qwen35moe_impl_plan.md (8 sessions). Needs gated_delta_net
-            // CUDA kernel + multi-section RoPE + L2-norm + recurrent state.
-            // Ref: src/models/{qwen35, qwen35moe, qwen3next, kimi-linear,
-            //   delta-net-base}.cpp + ggml-cuda/gated_delta_net.cu
-            "qwen35" | "qwen35moe" | "qwen3next" | "qwen3vlmoe"
-            | "kimi-linear" | "delta-net-base"
-                => Some(("Phase 9 / DeltaNet",
-                "gated DeltaNet linear-attention + multi-section RoPE + MoE shared experts + (optional) MTP/NextN heads — see research/qwen35moe_impl_plan.md")),
+            // ── Gated DeltaNet family — SUPPORTED via the typed constructor ──
+            // qwen35 (dense — Ornith 9B/31B, Qwen 3.6 27B), qwen35moe (Ornith
+            // 35B/397B, Qwen 3.6 35B), qwen3next, kimi-linear, delta-net-base
+            // are all routed to `from_gguf_qwen35moe` earlier (line ~2321),
+            // which handles n_expert=0 for dense variants. Removed from the
+            // rejection list 2026-07-20.
+            //
+            // Still-rejected: qwen3vlmoe (vision-language — needs vision tower
+            // via family 12 mmproj path, which is unwired).
+            "qwen3vlmoe"
+                => Some(("Phase 10 / Multimodal",
+                "qwen3-VL MoE — text tower is qwen35moe-compatible, but vision \
+                 tower needs family 12 mmproj wiring (see ROADMAP §12f Cat C).")),
 
             // ── Multi-head Latent Attention (DeepSeek V2/V3 + GLM-DSA + PLM) ─
             // Need MLA kernel: latent KV compression + absorbed Q-projection.
@@ -3481,12 +3645,12 @@ impl LlamaGpuModel {
         }
         let q8_1_cols = ((hidden_dim.max(max_inter) + 31) / 32) * 32;
         let q8_1_row_bytes = (q8_1_cols / 32) * 36;
-        // Allocate space for up to 8 columns: the spec-decode path packs 2 and
-        // the batched-prefill mmvq (gemv_q4k_mmvq_ncols, MMVQ_MAX_NCOLS=8) packs
-        // up to 8 activation columns into the same buffer. Single-col mmvq uses
-        // only column 0.
-        const MAX_DRAFT_N: usize = 8;
-        let q8_1_bytes = q8_1_row_bytes * MAX_DRAFT_N;
+        // Widest consumer of this buffer wins. The spec-decode path packs 2
+        // columns; batched prefill packs PREFILL_MAX_N. Deriving the size from
+        // the constant means raising PREFILL_MAX_N cannot silently outgrow the
+        // allocation — previously both this and the stub constructor hardcoded 8
+        // in two separate places.
+        let q8_1_bytes = q8_1_row_bytes * PREFILL_MAX_N.max(2);
         let q8_1_act_buf = std::cell::UnsafeCell::new(
             ctx.alloc_u8(q8_1_bytes).map_err(|e| InfernixError::BackendError(e))?
         );
@@ -3623,6 +3787,7 @@ impl LlamaGpuModel {
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
+            prefill_batch: None,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -3863,7 +4028,7 @@ impl LlamaGpuModel {
         let gate_buf_n2   = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
 
         let q8_1_cols = ((big + 31) / 32) * 32;
-        let q8_1_bytes = (q8_1_cols / 32) * 36 * 8; // 8 columns headroom (batched-prefill mmvq)
+        let q8_1_bytes = (q8_1_cols / 32) * 36 * PREFILL_MAX_N.max(2); // batched-prefill mmvq columns
         let q8_1_act_buf = std::cell::UnsafeCell::new(
             ctx.alloc_u8(q8_1_bytes).map_err(InfernixError::BackendError)?
         );
@@ -4115,6 +4280,7 @@ impl LlamaGpuModel {
             norm, layers: Vec::new(),
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
+            prefill_batch: None,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -5745,34 +5911,37 @@ impl LlamaGpuModel {
     fn gpu_rms_norm_per_head(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>,
                              output: &mut CudaSlice<f32>,
                              n_heads: usize, head_dim: usize) -> Result<()> {
-        let eps = self.spec.rms_norm_eps;
-        let module = self.ctx.get_module("rms_norm")
-            .ok_or_else(|| InfernixError::BackendError("rms_norm not loaded".into()))?;
-        let func = module.load_function("rms_norm_f32")
-            .map_err(|e| InfernixError::BackendError(format!("rms_norm_f32: {}", e)))?;
-        let cfg = LaunchConfig { grid_dim: (n_heads as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        unsafe {
-            self.ctx.stream.launch_builder(&func)
-                .arg(output).arg(input).arg(weight)
-                .arg(&(n_heads as i32)).arg(&(head_dim as i32)).arg(&eps)
-                .launch(cfg)
-        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rms_norm_per_head: {}", e)))
+        self.gpu_rms_norm_rows_v(&input.as_view(), weight, &mut output.as_view_mut(),
+                                 n_heads, head_dim)
     }
 
     /// RMSNorm into pre-allocated output.
     fn gpu_rms_norm_into(&self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
         let hidden = self.spec.hidden_size;
         let n = input.len() / hidden;
+        self.gpu_rms_norm_rows_v(&input.as_view(), weight, &mut output.as_view_mut(), n, hidden)
+    }
+
+    /// View-taking core of every RMSNorm launch: `n_rows` independent rows of
+    /// `row_dim` elements, one CUDA block per row, `weight` broadcast across
+    /// rows. Both the whole-buffer callers (`gpu_rms_norm_into`, which derives
+    /// `n_rows` from the slice length) and the per-head caller
+    /// (`gpu_rms_norm_per_head`, rows = heads) funnel through here, as does the
+    /// N-token batched prefill path — which needs to norm ONE column of a packed
+    /// `n * hidden` buffer and therefore cannot pass a whole `CudaSlice`.
+    fn gpu_rms_norm_rows_v(&self, input: &CudaView<'_, f32>, weight: &CudaSlice<f32>,
+                           output: &mut CudaViewMut<'_, f32>,
+                           n_rows: usize, row_dim: usize) -> Result<()> {
         let eps = self.spec.rms_norm_eps;
         let module = self.ctx.get_module("rms_norm")
             .ok_or_else(|| InfernixError::BackendError("rms_norm not loaded".into()))?;
         let func = module.load_function("rms_norm_f32")
             .map_err(|e| InfernixError::BackendError(format!("rms_norm_f32: {}", e)))?;
-        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: (n_rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(input).arg(weight)
-                .arg(&(n as i32)).arg(&(hidden as i32)).arg(&eps)
+                .arg(&(n_rows as i32)).arg(&(row_dim as i32)).arg(&eps)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rms_norm: {}", e)))
     }
@@ -6727,6 +6896,16 @@ impl LlamaGpuModel {
 
     /// RoPE in-place.
     fn gpu_rope(&self, data: &mut CudaSlice<f32>, num_heads: usize, head_dim: usize, freq_base: f32) -> Result<()> {
+        self.gpu_rope_v(&mut data.as_view_mut(), &self.pos_buf.as_view(),
+                        num_heads, head_dim, freq_base)
+    }
+
+    /// View-taking RoPE. `pos` is a 1-element device view holding the absolute
+    /// token position — the single-token path passes `pos_buf`, the N-token
+    /// batched prefill path passes column `c` of its packed position vector so
+    /// all N tokens can be RoPE'd without an htod round-trip per token.
+    fn gpu_rope_v(&self, data: &mut CudaViewMut<'_, f32>, pos: &CudaView<'_, i32>,
+                  num_heads: usize, head_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_heads * (head_dim / 2);
         let module = self.ctx.get_module("rope")
             .ok_or_else(|| InfernixError::BackendError("rope not loaded".into()))?;
@@ -6735,7 +6914,7 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(data).arg(&self.pos_buf)
+                .arg(data).arg(pos)
                 .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&freq_base)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope: {}", e)))
@@ -6745,6 +6924,15 @@ impl LlamaGpuModel {
     /// Replaces `gpu_rope(k) + gpu_store_cache(k_cache, k)` (2 launches → 1).
     fn gpu_rope_and_store(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>,
                            num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
+        self.gpu_rope_and_store_v(cache, &src.as_view(), &self.pos_buf.as_view(),
+                                  num_kv_heads, head_dim, kv_dim, freq_base)
+    }
+
+    /// View-taking fused RoPE + K-cache store (f32 cache). See `gpu_rope_v` for
+    /// why `pos` is a view.
+    fn gpu_rope_and_store_v(&self, cache: &mut CudaSlice<f32>, src: &CudaView<'_, f32>,
+                            pos: &CudaView<'_, i32>,
+                            num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_kv_heads * (head_dim / 2);
         let module = self.ctx.get_module("fused_rope_store")
             .ok_or_else(|| InfernixError::BackendError("fused_rope_store not loaded".into()))?;
@@ -6753,7 +6941,7 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(&self.pos_buf)
+                .arg(cache).arg(src).arg(pos)
                 .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_and_store: {}", e)))
@@ -7255,6 +7443,32 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm: {}", e)))
     }
 
+    /// Rows-batched `gpu_fused_residual_rmsnorm`: one block per row, so an
+    /// `n_rows`-column prefill chunk costs ONE launch instead of `n_rows`.
+    ///
+    /// Requires the three row-varying buffers to be contiguous and column-major
+    /// with stride `hidden_dim`, which is exactly how `PrefillBatch` lays them
+    /// out. `weight` is shared across rows and is not offset.
+    fn gpu_fused_residual_rmsnorm_rows(&self, hidden: &mut CudaViewMut<f32>,
+                                       residual: &CudaView<f32>, weight: &CudaSlice<f32>,
+                                       output: &mut CudaViewMut<f32>, n_rows: usize) -> Result<()> {
+        let module = self.ctx.get_module("fused_residual_norm")
+            .ok_or_else(|| InfernixError::BackendError("fused_residual_norm not loaded".into()))?;
+        let func = module.load_function("fused_residual_rmsnorm_rows")
+            .map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm_rows: {}", e)))?;
+        let hidden_dim = self.spec.hidden_size;
+        // Same hardcoded eps as the single-row kernel above. Keep them in lockstep:
+        // a mismatch here would silently change prefill numerics only.
+        let eps = 1e-5f32;
+        let cfg = LaunchConfig { grid_dim: (n_rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(hidden).arg(residual).arg(weight)
+                .arg(&(hidden_dim as i32)).arg(&eps)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm_rows: {}", e)))
+    }
+
     /// Same as `gpu_fused_residual_rmsnorm`, but writes the RMSNorm output into
     /// `out_buf` starting at element offset `out_offset` (hidden_dim elements
     /// total). Used by the batched n=2 spec-decode FFN path to pack both tokens'
@@ -7281,13 +7495,45 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm_offset: {}", e)))
     }
 
+    /// Fully view-taking fused residual-add + RMSNorm. `hidden += residual`
+    /// in place, then `out = RMSNorm(hidden) * weight`. All three activation
+    /// operands are views so the N-token batched prefill path can address
+    /// column `c` of its packed `n * hidden_dim` buffers directly.
+    fn gpu_fused_residual_rmsnorm_v(&self, hidden: &mut CudaViewMut<'_, f32>,
+                                    residual: &CudaView<'_, f32>,
+                                    weight: &CudaSlice<f32>,
+                                    out: &mut CudaViewMut<'_, f32>,
+                                    hidden_dim: usize) -> Result<()> {
+        let module = self.ctx.get_module("fused_residual_norm")
+            .ok_or_else(|| InfernixError::BackendError("fused_residual_norm not loaded".into()))?;
+        let func = module.load_function("fused_residual_rmsnorm")
+            .map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm: {}", e)))?;
+        let eps = 1e-5f32;
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(out).arg(hidden).arg(residual).arg(weight)
+                .arg(&(hidden_dim as i32)).arg(&eps)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("fused_residual_rmsnorm_v: {}", e)))
+    }
+
     /// Fused SiLU + mul in-place: gate = silu(gate) * up
     fn gpu_silu_mul(&self, gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>) -> Result<()> {
+        let n = gate.len();
+        self.gpu_silu_mul_n(gate, up, n)
+    }
+
+    /// `gate[0..n] = silu(gate[0..n]) * up[0..n]`. Explicit length so callers
+    /// whose buffers are allocated for a worst-case dimension (the N-token
+    /// batched prefill scratch is sized `MAX_N * max_inter`) can operate on the
+    /// live `n_tokens * inter` prefix only.
+    fn gpu_silu_mul_n(&self, gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("fused_silu_mul_mod")
             .ok_or_else(|| InfernixError::BackendError("fused_silu_mul_mod not loaded".into()))?;
         let func = module.load_function("fused_silu_mul_f32")
             .map_err(|e| InfernixError::BackendError(format!("fused_silu_mul: {}", e)))?;
-        let n = gate.len();
+        debug_assert!(n <= gate.len() && n <= up.len());
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let gate_ptr = gate as *mut CudaSlice<f32>;
         let gate_const = gate as *const CudaSlice<f32>;
@@ -7300,17 +7546,24 @@ impl LlamaGpuModel {
 
     /// In-place add: a += b
     fn gpu_add_into(&self, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>) -> Result<()> {
+        let n = a.len();
+        self.gpu_add_into_v(&mut a.as_view_mut(), b, n)
+    }
+
+    /// View-taking in-place add: `a[0..n] += b[0..n]`. Used by the N-token
+    /// batched prefill path to add a per-row bias vector into one column of a
+    /// packed activation buffer without a device-to-device copy.
+    fn gpu_add_into_v(&self, a: &mut CudaViewMut<'_, f32>, b: &CudaSlice<f32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("elementwise")
             .ok_or_else(|| InfernixError::BackendError("elementwise not loaded".into()))?;
         let func = module.load_function("add_f32")
             .map_err(|e| InfernixError::BackendError(format!("add_f32: {}", e)))?;
-        let n = a.len();
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let a_ptr = a as *mut CudaSlice<f32>;
-        let a_const = a as *const CudaSlice<f32>;
+        let a_ptr = a as *mut CudaViewMut<'_, f32>;
+        let a_const = a as *const CudaViewMut<'_, f32>;
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(&mut *a_ptr).arg(&*a_const).arg(b).arg(&(n as i32))
+                .arg(&mut *a_ptr).arg(&(*a_const).as_view()).arg(b).arg(&(n as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_f32: {}", e)))
     }
@@ -7998,6 +8251,17 @@ impl LlamaGpuModel {
     /// Graph-compatible attention decode — reads kv_len from GPU pos_buf.
     fn gpu_attn_decode_graph(&self, q: &CudaSlice<f32>, k: &CudaSlice<f32>, v: &CudaSlice<f32>,
                               output: &mut CudaSlice<f32>) -> Result<()> {
+        self.gpu_attn_decode_graph_v(&q.as_view(), k, v, &mut output.as_view_mut(),
+                                     &self.pos_buf.as_view())
+    }
+
+    /// View-taking flash-decode attention (f32 KV cache). `q` and `output` are
+    /// views so the N-token batched prefill path can point them at column `c` of
+    /// its packed activation buffers; `pos` selects the query's absolute
+    /// position, from which the kernel derives `kv_len = pos + 1` on-device.
+    fn gpu_attn_decode_graph_v(&self, q: &CudaView<'_, f32>, k: &CudaSlice<f32>, v: &CudaSlice<f32>,
+                               output: &mut CudaViewMut<'_, f32>,
+                               pos: &CudaView<'_, i32>) -> Result<()> {
         let module = self.ctx.get_module("graph_attn")
             .ok_or_else(|| InfernixError::BackendError("graph_attn not loaded".into()))?;
         let func = module.load_function("flash_attn_decode_pos_f32")
@@ -8016,7 +8280,7 @@ impl LlamaGpuModel {
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k).arg(v)
-                .arg(&self.pos_buf)  // kv_len read from GPU pos_buf
+                .arg(pos)  // kv_len read from GPU pos vector
                 .arg(&(self.spec.num_heads as i32))
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
@@ -8065,6 +8329,12 @@ impl LlamaGpuModel {
     /// Graph-compatible V cache store (f16). Same shape/dispatch as the f32
     /// version, just writes f16 cache via inline-PTX cvt.rn.f16.f32.
     fn gpu_store_cache_graph_f16(&self, cache: &mut CudaSlice<half::f16>, src: &CudaSlice<f32>, n: usize) -> Result<()> {
+        self.gpu_store_cache_graph_f16_v(cache, &src.as_view(), &self.pos_buf.as_view(), n)
+    }
+
+    /// View-taking f16 V-cache store. See `gpu_rope_v` for why `pos` is a view.
+    fn gpu_store_cache_graph_f16_v(&self, cache: &mut CudaSlice<half::f16>, src: &CudaView<'_, f32>,
+                                   pos: &CudaView<'_, i32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("graph_cache_f16")
             .ok_or_else(|| InfernixError::BackendError("graph_cache_f16 not loaded".into()))?;
         let func = module.load_function("store_to_cache_pos_f16")
@@ -8072,7 +8342,7 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(&self.pos_buf).arg(&(self.kv_dim as i32))
+                .arg(cache).arg(src).arg(pos).arg(&(self.kv_dim as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("store_cache_pos_f16: {}", e)))
     }
@@ -8081,6 +8351,14 @@ impl LlamaGpuModel {
     /// `gpu_rope_and_store`; output cache is f16 (cvt.rn.f16.f32 inline).
     fn gpu_rope_and_store_f16(&self, cache: &mut CudaSlice<half::f16>, src: &CudaSlice<f32>,
                                num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
+        self.gpu_rope_and_store_f16_v(cache, &src.as_view(), &self.pos_buf.as_view(),
+                                      num_kv_heads, head_dim, kv_dim, freq_base)
+    }
+
+    /// View-taking fused RoPE + f16 K-cache store.
+    fn gpu_rope_and_store_f16_v(&self, cache: &mut CudaSlice<half::f16>, src: &CudaView<'_, f32>,
+                                pos: &CudaView<'_, i32>,
+                                num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_kv_heads * (head_dim / 2);
         let module = self.ctx.get_module("fused_rope_store_f16")
             .ok_or_else(|| InfernixError::BackendError("fused_rope_store_f16 not loaded".into()))?;
@@ -8089,7 +8367,7 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(&self.pos_buf)
+                .arg(cache).arg(src).arg(pos)
                 .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_and_store_f16: {}", e)))
@@ -8101,6 +8379,15 @@ impl LlamaGpuModel {
     fn gpu_attn_decode_graph_f16(&self, q: &CudaSlice<f32>,
                                    k: &CudaSlice<half::f16>, v: &CudaSlice<half::f16>,
                                    output: &mut CudaSlice<f32>) -> Result<()> {
+        self.gpu_attn_decode_graph_f16_v(&q.as_view(), k, v, &mut output.as_view_mut(),
+                                         &self.pos_buf.as_view())
+    }
+
+    /// View-taking flash-decode attention against an f16 KV cache.
+    fn gpu_attn_decode_graph_f16_v(&self, q: &CudaView<'_, f32>,
+                                   k: &CudaSlice<half::f16>, v: &CudaSlice<half::f16>,
+                                   output: &mut CudaViewMut<'_, f32>,
+                                   pos: &CudaView<'_, i32>) -> Result<()> {
         let module = self.ctx.get_module("graph_attn_f16")
             .ok_or_else(|| InfernixError::BackendError("graph_attn_f16 not loaded".into()))?;
         let func = module.load_function("flash_attn_decode_pos_f16kv")
@@ -8117,7 +8404,7 @@ impl LlamaGpuModel {
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k).arg(v)
-                .arg(&self.pos_buf)
+                .arg(pos)
                 .arg(&(self.spec.num_heads as i32))
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
@@ -8128,6 +8415,12 @@ impl LlamaGpuModel {
 
     /// Graph-compatible V cache store — offset computed from pos_buf on GPU.
     fn gpu_store_cache_graph(&self, cache: &mut CudaSlice<f32>, src: &CudaSlice<f32>, n: usize) -> Result<()> {
+        self.gpu_store_cache_graph_v(cache, &src.as_view(), &self.pos_buf.as_view(), n)
+    }
+
+    /// View-taking f32 V-cache store. See `gpu_rope_v` for why `pos` is a view.
+    fn gpu_store_cache_graph_v(&self, cache: &mut CudaSlice<f32>, src: &CudaView<'_, f32>,
+                               pos: &CudaView<'_, i32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("graph_cache")
             .ok_or_else(|| InfernixError::BackendError("graph_cache not loaded".into()))?;
         let func = module.load_function("store_to_cache_pos_f32")
@@ -8135,7 +8428,7 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig { grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(&self.pos_buf).arg(&(self.kv_dim as i32)).arg(&(n as i32))
+                .arg(cache).arg(src).arg(pos).arg(&(self.kv_dim as i32)).arg(&(n as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("store_cache_pos: {}", e)))
     }
@@ -8382,6 +8675,553 @@ impl LlamaGpuModel {
         }
 
         Ok(())
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // BATCHED MULTI-TOKEN PREFILL  (T-PrefBatch, item 1)
+    // ═══════════════════════════════════════════════════════════
+
+    /// Widest FFN intermediate across all dense layers (0 if none).
+    fn max_dense_inter(&self) -> usize {
+        self.layers.iter().filter_map(|l| match &l.ffn {
+            FfnKind::Dense(d) => Some(d.gate.rows),
+            _ => None,
+        }).max().unwrap_or(0)
+    }
+
+    /// Can this model run `forward_prefill_chunk`?
+    ///
+    /// The batched path re-implements the layer graph in column-major form and
+    /// deliberately covers only the *plain* transformer shape. Anything that
+    /// changes the graph — sandwich norms, SSM mixers, MoE routing, softcapped
+    /// attention, multi-section or long-factor RoPE, sliding-window masking,
+    /// Gemma's embedding scale — is rejected here and falls back to the
+    /// per-token `forward`. Rejecting is always correct; running the batched
+    /// path on an unsupported arch would be silently wrong output.
+    fn prefill_batched_eligible(&self) -> bool {
+        self.prefill_batch_reject_reason().is_none()
+    }
+
+    /// The FIRST reason the batched prefill path is unavailable, or `None` if it
+    /// is available. Split out from `prefill_batched_eligible` so a fallback is
+    /// diagnosable — "why is my prompt still slow" has one answer, printed under
+    /// `INFERNIX_DEBUG_TOKENS`, instead of requiring a bisect through the screen.
+    fn prefill_batch_reject_reason(&self) -> Option<String> {
+        // Same two structural guards as `n2_batched_eligible`: qwen35moe leaves
+        // `self.layers` EMPTY and owns its own forward, and an empty `layers`
+        // would otherwise fall through the loop below and report eligible.
+        if self.qwen35moe.is_some() { return Some("qwen35moe owns its own forward".into()); }
+        if self.layers.is_empty() { return Some("no generic layers".into()); }
+        // Recurrent state present => hybrid model, not handled here.
+        if !self.conv_state.is_empty() || !self.ssm_state.is_empty() {
+            return Some("recurrent (conv/ssm) state present".into());
+        }
+
+        let av = &self.arch_variant;
+        if av.attn_softcap > 0.0 { return Some("attn_softcap".into()); }
+        if av.final_logit_softcap > 0.0 { return Some("final_logit_softcap".into()); }
+        if av.embed_scale != 1.0 { return Some("embed_scale != 1".into()); }
+        if av.use_rope_multi { return Some("multi-section RoPE".into()); }
+        if av.rope_long_factors { return Some("longrope factors".into()); }
+        if av.qk_norm_post_rope { return Some("qk_norm_post_rope".into()); }
+        if av.use_post_attn_norm || av.use_post_ffn_norm { return Some("sandwich norms".into()); }
+        if av.sliding_window > 0 { return Some("sliding_window attention".into()); }
+
+        let hidden = self.spec.hidden_size;
+        let q_rows = self.spec.num_heads * self.spec.head_dim;
+        let kv_rows = self.kv_dim;
+        if hidden == 0 || hidden % 32 != 0 {
+            return Some(format!("hidden_size {hidden} not a multiple of 32"));
+        }
+        if kv_rows != self.spec.num_kv_heads * self.spec.head_dim {
+            return Some(format!("kv_dim {kv_rows} != num_kv_heads*head_dim"));
+        }
+
+        // Q8_1 scratch capacity in BYTES. The widest single quantize this path
+        // issues is `PREFILL_MAX_N * cols` elements → `(that/32)*36` bytes.
+        // The buffer was sized `MAX_DRAFT_N (=8) * roundup32(max(hidden,inter))`
+        // at construction so this normally passes; check anyway rather than
+        // trust two constants in different functions to stay in sync.
+        let q8_1_cap = unsafe { (*self.q8_1_act_buf.get()).len() };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            if layer.mamba.is_some() { return Some(format!("layer {li}: mamba mixer")); }
+            if layer.post_attn_norm.is_some() || layer.post_ffn_norm.is_some() {
+                return Some(format!("layer {li}: post-norm weights"));
+            }
+            // Projection shapes must match the canonical dims the batch buffers
+            // are cut from — a per-layer deviation would mis-stride every column.
+            if layer.q_rows != q_rows || layer.o_cols != q_rows || layer.o_rows != hidden {
+                return Some(format!(
+                    "layer {li}: attn shape (q_rows={} o_cols={} o_rows={}) != (q={q_rows} q={q_rows} h={hidden})",
+                    layer.q_rows, layer.o_cols, layer.o_rows));
+            }
+            if layer.k_rows != kv_rows || layer.v_rows != kv_rows {
+                return Some(format!("layer {li}: k/v rows {}/{} != kv_dim {kv_rows}",
+                    layer.k_rows, layer.v_rows));
+            }
+            if layer.q_cols != hidden || layer.k_cols != hidden || layer.v_cols != hidden {
+                return Some(format!("layer {li}: qkv cols {}/{}/{} != hidden {hidden}",
+                    layer.q_cols, layer.k_cols, layer.v_cols));
+            }
+
+            let d = match &layer.ffn {
+                FfnKind::Dense(d) => d,
+                // MoE (GPU or CPU-offloaded) routes per token; no batched form yet.
+                _ => return Some(format!("layer {li}: MoE FFN")),
+            };
+            if d.gate.rows != d.up.rows || d.gate.cols != hidden || d.up.cols != hidden
+                || d.down.cols != d.gate.rows || d.down.rows != hidden {
+                return Some(format!("layer {li}: FFN shape mismatch"));
+            }
+
+            for (what, fmt, cols) in [
+                ("q_proj", layer.q_fmt, layer.q_cols), ("k_proj", layer.k_fmt, layer.k_cols),
+                ("v_proj", layer.v_fmt, layer.v_cols), ("o_proj", layer.o_fmt, layer.o_cols),
+                ("gate", d.gate.fmt, d.gate.cols), ("up", d.up.fmt, d.up.cols),
+                ("down", d.down.fmt, d.down.cols),
+            ] {
+                // Formats `gpu_gemv_mmvq_ncols` has an N-column kernel for, and
+                // the block divisor each one requires of the K dimension.
+                let blocks_div = match fmt {
+                    FfnFormat::Q4_K | FfnFormat::Q6_K => 256,
+                    FfnFormat::Q5_0 | FfnFormat::Q8_0 => 32,
+                    _ => return Some(format!("layer {li} {what}: no ncols kernel for {fmt:?}")),
+                };
+                if cols == 0 || cols % blocks_div != 0 {
+                    return Some(format!("layer {li} {what}: cols {cols} not a multiple of {blocks_div} ({fmt:?})"));
+                }
+                if (PREFILL_MAX_N * cols / 32) * 36 > q8_1_cap {
+                    return Some(format!(
+                        "layer {li} {what}: q8_1 scratch too small ({} bytes needed, {q8_1_cap} available)",
+                        (PREFILL_MAX_N * cols / 32) * 36));
+                }
+            }
+        }
+        None
+    }
+
+    /// Allocate the column-major N-token scratch on first use. Idempotent.
+    ///
+    /// VRAM cost is `PREFILL_MAX_N * (6*hidden + 2*q_rows + 2*kv_rows + 2*inter)`
+    /// floats — under 1 MB for a 24-layer 896-hidden model, and independent of
+    /// layer count since the buffers are reused every layer.
+    fn ensure_prefill_batch(&mut self) -> Result<()> {
+        if self.prefill_batch.is_some() { return Ok(()); }
+        let n = PREFILL_MAX_N;
+        let hidden_dim = self.spec.hidden_size;
+        let q_rows = self.spec.num_heads * self.spec.head_dim;
+        let kv_rows = self.kv_dim;
+        let inter = self.max_dense_inter();
+        if inter == 0 {
+            return Err(InfernixError::BackendError(
+                "prefill batch: model has no dense FFN layer".into()));
+        }
+        let ctx = &self.ctx;
+        let a = |len: usize| ctx.alloc_f32(len).map_err(InfernixError::BackendError);
+        let pb = PrefillBatch {
+            max_n: n, hidden_dim, q_rows, kv_rows, inter,
+            hidden: a(n * hidden_dim)?,
+            norm:   a(n * hidden_dim)?,
+            q:      a(n * q_rows)?,
+            k:      a(n * kv_rows)?,
+            v:      a(n * kv_rows)?,
+            attn:   a(n * q_rows)?,
+            o:      a(n * hidden_dim)?,
+            ffn:    a(n * hidden_dim)?,
+            gate:   a(n * inter)?,
+            up:     a(n * inter)?,
+            down:   a(n * hidden_dim)?,
+            pos:    ctx.alloc_i32(n).map_err(InfernixError::BackendError)?,
+        };
+        self.prefill_batch = Some(pb);
+        Ok(())
+    }
+
+    /// **Batched multi-token prefill.** Same math as calling `forward(pos0+i)`
+    /// once per token in `tokens`, but every weight-consuming projection reads
+    /// its tile ONCE for all `n` columns instead of `n` times.
+    ///
+    /// Two independent wins, both real for prefill:
+    ///   * DRAM — for pp512 on a 400 MB model this drops weight traffic from
+    ///     512 x 400 MB to 64 x 400 MB.
+    ///   * launch count — ~21 launches/layer/token becomes ~13 launches/layer
+    ///     plus 3 per token for the position-dependent attention chain.
+    ///
+    /// Only the LAST column's logits are produced; prefill never samples from
+    /// interior positions. K/V for every column IS written to the cache, in
+    /// ascending position order, so token `c` attends to `0..=pos0+c` exactly as
+    /// the per-token path does (the attention kernel derives `kv_len = pos+1`
+    /// from device memory, and column `c`'s cache store precedes its attention).
+    ///
+    /// Precondition: `prefill_batched_eligible()`.
+    fn forward_prefill_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 { return Ok(()); }
+        if n > PREFILL_MAX_N {
+            return Err(InfernixError::BackendError(format!(
+                "forward_prefill_chunk: {n} tokens > PREFILL_MAX_N {PREFILL_MAX_N}")));
+        }
+        self.ensure_prefill_batch()?;
+
+        let hidden_dim = self.spec.hidden_size;
+        let head_dim = self.spec.head_dim;
+        // The scratch was cut for one specific set of dims. If the model in
+        // hand disagrees, every column would be sliced at the wrong stride and
+        // the output would be quietly wrong — refuse instead.
+        {
+            let pb = self.prefill_batch.as_ref().unwrap();
+            let want_q = self.spec.num_heads * head_dim;
+            if pb.max_n < n || pb.hidden_dim != hidden_dim || pb.q_rows != want_q
+                || pb.kv_rows != self.kv_dim || pb.inter < self.max_dense_inter() {
+                return Err(InfernixError::BackendError(format!(
+                    "prefill batch scratch shape mismatch: have (n<={}, hidden={}, q={}, kv={}, inter={}), \
+                     need (n={}, hidden={}, q={}, kv={}, inter={})",
+                    pb.max_n, pb.hidden_dim, pb.q_rows, pb.kv_rows, pb.inter,
+                    n, hidden_dim, want_q, self.kv_dim, self.max_dense_inter())));
+            }
+        }
+        let num_heads = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let kv_dim = self.kv_dim;
+        let freq_base = self.spec.rope_theta;
+        let kv_f16 = self.kv_f16;
+        let q_rows = num_heads * head_dim;
+        let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
+
+        // Positions for the whole chunk, uploaded once. Always a full
+        // PREFILL_MAX_N-wide copy so the htod length matches the allocation;
+        // columns >= n are never read.
+        let mut pos_host = [0i32; PREFILL_MAX_N];
+        for i in 0..n { pos_host[i] = (pos0 + i) as i32; }
+
+        // Same raw-pointer aliasing discipline the per-token `forward` uses:
+        // `self.layers.iter()` holds a shared borrow of `self` for the whole
+        // loop while the batch buffers and KV caches need `&mut`. All of these
+        // are disjoint fields, and every launch below goes on the SAME stream,
+        // so device-side ordering is what actually enforces correctness.
+        let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
+        let ctx_ptr = &self.ctx as *const CudaContextWrapper;
+        let embed_tbl_ptr = &self.embed_tokens as *const CudaSlice<half::f16>;
+        let embed_buf_ptr = &mut self.embed_buf as *mut CudaSlice<f32>;
+        let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
+        let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
+        let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
+        let k_cache_f16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let v_cache_f16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+
+        unsafe {
+            let pb = &mut *pb_ptr;
+            let ctx = &*ctx_ptr;
+            ctx.memcpy_htod_i32(&pos_host, &mut pb.pos).map_err(InfernixError::BackendError)?;
+
+            // Embed each token into its column. `run_gpu_embedding` writes a
+            // whole CudaSlice, so it lands in `embed_buf` and is copied into the
+            // column — n small dtod copies per chunk, negligible next to the
+            // ~1000 launches the layer stack issues.
+            for (c, &tok) in tokens.iter().enumerate() {
+                run_gpu_embedding(ctx, &*embed_tbl_ptr, tok, &mut *embed_buf_ptr, hidden_dim)?;
+                let mut dst = pb.hidden.slice_mut(c * hidden_dim..(c + 1) * hidden_dim);
+                ctx.stream.memcpy_dtod(&*(embed_buf_ptr as *const CudaSlice<f32>), &mut dst)
+                    .map_err(|e| InfernixError::BackendError(format!("prefill embed dtod: {e}")))?;
+            }
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe {
+                let pb = &mut *pb_ptr;
+
+                // ── ATTENTION BLOCK ──
+
+                // [1] Pre-norm, all n columns in ONE launch (grid = n rows).
+                self.gpu_rms_norm_rows_v(
+                    &pb.hidden.slice(0..n * hidden_dim), &layer.attn_norm,
+                    &mut pb.norm.slice_mut(0..n * hidden_dim), n, hidden_dim)?;
+
+                // [2] Quantize the n norm columns ONCE; all three projections
+                // read the same Q8_1 scratch at stride (hidden/32)*36.
+                self.gpu_quantize_q8_1(&pb.norm, n * hidden_dim)?;
+                let stride_h = ((hidden_dim / 32) * 36) as u64;
+                self.ncols_gemm(&layer.q_proj, &mut pb.q, layer.q_rows, layer.q_cols,
+                                layer.q_fmt, n, stride_h, layer_idx, "q_proj")?;
+                self.ncols_gemm(&layer.k_proj, &mut pb.k, layer.k_rows, layer.k_cols,
+                                layer.k_fmt, n, stride_h, layer_idx, "k_proj")?;
+                self.ncols_gemm(&layer.v_proj, &mut pb.v, layer.v_rows, layer.v_cols,
+                                layer.v_fmt, n, stride_h, layer_idx, "v_proj")?;
+
+                // [2b] QKV biases (Qwen2-style). Broadcast one row vector into
+                // each column view — no copy, no repacking.
+                if let Some(ref qb) = layer.q_bias {
+                    for c in 0..n {
+                        let mut w = pb.q.slice_mut(c * q_rows..(c + 1) * q_rows);
+                        self.gpu_add_into_v(&mut w, qb, q_rows)?;
+                    }
+                }
+                if let Some(ref kb) = layer.k_bias {
+                    for c in 0..n {
+                        let mut w = pb.k.slice_mut(c * kv_dim..(c + 1) * kv_dim);
+                        self.gpu_add_into_v(&mut w, kb, kv_dim)?;
+                    }
+                }
+                if let Some(ref vb) = layer.v_bias {
+                    for c in 0..n {
+                        let mut w = pb.v.slice_mut(c * kv_dim..(c + 1) * kv_dim);
+                        self.gpu_add_into_v(&mut w, vb, kv_dim)?;
+                    }
+                }
+
+                // [2c] QK-norm (Qwen3 per-head / OLMoE full-vec), before RoPE.
+                // rms_norm_f32 is in-place safe, so input and output are the
+                // same column view (aliased through a raw pointer since the
+                // borrow checker cannot see the device-side serialization).
+                if let Some(ref qn) = layer.q_norm {
+                    let qp = &mut pb.q as *mut CudaSlice<f32>;
+                    for c in 0..n {
+                        let (lo, hi) = (c * q_rows, (c + 1) * q_rows);
+                        let src = (*(qp as *const CudaSlice<f32>)).slice(lo..hi);
+                        let mut dst = (*qp).slice_mut(lo..hi);
+                        if per_head_qk_norm {
+                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, num_heads, head_dim)?;
+                        } else {
+                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, 1, q_rows)?;
+                        }
+                    }
+                }
+                if let Some(ref kn) = layer.k_norm {
+                    let kp = &mut pb.k as *mut CudaSlice<f32>;
+                    for c in 0..n {
+                        let (lo, hi) = (c * kv_dim, (c + 1) * kv_dim);
+                        let src = (*(kp as *const CudaSlice<f32>)).slice(lo..hi);
+                        let mut dst = (*kp).slice_mut(lo..hi);
+                        if per_head_qk_norm {
+                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, num_kv_heads, head_dim)?;
+                        } else {
+                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, 1, kv_dim)?;
+                        }
+                    }
+                }
+
+                // [3-6] Per-token RoPE + KV store + attention. These stay serial
+                // because each depends on its own absolute position AND on every
+                // earlier column already being in the cache (causality). Cost is
+                // 3 launches per token per layer; the DRAM they touch is KV, not
+                // weights, so batching them buys far less than the projections.
+                let k_cache = &mut *k_cache_ptr;
+                let v_cache = &mut *v_cache_ptr;
+                let k_cache_f16 = &mut *k_cache_f16_ptr;
+                let v_cache_f16 = &mut *v_cache_f16_ptr;
+                for c in 0..n {
+                    let pos_v = pb.pos.slice(c..c + 1);
+                    let (qlo, qhi) = (c * q_rows, (c + 1) * q_rows);
+                    let (klo, khi) = (c * kv_dim, (c + 1) * kv_dim);
+                    {
+                        let mut qw = pb.q.slice_mut(qlo..qhi);
+                        self.gpu_rope_v(&mut qw, &pos_v, num_heads, head_dim, freq_base)?;
+                    }
+                    let k_col = pb.k.slice(klo..khi);
+                    let v_col = pb.v.slice(klo..khi);
+                    let q_col = pb.q.slice(qlo..qhi);
+                    let mut attn_w = pb.attn.slice_mut(qlo..qhi);
+                    if kv_f16 {
+                        self.gpu_rope_and_store_f16_v(&mut k_cache_f16[layer_idx], &k_col, &pos_v,
+                                                      num_kv_heads, head_dim, kv_dim, freq_base)?;
+                        self.gpu_store_cache_graph_f16_v(&mut v_cache_f16[layer_idx], &v_col, &pos_v, kv_dim)?;
+                        self.gpu_attn_decode_graph_f16_v(&q_col, &k_cache_f16[layer_idx],
+                                                         &v_cache_f16[layer_idx], &mut attn_w, &pos_v)?;
+                    } else {
+                        self.gpu_rope_and_store_v(&mut k_cache[layer_idx], &k_col, &pos_v,
+                                                  num_kv_heads, head_dim, kv_dim, freq_base)?;
+                        self.gpu_store_cache_graph_v(&mut v_cache[layer_idx], &v_col, &pos_v, kv_dim)?;
+                        self.gpu_attn_decode_graph_v(&q_col, &k_cache[layer_idx],
+                                                     &v_cache[layer_idx], &mut attn_w, &pos_v)?;
+                    }
+                }
+
+                // [7] O-projection, batched again.
+                self.gpu_quantize_q8_1(&pb.attn, n * layer.o_cols)?;
+                let stride_o = ((layer.o_cols / 32) * 36) as u64;
+                self.ncols_gemm(&layer.o_proj, &mut pb.o, layer.o_rows, layer.o_cols,
+                                layer.o_fmt, n, stride_o, layer_idx, "o_proj")?;
+
+                // ── FFN BLOCK ──
+
+                // [8] hidden[c] += o[c]; ffn[c] = RMSNorm(hidden[c]) * w, all n
+                // columns in ONE launch (block per row). The buffers are
+                // contiguous column-major with stride hidden_dim, which is what
+                // the _rows kernel indexes by blockIdx.x.
+                {
+                    let span = n * hidden_dim;
+                    let mut hw = pb.hidden.slice_mut(0..span);
+                    let ov = pb.o.slice(0..span);
+                    let mut fw = pb.ffn.slice_mut(0..span);
+                    self.gpu_fused_residual_rmsnorm_rows(&mut hw, &ov, &layer.ffn_norm, &mut fw, n)?;
+                }
+
+                let d = match &layer.ffn {
+                    FfnKind::Dense(d) => d,
+                    _ => return Err(InfernixError::BackendError(format!(
+                        "layer {layer_idx}: non-dense FFN reached the batched prefill path \
+                         (prefill_batched_eligible should have rejected this model)"))),
+                };
+                let inter = d.gate.rows;
+
+                // [9] gate + up + silu*mul. One quantize feeds both GEMMs.
+                self.gpu_quantize_q8_1(&pb.ffn, n * hidden_dim)?;
+                let stride_g = ((d.gate.cols / 32) * 36) as u64;
+                self.ncols_gemm(&d.gate.buf, &mut pb.gate, d.gate.rows, d.gate.cols,
+                                d.gate.fmt, n, stride_g, layer_idx, "gate_proj")?;
+                self.ncols_gemm(&d.up.buf, &mut pb.up, d.up.rows, d.up.cols,
+                                d.up.fmt, n, stride_g, layer_idx, "up_proj")?;
+                self.gpu_silu_mul_n(&mut pb.gate, &pb.up, n * inter)?;
+
+                // [10] down projection + residual add, both over all n columns.
+                self.gpu_quantize_q8_1(&pb.gate, n * inter)?;
+                let stride_d = ((d.down.cols / 32) * 36) as u64;
+                self.ncols_gemm(&d.down.buf, &mut pb.down, d.down.rows, d.down.cols,
+                                d.down.fmt, n, stride_d, layer_idx, "down_proj")?;
+                let mut hw = pb.hidden.slice_mut(0..n * hidden_dim);
+                self.gpu_add_into_v(&mut hw, &pb.down, n * hidden_dim)?;
+            }
+        }
+
+        // Final norm + LM head for the LAST column only. Prefill discards
+        // interior logits, so running the vocab-sized GEMV n times would be pure
+        // waste — this is the one place the batched path does LESS work rather
+        // than the same work faster.
+        unsafe {
+            let pb = &*pb_ptr;
+            let last = n - 1;
+            let scratch = &mut *scratch_ptr;
+            self.gpu_rms_norm_rows_v(
+                &pb.hidden.slice(last * hidden_dim..(last + 1) * hidden_dim),
+                &self.norm, &mut scratch.as_view_mut(), 1, hidden_dim)?;
+            let logits = &mut *logits_ptr;
+            self.gpu_lm_head(&*(scratch_ptr as *const CudaSlice<f32>), &*lm_head_ptr, logits,
+                             self.spec.vocab_size, hidden_dim)?;
+        }
+
+        Ok(())
+    }
+
+    /// Is the batched prefill path live for this model right now?
+    /// (`INFERNIX_NO_PREFILL_BATCH=1` forces it off for A/B comparison.)
+    pub fn prefill_is_batched(&self) -> bool {
+        self.qwen35moe.is_none()
+            && std::env::var("INFERNIX_NO_PREFILL_BATCH").is_err()
+            && self.prefill_batched_eligible()
+    }
+
+    /// Run a full prompt prefill over positions `pos0 .. pos0+tokens.len()`.
+    ///
+    /// Dispatches to `forward_prefill_chunk` in `PREFILL_MAX_N`-token chunks
+    /// when the model is eligible, and to the per-token `forward` otherwise.
+    /// Either way `logits_buf` ends up holding the LAST token's logits and the
+    /// KV cache holds every position, so callers are interchangeable.
+    ///
+    /// This is the single entry point every prefill site should use — the REPL,
+    /// the server (`generate_sampled`) and the benchmark all previously
+    /// open-coded the per-token loop, which meant a batched path wired into one
+    /// of them silently did nothing for the other two.
+    pub fn prefill_prompt(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+        if tokens.is_empty() { return Ok(()); }
+        let hidden_dim = self.spec.hidden_size;
+        let is_qwen35moe = self.qwen35moe.is_some();
+
+        if DEBUG_TOKENS.load(Ordering::Relaxed) {
+            match self.prefill_batch_reject_reason() {
+                None => eprintln!("  [PREFILL] batched, {} columns per call", prefill_width()),
+                Some(why) => eprintln!("  [PREFILL] per-token — batched unavailable: {why}"),
+            }
+        }
+
+        if tokens.len() >= 2 && self.prefill_is_batched() {
+            // Diagnostic A/B: run BOTH paths over the same positions and report the
+            // logit delta. The per-token pass goes first so the batched pass ends up
+            // owning the KV cache (it overwrites every slot it reads, in order), which
+            // leaves the model in exactly the state the fast path would have produced.
+            // Off unless asked for; one env read per prompt, not per token.
+            if std::env::var("INFERNIX_PREFILL_VERIFY").is_ok() {
+                // `INFERNIX_PREFILL_N=1` narrows the batch to a single column. That
+                // isolates the two candidate error sources: at N=1 the column-packing
+                // and multi-column kernel indexing are inert, so whatever delta remains
+                // is purely the kernel swap (fused QKV / fused gate-up / fused
+                // down+residual vs uniform `gemv_*_mmvq_ncols_f32`). A delta that grows
+                // with N would instead point at the packing.
+                let width = prefill_width();
+                for (i, &tok) in tokens.iter().enumerate() {
+                    run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+                    self.forward(pos0 + i)?;
+                }
+                let reference = self.ctx.device_to_host(&self.logits_buf)
+                    .map_err(InfernixError::BackendError)?;
+
+                // Control run: the SAME per-token path, but with mmvq switched off so
+                // every GEMV falls through to the unified `gemv_bigrows_256_f32` family.
+                // Two independently written kernels for identical math, both believed
+                // correct — so the delta between them is this model's noise floor for
+                // "changed the kernel, not the math". Without this number, 0.4 on a
+                // logit is unjudgeable; with it, it either sits inside the floor or
+                // sticks out of it. `gpu_gemv` re-reads the var per call, so flipping
+                // it here takes effect immediately.
+                std::env::set_var("INFERNIX_NO_MMVQ", "1");
+                for (i, &tok) in tokens.iter().enumerate() {
+                    run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+                    self.forward(pos0 + i)?;
+                }
+                std::env::remove_var("INFERNIX_NO_MMVQ");
+                let control = self.ctx.device_to_host(&self.logits_buf)
+                    .map_err(InfernixError::BackendError)?;
+                report_logit_delta(&reference, &control, tokens.len(), "CONTROL mmvq vs no-mmvq");
+
+                let mut i = 0usize;
+                while i < tokens.len() {
+                    let end = (i + width).min(tokens.len());
+                    self.forward_prefill_chunk(&tokens[i..end], pos0 + i)?;
+                    i = end;
+                }
+                let batched = self.ctx.device_to_host(&self.logits_buf)
+                    .map_err(InfernixError::BackendError)?;
+                report_logit_delta(&reference, &batched, tokens.len(), &format!("mmvq vs batched N={width}"));
+                report_logit_delta(&control, &batched, tokens.len(), &format!("no-mmvq vs batched N={width}"));
+                return Ok(());
+            }
+
+            let width = prefill_width();
+            let mut i = 0usize;
+            while i < tokens.len() {
+                let end = (i + width).min(tokens.len());
+                self.forward_prefill_chunk(&tokens[i..end], pos0 + i)?;
+                i = end;
+            }
+            return Ok(());
+        }
+
+        for (i, &tok) in tokens.iter().enumerate() {
+            if is_qwen35moe {
+                self.qwen_token = tok;
+            } else {
+                run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+            }
+            self.forward(pos0 + i)?;
+        }
+        Ok(())
+    }
+
+    /// `gpu_gemv_mmvq_ncols` plus a named error when the format has no N-column
+    /// kernel. Eligibility already screened the formats, so a `false` here means
+    /// the screen and the dispatcher disagree — loud failure beats wrong output.
+    #[allow(clippy::too_many_arguments)]
+    fn ncols_gemm(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                  rows: usize, cols: usize, fmt: FfnFormat, ncols: usize,
+                  act_stride_bytes: u64, layer_idx: usize, what: &str) -> Result<()> {
+        if self.gpu_gemv_mmvq_ncols(weight, output, rows, cols, fmt, ncols, act_stride_bytes)? {
+            Ok(())
+        } else {
+            Err(InfernixError::BackendError(format!(
+                "layer {layer_idx} {what}: no ncols mmvq kernel for {fmt:?}")))
+        }
     }
 
     /// Check whether the model's dense-FFN layers are uniformly Q4_K with
@@ -8945,7 +9785,80 @@ impl LlamaGpuModel {
         self.generate_with_eos(tokens, max_new_tokens, &[2])
     }
 
+    /// Unsampled entry point — pure greedy argmax, no sampler, no grammar.
+    /// Kept as a thin delegate so every existing caller keeps the exact
+    /// on-device argmax path with zero added work.
     pub fn generate_with_eos(&mut self, tokens: &[u32], max_new_tokens: usize, eos_ids: &[u32]) -> Result<Vec<u32>> {
+        self.generate_sampled(tokens, max_new_tokens, eos_ids, None, None)
+    }
+
+    /// Pick the next token from the logits currently in `self.logits_buf`.
+    ///
+    /// Fast path (no sampler, or a sampler that is provably argmax-equivalent,
+    /// and no grammar): stays on the GPU via `gpu_argmax`, which downloads a
+    /// single i32. Only when the outcome can actually differ do we pay the
+    /// vocab-sized device-to-host copy. That keeps `inx run` and every greedy
+    /// caller at exactly the cost they had before sampling existed.
+    ///
+    /// `grammar` is taken by `&mut Option<..>` rather than `Option<&mut ..>`
+    /// so the loop can call this repeatedly: reborrowing an `Option<&mut dyn
+    /// Trait>` is invariant in the trait object's lifetime, which would pin
+    /// the first call's borrow for the whole function.
+    fn pick_next_token(
+        &mut self,
+        previous: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
+        grammar: &mut Option<&mut dyn crate::grammar::GrammarBackend>,
+    ) -> Result<u32> {
+        let needs_host = grammar.is_some() || sampler.is_some_and(|s| !s.is_greedy());
+        if !needs_host {
+            return self.gpu_argmax();
+        }
+
+        let mut logits = self.ctx.device_to_host(&self.logits_buf)
+            .map_err(|e| InfernixError::BackendError(format!("logits D2H: {}", e)))?;
+        // logits_buf can be padded past vocab_size; sampling must never be
+        // able to return an id the tokenizer cannot decode.
+        logits.truncate(self.spec.vocab_size);
+
+        // A grammar with no sampler still needs a sampler to carry the mask
+        // into an argmax, so fall back to an explicit greedy one.
+        let fallback;
+        let s = match sampler {
+            Some(s) => s,
+            None => {
+                fallback = crate::sampler::Sampler::from_params(
+                    crate::sampler::SamplingParams::greedy(),
+                );
+                &fallback
+            }
+        };
+
+        let id = match grammar.as_deref_mut() {
+            Some(g) => {
+                let id = s.sample_constrained(&mut logits, previous, Some(&mut *g)) as u32;
+                // Advance the FSM by what was actually sampled, otherwise the
+                // next mask is still the start-state mask.
+                g.accept_token_id(id);
+                id
+            }
+            None => s.sample_constrained(&mut logits, previous, None) as u32,
+        };
+        Ok(id)
+    }
+
+    /// Generate with optional sampling and optional grammar constraint.
+    ///
+    /// `sampler == None` means greedy; `grammar == None` means unconstrained.
+    /// Both `None` is byte-for-byte the old `generate_with_eos` behaviour.
+    pub fn generate_sampled(
+        &mut self,
+        tokens: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
+        mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+    ) -> Result<Vec<u32>> {
         let start = std::time::Instant::now();
         let hidden_dim = self.spec.hidden_size;
         let mut all_tokens = tokens.to_vec();
@@ -8967,24 +9880,21 @@ impl LlamaGpuModel {
         // missing that gate, so the SERVE path (which lands here through
         // `turbo::generate`) crashed on Ornith 35B while `inx run` (which
         // uses `embed_and_forward_graph` directly) succeeded. Fix 2026-07-07.
-        let is_qwen35moe = self.qwen35moe.is_some();
-        for (i, &tok) in tokens.iter().enumerate() {
-            let t0 = std::time::Instant::now();
-            if is_qwen35moe {
-                self.qwen_token = tok;
-            } else {
-                run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
-            }
-            self.forward(i)?;
-            if DEBUG_TOKENS.load(Ordering::Relaxed) {
-                let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                eprintln!("  [GEN] prefill[{}/{}] tok={} {:.3}ms", i, tokens.len(), tok, t_ms);
-            }
+        // Batched multi-token prefill (T-PrefBatch) when the model is eligible,
+        // per-token otherwise — `prefill_prompt` owns that decision so the
+        // REPL, the server and the benchmark cannot drift apart.
+        let pf0 = std::time::Instant::now();
+        self.prefill_prompt(tokens, 0)?;
+        if DEBUG_TOKENS.load(Ordering::Relaxed) {
+            let t_ms = pf0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("  [GEN] prefill {} tokens in {:.3}ms ({:.3}ms/tok)",
+                tokens.len(), t_ms, t_ms / tokens.len().max(1) as f64);
         }
 
-        // First token from prefill logits
-        // (gpu_argmax calls clone_dtoh which syncs the stream — no explicit sync needed)
-        let first = self.gpu_argmax()?;
+        // First token from prefill logits.
+        // (both the gpu_argmax and the host-sampling paths clone_dtoh, which
+        // syncs the stream — no explicit sync needed)
+        let first = self.pick_next_token(tokens, sampler, &mut grammar)?;
         all_tokens.push(first);
         self.total_tokens += 1;
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
@@ -9001,7 +9911,9 @@ impl LlamaGpuModel {
             let t0 = std::time::Instant::now();
             let tok = *all_tokens.last().unwrap();
             self.embed_and_forward_graph(tok, pos)?;
-            let next_token = self.gpu_argmax()?; // clone_dtoh in gpu_argmax syncs stream
+            // Penalties look at the whole sequence so far (prompt included),
+            // windowed by the sampler's repeat_last_n — same as llama.cpp.
+            let next_token = self.pick_next_token(&all_tokens, sampler, &mut grammar)?;
             let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
             all_tokens.push(next_token);
             self.total_tokens += 1;

@@ -2480,6 +2480,56 @@ extern "C" __global__ void fused_residual_rmsnorm(
     for (int d = tid; d < hidden_dim; d += blockDim.x)
         output[d] = hidden[d] * rms * norm_weight[d];
 }
+
+// Rows-batched form of the above: one block per row, grid=(n_rows,1,1).
+//
+// The batched prefill (forward_prefill_chunk) keeps its activations column-major
+// and contiguous, so row c is exactly [c*hidden_dim, (c+1)*hidden_dim). Offsetting
+// the three row-varying pointers by blockIdx.x therefore covers the whole chunk in
+// one launch instead of one launch per column. norm_weight is shared by every row
+// and is NOT offset.
+//
+// Math is identical to the single-row kernel above, including the reduction shape,
+// so a chunk of n rows produces the same values the n separate launches did.
+extern "C" __global__ void fused_residual_rmsnorm_rows(
+    float* __restrict__ output,
+    float* __restrict__ hidden,
+    const float* __restrict__ residual,
+    const float* __restrict__ norm_weight,
+    int hidden_dim, float eps
+) {
+    const long long row_off = (long long)blockIdx.x * (long long)hidden_dim;
+    float* __restrict__ h = hidden + row_off;
+    const float* __restrict__ r = residual + row_off;
+    float* __restrict__ o = output + row_off;
+
+    int tid = threadIdx.x;
+
+    for (int d = tid; d < hidden_dim; d += blockDim.x)
+        h[d] += r[d];
+    __syncthreads();
+
+    float ss = 0.0f;
+    for (int d = tid; d < hidden_dim; d += blockDim.x)
+        ss += h[d] * h[d];
+    for (int offset = 16; offset > 0; offset >>= 1)
+        ss += __shfl_down_sync(0xffffffff, ss, offset);
+    __shared__ float shared_ss[32];
+    int warp_id = tid / 32;
+    int lane_id = tid % 32;
+    if (lane_id == 0) shared_ss[warp_id] = ss;
+    __syncthreads();
+    if (warp_id == 0) {
+        ss = (lane_id < (blockDim.x + 31) / 32) ? shared_ss[lane_id] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1)
+            ss += __shfl_down_sync(0xffffffff, ss, offset);
+        if (lane_id == 0) shared_ss[0] = ss;
+    }
+    __syncthreads();
+    float rms = rsqrtf(shared_ss[0] / (float)hidden_dim + eps);
+    for (int d = tid; d < hidden_dim; d += blockDim.x)
+        o[d] = h[d] * rms * norm_weight[d];
+}
 "#;
 
 /// Fused SiLU+Mul — single kernel: output = silu(gate) * up.
@@ -4561,6 +4611,14 @@ extern "C" __global__ void gemv_q8_0_mmvq_q8_1_f32_radd(
 //   ncols             : live column count, 1..MMVQ_MAX_NCOLS
 //
 // Launch: grid = (rows,1,1)  block = (32, 2, 1)   (nwarps=2, blocks_per_iter=4)
+// Per-thread register array width (float tmp[MMVQ_MAX_NCOLS]) and the shared
+// reduction staging width. Must be >= PREFILL_MAX_N on the Rust side; the
+// batched prefill's eligibility screen assumes they match.
+//
+// Cost of raising it: MMVQ_MAX_NCOLS registers per thread, plus the cross-warp
+// reduction below iterates the FULL width rather than the live `ncols`, so a
+// short tail chunk pays for the unused lanes. The main accumulate loop does
+// honor `ncols`, which is where the time actually goes.
 #ifndef MMVQ_MAX_NCOLS
 #define MMVQ_MAX_NCOLS 8
 #endif

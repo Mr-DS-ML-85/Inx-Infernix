@@ -48,6 +48,10 @@ pub struct TokenizerWrapper {
     /// (the famous "给给给给…" TinyLlama symptom) when it's missing.
     /// llama.cpp respects the same flag in `src/llama-vocab.cpp` line 3303.
     auto_add_bos: bool,
+    /// Lazily-built `token_id -> emitted text` map for constrained decoding.
+    /// See [`TokenizerWrapper::vocab_map`]. Only populated if some request
+    /// actually asks for a grammar, so non-grammar users never pay for it.
+    vocab_text: std::sync::OnceLock<HashMap<u32, String>>,
 }
 
 impl TokenizerWrapper {
@@ -62,7 +66,7 @@ impl TokenizerWrapper {
 
         // Sidecar tokenizer.json carries its own BOS handling via post_processor;
         // we don't auto-inject. Caller passes `add_special=true` if they want BOS.
-        Ok(Self { backend: Backend::Bpe(tokenizer), bos_token_id, eos_token_id, auto_add_bos: false })
+        Ok(Self { backend: Backend::Bpe(tokenizer), bos_token_id, eos_token_id, auto_add_bos: false, vocab_text: Default::default() })
     }
 
     /// Build a tokenizer directly from GGUF metadata (no sidecar `tokenizer.json`).
@@ -114,7 +118,7 @@ impl TokenizerWrapper {
                 spm.n_tokens(), bos_token_id, eos_token_id, auto_add_bos
             );
 
-            return Ok(Self { backend: Backend::Spm(spm), bos_token_id, eos_token_id, auto_add_bos });
+            return Ok(Self { backend: Backend::Spm(spm), bos_token_id, eos_token_id, auto_add_bos, vocab_text: Default::default() });
         }
 
         // ── BPE path (gpt2-family — Qwen/Llama-3/Phi/SmolLM/…) ──────────────
@@ -233,7 +237,7 @@ impl TokenizerWrapper {
             tokens.len(), gguf.merges().map(|m| m.len()).unwrap_or(0), added_tokens.len(), auto_add_bos
         );
 
-        Ok(Self { backend: Backend::Bpe(tokenizer), bos_token_id, eos_token_id, auto_add_bos })
+        Ok(Self { backend: Backend::Bpe(tokenizer), bos_token_id, eos_token_id, auto_add_bos, vocab_text: Default::default() })
     }
 
     /// Load a tokenizer for a model with Ollama-style "just works" fallback:
@@ -322,11 +326,76 @@ impl TokenizerWrapper {
         self.eos_token_id
     }
 
+    /// Full stop-token set: the GGUF-declared EOS plus any chat-template
+    /// turn-end markers this tokenizer's vocab contains. Each `token_to_id`
+    /// lookup returns `None` on miss so we never falsely stop on a token the
+    /// loaded model doesn't emit. Used by the serve (`turbo::generate`) path
+    /// via `generate_with_eos`. Callers should also honour `INFERNIX_IGNORE_EOS`
+    /// upstream if they want to disable stopping entirely.
+    pub fn eos_token_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        if let Some(e) = self.eos_token_id { ids.push(e); }
+        for tok in &[
+            "<|im_end|>",          // ChatML (Qwen2/2.5/3, Qwen3.5/Ornith, Phi-4, OLMoE, many)
+            "<|endoftext|>",       // GPT-2 BPE family (OLMo, OLMoE)
+            "<|eot_id|>",          // Llama 3.x instruct
+            "<|end|>",             // Phi-3
+            "<end_of_turn>",       // Gemma 2/3
+            "<|EOT|>",             // DeepSeek-coder
+        ] {
+            if let Some(id) = self.token_to_id(tok) {
+                if !ids.contains(&id) { ids.push(id); }
+            }
+        }
+        ids
+    }
+
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         match &self.backend {
             Backend::Bpe(t) => t.token_to_id(token),
             Backend::Spm(spm) => spm.token_to_id(token),
         }
+    }
+
+    /// The exact text a single token contributes to the output string.
+    ///
+    /// This is deliberately NOT the raw vocab surface form. Byte-level BPE
+    /// stores ` world` as `Ġworld` and non-ASCII bytes as characters in the
+    /// `Ā`-`ſ` range; matching those against a grammar would compare the
+    /// model's internal alphabet to the user's, which is wrong. Running the
+    /// tokenizer's own decoder gives the real text.
+    ///
+    /// Special/control tokens (BOS, EOS, `<|im_end|>`, ...) decode to the
+    /// empty string. That is the correct answer, not a failure: they emit no
+    /// text and therefore cannot violate a grammar.
+    fn decode_token_text(&self, id: u32) -> String {
+        match &self.backend {
+            Backend::Bpe(t) => t.decode(&[id], true).unwrap_or_default(),
+            // NB: deliberately not `self.decode`, which strips a leading space
+            // to undo the phantom space `encode` prepends. That fixup is right
+            // for a whole sequence and wrong for a single token — it would
+            // report `▁the` as `the` and let the grammar accept a token that
+            // actually emits a space.
+            Backend::Spm(spm) => spm.decode(&[id]),
+        }
+    }
+
+    /// Full `token_id -> emitted text` map, for constrained decoding.
+    ///
+    /// The grammar engine needs to know what text each token id emits so it
+    /// can decide which ids are legal from the current grammar state.
+    ///
+    /// Built lazily and cached for the lifetime of the tokenizer: it is one
+    /// decode call per vocabulary entry (~150k on Qwen-class models), far too
+    /// expensive to redo per request, let alone per token.
+    pub fn vocab_map(&self) -> &std::collections::HashMap<u32, String> {
+        self.vocab_text.get_or_init(|| {
+            let n = match &self.backend {
+                Backend::Bpe(t) => t.get_vocab_size(true) as u32,
+                Backend::Spm(spm) => spm.n_tokens() as u32,
+            };
+            (0..n).map(|id| (id, self.decode_token_text(id))).collect()
+        })
     }
 }
 
@@ -723,5 +792,115 @@ mod spm_tests {
         // ids: ["▁the", "m"-byte, "T"] → " them" + "T" → " themT"
         let s = tk.decode(&[259, 3 + 0x6D, 264]);
         assert_eq!(s, " themT");
+    }
+}
+
+/// Byte-level BPE pre-tokenizer split behaviour.
+///
+/// These lock down the `Split{ pattern: Regex }` stage built in `from_gguf`.
+/// That stage runs on whichever regex engine the `tokenizers` crate was
+/// compiled against, and we deliberately build it against `fancy-regex`
+/// (pure Rust) rather than the default `onig` (Oniguruma, C). All three
+/// patterns in `pretokenizer_regex` use the negative lookahead `\s+(?!\S)`,
+/// which the plain `regex` crate cannot express at all — so the engine choice
+/// is load-bearing, not cosmetic, and a silent behaviour change here would
+/// corrupt every token ID downstream while still "working".
+///
+/// The cases below are the ones where engines actually diverge: lookahead at
+/// end-of-input, trailing runs of spaces, case-insensitive contraction groups,
+/// CRLF handling, and the single-digit vs grouped-digit distinction that
+/// separates the Qwen2 and Llama-3 patterns.
+#[cfg(test)]
+mod pretokenizer_tests {
+    use super::pretokenizer_regex;
+    use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+    use tokenizers::{PreTokenizedString, PreTokenizer, SplitDelimiterBehavior};
+
+    /// Apply one family's regex the same way `from_gguf` wires it up
+    /// (`behavior: Isolated`, `invert: false`) and return the pieces.
+    ///
+    /// `SplitPattern::Regex` is mandatory here: `impl From<&str> for
+    /// SplitPattern` yields `SplitPattern::String`, a LITERAL match, which
+    /// would quietly turn every assertion below into a no-op test of the
+    /// wrong code path.
+    fn split_with(pre: &str, text: &str) -> Vec<String> {
+        let pattern = SplitPattern::Regex(pretokenizer_regex(pre).to_string());
+        let split = Split::new(pattern, SplitDelimiterBehavior::Isolated, false)
+            .expect("pretokenizer regex must compile on the active engine");
+        let mut s = PreTokenizedString::from(text);
+        split.pre_tokenize(&mut s).expect("pre_tokenize");
+        s.get_splits(
+            tokenizers::OffsetReferential::Original,
+            tokenizers::OffsetType::Byte,
+        )
+        .into_iter()
+        .map(|(piece, _, _)| piece.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn qwen2_splits_single_digits() {
+        // `\p{N}` (not `\p{N}{1,3}`) is what distinguishes QWEN2 from LLAMA3:
+        // every digit must land in its own piece.
+        assert_eq!(split_with("qwen2", "1234"), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn llama3_groups_digits_in_threes() {
+        // `\p{N}{1,3}` is greedy and leftmost, so 1234 is 123 + 4, NOT 1 + 234.
+        assert_eq!(split_with("llama3", "1234"), ["123", "4"]);
+    }
+
+    #[test]
+    fn gpt2_runs_digits_together() {
+        // GPT-2 uses ` ?\p{N}+` — an unbounded greedy run.
+        assert_eq!(split_with("gpt-2", "1234"), ["1234"]);
+    }
+
+    #[test]
+    fn trailing_whitespace_lookahead() {
+        // `\s+(?!\S)` is the negative-lookahead branch. With three trailing
+        // spaces and nothing after them, the whole run is one piece; the
+        // preceding word must not absorb any of it.
+        assert_eq!(split_with("qwen2", "hi   "), ["hi", "   "]);
+    }
+
+    #[test]
+    fn interior_space_attaches_to_following_word() {
+        // Here `(?!\S)` FAILS (a non-space follows), so the alternation falls
+        // through to `[^\r\n\p{L}\p{N}]?\p{L}+`, which pulls the single leading
+        // space into the next word. This is the case that most often differs
+        // between a correct and an incorrect engine port.
+        assert_eq!(split_with("qwen2", "hi there"), ["hi", " there"]);
+    }
+
+    #[test]
+    fn contractions_are_case_insensitive_for_qwen2() {
+        // `(?i:'s|...)` — uppercase must split identically to lowercase.
+        assert_eq!(split_with("qwen2", "it's"), ["it", "'s"]);
+        assert_eq!(split_with("qwen2", "IT'S"), ["IT", "'S"]);
+    }
+
+    #[test]
+    fn gpt2_contractions_are_case_sensitive() {
+        // GPT2 has no `(?i:)` wrapper, so "'S" must NOT match the contraction
+        // branch. It falls to ` ?[^\s\p{L}\p{N}]+` for the apostrophe, leaving
+        // "S" as its own letter run.
+        assert_eq!(split_with("gpt-2", "IT'S"), ["IT", "'", "S"]);
+    }
+
+    #[test]
+    fn crlf_newlines_group() {
+        // `\s*[\r\n]+` must swallow the CR and the LF together rather than
+        // emitting them separately.
+        assert_eq!(split_with("qwen2", "a\r\nb"), ["a", "\r\n", "b"]);
+    }
+
+    #[test]
+    fn unknown_pre_falls_back_to_gpt2() {
+        assert_eq!(
+            split_with("some-unreleased-arch", "1234"),
+            split_with("gpt-2", "1234")
+        );
     }
 }

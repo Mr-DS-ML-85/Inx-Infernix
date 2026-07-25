@@ -350,6 +350,30 @@ where
     }
 }
 
+/// A constrained-decoding request, carried as plain data.
+///
+/// This is deliberately a *spec*, not a compiled grammar: `infernix-core` has
+/// no dependency on the engine, and compiling a grammar needs the tokenizer
+/// vocabulary, which only the engine has. `infernix_engine::grammar` turns one
+/// of these into a `Box<dyn GrammarBackend>` at request-admission time.
+///
+/// Maps from the OpenAI `response_format` field and the vLLM/SGLang
+/// `guided_json` / `guided_regex` / `guided_grammar` extensions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum GrammarSpec {
+    /// `response_format: {"type": "json_object"}` — any syntactically valid
+    /// JSON value.
+    JsonObject,
+    /// `response_format: {"type": "json_schema", ...}` — payload is the
+    /// serialized schema.
+    JsonSchema(String),
+    /// vLLM / SGLang `guided_regex`.
+    Regex(String),
+    /// llama.cpp-compatible GBNF source (`--grammar` / `guided_grammar`).
+    Gbnf(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestContext {
     pub request_id: String,
@@ -380,6 +404,10 @@ pub struct RequestContext {
     pub stop: Option<Vec<String>>,
     pub stream: bool,
     pub lora_adapter: Option<String>,
+    /// Constrained decoding (SGLang §4 structured output). `None` = free
+    /// generation, which is the zero-overhead path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar: Option<GrammarSpec>,
 }
 
 impl Default for RequestContext {
@@ -404,6 +432,7 @@ impl Default for RequestContext {
             stop: None,
             stream: false,
             lora_adapter: None,
+            grammar: None,
         }
     }
 }

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -133,7 +134,11 @@ pub struct GgufReader {
     pub n_kv: u64,
     pub metadata: HashMap<String, MetadataValue>,
     pub tensors: HashMap<String, TensorInfo>,
-    mmap: Mmap,
+    // Arc-wrapped so callers (llama_cuda's `HostBytes::Mapped` variant) can
+    // hold a shared reference to the mmap without ferrying the whole
+    // GgufReader around. Existing `&self.mmap[start..end]` slice sites still
+    // work because `Arc<Mmap>: Deref<Target=Mmap>` and `Mmap: Deref<Target=[u8]>`.
+    mmap: Arc<Mmap>,
     data_offset: usize,
 }
 
@@ -145,8 +150,8 @@ impl GgufReader {
             format!("Cannot open {}: {}", path.display(), e)
         ))?;
 
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?;
+        let mmap = Arc::new(unsafe { Mmap::map(&file) }
+            .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?);
 
         let mut reader = std::io::Cursor::new(&mmap[..]);
 
@@ -279,6 +284,32 @@ impl GgufReader {
         self.metadata.get(key).and_then(|v| v.as_f32())
     }
 
+    /// Get a metadata array as `Vec<i32>`. Accepts any integer element type
+    /// (Uint8/Int8/…/Int64) and truncates to i32. Returns `None` if the key
+    /// is missing OR the value isn't an Array. Used by qwen35moe for
+    /// `rope.dimension_sections` (a length-4 array) and by hybrid arches for
+    /// `attention.recurrent_layers` (per-layer boolean-as-int mask).
+    pub fn get_array_i32(&self, key: &str) -> Option<Vec<i32>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Array(arr) => {
+                let out: Vec<i32> = arr.iter().filter_map(|v| match v {
+                    MetadataValue::Uint8(x)  => Some(*x as i32),
+                    MetadataValue::Int8(x)   => Some(*x as i32),
+                    MetadataValue::Uint16(x) => Some(*x as i32),
+                    MetadataValue::Int16(x)  => Some(*x as i32),
+                    MetadataValue::Uint32(x) => Some(*x as i32),
+                    MetadataValue::Int32(x)  => Some(*x),
+                    MetadataValue::Uint64(x) => Some(*x as i32),
+                    MetadataValue::Int64(x)  => Some(*x as i32),
+                    MetadataValue::Bool(b)   => Some(if *b { 1 } else { 0 }),
+                    _ => None,
+                }).collect();
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// Get raw tensor bytes (mmap'd, zero-copy).
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let info = self.tensors.get(name)
@@ -291,6 +322,40 @@ impl GgufReader {
             ));
         }
         Ok(&self.mmap[start..end])
+    }
+
+    /// Byte range in the mmap for a tensor: `Ok((start, end))`.
+    /// Same math as `tensor_bytes` but exposes the raw offsets so callers can
+    /// slice the shared mmap themselves (used by the GPU loader's zero-copy
+    /// `HostBytes::Mapped` variant).
+    pub fn tensor_range(&self, name: &str) -> Result<(usize, usize)> {
+        let info = self.tensors.get(name)
+            .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
+        let start = self.data_offset + info.offset as usize;
+        let end = start + info.n_bytes;
+        if end > self.mmap.len() {
+            return Err(InfernixError::GgufParseError(
+                format!("Tensor {name} extends beyond file")
+            ));
+        }
+        Ok((start, end))
+    }
+
+    /// Shared handle to the underlying mmap. Cheap `Arc::clone`. The GPU loader
+    /// holds this alongside the (start, end) tuple to keep the mapping alive
+    /// after `GgufReader` is dropped.
+    pub fn mmap_arc(&self) -> Arc<Mmap> {
+        Arc::clone(&self.mmap)
+    }
+
+    /// Owned copy of a tensor's raw bytes. Used by paths that need to release
+    /// the mmap back-pressure early (e.g. the CPU-MoE per-expert marshaller
+    /// wants to drop the mmap span after copying the expert weight slab into
+    /// a rayon-friendly heap allocation). Simple `to_vec()` — the "release"
+    /// in the name refers to the caller being free to drop the GgufReader
+    /// after this call.
+    pub fn tensor_bytes_owned_release(&self, name: &str) -> Result<Vec<u8>> {
+        Ok(self.tensor_bytes(name)?.to_vec())
     }
 
     /// Load a tensor as f32 (dequantized if needed).

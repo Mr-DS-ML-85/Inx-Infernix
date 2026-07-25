@@ -22,6 +22,8 @@ use infernix_model::{GgufReader, TokenizerWrapper};
 use crate::backend::{Backend, TokenStream};
 #[cfg(feature = "cuda")]
 use crate::llama_cuda::LlamaGpuModel;
+#[cfg(feature = "cuda")]
+use crate::sampler::{Sampler, SamplingParams};
 
 /// GPU backend with custom quantized GEMV kernels (no cuBLAS).
 #[cfg(feature = "cuda")]
@@ -106,7 +108,35 @@ impl Backend for TurboBackend {
         // the chat completion API runs to `max_tokens` and the response keeps
         // emitting "Human: ..." continuation patterns past the assistant turn.
         let eos_ids = tokenizer.eos_token_ids();
-        let all_token_ids = model.generate_with_eos(&prompt_ids, request.max_tokens, &eos_ids)?;
+
+        // Sampling. Every per-request knob (temperature / top_p / top_k /
+        // min_p / typical_p / penalties / repeat_last_n / seed) reaches the
+        // decode loop through here. Before this the serve path called
+        // `generate_with_eos`, which is hardcoded greedy, so all of them were
+        // silently dropped. `Sampler::is_greedy()` keeps the on-device argmax
+        // fast path when the request does not actually ask for sampling.
+        let sampler = Sampler::from_params(SamplingParams::from_request(request));
+
+        // Structured output (SGLang §4). The vocab map is only built when a
+        // grammar was actually requested, and the tokenizer caches it, so
+        // non-grammar requests pay nothing. An unsupported grammar kind is a
+        // hard error — quietly applying a weaker constraint than the caller
+        // asked for would produce output that looks conformant and is not.
+        let mut grammar = match request.grammar.as_ref() {
+            Some(spec) => Some(
+                crate::grammar::compile(spec, tokenizer.vocab_map())
+                    .map_err(InfernixError::InvalidRequest)?,
+            ),
+            None => None,
+        };
+
+        let all_token_ids = model.generate_sampled(
+            &prompt_ids,
+            request.max_tokens,
+            &eos_ids,
+            Some(&sampler),
+            grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend),
+        )?;
 
         // Extract the newly-generated ids. Per-token detokenize happens in the
         // TokenOutput loop below, so we do NOT decode the whole span here — a

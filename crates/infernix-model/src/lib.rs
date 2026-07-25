@@ -13,3 +13,6 @@ pub use gguf::GgufReader;
 pub use safetensors::{SafeTensorsFile, SafeTensorsLoader};
 pub use registry::{ModelArch, ModelType, ModelConfig, ModelRegistry};
 pub use tokenizer::TokenizerWrapper;
+// Re-export so downstream crates can write `infernix_model::Mmap` for the
+// zero-copy `HostBytes::Mapped` variant in the GPU loader.
+pub use memmap2::Mmap;
