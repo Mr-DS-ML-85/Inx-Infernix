@@ -486,6 +486,8 @@ interesting the technique is.
 | ~~2~~ | ~~FutureMap-style CPU/GPU overlap~~ | SGLang 3.2 | **measured moot: `decode_real` == `graph_raw`, CPU is already fully hidden (see 4.1)** | medium |
 | 1b | Q5_0 gate/up kernel routing + mmvq fused gate+up | own gap, see 4.1 | **DONE — tg128 280 -> 408 (routing) -> ~430 tok/s (fused mmvq), +54% cumulative measured** | low |
 | 1c | Lane-parallel decode attention (`_v2`) | own gap, see 4.1 | **DONE — kernel 10.46 -> 5.47 us (1.91x), tg128 ~437 -> ~463 tok/s, +5.9% measured (6/6 A/B pairs)** | low |
+| 1d | 4 rows in flight in the Q5_0 LM head | own gap, see 4.1 | **DONE — kernel 456 -> 384 us (205 -> 244 GB/s, 90% of roof), +2.7% measured (5/6 A/B pairs), bit-exact** | low |
+| 1e | Fuse the small-kernel soup (quantize_q8_1 into norms, add_f32, RoPE/cache-store) | own gap, see 4.1 | ~17% of decode GPU time at the ~1 us launch floor | medium |
 | 3 | CUDA graph bucket ladder + pad-to-bucket | SGLang 3.1 + vLLM 2.2 | removes per-launch CPU cost | medium |
 | ~~4~~ | ~~Raise `MMVQ_MAX_NCOLS` past 8~~ | llama.cpp 1.2 | **tried: no gain, reverted (see 1.2 "Step 2 result")** | low |
 | 5 | Unified token-budget scheduler | vLLM 2.1 | enables chunked prefill and continuous batching at once | medium |
@@ -676,6 +678,48 @@ decode GPU time.** Cumulative decode 279.9 -> ~463 tok/s.
 A/B lever: `INFERNIX_NO_FA_V2=1` → v1. The launcher also falls back to v1 if
 `flash_attn_decode_pos_f16kv_v2` is missing from the module, so a stale PTX
 cache costs speed, never correctness.
+
+### Resolved: 4 rows in flight in the Q5_0 LM head
+
+With attention fixed, `gemv_q5_0_lmhead` became the #2 decode kernel (25.7%,
+456 us median for 93.6 MB = 205 GB/s = 75% of roof) — notably *worse* than the
+fused gate+up sitting right next to it at 87%. An earlier note in
+llama_cuda.rs claimed 81%; the honest re-measurement is 75%.
+
+Same root cause as the attention kernel, in different clothing: not enough
+bytes in flight per warp.
+
+1. `if (row >= rows) break;` gave the row loop an unknown trip count, so nvcc
+   could neither unroll it nor software-pipeline row r+1's loads underneath
+   row r's reduction. Hoisting the bound into an `r_end` computed before the
+   loop restores both.
+2. One row is only `22*num_blocks` bytes per warp — 616 B at cols=896 — and
+   each row ends in a 5-step dependent shfl chain. Retiring FOUR rows per
+   iteration with four independent accumulators quadruples in-flight bytes and
+   lets the four reduction chains interleave. The four rows are adjacent in
+   memory, so locality improves too.
+
+Verification here is stronger and cheaper than for attention: the per-row
+accumulation order is unchanged, so the result must be **bit-exact**, and
+greedy output over 160 tokens is byte-identical. When a change is a pure
+scheduling rearrangement, demand bit-identity — reserve the f64-reference
+machinery for changes that genuinely reassociate sums.
+
+Measured: kernel **456 -> 384 us median (205 -> 244 GB/s, 75% -> 90% of
+peak)**; end to end tg128 graph_raw over 6 alternating A/B pairs in both
+orders, 464.5 vs 452.5 mean, new won 5/6, **+2.7%**.
+
+### Where decode stands after both fixes
+
+Every large GEMV is now within 10-17% of the 272 GB/s roof — lmhead 90%,
+gate+up 87%, Q6_K down_proj 83%, Q4_K 83%. There is no longer a single fat
+kernel to fix. The remaining structural cost is the **small-kernel soup**:
+`quantize_q8_1` (108 launches/token, ~110 us), `add_f32` (60/token, ~60 us),
+`rms_norm` + `fused_residual_rmsnorm` (~124 us), the two RoPE/cache-store
+kernels (~50 us) and `store_to_cache_pos` (~21 us) — together ~17% of decode
+GPU time in kernels that each move almost nothing and run at the ~1 us
+launch floor. That is a fusion problem (items K1/K5), not a bandwidth problem,
+and it is the correct next target.
 
 ## Deliberately not ported
 
