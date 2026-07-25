@@ -295,17 +295,41 @@ pub struct Qwen35MoeLayer {
     /// Attention variant (linear-Gated-DeltaNet vs standard softmax).
     pub variant: Qwen35MoeAttnVariant,
 
-    // MoE FFN — every layer has both routed and shared.
-    /// Router projection for routed experts. Source: qwen35moe.cpp:98.
-    pub ffn_gate_inp: CudaSlice<f32>,
-    /// Shared expert scalar gate (sigmoid-gated). Source: qwen35moe.cpp:103.
-    pub ffn_gate_inp_shexp: CudaSlice<f32>,
-    /// Shared expert gate-projection. Source: qwen35moe.cpp:104.
-    pub ffn_gate_shexp: QWeight,
-    /// Shared expert up-projection. Source: qwen35moe.cpp:105.
-    pub ffn_up_shexp: QWeight,
-    /// Shared expert down-projection. Source: qwen35moe.cpp:106.
-    pub ffn_down_shexp: QWeight,
+    /// FFN sub-block — routed MoE (35B) or plain dense SwiGLU (9B).
+    pub ffn: Qwen35Ffn,
+}
+
+/// The two FFN shapes this arch family ships with.
+///
+/// Both members read the same `post_attention_norm` output and both add their
+/// result into the residual; only the middle differs. Modelling it as an enum
+/// rather than `Option`-ing the five MoE fields keeps "dense has no router" a
+/// compile-time fact instead of a runtime `unwrap` that would fire deep in the
+/// per-token forward.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub enum Qwen35Ffn {
+    /// Plain SwiGLU: `down(silu(gate.x) * up.x)`. Ornith-1.0-9B (n_ff=12288).
+    /// All three live on the GPU — at 9B there is nothing to offload.
+    Dense {
+        gate: QWeight,
+        up: QWeight,
+        down: QWeight,
+    },
+    /// Routed top-k experts (host RAM) + a sigmoid-gated shared expert (GPU).
+    /// Ornith-1.0-35B: 256 experts, top-8.
+    Moe {
+        /// Router projection for routed experts. Source: qwen35moe.cpp:98.
+        ffn_gate_inp: CudaSlice<f32>,
+        /// Shared expert scalar gate (sigmoid-gated). Source: qwen35moe.cpp:103.
+        ffn_gate_inp_shexp: CudaSlice<f32>,
+        /// Shared expert gate-projection. Source: qwen35moe.cpp:104.
+        ffn_gate_shexp: QWeight,
+        /// Shared expert up-projection. Source: qwen35moe.cpp:105.
+        ffn_up_shexp: QWeight,
+        /// Shared expert down-projection. Source: qwen35moe.cpp:106.
+        ffn_down_shexp: QWeight,
+    },
 }
 
 /// Variant: linear-attn (Gated DeltaNet) vs standard softmax attention.
@@ -476,10 +500,15 @@ pub struct Qwen35Dims {
     pub head_k_dim: usize,    // 128 (== S_v in the GDN kernel)
     pub n_v_heads: usize,     // 32  (== H_v in the GDN kernel)
     pub head_v_dim: usize,    // 128
-    // ── MoE FFN ──
-    pub n_ff_exp: usize,      // 512  routed-expert intermediate
-    pub n_ff_shexp: usize,    // 512  shared-expert intermediate
-    pub n_expert: usize,      // 256
+    // ── FFN ──
+    /// Dense FFN intermediate width (`feed_forward_length`). Non-zero only on
+    /// the dense members of this family (e.g. Ornith-1.0-9B: 12288), where each
+    /// layer carries plain `ffn_gate/ffn_up/ffn_down` instead of experts.
+    pub n_ff: usize,
+    pub n_ff_exp: usize,      // 512  routed-expert intermediate (MoE only)
+    pub n_ff_shexp: usize,    // 512  shared-expert intermediate (MoE only)
+    /// 0 = dense FFN. Non-zero = routed MoE (Ornith-1.0-35B: 256).
+    pub n_expert: usize,
     pub n_expert_used: usize, // 8
     // ── Misc ──
     pub rms_eps: f32,
@@ -497,36 +526,51 @@ pub struct Qwen35RoutedExperts {
 
 #[cfg(feature = "cuda")]
 impl Qwen35Dims {
-    /// Resolve every dimension from GGUF metadata. Keys use the `qwen35moe.*`
-    /// namespace (the only arch in this family inx loads today). Falls back to
-    /// the confirmed Ornith-1.0-35B values when a key is absent so a slightly
-    /// trimmed GGUF still loads.
+    /// Resolve every dimension from GGUF metadata.
+    ///
+    /// The key namespace is taken from `general.architecture`, NOT hardcoded.
+    /// GGUF prefixes every hyperparameter with the architecture string, and
+    /// this family ships under at least two of them — `qwen35moe` for the
+    /// Ornith-1.0-35B MoE and `qwen35` for the dense 9B. Hardcoding one prefix
+    /// made every lookup on the other model miss and silently fall through to
+    /// the defaults below, so a 4096-wide 32-layer dense model was loaded as a
+    /// 2048-wide 40-layer MoE: wrong on every dimension, and the first symptom
+    /// was a missing-tensor error many steps removed from the cause.
+    ///
+    /// The fallbacks remain (a trimmed GGUF still loads) but they are now only
+    /// reachable for a genuinely absent key, not for a namespace mismatch.
     pub fn from_gguf(gguf: &GgufReader) -> Self {
-        let g = |k: &str, d: usize| gguf.get_usize(k).filter(|&v| v > 0).unwrap_or(d);
-        let n_embd      = g("qwen35moe.embedding_length", 2048);
-        let n_layer     = g("qwen35moe.block_count", 40);
-        let head_dim    = g("qwen35moe.attention.key_length", 256);
-        let n_head      = g("qwen35moe.attention.head_count", 16);
-        let n_head_kv   = g("qwen35moe.attention.head_count_kv", 2);
+        let arch = gguf.architecture();
+        let g = |k: &str, d: usize| gguf.get_usize(&format!("{arch}.{k}"))
+            .filter(|&v| v > 0).unwrap_or(d);
+        let n_embd      = g("embedding_length", 2048);
+        let n_layer     = g("block_count", 40);
+        let head_dim    = g("attention.key_length", 256);
+        let n_head      = g("attention.head_count", 16);
+        let n_head_kv   = g("attention.head_count_kv", 2);
         // Rotary dim: sum of the 4 IM-RoPE sections * 2 (pairs → dims), or the
         // explicit rope.dimension_count. Ornith: 64.
-        let rope_dim    = g("qwen35moe.rope.dimension_count", 64);
+        let rope_dim    = g("rope.dimension_count", 64);
         // DeltaNet sizes — note llama.cpp reuses the SSM_* metadata slots.
-        let d_conv      = g("qwen35moe.ssm.conv_kernel", 4);
-        let value_dim   = g("qwen35moe.ssm.inner_size", 4096);
-        let head_k_dim  = g("qwen35moe.ssm.state_size", 128);   // == S_v
-        let n_v_heads   = g("qwen35moe.ssm.time_step_rank", 32); // == H_v
-        let n_k_heads   = g("qwen35moe.ssm.group_count", 16);    // == H_k
+        let d_conv      = g("ssm.conv_kernel", 4);
+        let value_dim   = g("ssm.inner_size", 4096);
+        let head_k_dim  = g("ssm.state_size", 128);   // == S_v
+        let n_v_heads   = g("ssm.time_step_rank", 32); // == H_v
+        let n_k_heads   = g("ssm.group_count", 16);    // == H_k
         let head_v_dim  = head_k_dim;                             // 128
         let key_dim     = n_k_heads * head_k_dim;                // 2048
         let conv_dim    = key_dim * 2 + value_dim;               // 8192
-        let n_ff_exp    = g("qwen35moe.expert_feed_forward_length", 512);
-        let n_ff_shexp  = g("qwen35moe.expert_shared_feed_forward_length", 512);
-        let n_expert    = g("qwen35moe.expert_count", 256);
-        let n_expert_used = g("qwen35moe.expert_used_count", 8);
-        let rms_eps = gguf.get_f32("qwen35moe.attention.layer_norm_rms_epsilon")
+        let n_ff        = g("feed_forward_length", 0);
+        let n_ff_exp    = g("expert_feed_forward_length", 0);
+        let n_ff_shexp  = g("expert_shared_feed_forward_length", 0);
+        // Absent expert_count means DENSE, so the default here must be 0 — a
+        // non-zero default would send a dense model down the routed-MoE loader
+        // looking for `ffn_gate_inp.weight` that does not exist.
+        let n_expert    = g("expert_count", 0);
+        let n_expert_used = g("expert_used_count", if n_expert > 0 { 8 } else { 0 });
+        let rms_eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-6);
-        let rope_freq_base = gguf.get_f32("qwen35moe.rope.freq_base").unwrap_or(1e7);
+        let rope_freq_base = gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1e7);
         Self {
             n_embd,
             vocab: gguf.vocab_size(),
@@ -536,10 +580,16 @@ impl Qwen35Dims {
             rope_dim,
             conv_dim, d_conv, key_dim, value_dim,
             n_k_heads, head_k_dim, n_v_heads, head_v_dim,
-            n_ff_exp, n_ff_shexp, n_expert, n_expert_used,
+            n_ff, n_ff_exp, n_ff_shexp, n_expert, n_expert_used,
             rms_eps, rope_freq_base,
         }
     }
+
+    /// True when this model has plain per-layer `ffn_gate/up/down` rather than
+    /// routed experts. Drives both the loader and the FFN sub-block of the
+    /// forward.
+    #[inline]
+    pub fn is_dense_ffn(&self) -> bool { self.n_expert == 0 }
 }
 
 /// Cached `INX_DBG` flag. The env var is read exactly once (first call) and the
@@ -1839,8 +1889,13 @@ impl ArchVariant {
                 Some(load_q("output.weight")?)
             } else { None };
 
-        let n_layer_total = gguf.get_usize("qwen35moe.block_count").unwrap_or(0);
+        // Key namespace comes from the GGUF's own arch string — this family
+        // ships as both `qwen35` (dense 9B) and `qwen35moe` (35B), and a
+        // hardcoded prefix silently yields 0 layers on the other one.
+        let n_layer_total = gguf.get_usize(&format!("{}.block_count", gguf.architecture()))
+            .unwrap_or(0);
         let n_layer_trunk = n_layer_total.saturating_sub(self.n_layer_nextn as usize);
+        let dense_ffn = Qwen35Dims::from_gguf(gguf).is_dense_ffn();
 
         let mut layers: Vec<Qwen35MoeLayer> = Vec::with_capacity(n_layer_trunk);
         for il in 0..n_layer_trunk {
@@ -1851,13 +1906,24 @@ impl ArchVariant {
             let attn_norm           = load_f(&format!("{p}.attn_norm.weight"))?;
             let post_attention_norm = load_f(&format!("{p}.post_attention_norm.weight"))?;
 
-            // MoE — routed router weights + shared expert.
-            // Routed-expert WEIGHTS skipped: they need --n-cpu-moe offload.
-            let ffn_gate_inp        = load_f(&format!("{p}.ffn_gate_inp.weight"))?;
-            let ffn_gate_inp_shexp  = load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
-            let ffn_gate_shexp      = load_q(&format!("{p}.ffn_gate_shexp.weight"))?;
-            let ffn_up_shexp        = load_q(&format!("{p}.ffn_up_shexp.weight"))?;
-            let ffn_down_shexp      = load_q(&format!("{p}.ffn_down_shexp.weight"))?;
+            // FFN. Dense members carry gate/up/down; MoE members carry the
+            // router + shared expert here and the routed-expert WEIGHTS are
+            // skipped by this probe (they need --n-cpu-moe offload).
+            let ffn = if dense_ffn {
+                Qwen35Ffn::Dense {
+                    gate: load_q(&format!("{p}.ffn_gate.weight"))?,
+                    up:   load_q(&format!("{p}.ffn_up.weight"))?,
+                    down: load_q(&format!("{p}.ffn_down.weight"))?,
+                }
+            } else {
+                Qwen35Ffn::Moe {
+                    ffn_gate_inp:       load_f(&format!("{p}.ffn_gate_inp.weight"))?,
+                    ffn_gate_inp_shexp: load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+                    ffn_gate_shexp:     load_q(&format!("{p}.ffn_gate_shexp.weight"))?,
+                    ffn_up_shexp:       load_q(&format!("{p}.ffn_up_shexp.weight"))?,
+                    ffn_down_shexp:     load_q(&format!("{p}.ffn_down_shexp.weight"))?,
+                }
+            };
 
             let variant = if is_recr {
                 Qwen35MoeAttnVariant::LinearGdn {
@@ -1882,16 +1948,7 @@ impl ArchVariant {
                 }
             };
 
-            layers.push(Qwen35MoeLayer {
-                attn_norm,
-                post_attention_norm,
-                variant,
-                ffn_gate_inp,
-                ffn_gate_inp_shexp,
-                ffn_gate_shexp,
-                ffn_up_shexp,
-                ffn_down_shexp,
-            });
+            layers.push(Qwen35MoeLayer { attn_norm, post_attention_norm, variant, ffn });
         }
 
         ctx.sync().map_err(|e| format!("final sync: {e}"))?;
@@ -3838,15 +3895,27 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn from_gguf_qwen35moe(gguf: &GgufReader, ctx: CudaContextWrapper) -> Result<Self> {
         let dims = Qwen35Dims::from_gguf(gguf);
-        let arch_variant = ArchVariant::from_arch("qwen35moe", gguf);
+        // Pass the GGUF's own architecture string, not a literal. `from_arch`
+        // builds every key as `{arch}.{name}`, so a hardcoded "qwen35moe" made
+        // `block_count` miss on a `qwen35` model, leaving `is_recr_per_layer`
+        // EMPTY — and the `.unwrap_or(true)` at each use then classified every
+        // layer as recurrent, quietly skipping the standard-attention layers
+        // this arch has every `full_attention_interval`-th block.
+        let arch_variant = ArchVariant::from_arch(gguf.architecture(), gguf);
+        let dense_ffn = dims.is_dense_ffn();
         let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
         if !quiet {
-            eprintln!("[qwen35moe] L1 load — n_embd={} vocab={} n_layer={} \
-                       head_dim={} n_head={}/{}kv conv_dim={} value_dim={} key_dim={} \
-                       experts={}x top{} ff_exp={} ff_shexp={}",
+            eprint!("[qwen35] L1 load — arch={} n_embd={} vocab={} n_layer={} \
+                     head_dim={} n_head={}/{}kv conv_dim={} value_dim={} key_dim={}",
+                gguf.architecture(),
                 dims.n_embd, dims.vocab, dims.n_layer, dims.head_dim, dims.n_head,
-                dims.n_head_kv, dims.conv_dim, dims.value_dim, dims.key_dim,
-                dims.n_expert, dims.n_expert_used, dims.n_ff_exp, dims.n_ff_shexp);
+                dims.n_head_kv, dims.conv_dim, dims.value_dim, dims.key_dim);
+            if dense_ffn {
+                eprintln!(" ffn=dense n_ff={}", dims.n_ff);
+            } else {
+                eprintln!(" experts={}x top{} ff_exp={} ff_shexp={}",
+                    dims.n_expert, dims.n_expert_used, dims.n_ff_exp, dims.n_ff_shexp);
+            }
         }
 
         // ── Arch-gated kernels (mirror the from_gguf block we skipped) ──
@@ -3908,11 +3977,21 @@ impl LlamaGpuModel {
 
             let attn_norm           = load_f(&format!("{p}.attn_norm.weight"))?;
             let post_attention_norm = load_f(&format!("{p}.post_attention_norm.weight"))?;
-            let ffn_gate_inp        = load_f(&format!("{p}.ffn_gate_inp.weight"))?;
-            let ffn_gate_inp_shexp  = load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
-            let ffn_gate_shexp      = load_q(&format!("{p}.ffn_gate_shexp.weight"))?;
-            let ffn_up_shexp        = load_q(&format!("{p}.ffn_up_shexp.weight"))?;
-            let ffn_down_shexp      = load_q(&format!("{p}.ffn_down_shexp.weight"))?;
+            let ffn = if dense_ffn {
+                Qwen35Ffn::Dense {
+                    gate: load_q(&format!("{p}.ffn_gate.weight"))?,
+                    up:   load_q(&format!("{p}.ffn_up.weight"))?,
+                    down: load_q(&format!("{p}.ffn_down.weight"))?,
+                }
+            } else {
+                Qwen35Ffn::Moe {
+                    ffn_gate_inp:       load_f(&format!("{p}.ffn_gate_inp.weight"))?,
+                    ffn_gate_inp_shexp: load_f(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+                    ffn_gate_shexp:     load_q(&format!("{p}.ffn_gate_shexp.weight"))?,
+                    ffn_up_shexp:       load_q(&format!("{p}.ffn_up_shexp.weight"))?,
+                    ffn_down_shexp:     load_q(&format!("{p}.ffn_down_shexp.weight"))?,
+                }
+            };
 
             let variant = if is_recr {
                 Qwen35MoeAttnVariant::LinearGdn {
@@ -3937,13 +4016,18 @@ impl LlamaGpuModel {
                 }
             };
 
-            layers.push(Qwen35MoeLayer {
-                attn_norm, post_attention_norm, variant,
-                ffn_gate_inp, ffn_gate_inp_shexp,
-                ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp,
-            });
+            layers.push(Qwen35MoeLayer { attn_norm, post_attention_norm, variant, ffn });
 
-            // Routed experts → host RAM (CPU-MoE).
+            // Routed experts → host RAM (CPU-MoE). Dense models have none, and
+            // `routed` stays empty — the forward's FFN branch never indexes it.
+            if dense_ffn {
+                if !quiet && (il % 8 == 0 || il == n_layer_trunk - 1) {
+                    eprintln!("[qwen35] loaded layer {il}/{} ({}, dense FFN n_ff={})",
+                        n_layer_trunk - 1,
+                        if is_recr { "LinearGdn" } else { "Standard" }, dims.n_ff);
+                }
+                continue;
+            }
             let mut gate = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_gate_exps.weight"), dims.n_expert)?;
             let mut up   = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_up_exps.weight"),   dims.n_expert)?;
             let down = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_down_exps.weight"), dims.n_expert)?;
@@ -4019,10 +4103,17 @@ impl LlamaGpuModel {
         // down only kick in when `dims.n_expert > 0`. We log the classification
         // once so `[model-type]` shows up in bench for both loader paths.
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
-            let mtype = if dims.n_expert > 0 { "Hybrid-DeltaNet-MoE" } else { "Hybrid-DeltaNet" };
+            let mtype = if dims.n_expert > 0 { "Hybrid-DeltaNet-MoE" } else { "Hybrid-DeltaNet-Dense" };
+            let n_recr = arch_variant.is_recr_per_layer.iter().filter(|&&b| b).count();
+            // `full_attn_interval` reports the real value from ArchVariant. It
+            // previously printed `n_expert.min(4)`, which happened to read "4"
+            // on the 35B and so looked correct while carrying no information.
             eprintln!(
-                "[model-type] {} (qwen35moe path — n_expert={} n_expert_used={} full_attn_interval={})",
-                mtype, dims.n_expert, dims.n_expert_used, dims.n_expert.min(4)
+                "[model-type] {} (qwen35 path — n_expert={} n_expert_used={} \
+                 full_attn_interval={} layers={}gdn/{}std)",
+                mtype, dims.n_expert, dims.n_expert_used,
+                arch_variant.full_attn_interval,
+                n_recr, arch_variant.is_recr_per_layer.len() - n_recr
             );
         }
         let n_embd = dims.n_embd;
@@ -4030,6 +4121,7 @@ impl LlamaGpuModel {
             .max(n_embd)
             .max(dims.value_dim)
             .max(dims.n_head * dims.head_dim * 2)
+            .max(dims.n_ff)
             .max(dims.n_ff_shexp)
             .max(dims.n_ff_exp);
         let embed_buf  = ctx.alloc_f32(n_embd).map_err(InfernixError::BackendError)?;
@@ -4039,8 +4131,8 @@ impl LlamaGpuModel {
         let q_buf      = ctx.alloc_f32(dims.n_head * dims.head_dim * 2).map_err(InfernixError::BackendError)?;
         let k_buf      = ctx.alloc_f32(dims.kv_dim.max(dims.key_dim)).map_err(InfernixError::BackendError)?;
         let v_buf      = ctx.alloc_f32(dims.kv_dim.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
-        let gate_buf   = ctx.alloc_f32(dims.n_ff_shexp.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
-        let up_buf     = ctx.alloc_f32(dims.n_ff_shexp.max(dims.value_dim)).map_err(InfernixError::BackendError)?;
+        let gate_buf   = ctx.alloc_f32(dims.n_ff_shexp.max(dims.n_ff).max(dims.value_dim)).map_err(InfernixError::BackendError)?;
+        let up_buf     = ctx.alloc_f32(dims.n_ff_shexp.max(dims.n_ff).max(dims.value_dim)).map_err(InfernixError::BackendError)?;
         // Unused-in-qwen35moe spec-decode scratch — 1-elem stubs.
         let hidden_buf_t1 = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
         let scratch_n2    = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
@@ -4284,8 +4376,11 @@ impl LlamaGpuModel {
                 s_attn:       af(hd_h)?,
                 s_normed_ffn: af(n_embd)?,
                 s_shexp:      af(n_embd)?,
-                s_ff_gate:    af(dims.n_ff_shexp)?,
-                s_ff_up:      af(dims.n_ff_shexp)?,
+                // Wide enough for whichever FFN this model has: the dense
+                // gate/up write `n_ff` (9B: 12288), the shared expert writes
+                // `n_ff_shexp` (35B: 512). Exactly one is non-zero.
+                s_ff_gate:    af(dims.n_ff_shexp.max(dims.n_ff))?,
+                s_ff_up:      af(dims.n_ff_shexp.max(dims.n_ff))?,
                 s_scalar:     af(1)?,
                 embed_host:   vec![0.0f32; n_embd],
             };
@@ -4452,6 +4547,12 @@ impl LlamaGpuModel {
                 .as_mut() as *mut Qwen35Scratch;
 
             let dbg = dbg_embed();
+            // Hoisted once: every `qmitm` call site below is wrapped in this
+            // test so that when MITM is off the per-op cost is a single
+            // predictable bool branch and the `format!` label is never built.
+            // Calling `qmitm` unconditionally would allocate a String per op
+            // per token on the hot path just to throw it away.
+            let mitm = crate::mitm::dump_enabled() || crate::mitm::enabled();
             for il in 0..n_layer_trunk {
                 let sc = &mut *sc_ptr;
                 let layer = &(&(*dptr).layers)[il];
@@ -4468,45 +4569,67 @@ impl LlamaGpuModel {
 
                         // [1] pre-attn norm
                         self.gpu_rms_norm_into(&*hidden_ptr, &layer.attn_norm, &mut sc.s_normed)?;
+                        if mitm { self.qmitm(&format!("layer{}.attn_norm", il), &sc.s_normed, n_embd, pos); }
                         // [2] qkv-mixed + [3] z-gate projections
                         self.gpu_gemv(&sc.s_normed, &wqkv.buf, &mut sc.s_qkv,
                             wqkv.rows, wqkv.cols, wqkv.blocks, wqkv.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_qkv", il), &sc.s_qkv, wqkv.rows, pos); }
                         self.gpu_gemv(&sc.s_normed, &wqkv_gate.buf, &mut sc.s_z,
                             wqkv_gate.rows, wqkv_gate.cols, wqkv_gate.blocks, wqkv_gate.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_z", il), &sc.s_z, wqkv_gate.rows, pos); }
                         // [4] beta = sigmoid(ssm_beta . x)
                         self.gpu_gemv(&sc.s_normed, &ssm_beta.buf, &mut sc.s_beta,
                             ssm_beta.rows, ssm_beta.cols, ssm_beta.blocks, ssm_beta.fmt)?;
                         self.gpu_sigmoid_inplace(&mut sc.s_beta, dims.n_v_heads)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_beta", il), &sc.s_beta, dims.n_v_heads, pos); }
                         // [5] g = softplus(ssm_alpha.x + ssm_dt_bias) * ssm_a
                         //     (ssm_a already stores -exp(A_log) from conversion)
                         self.gpu_gemv(&sc.s_normed, &ssm_alpha.buf, &mut sc.s_g,
                             ssm_alpha.rows, ssm_alpha.cols, ssm_alpha.blocks, ssm_alpha.fmt)?;
                         self.gpu_add_bias_softplus_inplace(&mut sc.s_g, ssm_dt_bias, dims.n_v_heads)?;
                         self.gpu_mul_inplace(&mut sc.s_g, ssm_a, dims.n_v_heads)?;
+                        // `g` is a decay rate fed to an exp() inside the step kernel,
+                        // so a sign or scale error here is the classic silent
+                        // qwen35 failure: finite output, wrong recurrence. Worth its
+                        // own checkpoint rather than only observing it via s_gdn_out.
+                        if mitm { self.qmitm(&format!("layer{}.gdn_g", il), &sc.s_g, dims.n_v_heads, pos); }
                         // [6] depthwise causal conv1d on qkv-mixed + [7] SiLU
                         self.gpu_gdn_conv_qwen35(&mut sc.s_xc, conv_state, &sc.s_qkv,
                             ssm_conv1d, dims.conv_dim, dims.d_conv)?;
                         self.gpu_silu_inplace(&mut sc.s_xc, dims.conv_dim)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_conv_silu", il), &sc.s_xc, dims.conv_dim, pos); }
                         // [8] per-head L2-norm on Q (offset 0) and K (offset key_dim)
                         self.gpu_l2_norm_per_head(&mut sc.s_xc, 0,
                             dims.head_k_dim, dims.n_k_heads, eps)?;
                         self.gpu_l2_norm_per_head(&mut sc.s_xc, dims.key_dim,
                             dims.head_k_dim, dims.n_k_heads, eps)?;
+                        // Post-L2 the Q and K sections must each have unit norm per
+                        // head, so this line's RMS is a hard expected value rather
+                        // than a trend: 1/sqrt(head_k_dim) over those sections. A
+                        // mis-sliced offset shows up here immediately.
+                        if mitm { self.qmitm(&format!("layer{}.gdn_l2", il), &sc.s_xc, dims.conv_dim, pos); }
                         // [9] recurrent Gated DeltaNet step
                         //     q@0, k@key_dim, v@2*key_dim within the conv buffer
                         self.gpu_gdn_step_qwen35(ssm_state, &mut sc.s_gdn_out, &sc.s_xc,
                             0, dims.key_dim, 2 * dims.key_dim,
                             &sc.s_g, &sc.s_beta,
                             dims.head_k_dim, dims.n_v_heads, dims.n_k_heads)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_step", il), &sc.s_gdn_out,
+                            dims.n_v_heads * dims.head_v_dim, pos); }
                         // [10] per-head output RMSNorm (in place via raw alias)
                         let gdn_in = &*(&sc.s_gdn_out as *const CudaSlice<f32>);
                         self.gpu_rms_norm_per_head(gdn_in, ssm_norm, &mut sc.s_gdn_out,
                             dims.n_v_heads, dims.head_v_dim)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_norm", il), &sc.s_gdn_out,
+                            dims.n_v_heads * dims.head_v_dim, pos); }
                         // [11] gated output: s_z = silu(z) * normed_out
                         self.gpu_silu_mul(&mut sc.s_z, &sc.s_gdn_out)?;
+                        if mitm { self.qmitm(&format!("layer{}.gdn_gated", il), &sc.s_z,
+                            dims.n_v_heads * dims.head_v_dim, pos); }
                         // [12] output projection + [13] residual add
                         self.gpu_gemv(&sc.s_z, &ssm_out.buf, &mut sc.s_proj,
                             ssm_out.rows, ssm_out.cols, ssm_out.blocks, ssm_out.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.attn_out", il), &sc.s_proj, ssm_out.rows, pos); }
                         if dbg && il == 0 {
                             self.dump3(&sc.s_normed, "attn_norm-0");
                             self.dump3(&sc.s_qkv, "qkv_mixed-0");
@@ -4521,24 +4644,37 @@ impl LlamaGpuModel {
                     } => {
                         // [1] pre-attn norm
                         self.gpu_rms_norm_into(&*hidden_ptr, &layer.attn_norm, &mut sc.s_normed)?;
+                        if mitm { self.qmitm(&format!("layer{}.attn_norm", il), &sc.s_normed, n_embd, pos); }
                         // [2] wq (2x head_dim: Q interleaved with gate) + [3] split
                         self.gpu_gemv(&sc.s_normed, &wq.buf, &mut sc.s_qg,
                             wq.rows, wq.cols, wq.blocks, wq.fmt)?;
                         self.gpu_qwen35_split_qg(&sc.s_qg, &mut sc.s_q, &mut sc.s_gate,
                             dims.head_dim, dims.n_head)?;
+                        // The split is a pure de-interleave, so q and gate must carry
+                        // the same scale as each other and as s_qg. Checking both
+                        // halves separately is what distinguishes "wq is wrong" from
+                        // "the interleave stride is wrong" — the latter leaves the
+                        // combined buffer perfect and only the halves swapped/mixed.
+                        if mitm {
+                            self.qmitm(&format!("layer{}.q_split", il), &sc.s_q, dims.n_head * dims.head_dim, pos);
+                            self.qmitm(&format!("layer{}.gate_split", il), &sc.s_gate, dims.n_head * dims.head_dim, pos);
+                        }
                         // [4] per-head Q-norm (in place)
                         let qin = &*(&sc.s_q as *const CudaSlice<f32>);
                         self.gpu_rms_norm_per_head(qin, attn_q_norm, &mut sc.s_q,
                             dims.n_head, dims.head_dim)?;
+                        if mitm { self.qmitm(&format!("layer{}.q_norm", il), &sc.s_q, dims.n_head * dims.head_dim, pos); }
                         // [5] wk + [6] per-head K-norm (in place)
                         self.gpu_gemv(&sc.s_normed, &wk.buf, &mut sc.s_k,
                             wk.rows, wk.cols, wk.blocks, wk.fmt)?;
                         let kin = &*(&sc.s_k as *const CudaSlice<f32>);
                         self.gpu_rms_norm_per_head(kin, attn_k_norm, &mut sc.s_k,
                             dims.n_head_kv, dims.head_dim)?;
+                        if mitm { self.qmitm(&format!("layer{}.k_norm", il), &sc.s_k, dims.n_head_kv * dims.head_dim, pos); }
                         // [7] wv
                         self.gpu_gemv(&sc.s_normed, &wv.buf, &mut sc.s_v,
                             wv.rows, wv.cols, wv.blocks, wv.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.v_proj", il), &sc.s_v, dims.n_head_kv * dims.head_dim, pos); }
                         // [8-9] partial multi-section IM-RoPE on Q and K
                         self.gpu_rope_multi_partial(&mut sc.s_q, &*(&sc.pos4 as *const CudaSlice<i32>),
                             &*(&sc.rope_sections as *const CudaSlice<i32>),
@@ -4546,6 +4682,15 @@ impl LlamaGpuModel {
                         self.gpu_rope_multi_partial(&mut sc.s_k, &*(&sc.pos4 as *const CudaSlice<i32>),
                             &*(&sc.rope_sections as *const CudaSlice<i32>),
                             dims.n_head_kv, dims.head_dim, dims.rope_dim, freq_base, true)?;
+                        // RoPE is a per-pair rotation, so it must leave RMS and absmax
+                        // essentially unchanged from the *_norm lines above. A drift
+                        // here means the multi-section slicing is wrong — the failure
+                        // mode this arch is most likely to hit, and one that stays
+                        // finite and therefore invisible to the NaN/inf check.
+                        if mitm {
+                            self.qmitm(&format!("layer{}.rope_q", il), &sc.s_q, dims.n_head * dims.head_dim, pos);
+                            self.qmitm(&format!("layer{}.rope_k", il), &sc.s_k, dims.n_head_kv * dims.head_dim, pos);
+                        }
                         // [10-12] store K,V at pos then decode attention
                         // (kq_scale = 1/sqrt(head_dim)). f16 KV halves cache VRAM
                         // (10.7 GB→5.37 GB at 262K ctx) so full context fits 8 GB;
@@ -4587,13 +4732,18 @@ impl LlamaGpuModel {
                                 eprintln!("  [std] s_v kv1[256..264]={:?}", &vv[256..264]);
                             }
                         }
+                        if mitm { self.qmitm(&format!("layer{}.attn_raw", il), &sc.s_attn,
+                            dims.n_head * dims.head_dim, pos); }
                         // [13] sigmoid-gated output: s_attn *= sigmoid(gate)
                         let attn_up = &*(&sc.s_attn as *const CudaSlice<f32>);
                         self.gpu_fused_sigmoid_mul(&mut sc.s_attn, attn_up, &sc.s_gate,
                             dims.head_dim * dims.n_head)?;
+                        if mitm { self.qmitm(&format!("layer{}.attn_gated", il), &sc.s_attn,
+                            dims.n_head * dims.head_dim, pos); }
                         // [14] output projection + [15] residual add
                         self.gpu_gemv(&sc.s_attn, &wo.buf, &mut sc.s_proj,
                             wo.rows, wo.cols, wo.blocks, wo.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.attn_out", il), &sc.s_proj, wo.rows, pos); }
                         if dbg && il == 3 {
                             self.validate_buffer(&sc.s_normed, "std.s_normed", pos);
                             self.validate_buffer(&sc.s_qg, "std.s_qg", pos);
@@ -4608,52 +4758,93 @@ impl LlamaGpuModel {
                     }
                 }
 
-                // ── MoE FFN SUB-BLOCK (every layer) ──
+                // ── FFN SUB-BLOCK (every layer) ──
                 if dbg && il == 0 { self.dump3(&*hidden_ptr, "attn_residual-0"); }
+                if mitm { self.qmitm(&format!("layer{}.attn_residual", il), &*hidden_ptr, n_embd, pos); }
                 // ffn_in = rms_norm(hidden, post_attention_norm)
                 self.gpu_rms_norm_into(&*hidden_ptr, &layer.post_attention_norm,
                     &mut sc.s_normed_ffn)?;
                 if dbg && il == 0 { self.dump3(&sc.s_normed_ffn, "attn_post_norm-0"); }
-                // Routed experts (top-8 of 256, CPU-offloaded): hidden += moe_out
-                self.cpu_moe_qwen(
-                    &layer.ffn_gate_inp, &(&(*dptr).routed)[il],
-                    dims.n_expert, dims.n_expert_used,
-                    &sc.s_normed_ffn,
-                    &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
-                    &mut *moe_acc_ptr, &mut *hidden_ptr)?;
-                // Shared expert: shexp = down(silu(gate.x) * up.x); scaled by
-                // sigmoid(ffn_gate_inp_shexp.x); hidden += shexp
-                self.gpu_gemv(&sc.s_normed_ffn, &layer.ffn_gate_shexp.buf, &mut sc.s_ff_gate,
-                    layer.ffn_gate_shexp.rows, layer.ffn_gate_shexp.cols,
-                    layer.ffn_gate_shexp.blocks, layer.ffn_gate_shexp.fmt)?;
-                self.gpu_gemv(&sc.s_normed_ffn, &layer.ffn_up_shexp.buf, &mut sc.s_ff_up,
-                    layer.ffn_up_shexp.rows, layer.ffn_up_shexp.cols,
-                    layer.ffn_up_shexp.blocks, layer.ffn_up_shexp.fmt)?;
-                self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
-                self.gpu_gemv(&sc.s_ff_gate, &layer.ffn_down_shexp.buf, &mut sc.s_shexp,
-                    layer.ffn_down_shexp.rows, layer.ffn_down_shexp.cols,
-                    layer.ffn_down_shexp.blocks, layer.ffn_down_shexp.fmt)?;
-                // scalar shared gate: sigmoid(ffn_gate_inp_shexp . x)
-                let gi_shexp_u8: &CudaSlice<u8> = &*(&layer.ffn_gate_inp_shexp
-                    as *const CudaSlice<f32> as *const CudaSlice<u8>);
-                self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
-                self.ctx.sync().map_err(|e| InfernixError::BackendError(
-                    format!("qwen35moe shexp gate sync: {e}")))?;
-                let sgv = self.ctx.device_to_host(&sc.s_scalar)
-                    .map_err(|e| InfernixError::BackendError(format!("qwen35moe shexp gate d2h: {e}")))?;
-                let sg = 1.0f32 / (1.0f32 + (-sgv[0]).exp());
-                self.gpu_scale_inplace(&mut sc.s_shexp, sg)?;
-                self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
+                if mitm { self.qmitm(&format!("layer{}.ffn_norm", il), &sc.s_normed_ffn, n_embd, pos); }
+
+                match &layer.ffn {
+                    // Dense SwiGLU: down(silu(gate.x) * up.x); hidden += ffn_out.
+                    // Everything is GPU-resident, so this is three GEMVs and no
+                    // host round-trip — the 9B has no expert slab to offload.
+                    Qwen35Ffn::Dense { gate, up, down } => {
+                        self.gpu_gemv(&sc.s_normed_ffn, &gate.buf, &mut sc.s_ff_gate,
+                            gate.rows, gate.cols, gate.blocks, gate.fmt)?;
+                        self.gpu_gemv(&sc.s_normed_ffn, &up.buf, &mut sc.s_ff_up,
+                            up.rows, up.cols, up.blocks, up.fmt)?;
+                        self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+                        if mitm { self.qmitm(&format!("layer{}.silu_mul", il), &sc.s_ff_gate,
+                            gate.rows, pos); }
+                        self.gpu_gemv(&sc.s_ff_gate, &down.buf, &mut sc.s_shexp,
+                            down.rows, down.cols, down.blocks, down.fmt)?;
+                        if mitm { self.qmitm(&format!("layer{}.down_proj", il), &sc.s_shexp,
+                            down.rows, pos); }
+                        self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
+                    }
+                    Qwen35Ffn::Moe { ffn_gate_inp, ffn_gate_inp_shexp,
+                                     ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp } => {
+                        // Routed experts (top-8 of 256, CPU-offloaded): hidden += moe_out
+                        self.cpu_moe_qwen(
+                            ffn_gate_inp, &(&(*dptr).routed)[il],
+                            dims.n_expert, dims.n_expert_used,
+                            &sc.s_normed_ffn,
+                            &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
+                            &mut *moe_acc_ptr, &mut *hidden_ptr)?;
+                        // The routed-expert result is accumulated straight into
+                        // `hidden`, so there is no separate buffer to observe — the
+                        // only way to see whether routing contributed anything sane
+                        // is the residual's magnitude before vs after. Paired with
+                        // `attn_residual` above, a dead router shows as two
+                        // identical lines.
+                        if mitm { self.qmitm(&format!("layer{}.moe_residual", il), &*hidden_ptr, n_embd, pos); }
+                        // Shared expert: shexp = down(silu(gate.x) * up.x); scaled by
+                        // sigmoid(ffn_gate_inp_shexp.x); hidden += shexp
+                        self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf, &mut sc.s_ff_gate,
+                            ffn_gate_shexp.rows, ffn_gate_shexp.cols,
+                            ffn_gate_shexp.blocks, ffn_gate_shexp.fmt)?;
+                        self.gpu_gemv(&sc.s_normed_ffn, &ffn_up_shexp.buf, &mut sc.s_ff_up,
+                            ffn_up_shexp.rows, ffn_up_shexp.cols,
+                            ffn_up_shexp.blocks, ffn_up_shexp.fmt)?;
+                        self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+                        self.gpu_gemv(&sc.s_ff_gate, &ffn_down_shexp.buf, &mut sc.s_shexp,
+                            ffn_down_shexp.rows, ffn_down_shexp.cols,
+                            ffn_down_shexp.blocks, ffn_down_shexp.fmt)?;
+                        // scalar shared gate: sigmoid(ffn_gate_inp_shexp . x)
+                        let gi_shexp_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
+                            as *const CudaSlice<f32> as *const CudaSlice<u8>);
+                        self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
+                        self.ctx.sync().map_err(|e| InfernixError::BackendError(
+                            format!("qwen35moe shexp gate sync: {e}")))?;
+                        let sgv = self.ctx.device_to_host(&sc.s_scalar)
+                            .map_err(|e| InfernixError::BackendError(format!("qwen35moe shexp gate d2h: {e}")))?;
+                        let sg = 1.0f32 / (1.0f32 + (-sgv[0]).exp());
+                        if mitm { self.qmitm(&format!("layer{}.shexp", il), &sc.s_shexp,
+                            ffn_down_shexp.rows, pos); }
+                        self.gpu_scale_inplace(&mut sc.s_shexp, sg)?;
+                        self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
+                    }
+                }
                 if dbg && il == 0 { self.dump3(&*hidden_ptr, "l_out-0"); }
+                // End-of-layer residual. Read down the column of these across all
+                // layers, this is the single most diagnostic series in the dump:
+                // a healthy model grows it smoothly, and one layer stepping by an
+                // order of magnitude localises the fault to that layer's block.
+                if mitm { self.qmitm(&format!("layer{}.l_out", il), &*hidden_ptr, n_embd, pos); }
             }
 
             // ── Final norm + lm_head ──
             let sc = &mut *sc_ptr;
             self.gpu_rms_norm_into(&*hidden_ptr, &(*dptr).output_norm, &mut sc.s_normed)?;
+            if mitm { self.qmitm("final_norm", &sc.s_normed, n_embd, pos); }
             let head = (*dptr).output_head.as_ref().ok_or_else(|| InfernixError::BackendError(
                 "qwen35moe: output.weight (lm_head) missing — tied embeddings not yet supported".into()))?;
             self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
                 head.rows, head.cols, head.blocks, head.fmt)?;
+            if mitm { self.qmitm("logits", &*logits_ptr, head.rows, pos); }
         }
         if let Some(t_tok) = t_tok {
             // The lm_head GEMV above is async; sync so total reflects real work.
@@ -10257,5 +10448,28 @@ impl LlamaGpuModel {
         let sum: f64 = d.iter().map(|&v| v as f64).sum();
         eprintln!("  [DUMP3] {} [{:.4}, {:.4}, {:.4}, ..., {:.4}, {:.4}, {:.4}] sum={:.6}",
             label, d[0], d[1], d[2], d[n-3], d[n-2], d[n-1], sum);
+    }
+
+    /// Per-op MITM observability for the qwen35moe forward.
+    ///
+    /// `forward_qwen35moe` is a separate function from `forward()`, so none of
+    /// the 29 `mitm_check!` sites cover it — arming the dump on a qwen35 model
+    /// would otherwise print nothing at all. That is the worst case for a debug
+    /// tool: silence indistinguishable from "no problem found". This is the
+    /// same contract as `mitm_check!` in a plain method, since the qwen35moe
+    /// forward holds its buffers through raw pointers and cannot borrow `self`
+    /// mutably around a macro.
+    ///
+    /// `n` is the op's LOGICAL length: the qwen35 scratch buffers are sized to
+    /// the widest consumer, so a narrower op leaves a stale tail that would
+    /// otherwise be reported as real data.
+    #[inline]
+    fn qmitm(&self, label: &str, buf: &CudaSlice<f32>, n: usize, pos: usize) {
+        if !crate::mitm::dump_enabled() && !crate::mitm::enabled() { return; }
+        if self.ctx.sync().is_err() { return; }
+        let Ok(data) = self.ctx.device_to_host(buf) else { return };
+        let k = n.min(data.len());
+        crate::mitm::dump_at(label, &data[..k], pos);
+        crate::mitm::compare_at(label, &data[..k], pos);
     }
 }
