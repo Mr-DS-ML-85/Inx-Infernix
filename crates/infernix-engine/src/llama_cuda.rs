@@ -7650,6 +7650,36 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_f32: {}", e)))
     }
 
+    /// Q/K/V bias adds in ONE launch instead of three.
+    ///
+    /// The three bias vectors total ~4.6 KB on Qwen2.5-0.5B, so each of the
+    /// three `add_f32` launches they used to take was almost pure launch
+    /// overhead. On the 12 layers per token that miss the fused-QKV kernel
+    /// (q4_k_m stores `attn_v` as Q8_0 while q/k are Q5_0) that is 36
+    /// `add_f32` launches per token, of which 24 are avoidable.
+    ///
+    /// Bit-exact: same per-element add, just a different grid.
+    fn gpu_add_bias3(&self, q: &mut CudaSlice<f32>, bq: &CudaSlice<f32>,
+                     k: &mut CudaSlice<f32>, bk: &CudaSlice<f32>,
+                     v: &mut CudaSlice<f32>, bv: &CudaSlice<f32>) -> Result<()> {
+        let mod_name = self.ctx.try_load_kernel("add_bias3_f32", &[
+            ("add_bias3", infernix_tensor::cuda::ADD_BIAS3_KERNEL),
+        ]).map_err(InfernixError::BackendError)?;
+        let module = self.ctx.get_module(&mod_name)
+            .ok_or_else(|| InfernixError::BackendError(format!("{mod_name} vanished after load")))?;
+        let func = module.load_function("add_bias3_f32")
+            .map_err(|e| InfernixError::BackendError(format!("add_bias3_f32: {e}")))?;
+        let (nq, nk, nv) = (bq.len(), bk.len(), bv.len());
+        let cfg = LaunchConfig::for_num_elems((nq + nk + nv) as u32);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(q).arg(bq).arg(&(nq as i32))
+                .arg(k).arg(bk).arg(&(nk as i32))
+                .arg(v).arg(bv).arg(&(nv as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("add_bias3_f32: {e}")))
+    }
+
     /// In-place scale: buf[i] *= scale. Used for Gemma input embedding scale.
     fn gpu_scale_inplace(&self, buf: &mut CudaSlice<f32>, scale: f32) -> Result<()> {
         // Standalone-first then fall back to the giant `elementwise` module.
@@ -8681,11 +8711,21 @@ impl LlamaGpuModel {
                         self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
                         self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
                     }
-                    // Bias adds remain separate on the non-Q5_0 path until
-                    // those gemv kernels grow inline bias support.
-                    if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
-                    if let Some(ref kb) = layer.k_bias { self.gpu_add_into(k, kb)?; }
-                    if let Some(ref vb) = layer.v_bias { self.gpu_add_into(v, vb)?; }
+                    // These gemv kernels have no inline bias, so the bias is a
+                    // separate pass. When all three are present (the common
+                    // case: Qwen2 has q/k/v bias on every layer) do them in one
+                    // launch — the three vectors together are only ~4.6 KB, so
+                    // three launches were almost pure overhead.
+                    match (&layer.q_bias, &layer.k_bias, &layer.v_bias) {
+                        (Some(qb), Some(kb), Some(vb)) => {
+                            self.gpu_add_bias3(q, qb, k, kb, v, vb)?;
+                        }
+                        (qb, kb, vb) => {
+                            if let Some(qb) = qb { self.gpu_add_into(q, qb)?; }
+                            if let Some(kb) = kb { self.gpu_add_into(k, kb)?; }
+                            if let Some(vb) = vb { self.gpu_add_into(v, vb)?; }
+                        }
+                    }
                 }
 
                 // [2c] QK-norm — arch_variant.qk_norm_per_head dispatches:

@@ -2037,6 +2037,32 @@ extern "C" __global__ void store_to_cache_f32(float* __restrict__ cache, const f
 }
 "#;
 
+/// Three in-place bias adds in ONE launch: q += bq, k += bk, v += bv.
+///
+/// Q/K/V bias vectors are tiny — 896/128/128 floats on Qwen2.5-0.5B, so 1152
+/// elements total, well under a single wave. Three separate `add_f32` launches
+/// therefore cost far more in launch overhead (~1 us each) than in memory
+/// traffic (~4.6 KB total). Flattening them into one grid retires all three
+/// for the price of one launch.
+///
+/// The per-element arithmetic is unchanged, so output is bit-identical.
+/// Separate module so it's always available even when elementwise.ptx is stale.
+#[cfg(feature = "cuda")]
+pub const ADD_BIAS3_KERNEL: &str = r#"
+extern "C" __global__ void add_bias3_f32(
+    float* __restrict__ q, const float* __restrict__ bq, int nq,
+    float* __restrict__ k, const float* __restrict__ bk, int nk,
+    float* __restrict__ v, const float* __restrict__ bv, int nv
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < nq) { q[idx] += bq[idx]; return; }
+    idx -= nq;
+    if (idx < nk) { k[idx] += bk[idx]; return; }
+    idx -= nk;
+    if (idx < nv) { v[idx] += bv[idx]; }
+}
+"#;
+
 /// F16 embedding lookup kernel — reads f16 embedding table, outputs f32.
 /// Separate module so it's always available even when elementwise.ptx is stale.
 /// Uses manual f16→f32 conversion (no cuda_fp16.h needed for NVRTC).
@@ -5294,6 +5320,11 @@ pub fn load_standard_kernels_for_formats(
 
     // F16 embedding lookup — always needed (embedding table is f16)
     if !ctx.has_module("copy_embedding_f16") { ctx.load_ptx("copy_embedding_f16", COPY_EMBEDDING_F16_KERNEL)?; }
+
+    // Batched Q/K/V bias add — loaded here rather than lazily on first use so
+    // the NVRTC compile lands at model-load time instead of stalling the first
+    // decode step (and printing the resolver line into the token stream).
+    if !ctx.has_module("add_bias3") { ctx.load_ptx("add_bias3", ADD_BIAS3_KERNEL)?; }
 
     // Fused RoPE + cache store — always needed (saves 1 launch/layer)
     if !ctx.has_module("fused_rope_store") { ctx.load_ptx("fused_rope_store", FUSED_ROPE_STORE_KERNEL)?; }
