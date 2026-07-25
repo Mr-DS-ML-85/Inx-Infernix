@@ -5126,7 +5126,13 @@ pub fn load_standard_kernels_for_formats(
         eprintln!("[kernel] auto-detect: formats=[{}]", fmt_str.join(", "));
         eprintln!("[kernel] auto-detect: loaded {} modules in {:.1} ms  ({})", n_loaded, load_ms, loaded.join(", "));
         if !disabled.is_empty() {
-            eprintln!("[kernel] auto-detect: disabled {} modules (format not present): {}",
+            // NOT always "format not present" — that wording sent an
+            // investigation down the wrong path once. The fused gate+up
+            // entries are skipped because `gemv_unified` supersedes them even
+            // when their format IS in the model, and gemv_q6k is never loaded
+            // at all (Q6_K is re-quantized to Q5_0 at load time). Say
+            // "not loaded" and let the reasons live in the catalog above.
+            eprintln!("[kernel] auto-detect: not loaded ({} modules, superseded or unused): {}",
                      disabled.len(), disabled.join(", "));
         }
     }

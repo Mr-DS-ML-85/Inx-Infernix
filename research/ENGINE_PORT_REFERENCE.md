@@ -482,8 +482,9 @@ interesting the technique is.
 
 | # | Item | Source | Expected effect | Cost |
 |---|---|---|---|---|
-| 1 | Batched multi-token forward | own gap, see 1.2 | **DONE — pp512 218 -> 684 tok/s, 3.14x measured** | high |
-| 2 | FutureMap-style CPU/GPU overlap | SGLang 3.2 | decode ms/tok, largest single decode win | medium |
+| 1 | Batched multi-token forward | own gap, see 1.2 | **DONE — pp512 218 -> 726 tok/s, 3.33x measured** | high |
+| ~~2~~ | ~~FutureMap-style CPU/GPU overlap~~ | SGLang 3.2 | **measured moot: `decode_real` == `graph_raw`, CPU is already fully hidden (see 4.1)** | medium |
+| 1b | Q5_0 gate/up kernel routing | own gap, see 4.1 | **DONE — tg128 280 -> 408 tok/s, +45.6% measured** | low |
 | 3 | CUDA graph bucket ladder + pad-to-bucket | SGLang 3.1 + vLLM 2.2 | removes per-launch CPU cost | medium |
 | ~~4~~ | ~~Raise `MMVQ_MAX_NCOLS` past 8~~ | llama.cpp 1.2 | **tried: no gain, reverted (see 1.2 "Step 2 result")** | low |
 | 5 | Unified token-budget scheduler | vLLM 2.1 | enables chunked prefill and continuous batching at once | medium |
@@ -491,14 +492,116 @@ interesting the technique is.
 | 7 | Chained block-hash prefix cache | vLLM 2.3 | large win on repeated prefixes only | low |
 | 8 | Stream-K partitioning for MMQ | llama.cpp 1.3 | final 20-30 pct of item 6 on a 24-SM card | medium |
 
-Items 1 and 2 are independent and address the two different measured gaps
-(prefill and decode). Item 3 depends on nothing but composes with 2. Item 5
-should land before 7 because the prefix cache needs the scheduler's
-`num_computed_tokens` abstraction to express a partial hit.
+Item 3 depends on nothing. Item 5 should land before 7 because the prefix
+cache needs the scheduler's `num_computed_tokens` abstraction to express a
+partial hit.
 
 **Re-measure after item 1 before starting item 6.** The MMQ port is the most
 expensive item on this list and its value depends entirely on where prefill
 lands once it stops running the decode path per token.
+
+## 4.1 Decode: the a-priori ranking was wrong, profile first
+
+This table originally ranked FutureMap CPU/GPU overlap as the largest single
+decode win. Measurement says it is worth nothing on this workload:
+
+```
+tg128 decode_raw  (GPU)   262.3 tok/s
+tg128 graph_raw   (GPU)   280.2 tok/s
+tg128 decode_real (user)  279.7 tok/s
+```
+
+`decode_real` (what a user experiences, including all host-side work) equals
+`graph_raw` (pure GPU). There is no exposed CPU time left to hide, so a
+scheduler that hides CPU time buys nothing. The decode gap was never
+scheduling; it was DRAM efficiency.
+
+Finding that required real per-kernel attribution rather than reasoning.
+`ncu` is unusable here (`ERR_NVGPUCTRPERM`, needs a root modprobe config), so
+use `nsys`, which needs no elevated permissions:
+
+```
+nsys profile -o /tmp/inxprof --force-overwrite true -t cuda \
+     --cuda-graph-trace=node ./target/release/inx bench "$M" -p 0 -n 128
+# if auto-import fails, the .qdstrm is still valid:
+/usr/lib/nsight-systems/host-linux-x64/QdstrmImporter -i /tmp/inxprof.qdstrm
+nsys stats --report cuda_gpu_kern_sum /tmp/inxprof.nsys-rep
+```
+
+`-p 0` skips prefill so the profile is pure decode.
+
+### What it showed (qwen2.5-0.5b-instruct-q4_k_m, 24 layers)
+
+| kernel | % GPU | per token |
+|---|---|---|
+| `gemv_fused_gate_up_unified_f32` | 53.7 | 1.871 ms |
+| `gemv_q5_0_lmhead` | 12.2 | 424 us |
+| `flash_attn_decode_pos_f16kv` | 7.6 | 265 us |
+
+Kernel totals summed to 3.48 ms/token against 3.57 ms measured, so the
+attribution accounts for essentially all decode time.
+
+Converting to bandwidth is what makes the result actionable. This model has
+hidden 896, intermediate 4864, gate+up in Q5_0 (22 B per 32 weights), so
+gate+up moves 5.99 MB/layer, 143.8 MB/token:
+
+| kernel | bytes/token | time | achieved | % of 272 GB/s |
+|---|---|---|---|---|
+| fused gate+up | 143.8 MB | 1.871 ms | 77 GB/s | **28%** |
+| `gemv_q5_0_lmhead` | 93.6 MB | 424 us | 220 GB/s | 81% |
+
+Same card, same quant family, same run: one kernel reaches 81% of peak and
+the dominant one reaches 28%. That gap is a property of the kernel, not the
+hardware.
+
+### Root cause
+
+`gpu_fused_gate_up` has three tiers, and Q5_0 qualified for none:
+
+1. mmvq fused gate+up (`gpu_gemv_q4k_mmvq_gate_up`) — gated `Q4_K` only.
+2. `gemv_bigrows_256_gate_up_f32` — persistent grid, activation quantized once
+   per block into shared memory. Implements `format_id` 0 (Q4_K, 144 B/256w)
+   and 3 (Q6_K, 210 B/256w). Q5_0 is 176 B/256w with a scale every 32 weights,
+   so it matches neither layout.
+3. `gemv_fused_gate_up_unified_f32` — the legacy one-warp-per-row fallback.
+
+Q5_0 fell to tier 3. The comment above tier 2 already records that this same
+design was fixed for Q4_K, where it had been "41% of decode time at 28% peak
+DRAM" — the identical symptom, diagnosed and fixed once, then left in place
+for Q5_0.
+
+### Fix and result
+
+Decline fusion for Q5_0 and let the caller's existing fallback (two `gpu_gemv`
+calls plus `gpu_silu_mul`) run, so both projections use the already-efficient
+`gemv_q5_0_mmvq_q8_1_f32`. Fusion saves two launches; tier 3 gives up far more
+bandwidth than those launches cost.
+
+```
+tg128 graph_raw    278.9 -> 407.5 tok/s
+tg128 decode_real  279.9 -> 407.6 tok/s   (+45.6%)
+% of memory-bound ceiling  46% -> 67%
+```
+
+Numerics: greedy output diverges between the fused and unfused paths, but a
+third independent implementation (`INFERNIX_NO_MMVQ=1`) diverges from both.
+Mutual divergence is the float-noise signature; a real bug would leave the new
+path an outlier while the other two agreed. Autoregressive greedy decoding
+amplifies any single logit flip into a completely different continuation, so
+comparing generated TEXT past the first divergence is uninformative by
+construction — compare implementations pairwise, or compare logits.
+
+### Still open
+
+Q5_0 has no tier-2 kernel. A proper Q5_0 arm in
+`gemv_bigrows_256_gate_up_f32` should beat the unfused path, because it keeps
+fusion AND the persistent-grid bandwidth. The baseline it must beat is the
+**407.5 tok/s unfused** number, not the 278.9 it replaced. `INFERNIX_FORCE_FUSED_Q5_0=1`
+restores the old path for that comparison.
+
+The general lesson: rank decode work by profile, not by architecture
+literature. Two of the top three decode kernels here are not what any of the
+three reference engines would have pointed at.
 
 ## Deliberately not ported
 

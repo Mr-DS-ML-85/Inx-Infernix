@@ -7663,6 +7663,41 @@ impl LlamaGpuModel {
             self.gpu_quantize_q8_1(input, cols)?;
             return self.gpu_gemv_q4k_mmvq_gate_up(gate_data, up_data, output, rows, cols);
         }
+
+        // Q5_0 gate/up: DECLINE fusion. The caller's fallback (two gpu_gemv
+        // calls + gpu_silu_mul) is dramatically faster here, so returning Err
+        // is the fast path, not a degradation.
+        //
+        // Why: the mmvq gate+up fusion above is Q4_K-only, and
+        // gemv_bigrows_256_gate_up_f32 only implements format_id 0 (Q4_K,
+        // 144 B/256w) and 3 (Q6_K, 210 B/256w). Q5_0 is 176 B/256w with a
+        // scale every 32 weights, so it matches neither and fell through to
+        // gemv_fused_gate_up_unified_f32 — the legacy one-warp-per-row design.
+        // That kernel does not have enough weight loads in flight to saturate
+        // DRAM, and the two launches fusion saves are worth far less than the
+        // bandwidth it gives up. Unfusing lets both projections use the
+        // already-efficient gemv_q5_0_mmvq_q8_1_f32.
+        //
+        // Measured, RTX 4060 / qwen2.5-0.5b-instruct-q4_k_m (Q5_0 gate+up),
+        // tg128 graph_raw:  fused 278.9 tok/s  ->  unfused 414.5 tok/s (+49%).
+        // nsys attributed 53.7% of all decode GPU time to the fused kernel, at
+        // ~77 GB/s against the card's 272 GB/s peak (28%), while
+        // gemv_q5_0_lmhead on the same run reached ~220 GB/s (81%).
+        //
+        // This is a routing fix, not the end state: a proper Q5_0 arm in
+        // gemv_bigrows_256_gate_up_f32 (persistent grid, activation quantized
+        // once per block into shared memory) should beat both. Any such kernel
+        // MUST be benchmarked against the 414.5 tok/s unfused baseline above,
+        // not against the 278.9 fused number it replaces. Set
+        // INFERNIX_FORCE_FUSED_Q5_0=1 to re-enter the old path for that A/B.
+        if matches!(gate_fmt, FfnFormat::Q5_0)
+            && matches!(up_fmt, FfnFormat::Q5_0)
+            && std::env::var("INFERNIX_FORCE_FUSED_Q5_0").is_err()
+        {
+            return Err(InfernixError::BackendError(
+                "fused gate+up declined for Q5_0 (unfused mmvq is faster)".into()));
+        }
+
         // Map format to unified kernel format_id
         let format_id = match (gate_fmt, up_fmt) {
             (FfnFormat::Q5_0, FfnFormat::Q5_0) => 1i32,
