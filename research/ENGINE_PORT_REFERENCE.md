@@ -487,7 +487,7 @@ interesting the technique is.
 | 1b | Q5_0 gate/up kernel routing + mmvq fused gate+up | own gap, see 4.1 | **DONE — tg128 280 -> 408 (routing) -> ~430 tok/s (fused mmvq), +54% cumulative measured** | low |
 | 1c | Lane-parallel decode attention (`_v2`) | own gap, see 4.1 | **DONE — kernel 10.46 -> 5.47 us (1.91x), tg128 ~437 -> ~463 tok/s, +5.9% measured (6/6 A/B pairs)** | low |
 | 1d | 4 rows in flight in the Q5_0 LM head | own gap, see 4.1 | **DONE — kernel 456 -> 384 us (205 -> 244 GB/s, 90% of roof), +2.7% measured (5/6 A/B pairs), bit-exact** | low |
-| 1e | Fuse the small-kernel soup (quantize_q8_1 into norms, add_f32, RoPE/cache-store) | own gap, see 4.1 | ~17% of decode GPU time at the ~1 us launch floor | medium |
+| 1e | Fuse the small-kernel soup (quantize_q8_1 into norms, add_f32, RoPE/cache-store) | own gap, see 4.1 | **PARTIAL — redundant launches removed: quantize_q8_1 108 -> 84/token (+0.85% measured, p ~ 0.015), Q/K/V bias 36 -> 12/token (~23 us/token of GPU time, end-to-end unresolved). Genuine fusion (quantize into norms, RoPE/cache-store) still open** | medium |
 | 3 | CUDA graph bucket ladder + pad-to-bucket | SGLang 3.1 + vLLM 2.2 | removes per-launch CPU cost | medium |
 | ~~4~~ | ~~Raise `MMVQ_MAX_NCOLS` past 8~~ | llama.cpp 1.2 | **tried: no gain, reverted (see 1.2 "Step 2 result")** | low |
 | 5 | Unified token-budget scheduler | vLLM 2.1 | enables chunked prefill and continuous batching at once | medium |
@@ -720,6 +720,47 @@ kernels (~50 us) and `store_to_cache_pos` (~21 us) — together ~17% of decode
 GPU time in kernels that each move almost nothing and run at the ~1 us
 launch floor. That is a fusion problem (items K1/K5), not a bandwidth problem,
 and it is the correct next target.
+
+### Resolved: the redundant launches in the small-kernel soup
+
+Two of the soup entries turned out to be pure redundancy rather than genuine
+work, and kernel-count arithmetic found both. On Qwen2.5-0.5B q4_k_m only 12 of
+24 layers take the fused-QKV path — `q4_k_m` stores `attn_v` as Q8_0 while q/k
+are Q5_0 — which the profile confirms exactly: `gemv_fused_qkv_q5_0_bias` runs
+12x/token and `gemv_q8_0_mmvq` runs 12x/token. The other 12 layers fell back to
+three separate `gpu_gemv` calls, and that fallback was paying twice over.
+
+**Q8_1 activation quantized three times.** Q, K and V all read the same normed
+activation, but each `gpu_gemv` quantized it itself. The old total closes
+exactly as 36 (QKV) + 24 (o_proj) + 24 (gate_up) + 24 (down) = 108 per token.
+Splitting `gpu_gemv`'s mmvq fast path into `mmvq_eligible` + a prequant dispatch
+lets a caller quantize once and run all three projections against it:
+
+- `quantize_q8_1_f32_blocks` 108 -> 84 launches/token (measured 11,220
+  instances = 129 decode steps x 84 + 384 prefill, was 14,040)
+- tg128 474.57 -> 478.62 tok/s, **+0.85%**, 8 wins / 1 loss / 1 tie over 10
+  alternating pairs in both orders, paired t = 3.01, p ~ 0.015
+- greedy output byte-identical over 160 tokens
+
+**Q/K/V bias added in three launches.** The three bias vectors total ~4.6 KB, so
+each `add_f32` was almost pure launch overhead. `add_bias3_f32` flattens them
+into one grid, 36 -> 12 launches/token:
+
+- `add_f32` 9,924 -> 5,280 instances (graph portion 60 -> 24 per token; the
+  remaining 24 are the o_proj residual adds), `add_bias3_f32` 0 -> 1,548
+- GPU time for the two combined 9.585 ms -> 6.553 ms = ~23 us/token, ~1.1% of
+  the 2107 us/token budget
+- **end-to-end NOT resolved**: 9 wins / 7 losses over 16 alternating pairs,
+  mean -0.6 tok/s, median +0.85, paired t ~ -0.2. Heavy background CPU load
+  during that batch pushed the paired-diff sd to 16.4 (vs 4.3 in the quiet
+  batch above), so a ~1% effect sits below the available resolution. Kept
+  because it is bit-exact and strictly removes work — the wall-clock claim is
+  left open rather than asserted, and should be re-measured on an idle machine.
+
+The lesson both share: on a decode step at the launch floor, redundancy is
+invisible in per-kernel timings and only shows up in *launch counts per token*.
+Dividing instance counts by the token count and checking that the arithmetic
+closes against the layer count is what located both.
 
 ## Deliberately not ported
 
