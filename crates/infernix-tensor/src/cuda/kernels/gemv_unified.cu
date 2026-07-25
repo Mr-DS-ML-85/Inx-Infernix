@@ -1117,11 +1117,55 @@ extern "C" __global__ void gemv_q5_0_lmhead(
     __syncthreads();
 
     // Each warp streams ROWS_PER_WARP rows; 32 lanes cooperate per row (lane==block).
+    //
+    // Rows are retired FOUR at a time. Two reasons, both about keeping loads in
+    // flight rather than about arithmetic:
+    //   - The old `if (row >= rows) break;` gave the r-loop an unknown trip
+    //     count, so nvcc could neither unroll it nor software-pipeline row r+1's
+    //     loads under row r's reduction. The bound is now hoisted into r_end.
+    //   - One row is only 22*num_blocks bytes per warp (616 B at cols=896), and
+    //     each row ends in a 5-step dependent shfl chain. Four independent
+    //     accumulators quadruple the bytes in flight per warp and let the four
+    //     reduction chains interleave.
+    // Per-row accumulation order is UNCHANGED, so results stay bit-identical.
     const int base_row = blockIdx.x * (num_warps * ROWS_PER_WARP) + warp_id * ROWS_PER_WARP;
-    for (int r = 0; r < ROWS_PER_WARP; r++) {
+    int r_end = rows - base_row;
+    if (r_end <= 0) return;
+    if (r_end > ROWS_PER_WARP) r_end = ROWS_PER_WARP;
+
+    const int row_bytes = num_blocks * 22;
+    int r = 0;
+    for (; r + 4 <= r_end; r += 4) {
+        const int row  = base_row + r;
+        const int off0 = row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int b = lane_id; b < num_blocks; b += 32) {
+            const int   bo  = off0 + b * 22;
+            const int * q8  = &s_q8[b * 8];
+            const float din = s_din[b];
+            const int   as  = s_as[b];
+            s0 += dot_q50(weight, bo,                  q8, din, as);
+            s1 += dot_q50(weight, bo + row_bytes,      q8, din, as);
+            s2 += dot_q50(weight, bo + 2 * row_bytes,  q8, din, as);
+            s3 += dot_q50(weight, bo + 3 * row_bytes,  q8, din, as);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s0 += __shfl_down_sync(0xffffffff, s0, offset);
+            s1 += __shfl_down_sync(0xffffffff, s1, offset);
+            s2 += __shfl_down_sync(0xffffffff, s2, offset);
+            s3 += __shfl_down_sync(0xffffffff, s3, offset);
+        }
+        if (lane_id == 0) {
+            output[row]     = s0;
+            output[row + 1] = s1;
+            output[row + 2] = s2;
+            output[row + 3] = s3;
+        }
+    }
+    for (; r < r_end; r++) {
         const int row = base_row + r;
-        if (row >= rows) break;
-        const int row_off = row * num_blocks * 22;
+        const int row_off = row * row_bytes;
         float sum = 0.0f;
         for (int b = lane_id; b < num_blocks; b += 32) {
             sum += dot_q50(weight, row_off + b * 22, &s_q8[b * 8], s_din[b], s_as[b]);
