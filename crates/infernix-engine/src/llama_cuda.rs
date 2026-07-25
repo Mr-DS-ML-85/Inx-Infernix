@@ -5364,6 +5364,68 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("quantize_q8_1: {e}")))
     }
 
+    /// Can `fmt` at this `cols` be served by an mmvq kernel reading a Q8_1
+    /// activation? Split out of `gpu_gemv` so callers that want to quantize
+    /// ONCE for several projections can test eligibility up front.
+    fn mmvq_eligible(&self, cols: usize, fmt: FfnFormat) -> bool {
+        if std::env::var("INFERNIX_NO_MMVQ").is_ok() { return false; }
+        match fmt {
+            FfnFormat::Q4_K => cols % 256 == 0,
+            FfnFormat::Q6_K => cols % 256 == 0,
+            FfnFormat::Q5_0 => cols %  32 == 0,
+            FfnFormat::Q8_0 => cols %  32 == 0,
+            _ => false,
+        }
+    }
+
+    /// mmvq dispatch with NO quantize. The caller guarantees
+    /// `self.q8_1_act_buf` already holds the activation for this `cols`
+    /// (row 0), and that `mmvq_eligible(cols, fmt)` returned true.
+    fn gpu_gemv_mmvq_prequant(&self, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                              rows: usize, cols: usize, fmt: FfnFormat) -> Result<()> {
+        match fmt {
+            FfnFormat::Q4_K => self.gpu_gemv_q4k_mmvq(data, output, rows, cols),
+            FfnFormat::Q6_K => self.gpu_gemv_q6k_mmvq(data, output, rows, cols),
+            FfnFormat::Q5_0 => self.gpu_gemv_q5_0_mmvq(data, output, rows, cols),
+            FfnFormat::Q8_0 => self.gpu_gemv_q8_0_mmvq(data, output, rows, cols),
+            other => Err(InfernixError::BackendError(format!(
+                "gpu_gemv_mmvq_prequant: {other:?} is not an mmvq format"))),
+        }
+    }
+
+    /// Q/K/V read the SAME normed activation. When all three are mmvq formats
+    /// over the same `cols`, quantize that activation to Q8_1 once and let all
+    /// three projections read it, instead of re-quantizing identical bytes
+    /// three times.
+    ///
+    /// This is what the layers that miss the fused-QKV kernel were doing: on
+    /// Qwen2.5-0.5B q4_k_m half the layers store `attn_v` as Q8_0 while q/k are
+    /// Q5_0, so the fused path declines and three `gpu_gemv` calls each issue
+    /// their own quantize — 24 redundant launches per token on a 24-layer
+    /// model, each about 1 us of pure launch floor.
+    ///
+    /// Bit-exact: the Q8_1 bytes are identical, and each projection runs the
+    /// same kernel it ran before. Returns Ok(false) when any projection is not
+    /// mmvq-eligible or the widths disagree, leaving the caller's per-gemv path
+    /// untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_qkv_shared_act(&self, input: &CudaSlice<f32>,
+                          q_w: &CudaSlice<u8>, k_w: &CudaSlice<u8>, v_w: &CudaSlice<u8>,
+                          q: &mut CudaSlice<f32>, k: &mut CudaSlice<f32>, v: &mut CudaSlice<f32>,
+                          q_rows: usize, k_rows: usize, v_rows: usize,
+                          q_cols: usize, k_cols: usize, v_cols: usize,
+                          q_fmt: FfnFormat, k_fmt: FfnFormat, v_fmt: FfnFormat) -> Result<bool> {
+        if q_cols != k_cols || q_cols != v_cols { return Ok(false); }
+        if !self.mmvq_eligible(q_cols, q_fmt)
+            || !self.mmvq_eligible(k_cols, k_fmt)
+            || !self.mmvq_eligible(v_cols, v_fmt) { return Ok(false); }
+        self.gpu_quantize_q8_1(input, q_cols)?;
+        self.gpu_gemv_mmvq_prequant(q_w, q, q_rows, q_cols, q_fmt)?;
+        self.gpu_gemv_mmvq_prequant(k_w, k, k_rows, k_cols, k_fmt)?;
+        self.gpu_gemv_mmvq_prequant(v_w, v, v_rows, v_cols, v_fmt)?;
+        Ok(true)
+    }
+
     /// Q8_1 pre-quantize into a SPECIFIC row slot of `self.q8_1_act_buf`.
     /// Used by ncols_dst=N mmvq paths to pack N activations into the shared
     /// scratch before a single weight-read GEMV pass.
@@ -5995,26 +6057,9 @@ impl LlamaGpuModel {
         // then run the format-specific kernel. Bit-identical output, measured
         // +14% on Falcon-H1 Q4_K. Extended to Q5_0 + Q6_K (P1.4).
         // DEFAULT; opt-out via INFERNIX_NO_MMVQ=1.
-        if std::env::var("INFERNIX_NO_MMVQ").is_err() {
-            match fmt {
-                FfnFormat::Q4_K if cols % 256 == 0 => {
-                    self.gpu_quantize_q8_1(input, cols)?;
-                    return self.gpu_gemv_q4k_mmvq(data, output, rows, cols);
-                }
-                FfnFormat::Q5_0 if cols %  32 == 0 => {
-                    self.gpu_quantize_q8_1(input, cols)?;
-                    return self.gpu_gemv_q5_0_mmvq(data, output, rows, cols);
-                }
-                FfnFormat::Q8_0 if cols %  32 == 0 => {
-                    self.gpu_quantize_q8_1(input, cols)?;
-                    return self.gpu_gemv_q8_0_mmvq(data, output, rows, cols);
-                }
-                FfnFormat::Q6_K if cols % 256 == 0 => {
-                    self.gpu_quantize_q8_1(input, cols)?;
-                    return self.gpu_gemv_q6k_mmvq(data, output, rows, cols);
-                }
-                _ => {}
-            }
+        if self.mmvq_eligible(cols, fmt) {
+            self.gpu_quantize_q8_1(input, cols)?;
+            return self.gpu_gemv_mmvq_prequant(data, output, rows, cols, fmt);
         }
 
         // Map format to unified kernel format_id
@@ -8622,9 +8667,20 @@ impl LlamaGpuModel {
                                             layer.q_rows, layer.k_rows, layer.q_cols,
                                             layer.q_blocks, layer.k_blocks)?;
                 } else {
-                    self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
-                    self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
-                    self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+                    // Q/K/V read the same normed activation. Quantize it to
+                    // Q8_1 once for all three rather than once per projection
+                    // — mixed-format layers (Q5_0 q/k + Q8_0 v in q4_k_m) land
+                    // here and were paying three identical quantizes.
+                    let shared = self.gpu_qkv_shared_act(
+                        scratch, &layer.q_proj, &layer.k_proj, &layer.v_proj, q, k, v,
+                        layer.q_rows, layer.k_rows, layer.v_rows,
+                        layer.q_cols, layer.k_cols, layer.v_cols,
+                        layer.q_fmt, layer.k_fmt, layer.v_fmt)?;
+                    if !shared {
+                        self.gpu_gemv(scratch, &layer.q_proj, q, layer.q_rows, layer.q_cols, layer.q_blocks, layer.q_fmt)?;
+                        self.gpu_gemv(scratch, &layer.k_proj, k, layer.k_rows, layer.k_cols, layer.k_blocks, layer.k_fmt)?;
+                        self.gpu_gemv(scratch, &layer.v_proj, v, layer.v_rows, layer.v_cols, layer.v_blocks, layer.v_fmt)?;
+                    }
                     // Bias adds remain separate on the non-Q5_0 path until
                     // those gemv kernels grow inline bias support.
                     if let Some(ref qb) = layer.q_bias { self.gpu_add_into(q, qb)?; }
