@@ -2868,6 +2868,10 @@ async fn main() -> Result<()> {
                         decode_real: LatencyStats::default(),
                         graph_raw:   LatencyStats::default(),
                         ttft_ms:     ttft,
+                        // CPU path runs no prefill, so TTFT is the first decode
+                        // step; and there is no device memory to report.
+                        first_decode_ms: ttft,
+                        vram_mb:     0,
                     }
                 };
 
@@ -2934,18 +2938,19 @@ async fn main() -> Result<()> {
                     println!("    • Persistent decode kernels (one launch for the whole layer stack)");
                 }
                 println!();
-                println!("  TTFT (time to first token): {:.1} ms   (measured, includes prefill)",
+                println!("  TTFT (time to first token): {:.1} ms   (measured: prefill + first decode, post-sync)",
                     result.ttft_ms);
+                println!("    of which first decode step: {:.1} ms   (prefill: {:.1} ms)",
+                    result.first_decode_ms,
+                    (result.ttft_ms - result.first_decode_ms).max(0.0));
                 println!();
 
-                // Real VRAM
-                let vram = std::process::Command::new("nvidia-smi")
-                    .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_else(|| "N/A".into());
+                // VRAM sampled inside bench_gpu while the model was resident —
+                // querying it here would read the idle baseline, since bench_gpu
+                // drops the model before returning.
+                let vram = if result.vram_mb > 0 {
+                    result.vram_mb.to_string()
+                } else { "N/A".into() };
                 let ram_kb = std::fs::read_to_string("/proc/self/status")
                     .ok()
                     .and_then(|c| c.lines().find(|l| l.starts_with("VmRSS:"))
@@ -3044,7 +3049,9 @@ async fn main() -> Result<()> {
                 };
                 let device = uaia::DeviceInfo {
                     name: "NVIDIA GPU".into(),
-                    vram_bytes: 0,
+                    // Measured inside bench_gpu with the model resident. 0 only
+                    // when the query itself was unavailable.
+                    vram_bytes: result.vram_mb * 1024 * 1024,
                     backend: "cuda".into(),
                     compute_cap: "auto".into(),
                 };
@@ -3652,7 +3659,32 @@ struct BenchResult {
     decode_raw: LatencyStats,    // forward + sync + argmax only (GPU side)
     decode_real: LatencyStats,   // adds device→host logits + tokenizer.decode + flush
     graph_raw: LatencyStats,     // forward (graph replay) + sync + argmax
-    ttft_ms: f64,                // first-token latency (real, measured)
+    /// Prefill-inclusive first-token latency: the clock starts before the first
+    /// prefill call and stops after the first decode step has been synced. This
+    /// is what a user waits for. Previously the clock started AFTER prefill and
+    /// was read BEFORE `sync_gpu()`, so it reported neither — a 25.8 ms/token
+    /// model printed 1.4 ms because CUDA launches are asynchronous and the
+    /// timestamp landed between the launch and the work.
+    ttft_ms: f64,
+    /// First decode step alone, synced. Separated from `ttft_ms` so the prefill
+    /// and decode components of latency are never conflated again.
+    first_decode_ms: f64,
+    /// Device memory in use while the model is resident, sampled inside this
+    /// function. Sampling it in the caller read the idle desktop baseline,
+    /// because `model` is dropped when `bench_gpu` returns.
+    vram_mb: u64,
+}
+
+/// Device memory currently in use, in MB. `None` if the query is unavailable.
+///
+/// Must be called while the model is still alive — see `BenchResult::vram_mb`.
+#[cfg(feature = "cuda")]
+fn gpu_mem_used_mb() -> Option<u64> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+        .output().ok()?;
+    if !out.status.success() { return None; }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
 }
 
 #[cfg(feature = "cuda")]
@@ -3671,6 +3703,11 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     //    reads each weight tile once for PREFILL_MAX_N tokens, so per-token
     //    timing of a batched run would attribute the entire chunk's cost to
     //    its first token and none to the rest.
+    // TTFT clock. Starts HERE — before any prefill work — because that is the
+    // instant a user's request begins. Stopped after the first decode step is
+    // synced, further down.
+    let ttft_clock = std::time::Instant::now();
+
     let pp_batched = model.prefill_is_batched();
     let (pp_tps, pp_ms_mean) = if n_prompt > 0 {
         let step = if pp_batched { infernix_engine::llama_cuda::prefill_width() } else { 1 };
@@ -3699,23 +3736,29 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     // launch-vs-replay variable.
     let warm = (n / 8).clamp(4, 16).min(n.saturating_sub(1));
     let mut ttft_ms = 0.0f64;
+    let mut first_decode_ms = 0.0f64;
 
     // ── PASS 1: decode_raw — embed + forward + sync + argmax only.
     //    This is the GPU-side ceiling. The "run" loop adds tokenizer.decode
     //    and a stdout flush on top, which we measure in pass 2 below. ──
     let mut tok = 1u32;
     let mut raw_samples = Vec::with_capacity(n);
-    let start = std::time::Instant::now();
     for i in 0..n {
         let t0 = std::time::Instant::now();
         if i == 0 {
             model.embed_and_forward(tok, i)?;
-            ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
         } else {
             model.embed_and_forward_decode(tok, i)?;
         }
         model.sync_gpu()?;
         tok = model.gpu_argmax()?;
+        // Both stops are AFTER `sync_gpu` + `gpu_argmax`. Reading either clock
+        // before the sync would time the launch, not the forward, since CUDA
+        // launches are asynchronous and return long before the work completes.
+        if i == 0 {
+            ttft_ms = ttft_clock.elapsed().as_secs_f64() * 1000.0;
+            first_decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if i >= warm { raw_samples.push(dt_ms); }
     }
@@ -3775,10 +3818,15 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
         decode_real.mean_ms, decode_real.tps(),
         decode_real.p50_ms, decode_real.p95_ms, decode_real.p99_ms, decode_real.n);
 
+    // Sampled here, with `model` still resident. `model` is a local and is
+    // dropped when this function returns, so the caller's identical query used
+    // to read the idle desktop baseline (630 MB) instead of this process.
+    let vram_mb = gpu_mem_used_mb().unwrap_or(0);
+
     Ok(BenchResult {
         pp_tps, pp_ms_mean,
         decode_raw, decode_real, graph_raw,
-        ttft_ms,
+        ttft_ms, first_decode_ms, vram_mb,
     })
 }
 
