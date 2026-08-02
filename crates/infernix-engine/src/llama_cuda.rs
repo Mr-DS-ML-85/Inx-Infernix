@@ -4431,9 +4431,142 @@ impl LlamaGpuModel {
             None => return Err(InfernixError::BackendError(
                 "forward_qwen35moe: qwen35moe data missing".into())),
         };
+        let r = self.qwen35_prologue_impl(pos, &mut data)
+            .and_then(|_| self.forward_qwen35moe_impl(pos, &mut data));
+        self.qwen35moe = Some(data);
+        r
+    }
+
+    /// Host-side preamble for one qwen35 step: everything that touches the CPU
+    /// or branches on `pos` in Rust, hoisted out of the GPU body so the body can
+    /// be captured into a CUDA graph.
+    ///
+    /// Three things live here and nowhere else:
+    ///   1. the token-embedding row, dequantized on the host (the table is host
+    ///      resident — at vocab 248320 x 4096 a GPU copy would cost most of the
+    ///      free VRAM on an 8 GB card) and staged into `embed_buf`;
+    ///   2. the position uploads (`pos_buf`, `pos4`), which every position
+    ///      dependent kernel reads from device memory so that a captured graph
+    ///      stays valid as `pos` advances;
+    ///   3. the pos-0 recurrent-state reset, which is a host branch on `pos`.
+    ///
+    /// Mirrors the generic path, where `run_gpu_embedding` writes `embed_buf`
+    /// before the graph and `forward_decode` opens with a device-to-device copy.
+    #[cfg(feature = "cuda")]
+    pub fn qwen35_prologue(&mut self, token: u32, pos: usize) -> Result<()> {
+        self.qwen_token = token;
+        let mut data = match self.qwen35moe.take() {
+            Some(d) => d,
+            None => return Err(InfernixError::BackendError(
+                "qwen35_prologue: qwen35moe data missing".into())),
+        };
+        let r = self.qwen35_prologue_impl(pos, &mut data);
+        self.qwen35moe = Some(data);
+        r
+    }
+
+    #[cfg(feature = "cuda")]
+    fn qwen35_prologue_impl(&mut self, pos: usize, data: &mut Qwen35MoeData) -> Result<()> {
+        let dims = data.dims;
+        let n_embd = dims.n_embd;
+        let token = self.qwen_token as usize;
+
+        // ── Embedding (host dequant of one token row → embed_buf) ──
+        if data.tok_row_bytes == 0 || (token + 1) * data.tok_row_bytes > data.tok_host.len() {
+            return Err(InfernixError::BackendError(format!(
+                "qwen35moe embedding: token {token} out of range \
+                 (row_bytes={}, table_bytes={})", data.tok_row_bytes, data.tok_host.len())));
+        }
+        let row = token * data.tok_row_bytes;
+        // Dequant the single token-embedding row into the reused host scratch
+        // (Qwen35Scratch::embed_host) so the per-token forward allocates nothing
+        // here — important on the prefill hot path where this runs every token.
+        {
+            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
+                "qwen35moe: scratch missing (embed)".into()))?;
+            Self::dequant_to_f32_into(
+                &data.tok_host[row..row + data.tok_row_bytes],
+                &mut sc.embed_host, n_embd, data.tok_fmt);
+            if dbg_embed() && pos == 0 {
+                let e = &sc.embed_host; let n = e.len();
+                let s: f64 = e.iter().map(|&v| v as f64).sum();
+                eprintln!("  [DUMP3] embed(tok={}) [{:.4}, {:.4}, {:.4}, ..., {:.4}, {:.4}, {:.4}] sum={:.6} fmt={:?}",
+                    token, e[0], e[1], e[2], e[n-3], e[n-2], e[n-1], s, data.tok_fmt);
+            }
+            self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.embed_buf)
+                .map_err(|e| InfernixError::BackendError(format!("qwen35moe embed h2d: {e}")))?;
+        }
+
+        // ── pos (4-stream IM-RoPE position; text-only → all four equal) ──
+        let pos4_host = [pos as i32; 4];
+        {
+            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
+                "qwen35moe: scratch missing".into()))?;
+            self.ctx.memcpy_htod_i32(&pos4_host, &mut sc.pos4)
+                .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos4 h2d: {e}")))?;
+        }
+        // Unconditional, both KV formats. It used to be gated on `kv_f16` because
+        // only the f16 store/attention kernels read the position from the device;
+        // the f32 pair took `pos` as a host-computed launch argument, which is
+        // exactly what made the body uncapturable. Both now read `pos_buf`.
+        let pos_host = [pos as i32];
+        self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
+            .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos h2d: {e}")))?;
+
+        // ── New sequence → clear recurrent state (LinearGdn layers only) ──
+        // A host branch on `pos`, so it cannot sit inside the captured body.
+        // Capture only ever happens at pos >= 2, so the reset is never part of
+        // the steady-state graph anyway.
+        if pos == 0 {
+            for il in 0..data.n_layer_trunk {
+                let is_recr = self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+                if is_recr {
+                    self.ctx.stream.memset_zeros(&mut self.conv_state[il])
+                        .map_err(|e| InfernixError::BackendError(format!("memset conv_state: {e}")))?;
+                    self.ctx.stream.memset_zeros(&mut self.ssm_state[il])
+                        .map_err(|e| InfernixError::BackendError(format!("memset ssm_state: {e}")))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU-only body of one qwen35 step. Assumes `qwen35_prologue` already
+    /// staged `embed_buf`, `pos_buf` and `pos4`. Safe to call inside a CUDA
+    /// graph capture when `qwen35_graph_eligible()` says so.
+    #[cfg(feature = "cuda")]
+    fn forward_qwen35moe_body(&mut self, pos: usize) -> Result<()> {
+        let mut data = match self.qwen35moe.take() {
+            Some(d) => d,
+            None => return Err(InfernixError::BackendError(
+                "forward_qwen35moe_body: qwen35moe data missing".into())),
+        };
         let r = self.forward_qwen35moe_impl(pos, &mut data);
         self.qwen35moe = Some(data);
         r
+    }
+
+    /// Whether this qwen35 model's forward body contains only device work, and
+    /// so can be captured.
+    ///
+    /// Three disqualifiers, each a genuine host round-trip inside the layer loop
+    /// rather than a conservative guess:
+    ///   • routed MoE — the shared-expert scalar gate syncs and reads one float
+    ///     back to compute a sigmoid on the CPU;
+    ///   • CPU-MoE storage — expert GEMVs run on the host outright;
+    ///   • MITM / activation dump / `INX_PROF` — all sync and download.
+    /// `cuStreamSynchronize` inside a capture region raises
+    /// CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (901), so these must be checked
+    /// before capture, not discovered during it.
+    #[cfg(feature = "cuda")]
+    fn qwen35_graph_eligible(&self) -> bool {
+        let Some(ref d) = self.qwen35moe else { return false };
+        if !d.layers.iter().all(|l| matches!(l.ffn, Qwen35Ffn::Dense { .. })) { return false; }
+        if !d.routed.is_empty() { return false; }
+        if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
+        if std::env::var("INX_PROF").is_ok() { return false; }
+        if std::env::var("INFERNIX_NO_QWEN_GRAPH").is_ok() { return false; }
+        true
     }
 
     #[cfg(feature = "cuda")]
@@ -4458,62 +4591,11 @@ impl LlamaGpuModel {
             PROF_MOE_DOWN_NS.store(0, Ordering::Relaxed);
             Some(std::time::Instant::now())
         } else { None };
-        let token = self.qwen_token as usize;
-
-        // ── Embedding (host dequant of one token row → hidden_buf) ──
-        if data.tok_row_bytes == 0 || (token + 1) * data.tok_row_bytes > data.tok_host.len() {
-            return Err(InfernixError::BackendError(format!(
-                "qwen35moe embedding: token {token} out of range \
-                 (row_bytes={}, table_bytes={})", data.tok_row_bytes, data.tok_host.len())));
-        }
-        let row = token * data.tok_row_bytes;
-        // Dequant the single token-embedding row into the reused host scratch
-        // (Qwen35Scratch::embed_host) so the per-token forward allocates nothing
-        // here — important on the prefill hot path where this runs every token.
-        {
-            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
-                "qwen35moe: scratch missing (embed)".into()))?;
-            Self::dequant_to_f32_into(
-                &data.tok_host[row..row + data.tok_row_bytes],
-                &mut sc.embed_host, n_embd, data.tok_fmt);
-            if dbg_embed() && pos == 0 {
-                let e = &sc.embed_host; let n = e.len();
-                let s: f64 = e.iter().map(|&v| v as f64).sum();
-                eprintln!("  [DUMP3] embed(tok={}) [{:.4}, {:.4}, {:.4}, ..., {:.4}, {:.4}, {:.4}] sum={:.6} fmt={:?}",
-                    token, e[0], e[1], e[2], e[n-3], e[n-2], e[n-1], s, data.tok_fmt);
-            }
-            self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.hidden_buf)
-                .map_err(|e| InfernixError::BackendError(format!("qwen35moe embed h2d: {e}")))?;
-        }
-
-        // ── pos (4-stream IM-RoPE position; text-only → all four equal) ──
-        let pos4_host = [pos as i32; 4];
-        {
-            let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
-                "qwen35moe: scratch missing".into()))?;
-            self.ctx.memcpy_htod_i32(&pos4_host, &mut sc.pos4)
-                .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos4 h2d: {e}")))?;
-        }
-        // f16 KV path: the f16 store/decode kernels read the offset/kv_len from
-        // the GPU-side `pos_buf` (one i32). Stage it once per token (negligible).
-        if self.kv_f16 {
-            let pos_host = [pos as i32];
-            self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
-                .map_err(|e| InfernixError::BackendError(format!("qwen35moe pos h2d: {e}")))?;
-        }
-
-        // ── New sequence → clear recurrent state (LinearGdn layers only) ──
-        if pos == 0 {
-            for il in 0..n_layer_trunk {
-                let is_recr = self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
-                if is_recr {
-                    self.ctx.stream.memset_zeros(&mut self.conv_state[il])
-                        .map_err(|e| InfernixError::BackendError(format!("memset conv_state: {e}")))?;
-                    self.ctx.stream.memset_zeros(&mut self.ssm_state[il])
-                        .map_err(|e| InfernixError::BackendError(format!("memset ssm_state: {e}")))?;
-                }
-            }
-        }
+        // ── Embedding staged by `qwen35_prologue_impl` → hidden_buf ──
+        // Device-to-device, so the body opens with pure GPU work and stays
+        // capturable. Same shape as the generic `forward_decode`.
+        self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut self.hidden_buf)
+            .map_err(|e| InfernixError::BackendError(format!("qwen35moe embed dtod: {e}")))?;
 
         // ── Raw pointers: `self` state vecs + scratch + moe buffers ──
         // Disjoint-field access through raw deref lets us mutate these while
@@ -4704,10 +4786,17 @@ impl LlamaGpuModel {
                         } else {
                             let kc = &mut (&mut (*kc_ptr))[il];
                             let vc = &mut (&mut (*vc_ptr))[il];
-                            let off = pos * dims.kv_dim;
-                            self.gpu_store_cache(kc, &sc.s_k, off, dims.kv_dim)?;
-                            self.gpu_store_cache(vc, &sc.s_v, off, dims.kv_dim)?;
-                            self.gpu_attn_decode(&sc.s_q, kc, vc, &mut sc.s_attn, pos + 1)?;
+                            // Pos-from-GPU variants, matching the f16 branch
+                            // above. The previous pair took `pos * kv_dim` and
+                            // `pos + 1` as host-computed launch arguments, which
+                            // a CUDA graph would bake in at capture time — every
+                            // replay would then write the same KV slot and
+                            // attend over the same prefix length. Reading
+                            // `pos_buf` on-device is what makes the body
+                            // replayable at an advancing position.
+                            self.gpu_store_cache_graph(kc, &sc.s_k, dims.kv_dim)?;
+                            self.gpu_store_cache_graph(vc, &sc.s_v, dims.kv_dim)?;
+                            self.gpu_attn_decode_graph(&sc.s_q, kc, vc, &mut sc.s_attn)?;
                         }
                         if dbg && il == 3 {
                             self.validate_buffer(&sc.s_attn, "std.s_attn(RAW)", pos);
@@ -9975,6 +10064,16 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    /// Whether a CUDA graph is actually resident and being replayed.
+    ///
+    /// Distinct from `graph_captured`, which is also pinned true when capture is
+    /// deliberately SKIPPED (CPU-MoE, routed MoE, observability modes) so the
+    /// replay branch degrades to a no-op. Reporting `graph_captured` alone would
+    /// claim graphs are active on models that are running the live forward every
+    /// step — report this instead.
+    #[inline]
+    pub fn graph_active(&self) -> bool { self.decode_graph.is_some() }
+
     /// Capture CUDA graph for decode path on the MAIN compute stream.
     /// Uses RELAXED capture mode (llama.cpp pattern) — no separate stream needed.
     /// The graph captures forward_decode() kernels which all read pos from GPU pos_buf,
@@ -10205,10 +10304,15 @@ impl LlamaGpuModel {
                 pos, self.max_seq_len, pos + 1
             )));
         }
-        // qwen35moe: no CUDA graph; embedding is host-dequant inside the forward.
+        // qwen35: the token embedding is a host dequant (the table is host
+        // resident to save VRAM), so it runs in the prologue OUTSIDE the capture
+        // region and the graph covers the layer stack only — exactly the split
+        // the generic path below uses. This used to return early and skip
+        // capture entirely, which left `graph_captured=false` on every model in
+        // the family and made the benchmark's graph pass a duplicate of its
+        // non-graph pass.
         if self.qwen35moe.is_some() {
-            self.qwen_token = token;
-            return self.forward(pos);
+            return self.embed_and_forward_graph_qwen35(token, pos);
         }
         // MITM: everything issued from here until forward_decode re-labels is
         // per-token work that lives OUTSIDE the captured graph (embedding
@@ -10251,6 +10355,108 @@ impl LlamaGpuModel {
         } else {
             // Warmup phase (pos 0,1) — run forward_decode directly (no capture)
             self.forward_decode()?;
+        }
+        Ok(())
+    }
+
+    /// qwen35 counterpart of `embed_and_forward_graph`.
+    ///
+    /// Same three-step shape as the generic path — stage the per-token inputs on
+    /// the host, then capture or replay a graph over the pure-GPU remainder. The
+    /// only structural difference is step 1: the embedding table lives in host
+    /// RAM (at vocab 248320 x 4096 a device copy would consume most of the free
+    /// VRAM on an 8 GB card), so one row is dequantized on the CPU into
+    /// `embed_buf` instead of gathered by a kernel. Either way the graph body
+    /// starts from `embed_buf` and never sees the token id.
+    #[cfg(feature = "cuda")]
+    fn embed_and_forward_graph_qwen35(&mut self, token: u32, pos: usize) -> Result<()> {
+        infernix_tensor::cuda::mitm_phase("decode-replay");
+
+        // Steps 1+2: embedding row, pos_buf, pos4, and the pos-0 state reset.
+        // All host work, all outside any capture region.
+        self.qwen35_prologue(token, pos)?;
+
+        // Step 3: replay, capture, or run live.
+        if self.graph_captured {
+            if let Some(ref graph) = self.decode_graph {
+                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+                graph.replay(stream_handle)
+                    .map_err(|e| InfernixError::BackendError(format!("qwen35 graph replay: {}", e)))?;
+                return Ok(());
+            }
+            // Pinned true with no graph — the model was found ineligible at
+            // capture time (routed MoE, CPU-MoE, or an observability mode).
+            // Run the body live, every step.
+            return self.forward_qwen35moe_body(pos);
+        }
+        if pos >= 2 {
+            // First steady-state position. Capture, then replay once: capture
+            // RECORDS without executing, so logits would otherwise be stale for
+            // exactly this token.
+            self.capture_qwen35_graph(pos)?;
+            if let Some(ref graph) = self.decode_graph {
+                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+                graph.replay(stream_handle)
+                    .map_err(|e| InfernixError::BackendError(
+                        format!("qwen35 graph replay (post-capture): {}", e)))?;
+                return Ok(());
+            }
+            return self.forward_qwen35moe_body(pos);
+        }
+        // Warmup (pos 0,1) — run live, no capture. Position 0 also carries the
+        // recurrent-state reset, which must not be recorded.
+        self.forward_qwen35moe_body(pos)
+    }
+
+    /// Capture the qwen35 GPU body into a CUDA graph on the main stream.
+    ///
+    /// `graph_captured` is pinned true in both outcomes. On the ineligible path
+    /// `decode_graph` stays `None`, which turns the replay branch above into a
+    /// fall-through to the live body — the same convention the generic
+    /// `capture_decode_graph` uses for CPU-MoE models.
+    #[cfg(feature = "cuda")]
+    fn capture_qwen35_graph(&mut self, pos: usize) -> Result<()> {
+        if self.graph_captured { return Ok(()); }
+
+        if !self.qwen35_graph_eligible() {
+            self.graph_captured = true;
+            self.decode_graph = None;
+            tracing::debug!("[GRAPH] qwen35 capture skipped — host work in forward body");
+            return Ok(());
+        }
+
+        // Drain pending async work first. Without this `cuStreamBeginCapture`
+        // returns error 900 (UNJOINED), because outstanding operations leave
+        // implicit dependencies on the stream.
+        self.ctx.sync().map_err(|e| InfernixError::BackendError(e))?;
+
+        let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+        infernix_tensor::cuda::mitm_phase_pin("decode-graph");
+        let self_ptr = self as *mut LlamaGpuModel;
+        let captured = unsafe {
+            CudaGraph::capture(stream_handle, || {
+                let model = &mut *self_ptr;
+                if let Err(e) = model.forward_qwen35moe_body(pos) {
+                    eprintln!("  [GRAPH] qwen35 ERROR during capture: {}", e);
+                }
+            })
+        };
+        infernix_tensor::cuda::mitm_phase_unpin();
+
+        match captured {
+            Ok(graph) => {
+                self.decode_graph = Some(graph);
+                self.graph_captured = true;
+                tracing::debug!("[GRAPH] qwen35 graph captured on main stream");
+            }
+            Err(e) => {
+                // Capture failing is not fatal: the live body is still correct,
+                // just slower. Pin the flag so we do not retry every token and
+                // pay the sync each time.
+                self.decode_graph = None;
+                self.graph_captured = true;
+                tracing::warn!("[GRAPH] qwen35 capture failed ({e}) — running live body");
+            }
         }
         Ok(())
     }

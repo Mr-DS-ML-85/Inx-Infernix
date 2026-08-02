@@ -3783,7 +3783,7 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     let graph_raw = LatencyStats::from_samples(graph_samples);
     eprintln!("  graph_raw : {:.2} ms/tok, {:.1} tok/s  (p50={:.2} p95={:.2} p99={:.2} ms, captured={})",
         graph_raw.mean_ms, graph_raw.tps(),
-        graph_raw.p50_ms, graph_raw.p95_ms, graph_raw.p99_ms, model.graph_captured);
+        graph_raw.p50_ms, graph_raw.p95_ms, graph_raw.p99_ms, model.graph_active());
 
     // ── PASS 3: decode_real — replicates the EXACT work the `run` loop does
     //    per token. This is the production-grade number a self-hoster or a
