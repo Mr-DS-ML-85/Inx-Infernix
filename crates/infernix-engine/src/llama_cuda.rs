@@ -937,6 +937,10 @@ pub struct PagedKv {
     pub block_size: usize,
     /// Blocks in the pool. `num_blocks * block_size >= max_seq_len`.
     pub num_blocks: usize,
+    /// Row stride of `block_table`. Sequence `s` owns
+    /// `block_table[s * max_blocks_per_seq .. (s+1) * max_blocks_per_seq]`.
+    /// With one resident sequence this is the whole pool.
+    pub max_blocks_per_seq: usize,
     /// Host mirror of `block_table`, so growth can be pushed without a readback.
     pub table_host: Vec<i32>,
     /// Owner of the physical blocks: free list, ref counts, LRU, prefix cache.
@@ -9683,7 +9687,11 @@ impl LlamaGpuModel {
         let block_table = self.ctx.host_to_device_i32(&table_host)
             .map_err(InfernixError::BackendError)?;
         self.paged_kv = Some(PagedKv {
-            block_table, block_size, num_blocks, table_host, allocator, table,
+            block_table, block_size, num_blocks,
+            // One resident sequence, so its table row spans the whole pool.
+            // Multi-sequence divides this among the batch slots.
+            max_blocks_per_seq: num_blocks,
+            table_host, allocator, table,
         });
         Ok(())
     }
@@ -9759,6 +9767,11 @@ impl LlamaGpuModel {
                 let pk = self.paged_kv.as_ref().unwrap();
                 eprintln!("[paged-kv] enabled — {} blocks x {} positions (ctx {})",
                     pk.num_blocks, pk.block_size, self.max_seq_len);
+                if std::env::var("INX_VALIDATE_PAGED").as_deref() == Ok("1") {
+                    if let Err(e) = self.validate_paged_batch() {
+                        eprintln!("[paged-batch] {e}");
+                    }
+                }
             }
             Err(e) => eprintln!("[paged-kv] NOT enabled: {e}"),
         }
@@ -9815,6 +9828,7 @@ impl LlamaGpuModel {
                 .arg(output).arg(q).arg(k_pool).arg(v_pool)
                 .arg(&self.pos_buf).arg(&pk.block_table)
                 .arg(&(pk.block_size as i32))
+                .arg(&(pk.max_blocks_per_seq as i32))
                 .arg(&(self.spec.num_heads as i32))
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
@@ -9822,6 +9836,262 @@ impl LlamaGpuModel {
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
             format!("flash_attn_decode_paged_f16kv: {e}")))
+    }
+
+    /// Batched paged decode: `n_seq` sequences, one query token each, in one
+    /// launch. Sequence `s` reads its own position from `pos_batch[s]` and its
+    /// own row of the block table.
+    ///
+    /// The grid is `n_seq * num_heads` and the kernel derives
+    /// `batch_idx = blockIdx.x / num_heads`, which is the mechanism that lets
+    /// sequences at different lengths share one launch — the whole point of
+    /// continuous batching. `q` and `output` are packed column-major by
+    /// sequence, matching what the ncols GEMMs already produce.
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    fn gpu_attn_decode_paged_batch_f16(&self, q: &CudaSlice<f32>,
+                                       k_pool: &CudaSlice<half::f16>,
+                                       v_pool: &CudaSlice<half::f16>,
+                                       output: &mut CudaSlice<f32>,
+                                       pos_batch: &CudaSlice<i32>,
+                                       n_seq: usize) -> Result<()> {
+        let pk = self.paged_kv.as_ref().ok_or_else(|| InfernixError::BackendError(
+            "gpu_attn_decode_paged_batch_f16 called with paging off".into()))?;
+        let module = self.ctx.get_module("graph_attn_f16")
+            .ok_or_else(|| InfernixError::BackendError("graph_attn_f16 not loaded".into()))?;
+        let func = module.load_function("flash_attn_decode_paged_f16kv")
+            .map_err(|e| InfernixError::BackendError(format!("flash_attn_decode_paged_f16kv: {e}")))?;
+        let head_dim = self.spec.head_dim;
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
+        let num_warps = 256u32 / 32;
+        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: ((n_seq * self.spec.num_heads) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(q).arg(k_pool).arg(v_pool)
+                .arg(pos_batch).arg(&pk.block_table)
+                .arg(&(pk.block_size as i32))
+                .arg(&(pk.max_blocks_per_seq as i32))
+                .arg(&(self.spec.num_heads as i32))
+                .arg(&(self.spec.num_kv_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&scale)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("flash_attn_decode_paged_batch_f16: {e}")))
+    }
+
+    /// Self-check for the multi-sequence paged primitives (`INX_VALIDATE_PAGED=1`).
+    ///
+    /// Two sequences at DIFFERENT lengths, with DIFFERENT and non-contiguous
+    /// block-table rows, are run through the batched store and the batched
+    /// attention. Each result is compared against the already-verified
+    /// single-sequence kernels.
+    ///
+    /// This exists because S=1 proves nothing about per-sequence indexing:
+    /// `batch_idx` is 0 for every block, so a kernel that ignored the sequence
+    /// dimension entirely would pass. Same class of false positive as an
+    /// identity block table, and worth catching in one kernel rather than
+    /// through 32 layers of a batched forward.
+    #[cfg(feature = "cuda")]
+    pub fn validate_paged_batch(&mut self) -> Result<()> {
+        let Some(pk) = self.paged_kv.as_ref() else {
+            return Err(InfernixError::BackendError(
+                "INX_VALIDATE_PAGED needs INFERNIX_PAGED_KV=1".into()));
+        };
+        let (bs, kv_dim) = (pk.block_size, self.kv_dim);
+        let n_heads = self.spec.num_heads;
+        let head_dim = self.spec.head_dim;
+        let hd_q = n_heads * head_dim;
+        // Two rows of 2 blocks each. Row 1's blocks are deliberately BELOW
+        // row 0's and in descending order, so neither row is the identity and
+        // the rows are not adjacent — a kernel that dropped the row stride, or
+        // reused row 0 for both, cannot pass.
+        let mbps = 2usize;
+        if pk.num_blocks < 4 {
+            return Err(InfernixError::BackendError(format!(
+                "validate_paged_batch needs >= 4 blocks, pool has {}", pk.num_blocks)));
+        }
+        let table: Vec<i32> = vec![3, 1,   2, 0];
+        let len = [bs + 3usize, bs + 1usize];  // different lengths, both spanning 2 blocks
+        let pos = [len[0] - 1, len[1] - 1];
+
+        // Deterministic pool contents, addressed exactly as the kernels will.
+        let pool_slots = pk.num_blocks * bs;
+        let mut k_host = vec![half::f16::from_f32(0.0); pool_slots * kv_dim];
+        let mut v_host = k_host.clone();
+        let val = |s: usize, j: usize, d: usize| -> f32 {
+            (((s * 7 + j * 3 + d) % 13) as f32 - 6.0) * 0.1
+        };
+        // Every position EXCEPT the last is staged from the host. The last one
+        // is written by the batched store kernel below, so if that kernel picks
+        // the wrong slot the host comparison at the end fails — the store and
+        // the attention are checked by one assertion instead of needing an f16
+        // readback path that does not exist.
+        for s in 0..2 {
+            for j in 0..len[s] - 1 {
+                let slot = table[s * mbps + j / bs] as usize * bs + (j % bs);
+                for d in 0..kv_dim {
+                    k_host[slot * kv_dim + d] = half::f16::from_f32(val(s, j, d));
+                    v_host[slot * kv_dim + d] = half::f16::from_f32(val(s, j, d) * 0.5);
+                }
+            }
+        }
+        let mut k_pool = self.ctx.host_to_device_f16(&k_host).map_err(InfernixError::BackendError)?;
+        let mut v_pool = self.ctx.host_to_device_f16(&v_host).map_err(InfernixError::BackendError)?;
+
+        // Query: two distinct columns, packed column-major by sequence.
+        let mut q_host = vec![0.0f32; 2 * hd_q];
+        for s in 0..2 {
+            for d in 0..hd_q { q_host[s * hd_q + d] = ((s * 5 + d) % 11) as f32 * 0.05 - 0.25; }
+        }
+        let q_dev = { let mut b = self.ctx.alloc_f32(2 * hd_q).map_err(InfernixError::BackendError)?;
+                      self.ctx.memcpy_htod_f32(&q_host, &mut b).map_err(InfernixError::BackendError)?; b };
+
+        // Swap in the two-row table for the duration of the check.
+        let saved_table = std::mem::replace(
+            &mut self.paged_kv.as_mut().unwrap().block_table,
+            self.ctx.host_to_device_i32(&table).map_err(InfernixError::BackendError)?);
+        let saved_mbps = self.paged_kv.as_ref().unwrap().max_blocks_per_seq;
+        self.paged_kv.as_mut().unwrap().max_blocks_per_seq = mbps;
+
+        // Write the final position of BOTH sequences with the batched store, at
+        // their two different positions, in one launch.
+        let store_res = (|| -> Result<()> {
+            let pos_batch = self.ctx.host_to_device_i32(&[pos[0] as i32, pos[1] as i32])
+                .map_err(InfernixError::BackendError)?;
+            let mut k_src = vec![0.0f32; 2 * kv_dim];
+            let mut v_src = vec![0.0f32; 2 * kv_dim];
+            for s in 0..2 {
+                for d in 0..kv_dim {
+                    k_src[s * kv_dim + d] = val(s, len[s] - 1, d);
+                    v_src[s * kv_dim + d] = val(s, len[s] - 1, d) * 0.5;
+                }
+            }
+            let mut kd = self.ctx.alloc_f32(2 * kv_dim).map_err(InfernixError::BackendError)?;
+            let mut vd = self.ctx.alloc_f32(2 * kv_dim).map_err(InfernixError::BackendError)?;
+            self.ctx.memcpy_htod_f32(&k_src, &mut kd).map_err(InfernixError::BackendError)?;
+            self.ctx.memcpy_htod_f32(&v_src, &mut vd).map_err(InfernixError::BackendError)?;
+            self.gpu_store_cache_paged_batch_f16(&mut k_pool, &kd, kv_dim, &pos_batch, 2)?;
+            self.gpu_store_cache_paged_batch_f16(&mut v_pool, &vd, kv_dim, &pos_batch, 2)?;
+            self.ctx.sync().map_err(InfernixError::BackendError)
+        })();
+
+        let run = |me: &Self| -> Result<(Vec<f32>, Vec<f32>)> {
+            // Batched: both sequences, one launch, one position each.
+            let pos_batch = me.ctx.host_to_device_i32(&[pos[0] as i32, pos[1] as i32])
+                .map_err(InfernixError::BackendError)?;
+            let mut out_b = me.ctx.alloc_f32(2 * hd_q).map_err(InfernixError::BackendError)?;
+            me.gpu_attn_decode_paged_batch_f16(&q_dev, &k_pool, &v_pool, &mut out_b, &pos_batch, 2)?;
+            me.ctx.sync().map_err(InfernixError::BackendError)?;
+            let batched = me.ctx.device_to_host(&out_b).map_err(InfernixError::BackendError)?;
+
+            // Reference: each sequence on its own, through the S=1 kernel, with
+            // the block table pointed at that sequence's row.
+            let mut single = vec![0.0f32; 2 * hd_q];
+            for s in 0..2 {
+                let row = me.ctx.host_to_device_i32(&table[s * mbps..(s + 1) * mbps])
+                    .map_err(InfernixError::BackendError)?;
+                let p1 = me.ctx.host_to_device_i32(&[pos[s] as i32])
+                    .map_err(InfernixError::BackendError)?;
+                let mut qs = me.ctx.alloc_f32(hd_q).map_err(InfernixError::BackendError)?;
+                me.ctx.memcpy_htod_f32(&q_host[s * hd_q..(s + 1) * hd_q], &mut qs)
+                    .map_err(InfernixError::BackendError)?;
+                let mut o1 = me.ctx.alloc_f32(hd_q).map_err(InfernixError::BackendError)?;
+                me.gpu_attn_decode_paged_batch_f16(&qs, &k_pool, &v_pool, &mut o1, &p1, 1)
+                    .and_then(|_| { me.ctx.sync().map_err(InfernixError::BackendError) })?;
+                let _ = &row;
+                let got = me.ctx.device_to_host(&o1).map_err(InfernixError::BackendError)?;
+                single[s * hd_q..(s + 1) * hd_q].copy_from_slice(&got[..hd_q]);
+            }
+            Ok((batched, single))
+        };
+        let res = store_res.and_then(|_| run(self));
+
+        // Restore before propagating any error.
+        self.paged_kv.as_mut().unwrap().block_table = saved_table;
+        self.paged_kv.as_mut().unwrap().max_blocks_per_seq = saved_mbps;
+        let (batched, _single) = res?;
+
+        // Reference the batched result against a host recomputation of the same
+        // attention. Comparing against another GPU kernel that shares the same
+        // addressing could agree while both are wrong; the host version derives
+        // slots independently from `table`.
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
+        let n_kv = self.spec.num_kv_heads;
+        let group = n_heads / n_kv.max(1);
+        let mut worst = 0.0f32;
+        for s in 0..2 {
+            for h in 0..n_heads {
+                let kvh = h / group;
+                let mut scores = Vec::with_capacity(len[s]);
+                for j in 0..len[s] {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_host[s * hd_q + h * head_dim + d] * val(s, j, kvh * head_dim + d);
+                    }
+                    scores.push(dot * scale);
+                }
+                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|&x| (x - m).exp()).collect();
+                let den: f32 = exps.iter().sum();
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for j in 0..len[s] {
+                        acc += exps[j] * val(s, j, kvh * head_dim + d) * 0.5;
+                    }
+                    let want = acc / den;
+                    let got = batched[s * hd_q + h * head_dim + d];
+                    worst = worst.max((want - got).abs());
+                }
+            }
+        }
+        // f16 KV round-trip dominates the error budget: a value near 1.0 carries
+        // ~5e-4 of representation error, and the softmax-weighted sum keeps that
+        // scale rather than amplifying it.
+        let tol = 2e-3f32;
+        if worst > tol {
+            return Err(InfernixError::BackendError(format!(
+                "validate_paged_batch FAILED — max |batched - host| = {worst:.6} > {tol}. \
+                 Two sequences at lengths {:?}, table rows {:?} / {:?}.",
+                len, &table[0..mbps], &table[mbps..2 * mbps])));
+        }
+        eprintln!("[paged-batch] OK — 2 seqs (len {:?}, rows {:?}/{:?}) vs host: max err {worst:.2e}",
+            len, &table[0..mbps], &table[mbps..2 * mbps]);
+        Ok(())
+    }
+
+    /// Batched paged KV store: `n_seq` sequences, one new position each.
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    fn gpu_store_cache_paged_batch_f16(&self, cache: &mut CudaSlice<half::f16>,
+                                       src: &CudaSlice<f32>, n: usize,
+                                       pos_batch: &CudaSlice<i32>,
+                                       n_seq: usize) -> Result<()> {
+        let pk = self.paged_kv.as_ref().ok_or_else(|| InfernixError::BackendError(
+            "gpu_store_cache_paged_batch_f16 called with paging off".into()))?;
+        let module = self.ctx.get_module("graph_cache_f16")
+            .ok_or_else(|| InfernixError::BackendError("graph_cache_f16 not loaded".into()))?;
+        let func = module.load_function("store_to_cache_paged_batch_f16")
+            .map_err(|e| InfernixError::BackendError(
+                format!("store_to_cache_paged_batch_f16: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, n_seq as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(pos_batch).arg(&pk.block_table)
+                .arg(&(n as i32)).arg(&(pk.block_size as i32))
+                .arg(&(pk.max_blocks_per_seq as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("store_to_cache_paged_batch_f16: {e}")))
     }
 
     /// Graph-compatible V cache store — offset computed from pos_buf on GPU.

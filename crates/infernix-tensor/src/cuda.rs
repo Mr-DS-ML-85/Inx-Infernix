@@ -2489,6 +2489,32 @@ extern "C" __global__ void store_to_cache_paged_f16(
     const int slot = block_table[pos / block_size] * block_size + (pos % block_size);
     cache[(size_t)slot * (size_t)kv_dim + idx] = f32_to_f16_kv(src[idx]);
 }
+
+// Batched paged store: S sequences, one new position each, in one launch.
+//
+// grid.y is the sequence. Each sequence carries its own position (pos_buf[s])
+// and its own row of the block table, which is what lets sequences of DIFFERENT
+// lengths share one pool — the property continuous batching needs and that a
+// single contiguous cache cannot express. `src` is the packed activation,
+// column-major by sequence.
+extern "C" __global__ void store_to_cache_paged_batch_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int kv_dim,
+    int block_size,
+    int max_blocks_per_seq
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= kv_dim) return;
+    const int s    = blockIdx.y;
+    const int pos  = pos_buf[s];
+    const int* bt  = block_table + (size_t)s * max_blocks_per_seq;
+    const int slot = bt[pos / block_size] * block_size + (pos % block_size);
+    cache[(size_t)slot * (size_t)kv_dim + idx] =
+        f32_to_f16_kv(src[(size_t)s * (size_t)kv_dim + idx]);
+}
 "#;
 
 /// Fused RoPE + f16 K cache store. Same math as `rope_and_store_cache_f32`
@@ -2694,15 +2720,24 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     const int*            __restrict__ pos_buf,
     const int*            __restrict__ block_table,
     const int block_size,
+    const int max_blocks_per_seq,
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
     const float scale
 ) {
-    const int kv_len = pos_buf[0] + 1;
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
     const int head_idx  = bh % num_heads;
+    // Per-sequence length. Batched decode runs S sequences at DIFFERENT
+    // positions in one launch, so the length has to be read per sequence — a
+    // single kv_len is what forces one-request-at-a-time. The contiguous entry
+    // point launches with grid = num_heads, so batch_idx is 0 and this is
+    // exactly the old pos_buf[0].
+    const int kv_len = pos_buf[batch_idx] + 1;
+    // Each sequence owns a row of the block table.
+    const int* seq_block_table = (block_table == nullptr)
+        ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
     const int group_size  = num_heads / num_kv_heads;
     const int kv_head_idx = head_idx / group_size;
 
@@ -2758,7 +2793,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         float s_j = -1e30f;
         if (my_j < kv_len) {
             const int k_slot = (block_table == nullptr) ? my_j
-                : block_table[my_j / block_size] * block_size + (my_j % block_size);
+                : seq_block_table[my_j / block_size] * block_size + (my_j % block_size);
             const unsigned short* k_j = k + kv_base + (size_t)k_slot * kv_seq_stride;
             float acc = 0.0f;
             if ((head_dim & 7) == 0) {
@@ -2817,7 +2852,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
-                    : block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
+                    : seq_block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
                 const unsigned int* v_j2 = reinterpret_cast<const unsigned int*>(
                     v + kv_base + (size_t)v_slot * kv_seq_stride);
                 int slot = 0;
@@ -2833,7 +2868,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
-                    : block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
+                    : seq_block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
                 const unsigned short* v_j = v + kv_base + (size_t)v_slot * kv_seq_stride;
                 int slot = 0;
                 for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
@@ -2896,7 +2931,7 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
     const int head_dim,
     const float scale
 ) {
-    flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0,
+    flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0, 0,
                             num_heads, num_kv_heads, head_dim, scale);
 }
 
@@ -2910,12 +2945,14 @@ extern "C" __global__ void flash_attn_decode_paged_f16kv(
     const int*            __restrict__ pos_buf,
     const int*            __restrict__ block_table,
     const int block_size,
+    const int max_blocks_per_seq,
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
     const float scale
 ) {
-    flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table, block_size,
+    flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table,
+                            block_size, max_blocks_per_seq,
                             num_heads, num_kv_heads, head_dim, scale);
 }
 "#;
