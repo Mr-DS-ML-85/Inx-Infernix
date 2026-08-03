@@ -939,6 +939,13 @@ pub struct PagedKv {
     pub num_blocks: usize,
     /// Host mirror of `block_table`, so growth can be pushed without a readback.
     pub table_host: Vec<i32>,
+    /// Owner of the physical blocks: free list, ref counts, LRU, prefix cache.
+    /// Bookkeeping only — the KV bytes live in device memory, so the allocator's
+    /// host pools are not allocated (see `BlockAllocator::new`).
+    pub allocator: crate::block_allocator::BlockAllocator,
+    /// Logical→physical map for the one resident sequence. Multi-sequence
+    /// batching replaces this with one table per sequence.
+    pub table: crate::block_allocator::BlockTable,
 }
 
 /// Whether `gemv_*_mmvq_ncols_f32` exists for this format AND the inner
@@ -4558,6 +4565,21 @@ impl LlamaGpuModel {
         r
     }
 
+    /// Paged-KV bookkeeping for a forward that will write position `pos`.
+    ///
+    /// Kept out of `qwen35_prologue_impl` because it needs `&mut self` while
+    /// that function holds `&mut Qwen35MoeData`, and because it applies to every
+    /// arch, not just this one.
+    #[cfg(feature = "cuda")]
+    fn paged_prepare(&mut self, pos: usize) -> Result<()> {
+        if self.paged_kv.is_none() { return Ok(()); }
+        // A forward at position 0 is a new sequence: hand the old blocks back
+        // before asking for new ones, or a second request would leak the first
+        // request's blocks and eventually exhaust the pool.
+        if pos == 0 { self.paged_reset(); }
+        self.paged_ensure_capacity(pos + 1)
+    }
+
     /// Host-side preamble for one qwen35 step: everything that touches the CPU
     /// or branches on `pos` in Rust, hoisted out of the GPU body so the body can
     /// be captured into a CUDA graph.
@@ -4576,6 +4598,7 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     pub fn qwen35_prologue(&mut self, token: u32, pos: usize) -> Result<()> {
         self.qwen_token = token;
+        self.paged_prepare(pos)?;
         let mut data = match self.qwen35moe.take() {
             Some(d) => d,
             None => return Err(InfernixError::BackendError(
@@ -4762,6 +4785,11 @@ impl LlamaGpuModel {
                 "context length exceeded: pos={} >= max_seq_len={} (pass `-c N`)",
                 pos0 + n - 1, self.max_seq_len)));
         }
+
+        // The chunk writes positions pos0 .. pos0+n, so the blocks covering all
+        // of them must exist before any layer stores K/V.
+        if pos0 == 0 { self.paged_reset(); }
+        self.paged_ensure_capacity(pos0 + n)?;
 
         let mut data = match self.qwen35moe.take() {
             Some(d) => d,
@@ -9604,29 +9632,112 @@ impl LlamaGpuModel {
             return Err(InfernixError::BackendError(format!(
                 "paged KV block_size must be a non-zero power of two, got {block_size}")));
         }
-        // Round the pool UP so the last partial block is still addressable; the
-        // KV allocation is already max_seq_len positions, and a table entry that
-        // pointed past it would read out of bounds rather than fail.
+        // The pool must round DOWN: the KV allocation is exactly max_seq_len
+        // positions, so a block whose last slot lands past that would be an
+        // out-of-bounds write, not a clean failure.
         let num_blocks = self.max_seq_len / block_size;
         if num_blocks == 0 {
             return Err(InfernixError::BackendError(format!(
                 "paged KV: max_seq_len {} < block_size {block_size}", self.max_seq_len)));
         }
-        let mut table_host: Vec<i32> = (0..num_blocks as i32).collect();
-        // Verification mode. The identity table makes slot(j) == j, so a kernel
-        // that ignored the block table entirely would still produce correct
-        // output — the same trap as testing RoPE at position 0. Reversing the
-        // table gives a map that is consistent but nowhere equal to identity, so
-        // matching output proves the indirection is genuinely being applied on
-        // BOTH the store and the read, and with the same table.
-        if std::env::var("INFERNIX_PAGED_SHUFFLE").as_deref() == Ok("1") {
-            table_host.reverse();
-            eprintln!("[paged-kv] VERIFY: block table reversed — output must still match");
+        // Rounding down loses the tail when the context is not a whole number of
+        // blocks. Leaving max_seq_len alone would let a sequence run past the
+        // last block and hit "OOM: need N blocks" at a position the user was
+        // told was valid, so clamp the usable context to what the pool actually
+        // covers and say so.
+        let usable = num_blocks * block_size;
+        if usable < self.max_seq_len {
+            eprintln!("[paged-kv] context clamped {} -> {usable} (largest multiple of \
+                       block size {block_size}); pass a block size that divides the \
+                       context to avoid this", self.max_seq_len);
+            self.max_seq_len = usable;
         }
+        // Bookkeeping-only: the KV bytes are the existing device allocation, so
+        // the allocator must NOT bring its host pools along.
+        let mut allocator = crate::block_allocator::BlockAllocator::new(
+            num_blocks, block_size, self.spec.num_layers,
+            self.spec.num_kv_heads, self.spec.head_dim);
+
+        // Verification mode. Blocks handed out in ascending order produce the
+        // identity map, under which slot(j) == j — so a kernel that ignored the
+        // block table entirely would still produce correct output. That is the
+        // same class of false positive as testing RoPE at position 0. Draining
+        // the free list and refilling it in reverse makes the allocator hand out
+        // the highest block first, giving a map that is consistent but nowhere
+        // equal to identity.
+        if std::env::var("INFERNIX_PAGED_SHUFFLE").as_deref() == Ok("1") {
+            let all = allocator.allocate(num_blocks, 0.0)
+                .map_err(InfernixError::BackendError)?;
+            let mut rev = all.clone();
+            rev.reverse();
+            allocator.free(&rev);
+            eprintln!("[paged-kv] VERIFY: allocation order reversed — output must still match");
+        }
+
+        // The table starts EMPTY. Blocks are handed out on demand as the
+        // sequence grows, which is the behaviour that lets several sequences
+        // share one pool — a pre-filled identity table is just the contiguous
+        // cache wearing an indirection.
+        let table = crate::block_allocator::BlockTable::new(block_size);
+        let table_host: Vec<i32> = vec![0; num_blocks];
         let block_table = self.ctx.host_to_device_i32(&table_host)
             .map_err(InfernixError::BackendError)?;
-        self.paged_kv = Some(PagedKv { block_table, block_size, num_blocks, table_host });
+        self.paged_kv = Some(PagedKv {
+            block_table, block_size, num_blocks, table_host, allocator, table,
+        });
         Ok(())
+    }
+
+    /// Make sure the resident sequence has physical blocks covering
+    /// `[0, tokens)`, allocating from the pool and pushing the grown table to
+    /// the device.
+    ///
+    /// Called once per forward from the prologue, never per layer. The upload
+    /// only happens when the table actually GROWS — once every `block_size`
+    /// tokens — so steady-state decode pays a comparison and nothing else.
+    #[cfg(feature = "cuda")]
+    fn paged_ensure_capacity(&mut self, tokens: usize) -> Result<()> {
+        let Some(pk) = self.paged_kv.as_mut() else { return Ok(()) };
+        let need = crate::block_allocator::BlockTable::blocks_needed_for(tokens, pk.block_size);
+        if need <= pk.table.blocks.len() {
+            pk.table.num_tokens = pk.table.num_tokens.max(tokens);
+            return Ok(());
+        }
+        let extra = need - pk.table.blocks.len();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let ids = pk.allocator.allocate(extra, now).map_err(|e| {
+            // Real OOM on the block pool. Say what ran out, not just "OOM".
+            InfernixError::BackendError(format!(
+                "paged KV: {e} (sequence needs {need} blocks of {} positions for {tokens} \
+                 tokens; pool has {})", pk.block_size, pk.num_blocks))
+        })?;
+        pk.table.blocks.extend(ids);
+        pk.table.num_tokens = tokens;
+        for (i, &b) in pk.table.blocks.iter().enumerate() {
+            pk.table_host[i] = b as i32;
+        }
+        // Full-width upload: the device buffer is num_blocks wide and
+        // `memcpy_htod_i32` writes a whole CudaSlice. Entries past the table's
+        // length are never read, because the kernels only index up to kv_len.
+        self.ctx.memcpy_htod_i32(&pk.table_host, &mut pk.block_table)
+            .map_err(|e| InfernixError::BackendError(format!("paged block table h2d: {e}")))?;
+        Ok(())
+    }
+
+    /// Release the sequence's blocks back to the pool and start over. Called
+    /// when a forward begins at position 0, i.e. a new sequence.
+    #[cfg(feature = "cuda")]
+    fn paged_reset(&mut self) {
+        if let Some(pk) = self.paged_kv.as_mut() {
+            if !pk.table.blocks.is_empty() {
+                let blocks = std::mem::take(&mut pk.table.blocks);
+                pk.allocator.free(&blocks);
+            }
+            pk.table.num_tokens = 0;
+            pk.table.current_block_slots = 0;
+        }
     }
 
     /// True when the paged KV path is active.
