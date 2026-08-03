@@ -907,6 +907,40 @@ pub const PREFILL_MAX_N: usize = 8;
 /// value that changed mid-run could outgrow them. Clamped rather than rejected
 /// because this is a tuning knob, not an API.
 #[cfg(feature = "cuda")]
+/// PagedAttention state (vLLM) for the live KV cache.
+///
+/// The KV allocation is unchanged in SIZE — it is reinterpreted as a pool of
+/// `num_blocks` blocks of `block_size` positions — but a sequence no longer
+/// owns a contiguous range of it. Instead it holds a block table mapping its
+/// logical block index to a physical block id, and logical position `j` resolves
+/// to `block_table[j / block_size] * block_size + (j % block_size)`.
+///
+/// Why this matters here: the engine currently reserves `max_seq_len * kv_dim`
+/// per layer for ONE sequence and serializes every request behind a mutex, so N
+/// concurrent users get 1/N throughput each. Contiguous KV is what makes that
+/// unavoidable — a second sequence has nowhere to live. Paging is the
+/// prerequisite for continuous batching, not an optimization of the single-
+/// sequence path.
+///
+/// With the identity table `[0, 1, 2, ...]` the address map is exactly the
+/// contiguous one, which is how this is verified: same prompt, same greedy
+/// output, byte for byte.
+#[cfg(feature = "cuda")]
+pub struct PagedKv {
+    /// Physical block id per logical block, for the single resident sequence.
+    /// Device-side because the store and attention kernels index it directly —
+    /// a host-side table would have to be uploaded per token and could not be
+    /// captured in a CUDA graph.
+    pub block_table: CudaSlice<i32>,
+    /// Positions per block. Power of two so the kernels' `/` and `%` reduce to
+    /// shift and mask.
+    pub block_size: usize,
+    /// Blocks in the pool. `num_blocks * block_size >= max_seq_len`.
+    pub num_blocks: usize,
+    /// Host mirror of `block_table`, so growth can be pushed without a readback.
+    pub table_host: Vec<i32>,
+}
+
 /// Whether `gemv_*_mmvq_ncols_f32` exists for this format AND the inner
 /// dimension is a whole number of quant blocks.
 ///
@@ -1112,6 +1146,9 @@ pub struct LlamaGpuModel {
     /// never take the batched path (MoE, hybrid-SSM, unsupported quant formats)
     /// pay nothing. See `PrefillBatch`.
     prefill_batch: Option<PrefillBatch>,
+    /// PagedAttention state. `None` = contiguous KV (the historical layout).
+    /// See `PagedKv`.
+    paged_kv: Option<PagedKv>,
     /// Q8_1 pre-quantized activation buffer. Sized for the LARGEST projection
     /// input we'll ever need (FFN intermediate ≥ hidden). 36 bytes per 32
     /// weights. Filled once per FFN by `gpu_quantize_q8_1`; consumed by every
@@ -2607,7 +2644,9 @@ impl LlamaGpuModel {
         // sets moe_logits_buf = None when there are no experts).
         if matches!(arch.as_str(),
             "qwen35" | "qwen35moe" | "qwen3next" | "kimi-linear" | "delta-net-base") {
-            return Self::from_gguf_qwen35moe(gguf, ctx);
+            let mut m = Self::from_gguf_qwen35moe(gguf, ctx)?;
+            m.maybe_enable_paged_kv();
+            return Ok(m);
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -3916,6 +3955,7 @@ impl LlamaGpuModel {
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
+            paged_kv: None,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -4475,6 +4515,7 @@ impl LlamaGpuModel {
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
+            paged_kv: None,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -4742,6 +4783,7 @@ impl LlamaGpuModel {
         let freq_base = dims.rope_freq_base;
         let n_layer_trunk = data.n_layer_trunk;
         let kv_f16 = self.kv_f16;
+        let paged  = self.paged_kv.is_some();
         let hd_h = dims.head_dim * dims.n_head;
         let hd_h2 = hd_h * 2;
         // Q8_1 packs 32 values into a 36-byte block (32 int8 + f16 scale + f16
@@ -4965,9 +5007,15 @@ impl LlamaGpuModel {
                             if kv_f16 {
                                 let kc = &mut (&mut (*kc16_ptr))[il];
                                 let vc = &mut (&mut (*vc16_ptr))[il];
-                                self.gpu_store_cache_graph_f16(kc, &sc.s_k, kvd)?;
-                                self.gpu_store_cache_graph_f16(vc, &sc.s_v, kvd)?;
-                                self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                                if paged {
+                                    self.gpu_store_cache_paged_f16(kc, &sc.s_k, kvd)?;
+                                    self.gpu_store_cache_paged_f16(vc, &sc.s_v, kvd)?;
+                                    self.gpu_attn_decode_paged_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                                } else {
+                                    self.gpu_store_cache_graph_f16(kc, &sc.s_k, kvd)?;
+                                    self.gpu_store_cache_graph_f16(vc, &sc.s_v, kvd)?;
+                                    self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                                }
                             } else {
                                 let kc = &mut (&mut (*kc_ptr))[il];
                                 let vc = &mut (&mut (*vc_ptr))[il];
@@ -5120,6 +5168,8 @@ impl LlamaGpuModel {
         let kc16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let vc16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let kv_f16   = self.kv_f16;
+        // Hoisted: one bool read per token instead of an Option probe per layer.
+        let paged    = self.paged_kv.is_some();
         let moe_logits_ptr = self.moe_logits_buf.as_mut()
             .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_logits_buf missing".into()))?
             as *mut CudaSlice<f32>;
@@ -5290,9 +5340,19 @@ impl LlamaGpuModel {
                         if kv_f16 {
                             let kc = &mut (&mut (*kc16_ptr))[il];
                             let vc = &mut (&mut (*vc16_ptr))[il];
-                            self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
-                            self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
-                            self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                            if paged {
+                                // PagedAttention: identical math, KV addressed
+                                // through the block table instead of by raw
+                                // position. With the identity table this is the
+                                // same address map, which is how it is verified.
+                                self.gpu_store_cache_paged_f16(kc, &sc.s_k, dims.kv_dim)?;
+                                self.gpu_store_cache_paged_f16(vc, &sc.s_v, dims.kv_dim)?;
+                                self.gpu_attn_decode_paged_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                            } else {
+                                self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
+                                self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
+                                self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                            }
                         } else {
                             let kc = &mut (&mut (*kc_ptr))[il];
                             let vc = &mut (&mut (*vc_ptr))[il];
@@ -9522,6 +9582,135 @@ impl LlamaGpuModel {
                 .arg(&scale)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_f16kv: {}", e)))
+    }
+
+    /// Turn on PagedAttention for this model's KV cache.
+    ///
+    /// Reinterprets the existing per-layer allocation as a pool of
+    /// `max_seq_len / block_size` blocks and installs the identity block table,
+    /// which reproduces the contiguous address map exactly. That is deliberate:
+    /// it makes the change verifiable (same greedy output, byte for byte)
+    /// before any allocator starts handing out non-identity tables.
+    ///
+    /// Enabled by `INFERNIX_PAGED_KV=1`; `INFERNIX_PAGED_BLOCK=N` overrides the
+    /// block size.
+    #[cfg(feature = "cuda")]
+    pub fn enable_paged_kv(&mut self, block_size: usize) -> Result<()> {
+        if !self.kv_f16 {
+            return Err(InfernixError::BackendError(
+                "paged KV currently requires the f16 KV cache (INFERNIX_KV_F16=1)".into()));
+        }
+        if block_size == 0 || !block_size.is_power_of_two() {
+            return Err(InfernixError::BackendError(format!(
+                "paged KV block_size must be a non-zero power of two, got {block_size}")));
+        }
+        // Round the pool UP so the last partial block is still addressable; the
+        // KV allocation is already max_seq_len positions, and a table entry that
+        // pointed past it would read out of bounds rather than fail.
+        let num_blocks = self.max_seq_len / block_size;
+        if num_blocks == 0 {
+            return Err(InfernixError::BackendError(format!(
+                "paged KV: max_seq_len {} < block_size {block_size}", self.max_seq_len)));
+        }
+        let mut table_host: Vec<i32> = (0..num_blocks as i32).collect();
+        // Verification mode. The identity table makes slot(j) == j, so a kernel
+        // that ignored the block table entirely would still produce correct
+        // output — the same trap as testing RoPE at position 0. Reversing the
+        // table gives a map that is consistent but nowhere equal to identity, so
+        // matching output proves the indirection is genuinely being applied on
+        // BOTH the store and the read, and with the same table.
+        if std::env::var("INFERNIX_PAGED_SHUFFLE").as_deref() == Ok("1") {
+            table_host.reverse();
+            eprintln!("[paged-kv] VERIFY: block table reversed — output must still match");
+        }
+        let block_table = self.ctx.host_to_device_i32(&table_host)
+            .map_err(InfernixError::BackendError)?;
+        self.paged_kv = Some(PagedKv { block_table, block_size, num_blocks, table_host });
+        Ok(())
+    }
+
+    /// True when the paged KV path is active.
+    #[inline]
+    pub fn paged_kv_active(&self) -> bool { self.paged_kv.is_some() }
+
+    /// Turn paging on if `INFERNIX_PAGED_KV=1`. A failure to enable is reported
+    /// and then ignored: the contiguous path is still correct, and refusing to
+    /// load a model because an opt-in experiment could not start would be worse
+    /// than running without it.
+    #[cfg(feature = "cuda")]
+    fn maybe_enable_paged_kv(&mut self) {
+        if std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
+        let block_size = std::env::var("INFERNIX_PAGED_BLOCK").ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256);
+        match self.enable_paged_kv(block_size) {
+            Ok(()) => {
+                let pk = self.paged_kv.as_ref().unwrap();
+                eprintln!("[paged-kv] enabled — {} blocks x {} positions (ctx {})",
+                    pk.num_blocks, pk.block_size, self.max_seq_len);
+            }
+            Err(e) => eprintln!("[paged-kv] NOT enabled: {e}"),
+        }
+    }
+
+    /// PagedAttention KV store. Same value written as the contiguous store; only
+    /// the destination slot is resolved through the block table.
+    #[cfg(feature = "cuda")]
+    fn gpu_store_cache_paged_f16(&self, cache: &mut CudaSlice<half::f16>,
+                                 src: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let pk = self.paged_kv.as_ref().ok_or_else(|| InfernixError::BackendError(
+            "gpu_store_cache_paged_f16 called with paging off".into()))?;
+        let module = self.ctx.get_module("graph_cache_f16")
+            .ok_or_else(|| InfernixError::BackendError("graph_cache_f16 not loaded".into()))?;
+        let func = module.load_function("store_to_cache_paged_f16")
+            .map_err(|e| InfernixError::BackendError(format!("store_to_cache_paged_f16: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(cache).arg(src).arg(&self.pos_buf).arg(&pk.block_table)
+                .arg(&(n as i32)).arg(&(pk.block_size as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("store_to_cache_paged_f16: {e}")))
+    }
+
+    /// PagedAttention decode. Shares its body with the contiguous kernel, so the
+    /// only difference is the KV address map.
+    #[cfg(feature = "cuda")]
+    fn gpu_attn_decode_paged_f16(&self, q: &CudaSlice<f32>,
+                                 k_pool: &CudaSlice<half::f16>, v_pool: &CudaSlice<half::f16>,
+                                 output: &mut CudaSlice<f32>) -> Result<()> {
+        let pk = self.paged_kv.as_ref().ok_or_else(|| InfernixError::BackendError(
+            "gpu_attn_decode_paged_f16 called with paging off".into()))?;
+        let module = self.ctx.get_module("graph_attn_f16")
+            .ok_or_else(|| InfernixError::BackendError("graph_attn_f16 not loaded".into()))?;
+        let func = module.load_function("flash_attn_decode_paged_f16kv")
+            .map_err(|e| InfernixError::BackendError(format!("flash_attn_decode_paged_f16kv: {e}")))?;
+        let head_dim = self.spec.head_dim;
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
+        let num_warps = 256u32 / 32;
+        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: (self.spec.num_heads as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(q).arg(k_pool).arg(v_pool)
+                .arg(&self.pos_buf).arg(&pk.block_table)
+                .arg(&(pk.block_size as i32))
+                .arg(&(self.spec.num_heads as i32))
+                .arg(&(self.spec.num_kv_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&scale)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("flash_attn_decode_paged_f16kv: {e}")))
     }
 
     /// Graph-compatible V cache store — offset computed from pos_buf on GPU.

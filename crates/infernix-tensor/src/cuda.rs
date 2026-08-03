@@ -2463,6 +2463,32 @@ extern "C" __global__ void store_to_cache_pos_f16(
     int offset = pos_buf[0] * kv_dim;
     cache[offset + idx] = f32_to_f16_kv(src[idx]);
 }
+
+// PagedAttention store (vLLM). The cache becomes a pool of fixed-size blocks
+// and each sequence holds a BLOCK TABLE mapping its logical block index to a
+// physical block id, so logical position j lands at
+//
+//     slot(j) = block_table[j / block_size] * block_size + (j % block_size)
+//
+// Contiguous per-sequence KV reserves max_seq_len slots whether or not the
+// sequence uses them, which is precisely what limits this engine to one
+// sequence at a time. Paged wastes at most block_size-1 slots per sequence, so
+// many sequences share one pool. The attention arithmetic is unchanged — only
+// the address map differs.
+extern "C" __global__ void store_to_cache_paged_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int kv_dim,
+    int block_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= kv_dim) return;
+    const int pos  = pos_buf[0];
+    const int slot = block_table[pos / block_size] * block_size + (pos % block_size);
+    cache[(size_t)slot * (size_t)kv_dim + idx] = f32_to_f16_kv(src[idx]);
+}
 "#;
 
 /// Fused RoPE + f16 K cache store. Same math as `rope_and_store_cache_f32`
@@ -2648,12 +2674,26 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv(
 // Cross-warp combine, smem layout, and the launch signature are IDENTICAL to
 // the kernel above, so the host side swaps only the function name
 // (INFERNIX_NO_FA_V2=1 restores v1 for A/B).
-extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
+// Shared body for the contiguous and paged f16 decode kernels.
+//
+// `block_table == nullptr` selects the contiguous layout and reproduces the
+// original addressing exactly; non-null selects PagedAttention, where logical
+// position j maps to
+//     slot(j) = block_table[j / block_size] * block_size + (j % block_size)
+// and the sequence offset is carried by the table rather than by batch_idx.
+//
+// One body with two entry points rather than two kernels: this file already
+// contains a `flash_attn_decode_paged_f32` that was written as a separate copy,
+// is referenced nowhere, and has since drifted to a different flash structure
+// and the wrong KV dtype. Sharing the body is what stops that recurring.
+__device__ __forceinline__ void flash_decode_f16kv_body(
     float*                __restrict__ out,
     const float*          __restrict__ q,
     const unsigned short* __restrict__ k,
     const unsigned short* __restrict__ v,
     const int*            __restrict__ pos_buf,
+    const int*            __restrict__ block_table,
+    const int block_size,
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
@@ -2685,8 +2725,12 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
     __syncthreads();
 
     const int kv_seq_stride = num_kv_heads * head_dim;
-    const size_t kv_base = (size_t)batch_idx * (size_t)kv_len * kv_seq_stride
-                         + (size_t)kv_head_idx * head_dim;
+    // Paged: the block table already encodes where this sequence's KV lives, so
+    // the batch term drops out and only the head offset remains.
+    const size_t kv_base = (block_table == nullptr)
+        ? ((size_t)batch_idx * (size_t)kv_len * kv_seq_stride
+           + (size_t)kv_head_idx * head_dim)
+        : ((size_t)kv_head_idx * head_dim);
 
     float m_w = -1e30f, l_w = 0.0f;
     // Runtime-bounded init: same local-memory-consistency reasoning as v1.
@@ -2713,7 +2757,9 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
         // kernel arg, so no divergence.
         float s_j = -1e30f;
         if (my_j < kv_len) {
-            const unsigned short* k_j = k + kv_base + (size_t)my_j * kv_seq_stride;
+            const int k_slot = (block_table == nullptr) ? my_j
+                : block_table[my_j / block_size] * block_size + (my_j % block_size);
+            const unsigned short* k_j = k + kv_base + (size_t)k_slot * kv_seq_stride;
             float acc = 0.0f;
             if ((head_dim & 7) == 0) {
                 const uint4* k4 = reinterpret_cast<const uint4*>(k_j);
@@ -2769,8 +2815,11 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
             const int hd2 = head_dim >> 1;
             for (int jj = 0; jj < jn; jj++) {
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
+                const int v_j_log = j0 + num_warps * jj;
+                const int v_slot = (block_table == nullptr) ? v_j_log
+                    : block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
                 const unsigned int* v_j2 = reinterpret_cast<const unsigned int*>(
-                    v + kv_base + (size_t)(j0 + num_warps * jj) * kv_seq_stride);
+                    v + kv_base + (size_t)v_slot * kv_seq_stride);
                 int slot = 0;
                 for (int d2 = lane_id; d2 < hd2; d2 += WARP_SIZE) {
                     const unsigned int vv = __ldg(&v_j2[d2]);
@@ -2782,7 +2831,10 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
         } else {
             for (int jj = 0; jj < jn; jj++) {
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
-                const unsigned short* v_j = v + kv_base + (size_t)(j0 + num_warps * jj) * kv_seq_stride;
+                const int v_j_log = j0 + num_warps * jj;
+                const int v_slot = (block_table == nullptr) ? v_j_log
+                    : block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
+                const unsigned short* v_j = v + kv_base + (size_t)v_slot * kv_seq_stride;
                 int slot = 0;
                 for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
                     o_w[slot] += pj * f16_to_f32_kv(__ldg(&v_j[d]));
@@ -2829,6 +2881,42 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
             num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
         out[out_base + d] = num * inv;
     }
+}
+
+// Contiguous entry point. Signature unchanged, so every existing call site is
+// untouched and this stays bit-identical to the pre-paging kernel.
+extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
+    float*                __restrict__ out,
+    const float*          __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    const int*            __restrict__ pos_buf,
+    const int num_heads,
+    const int num_kv_heads,
+    const int head_dim,
+    const float scale
+) {
+    flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0,
+                            num_heads, num_kv_heads, head_dim, scale);
+}
+
+// PagedAttention entry point (vLLM). `k_pool`/`v_pool` are the block pool;
+// `block_table` maps this sequence's logical block index to a physical block id.
+extern "C" __global__ void flash_attn_decode_paged_f16kv(
+    float*                __restrict__ out,
+    const float*          __restrict__ q,
+    const unsigned short* __restrict__ k_pool,
+    const unsigned short* __restrict__ v_pool,
+    const int*            __restrict__ pos_buf,
+    const int*            __restrict__ block_table,
+    const int block_size,
+    const int num_heads,
+    const int num_kv_heads,
+    const int head_dim,
+    const float scale
+) {
+    flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table, block_size,
+                            num_heads, num_kv_heads, head_dim, scale);
 }
 "#;
 
