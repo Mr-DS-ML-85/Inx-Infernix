@@ -757,8 +757,8 @@ concurrent user halves everyone's throughput (§1.15). Strict dependency order.
 | # | Item | Status |
 |---|---|---|
 | 2.0 | PagedAttention address map, verified against contiguous | **DONE** `0ce36a5` (§3.3) |
-| 2.1 | Block tables sourced from `BlockAllocator`, one per sequence | next |
-| 2.2 | Batched multi-sequence decode — S sequences x 1 token per forward | |
+| 2.1 | Block tables sourced from `BlockAllocator`, allocated on demand | **DONE** `4343a08` |
+| 2.2 | Batched multi-sequence decode — S sequences x 1 token per forward | next |
 | 2.3 | Scheduler with token budget driving the batch (§4.2) — replaces the L5 stub | |
 | 2.4 | Replace `turbo.rs`'s model mutex with a request queue feeding 2.3 | |
 | 2.5 | Chunked prefill on top of 2.3 (§4.3) | |
