@@ -35,7 +35,7 @@ section, do not go read the C++.
 
 | Metric | Measured | % of memory-bound ceiling |
 |---|---|---|
-| pp512 (prefill) | 39.1 tok/s | 79 % |
+| pp512 (prefill) | 39.1 tok/s → **130.3 tok/s** after D2 (§1.1) | 79 % |
 | tg128 `decode_raw` (GPU only) | 38.8 tok/s, 25.78 ms, p95 26.38, p99 27.11 | 79 % |
 | tg128 `graph_raw` | 39.7 tok/s, 25.18 ms, p95 26.12 | 80 % — **`captured=false`** |
 | tg128 `decode_real` (what a user sees) | 40.2 tok/s, 24.90 ms, p95 26.14 | 81 % |
@@ -47,11 +47,13 @@ Small-model reference on the same box: qwen2.5-0.5B Q4_K_M at ~30.4 tok/s in
 
 ### 1.1 Four defects found while auditing that output
 
-These were confirmed by reading code, not guessed. All four are open.
+These were confirmed by reading code, not guessed. **All four are now fixed** —
+status per defect below. The measurements that follow each fix are from this
+machine, after the fix, not projections.
 
 ---
 
-**D1 — CUDA graphs are structurally disabled on the entire qwen35 family.**
+**D1 — CUDA graphs are structurally disabled on the entire qwen35 family.** FIXED (`a2d0cd0`).
 
 `crates/infernix-engine/src/llama_cuda.rs:10208`
 
@@ -77,14 +79,34 @@ Root cause is the token embedding: qwen35 dequantizes it on the host from
 `llama_cuda.rs:9991-9998` by pinning `graph_captured = true` with
 `decode_graph = None`.
 
-*Fix:* move the embedding row lookup onto the GPU (it is a single gather from a
-quantized table — the generic path already has `run_gpu_embedding`), then delete
-the early return so qwen35 flows through the normal capture. Expected win is the
-per-token launch overhead of a 32-layer hybrid stack: measure, do not assume.
+*Fix applied:* rather than moving the ~834 MB embedding table to the GPU (it
+would consume most of the free VRAM on an 8 GB card), the step was split the way
+the generic path already splits it — a host **prologue** holding the embedding
+row dequant, the `pos_buf`/`pos4` uploads and the pos-0 recurrent-state reset,
+and a pure-device **body** that opens with a device-to-device copy and is what
+gets captured. Two further changes were required: the f32 KV branch took
+`pos * kv_dim` and `pos + 1` as host-computed launch arguments (a graph bakes
+those in, so every replay would write the same KV slot), swapped for the existing
+`gpu_store_cache_graph` / `gpu_attn_decode_graph` pair that read `pos_buf`
+on-device; and the `pos_buf` upload was gated on `kv_f16` and is now
+unconditional.
+
+*Measured result — no win on this model.* graph 25.47 ms/tok vs live
+25.02 ms/tok, i.e. within noise. At 80 % of the memory-bound ceiling this model
+is bandwidth limited, not launch limited, so removing launch overhead buys
+nothing. The win is real on small models where the per-token step is short
+enough for launch cost to matter (qwen2.5-0.5b: 2.38 → 2.07 ms/tok). Recorded as
+a capability fix and an honest negative performance result.
+
+*Related reporting fix:* `graph_active()` now reports `decode_graph.is_some()`
+and the benchmark prints that instead of the `graph_captured` flag. The flag is
+deliberately pinned true in the skip case (CPU-MoE, routed MoE, observability
+modes) so the replay branch degrades to a no-op — printing it would have claimed
+graphs were active on models running the live forward every step.
 
 ---
 
-**D2 — `pp512` on qwen35 is 512 sequential decode steps, not a prefill.**
+**D2 — `pp512` on qwen35 is 512 sequential decode steps, not a prefill.** FIXED (`c19f203`, `c769dba`).
 
 `crates/infernix-engine/src/llama_cuda.rs:9572`
 
@@ -104,9 +126,36 @@ reads each weight tile **once for N tokens** instead of once per token, so on a
 memory-bound model prefill should be roughly N× decode, not equal to it. This is
 the single largest speed defect currently known in the tree.
 
-The reject list also disqualifies `multi-section RoPE` (`:9186`) and
-`recurrent (conv/ssm) state present` (`:9178`) — both of which qwen35 has — so
-fixing the `is_some()` guard alone is not sufficient. See §4.1.
+The reject list also disqualifies `multi-section RoPE` and `recurrent (conv/ssm)
+state present` — both of which qwen35 has — so fixing the `is_some()` guard alone
+would not have been sufficient. See §4.1.
+
+*Fix applied:* a dedicated chunker, `forward_qwen35_prefill_chunk`, since the
+generic one could never be shared (qwen35 owns its own forward and 24 of its 32
+layers are recurrent). The split is between work whose cost is **weight** traffic
+and work whose cost is **state** traffic:
+
+| batched over all N columns | serial per column |
+|---|---|
+| every projection (GDN qkv/z/beta/alpha/out, standard q/k/v/o, dense FFN gate/up/down), both RMSNorms, the SwiGLU, both residual adds | the causal conv1d, the Gated-DeltaNet delta rule, RoPE, the KV store, attention |
+
+One weight read serves N tokens; the serial half genuinely depends on position
+$t-1$ and together touches only kilobytes of state. The serial sections reuse the
+single-token kernels unchanged by copying one column into the existing per-token
+scratch — 16–32 KB against the tens of MB the batching saves, and far safer than
+twelve new view-taking kernel variants on a path where an index error is silent.
+
+Only the last column runs the lm_head: prefill needs logits for the final
+position only, and the head is ~834 MB.
+
+*Measured result:* **pp256 40.0 → 128.8 tok/s (3.2x)**, then 130.3 tok/s after
+folding the Gated-DeltaNet gate chain into one batched launch (§5.2). Decode
+unchanged. **Correctness: 110 greedy tokens byte-identical** between the batched
+and per-token paths (`INFERNIX_NO_QWEN_PREFILL_BATCH=1` selects the latter),
+which is what confirms the recurrent state and KV cache end up in the same place.
+
+*Why 3.2x and not 8x:* not the serial section — see §5.2, the `ncols` GEMM
+kernel is the constraint.
 
 ---
 
@@ -449,9 +498,42 @@ The inner sum is exactly `__dp4a` (or `mma.m16n8k32` on Ada's INT8 tensor cores)
 and the correction term is precomputed per block — that is why Q8_1 stores the
 sum alongside the scale.
 
-**Status:** dp4a path implemented. **Gap:** no `mma.m16n8k32` tensor-core path.
-On Ada that is a large multiple of dp4a throughput for prefill-shaped work.
-Roadmap item, task #61 adjacent.
+**Status:** dp4a path implemented, single-column and N-column (`ncols`) variants.
+
+**Gap — and it is now the measured prefill bottleneck.** The `ncols` kernels are
+a GEMV extended to N columns, not a tiled GEMM: one CUDA block per output row,
+looping over columns. Weight traffic per block stays flat as `ncols` grows while
+activation traffic scales with it — at `ncols=8` the ratio is 16:1 activation to
+weight — and since every block reads the *same* activation, the reuse lives
+across blocks where only L2 can serve it.
+
+nsys, Ornith-1.0-9B prefill (2026-08-02):
+
+```
+gemv_q4k_mmvq_ncols_f32   46.7%  191.8 ms / 1296 calls   avg 148 us
+gemv_q6k_mmvq_ncols_f32   17.4%   71.3 ms /  192 calls   avg 371 us
+gemv_q6k_mmvq_q8_1_f32    11.3%   46.5 ms /  105 calls
+gemv_q4k_mmvq_q8_1_f32    10.7%   44.1 ms /  648 calls
+gdn_step_gda_qwen35_f32    8.5%   35.1 ms / 1104 calls   avg  32 us
+```
+
+The batched GEMMs are 64 % of prefill. Effective weight bandwidth across them is
+~91 GB/s against ~177 GB/s for the single-column decode kernels on the same
+weights — roughly half the per-byte efficiency of the path they replace. That is
+what caps an 8x batch at 3.3x.
+
+**Failed experiment, recorded so it is not repeated:** a two-output-rows-per-block
+`ncols` variant (activation fragment loaded once, dotted against both rows'
+weight fragments — bit-identical output, verified over 110 greedy tokens) was
+**30 % slower**: 9.86 vs 7.61 ms/tok. Halving the grid and doubling the
+per-thread accumulator array costs more in occupancy than the halved activation
+traffic returns. Reverted. The row-per-block decomposition cannot be tuned out
+of this.
+
+The real fix is a proper tiled GEMM — stage weight and activation tiles in
+shared memory, accumulate with `mma.m16n8k32` on Ada's INT8 tensor cores — which
+is a different kernel, not a parameter of this one. That moves MMQ up to **P1**:
+it unblocks prefill for every model, not just qwen35.
 
 ### 5.3 imatrix — importance-weighted quantization
 
@@ -591,24 +673,24 @@ panic in `verify_block`) is fixed.
 
 Ordered by (measured impact) / (implementation cost), not by interest.
 
-### P0 — correctness of what we report (days)
+### P0 — correctness of what we report — DONE
 
-| # | Item | Why first |
+| # | Item | Status |
 |---|---|---|
-| 0.1 | Fix D3 (TTFT) and D4 (VRAM) in `main.rs` | We are currently publishing two wrong numbers with confident captions. Nothing else in this document can be trusted while the measurement harness lies. |
-| 0.2 | `#![deny(clippy::unwrap_used)]` on engine + tensor | Would have caught BUG-002 and BUG-005 statically. |
-| 0.3 | FP8 denormal regression test (`BUG_REPORT.md` #1) | Guards the only CRITICAL bug found to date. |
-| 0.4 | Health-endpoint integration test (`BUG_REPORT.md` #2) | Cheap; BUG-004 was a silent production hazard. |
+| 0.1 | Fix D3 (TTFT) and D4 (VRAM) in `main.rs` | DONE `2d1c264`. TTFT now starts before prefill and stops after `sync_gpu`; reported as prefill + first-decode components. VRAM sampled inside `bench_gpu` with the model resident. |
+| 0.2 | `#![deny(clippy::unwrap_used)]` on engine + tensor | Open. Would have caught BUG-002 and BUG-005 statically. |
+| 0.3 | FP8 denormal regression test (`BUG_REPORT.md` #1) | Open. Guards the only CRITICAL bug found to date. |
+| 0.4 | Health-endpoint integration test (`BUG_REPORT.md` #2) | Open. Cheap; BUG-004 was a silent production hazard. |
 
-### P1 — the token-rate wins already identified (weeks)
+### P1 — the token-rate wins
 
-| # | Item | Expected effect |
+| # | Item | Status / measured effect |
 |---|---|---|
-| 1.1 | GPU embedding for qwen35, remove the D1 early return, capture the graph | Removes per-token launch overhead on a 32-layer hybrid. Measure before claiming. |
-| 1.2 | Hybrid batched prefill: batch the 8 standard-attn layers, stream the 24 recurrent ones (§4.1) | Partial fix for D2, the largest known defect. |
-| 1.3 | Split-K flash decode (§3.2) | The 4060 has few SMs; decode attention currently under-occupies them. |
-| 1.4 | Fused Gated-DeltaNet kernel (task #47) | Collapses several launches per layer per token across 24 layers. |
-| 1.5 | `mma.m16n8k32` INT8 tensor-core MMQ (§5.2) | Prefill-shaped work; pairs with 1.2. |
+| 1.1 | qwen35 CUDA graph capture (D1) | DONE `a2d0cd0`. Capability fixed; **no speed win on this model** (bandwidth bound, not launch bound). Real on small models. |
+| 1.2 | qwen35 batched prefill (D2) | DONE `c19f203` + `c769dba`. **pp256 40.0 → 130.3 tok/s (3.3x)**, output byte-identical. |
+| **1.3** | **Tiled MMQ GEMM with shared-memory staging + `mma.m16n8k32` (§5.2)** | **Now the top perf item.** Profiling shows the `ncols` GEMV-extension is 64 % of prefill and runs at ~half the per-weight-byte efficiency of the single-column kernel. A two-rows-per-block variant was tried and was 30 % *slower* — the row-per-block decomposition cannot be tuned out of this. Unblocks prefill for **every** model, not just qwen35. |
+| 1.4 | Split-K flash decode (§3.2) | Open. The 4060 has few SMs; decode attention under-occupies them. |
+| 1.5 | Fused Gated-DeltaNet kernel (task #47) | Partially addressed — the gate chain is now one batched launch. `gdn_step` itself is 8.5 % of prefill at 32 us/call; a fused conv+step kernel is the remainder. |
 
 ### P2 — wire the research code that already exists (weeks)
 
