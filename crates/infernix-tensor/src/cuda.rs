@@ -3148,6 +3148,35 @@ extern "C" __global__ void silu_inplace_f32(
     buf[idx] = x / (1.0f + expf(-x));
 }
 
+// Both Gated-DeltaNet gates for N packed token columns, in ONE launch:
+//   beta[c*nv + h] = sigmoid(beta_raw[c*nv + h])
+//   g[c*nv + h]    = softplus(alpha[c*nv + h] + dt_bias[h]) * ssm_a[h]
+//
+// `dt_bias` and `ssm_a` are per-HEAD vectors of length nv, shared by every
+// column, so the index into them is `idx % nv`. That is exactly why the
+// single-token kernels above cannot simply be called with n = N*nv: they read
+// `bias[idx]` / `other[idx]` and would run off the end of a length-nv vector
+// for every column past the first.
+//
+// The batched prefill calls this once per layer instead of five times per
+// token per layer (two device-to-device copies plus sigmoid, add-bias-softplus
+// and multiply), which on a 24-recurrent-layer model is the largest single
+// source of launch overhead in the serial section.
+extern "C" __global__ void gdn_gates_batch_f32(
+    float* __restrict__ beta,          // [total] read+write, raw -> sigmoid
+    float* __restrict__ g,             // [total] read+write, raw -> gate
+    const float* __restrict__ dt_bias, // [nv] per-head
+    const float* __restrict__ ssm_a,   // [nv] per-head, already -exp(A_log)
+    int nv, int total
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int h = idx % nv;
+    beta[idx] = 1.0f / (1.0f + expf(-beta[idx]));
+    float x = g[idx] + dt_bias[h];
+    g[idx] = ((x > 20.0f) ? x : log1pf(expf(x))) * ssm_a[h];
+}
+
 // Element-wise in-place multiply: buf[i] *= other[i]. Used at qwen35moe.cpp:400
 //   gate = softplus(alpha + ssm_dt) * ssm_a   (ssm_a == -exp(A_log), len n_v_heads)
 extern "C" __global__ void mul_inplace_f32(

@@ -4848,26 +4848,27 @@ impl LlamaGpuModel {
                         self.ncols_gemm(&ssm_alpha.buf, &mut b.gbuf, ssm_alpha.rows,
                                         ssm_alpha.cols, ssm_alpha.fmt, n, sh, il, "ssm_alpha")?;
 
+                        // ── [C0] Both gates for ALL columns in one launch ──
+                        // sigmoid(beta) and softplus(alpha + dt_bias) * a are
+                        // elementwise in the column, and dt_bias/ssm_a are
+                        // per-head vectors every column shares. Doing this once
+                        // per layer replaces five ops per token per layer.
+                        let nv = dims.n_v_heads;
+                        {
+                            let b = &mut *b_ptr;
+                            let gp = &mut b.gbuf as *mut CudaSlice<f32>;
+                            self.gpu_gdn_gates_batch(&mut b.beta, &mut *gp,
+                                ssm_dt_bias, ssm_a, nv, n)?;
+                        }
+
                         // ── [C] Sequential recurrence, one column at a time ──
                         // conv1d and the delta rule both carry state from t-1,
                         // so this cannot batch. It touches only the small state
                         // buffers, which is why leaving it serial is cheap.
                         let conv_state = &mut (&mut (*conv_ptr))[il];
                         let ssm_state  = &mut (&mut (*ssm_ptr))[il];
-                        let nv = dims.n_v_heads;
                         for c in 0..n {
                             let bc = &*(b_ptr as *const Qwen35Batch);
-                            // beta = sigmoid(.)
-                            self.ctx.stream.memcpy_dtod(
-                                &bc.beta.slice(c * nv..(c + 1) * nv), &mut sc.s_beta)
-                                .map_err(|e| InfernixError::BackendError(format!("prefill beta cp: {e}")))?;
-                            self.gpu_sigmoid_inplace(&mut sc.s_beta, nv)?;
-                            // g = softplus(alpha + dt_bias) * a
-                            self.ctx.stream.memcpy_dtod(
-                                &bc.gbuf.slice(c * nv..(c + 1) * nv), &mut sc.s_g)
-                                .map_err(|e| InfernixError::BackendError(format!("prefill g cp: {e}")))?;
-                            self.gpu_add_bias_softplus_inplace(&mut sc.s_g, ssm_dt_bias, nv)?;
-                            self.gpu_mul_inplace(&mut sc.s_g, ssm_a, nv)?;
                             // qkv-mixed column → conv → silu → per-head L2
                             self.ctx.stream.memcpy_dtod(
                                 &bc.wide.slice(c * dims.conv_dim..(c + 1) * dims.conv_dim),
@@ -4880,10 +4881,12 @@ impl LlamaGpuModel {
                                 dims.head_k_dim, dims.n_k_heads, eps)?;
                             self.gpu_l2_norm_per_head(&mut sc.s_xc, dims.key_dim,
                                 dims.head_k_dim, dims.n_k_heads, eps)?;
-                            // recurrent step + per-head output norm
-                            self.gpu_gdn_step_qwen35(ssm_state, &mut sc.s_gdn_out, &sc.s_xc,
+                            // recurrent step + per-head output norm. The gates
+                            // are read straight out of column `c` — no copy.
+                            self.gpu_gdn_step_qwen35_v(ssm_state, &mut sc.s_gdn_out, &sc.s_xc,
                                 0, dims.key_dim, 2 * dims.key_dim,
-                                &sc.s_g, &sc.s_beta,
+                                &bc.gbuf.slice(c * nv..(c + 1) * nv),
+                                &bc.beta.slice(c * nv..(c + 1) * nv),
                                 dims.head_k_dim, nv, dims.n_k_heads)?;
                             let gdn_in = &*(&sc.s_gdn_out as *const CudaSlice<f32>);
                             self.gpu_rms_norm_per_head(gdn_in, ssm_norm, &mut sc.s_gdn_out,
@@ -7917,6 +7920,35 @@ impl LlamaGpuModel {
     /// this model — set `arch_variant.use_rope_multi = true` and retry.
     /// In-place logistic sigmoid. Used at qwen35moe.cpp:387 — `beta = sigmoid(beta_raw)`.
     /// Buffer is read+written; size in elements.
+    /// Both Gated-DeltaNet gates for `n` packed token columns in one launch.
+    ///
+    /// Replaces, per token per layer: two device-to-device copies plus
+    /// `sigmoid_inplace`, `add_bias_softplus_inplace` and `mul_inplace`. On a
+    /// 24-recurrent-layer model at N=8 that is 936 launches per chunk collapsed
+    /// into 24.
+    fn gpu_gdn_gates_batch(&self, beta: &mut CudaSlice<f32>, g: &mut CudaSlice<f32>,
+                           dt_bias: &CudaSlice<f32>, ssm_a: &CudaSlice<f32>,
+                           nv: usize, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError(
+                "qwen35_elementwise not loaded — qwen3.5-family arch needed.".into()))?;
+        let func = module.load_function("gdn_gates_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("gdn_gates_batch_f32: {e}")))?;
+        let total = (nv * n) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: ((total + 255) / 256, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let g_ptr = g as *mut CudaSlice<f32>;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(beta).arg(&mut *g_ptr).arg(dt_bias).arg(ssm_a)
+                .arg(&(nv as i32)).arg(&(total as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_gates_batch: {e}")))
+    }
+
     fn gpu_sigmoid_inplace(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("qwen35_elementwise")
             .ok_or_else(|| InfernixError::BackendError(
@@ -8076,6 +8108,39 @@ impl LlamaGpuModel {
         q_off: usize, k_off: usize, v_off: usize,
         g: &CudaSlice<f32>,
         beta: &CudaSlice<f32>,
+        s_v: usize, h_v: usize, h_k: usize,
+    ) -> Result<()> {
+        self.gdn_step_inner(state, out, xc, q_off, k_off, v_off,
+                            &g.as_view(), &beta.as_view(), s_v, h_v, h_k)
+    }
+
+    /// `gpu_gdn_step_qwen35` with the two gate vectors as views, so the batched
+    /// prefill can point them at column `c` of the packed gate buffers instead
+    /// of copying 2 x n_v_heads floats into per-token scratch first. Everything
+    /// else is identical — the kernel reads `q/k/v` as views already.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gdn_step_qwen35_v(
+        &self,
+        state: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        xc: &CudaSlice<f32>,
+        q_off: usize, k_off: usize, v_off: usize,
+        g: &CudaView<'_, f32>,
+        beta: &CudaView<'_, f32>,
+        s_v: usize, h_v: usize, h_k: usize,
+    ) -> Result<()> {
+        self.gdn_step_inner(state, out, xc, q_off, k_off, v_off, g, beta, s_v, h_v, h_k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_step_inner(
+        &self,
+        state: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        xc: &CudaSlice<f32>,
+        q_off: usize, k_off: usize, v_off: usize,
+        g: &CudaView<'_, f32>,
+        beta: &CudaView<'_, f32>,
         s_v: usize, h_v: usize, h_k: usize,
     ) -> Result<()> {
         let module = self.ctx.get_module("gdn_step_qwen35")
