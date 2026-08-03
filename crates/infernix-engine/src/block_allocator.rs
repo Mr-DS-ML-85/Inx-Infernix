@@ -70,12 +70,50 @@ impl BlockTable {
 }
 
 impl BlockAllocator {
+    /// Bookkeeping-only allocator: free list, ref counts, LRU and prefix cache,
+    /// with NO host-side KV storage.
+    ///
+    /// This is the constructor the CUDA engine wants. The KV pool it manages
+    /// lives in device memory, so the `kv_k`/`kv_v` host vectors would be pure
+    /// waste — and they were: no caller in this workspace has ever touched
+    /// `store_kv`, `read_k`, `read_v` or the `*_cache*` accessors, yet `new`
+    /// eagerly zeroed
+    ///     2 * num_layers * num_blocks * block_size * num_heads * head_dim * 4
+    /// bytes at construction. For a 32-layer model with 8 blocks of 256 at
+    /// kv_dim 1024 that is 537 MB of host RAM allocated and never read.
+    ///
+    /// `new` now delegates here. Call `new_host_backed` if you genuinely want
+    /// the CPU-side pools.
     pub fn new(
         num_blocks: usize,
         block_size: usize,
         num_layers: usize,
         num_heads: usize,
         head_dim: usize,
+    ) -> Self {
+        Self::build(num_blocks, block_size, num_layers, num_heads, head_dim, false)
+    }
+
+    /// `new` plus CPU-resident K/V pools, for callers that use `store_kv` /
+    /// `read_k` / `read_v`. Nothing in this workspace does; kept so the storage
+    /// methods remain usable rather than silently indexing an empty vector.
+    pub fn new_host_backed(
+        num_blocks: usize,
+        block_size: usize,
+        num_layers: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Self {
+        Self::build(num_blocks, block_size, num_layers, num_heads, head_dim, true)
+    }
+
+    fn build(
+        num_blocks: usize,
+        block_size: usize,
+        num_layers: usize,
+        num_heads: usize,
+        head_dim: usize,
+        host_backed: bool,
     ) -> Self {
         let elems_per_block = block_size * num_heads * head_dim;
         let mut blocks = HashMap::new();
@@ -90,13 +128,14 @@ impl BlockAllocator {
             free_list.push_back(i);
         }
 
-        // Pre-allocate KV cache pools
-        let kv_k: Vec<Vec<f32>> = (0..num_layers)
-            .map(|_| vec![0.0; num_blocks * elems_per_block])
-            .collect();
-        let kv_v: Vec<Vec<f32>> = (0..num_layers)
-            .map(|_| vec![0.0; num_blocks * elems_per_block])
-            .collect();
+        let (kv_k, kv_v) = if host_backed {
+            (
+                (0..num_layers).map(|_| vec![0.0; num_blocks * elems_per_block]).collect(),
+                (0..num_layers).map(|_| vec![0.0; num_blocks * elems_per_block]).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Self {
             num_blocks,
@@ -112,6 +151,11 @@ impl BlockAllocator {
             reverse_cache: HashMap::new(),
         }
     }
+
+    /// Whether CPU-side K/V pools were allocated. The `store_kv` / `read_*` /
+    /// `*_cache*` accessors are only valid when this is true.
+    #[inline]
+    pub fn is_host_backed(&self) -> bool { !self.kv_k.is_empty() }
 
     /// Allocate n physical blocks. Returns block IDs.
     pub fn allocate(&mut self, n: usize, now: f64) -> Result<Vec<usize>, String> {
@@ -168,8 +212,19 @@ impl BlockAllocator {
         hasher.finish()
     }
 
+    /// Panic with a message that names the actual mistake. Without this the
+    /// storage accessors below would fail as an opaque slice index panic on an
+    /// allocator that simply was not built with host pools.
+    #[inline]
+    fn assert_host_backed(&self, what: &str) {
+        assert!(self.is_host_backed(),
+            "BlockAllocator::{what} needs CPU-side K/V pools, but this allocator was \
+             built with `new` (bookkeeping only). Use `new_host_backed` if you want them.");
+    }
+
     /// Store K/V data into a specific block at a given slot.
     pub fn store_kv(&mut self, layer: usize, block_id: usize, slot: usize, k: &[f32], v: &[f32]) {
+        self.assert_host_backed("store_kv");
         let kv_dim = self.num_heads * self.head_dim;
         let base = block_id * self.block_size * kv_dim + slot * kv_dim;
         self.kv_k[layer][base..base + kv_dim].copy_from_slice(k);
@@ -178,6 +233,7 @@ impl BlockAllocator {
 
     /// Read K data from a specific block at a given slot.
     pub fn read_k(&self, layer: usize, block_id: usize, slot: usize) -> &[f32] {
+        self.assert_host_backed("read_k");
         let kv_dim = self.num_heads * self.head_dim;
         let base = block_id * self.block_size * kv_dim + slot * kv_dim;
         &self.kv_k[layer][base..base + kv_dim]
@@ -185,6 +241,7 @@ impl BlockAllocator {
 
     /// Read V data from a specific block at a given slot.
     pub fn read_v(&self, layer: usize, block_id: usize, slot: usize) -> &[f32] {
+        self.assert_host_backed("read_v");
         let kv_dim = self.num_heads * self.head_dim;
         let base = block_id * self.block_size * kv_dim + slot * kv_dim;
         &self.kv_v[layer][base..base + kv_dim]
@@ -229,6 +286,7 @@ impl BlockAllocator {
 
     /// Get a mutable slice for writing K cache for a specific block, layer.
     pub fn k_cache_mut(&mut self, layer: usize, block_id: usize) -> &mut [f32] {
+        self.assert_host_backed("k_cache_mut");
         let elems_per_block = self.block_size * self.num_heads * self.head_dim;
         let start = block_id * elems_per_block;
         &mut self.kv_k[layer][start..start + elems_per_block]
@@ -236,6 +294,7 @@ impl BlockAllocator {
 
     /// Get a mutable slice for writing V cache for a specific block, layer.
     pub fn v_cache_mut(&mut self, layer: usize, block_id: usize) -> &mut [f32] {
+        self.assert_host_backed("v_cache_mut");
         let elems_per_block = self.block_size * self.num_heads * self.head_dim;
         let start = block_id * elems_per_block;
         &mut self.kv_v[layer][start..start + elems_per_block]
@@ -243,6 +302,7 @@ impl BlockAllocator {
 
     /// Get K cache slice for reading.
     pub fn k_cache(&self, layer: usize, block_id: usize) -> &[f32] {
+        self.assert_host_backed("k_cache");
         let elems_per_block = self.block_size * self.num_heads * self.head_dim;
         let start = block_id * elems_per_block;
         &self.kv_k[layer][start..start + elems_per_block]
@@ -250,6 +310,7 @@ impl BlockAllocator {
 
     /// Get V cache slice for reading.
     pub fn v_cache(&self, layer: usize, block_id: usize) -> &[f32] {
+        self.assert_host_backed("v_cache");
         let elems_per_block = self.block_size * self.num_heads * self.head_dim;
         let start = block_id * elems_per_block;
         &self.kv_v[layer][start..start + elems_per_block]
