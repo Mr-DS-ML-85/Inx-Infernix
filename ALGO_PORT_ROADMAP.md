@@ -207,6 +207,50 @@ in `BenchResult`.
 
 ---
 
+### 1.15 The serving path is single-sequence and mutex-serialized
+
+Found by audit 2026-08-03, and it is the largest gap between this engine and
+vLLM/SGLang — larger than any kernel issue in this document.
+
+Three facts, each verified in code:
+
+1. `llama_cuda.rs` — `let cache_per_layer = max_seq_len * kv_dim;`
+   The KV cache has **no sequence dimension**. It holds exactly one sequence.
+2. `backends/turbo.rs:97` — `let mut model = self.model.lock().unwrap();`
+   held for the whole of `generate()`. Concurrent requests are fully
+   serialized.
+3. Nothing resets the KV between requests. It works only because prefill always
+   restarts at position 0.
+
+Consequence: **N concurrent users get 1/N throughput each.** There is no
+batching of any kind on the serving path. Every per-token cost — the full ~4.2 GB
+of weight traffic — is paid once per user per token instead of once per batch.
+
+This is also why the research modules are unreachable rather than merely unused.
+External-reference counts, whole workspace:
+
+| module | external refs | reachable from serve |
+|---|---|---|
+| `block_allocator.rs` | 5 (`engine.rs`, `scheduler.rs`, `kv_cache.rs`, py) | no |
+| `scheduler.rs` | 1 (`engine.rs`) | no |
+| `radix_cache.rs` | **0** | no |
+| `spec_decode.rs` | **0** | no |
+| `ngram_spec.rs` | **0** | no |
+
+`engine.rs` owns a scheduler and an allocator, but the live path is
+`turbo.rs::generate` → `model.generate_sampled(...)`, which bypasses both.
+
+**The critical path to a complete engine**, in dependency order:
+
+1. PagedAttention address map — **done** (§3.3).
+2. Block tables sourced from `BlockAllocator`, one per sequence.
+3. Batched multi-sequence decode: S sequences x 1 token in one forward.
+4. Scheduler with a token budget (§4.2) driving the batch.
+5. Replace the model mutex with a request queue feeding that scheduler.
+
+Nothing else in this document — not MMQ, not split-K, not IQ quants — changes
+the fact that a second concurrent user currently halves everyone's throughput.
+
 ### 1.2 Corrections to `bugs.md` (2026-06-30 audit) — now stale
 
 `bugs.md` is otherwise accurate and its structural verdict still holds. Two of
@@ -316,10 +360,23 @@ sequence, paged wastes at most $B-1$ tokens total per sequence.
 Copy-on-write for forked sequences (beam search, parallel sampling): blocks
 carry a refcount; a write to a block with refcount > 1 allocates a copy first.
 
-**Status:** `block_allocator.rs` exists with the allocator and eviction, and its
-two audited bugs are fixed (BUG-002 NaN sort, BUG-003 i32 truncation). It is
-**not wired** — the engine still uses contiguous KV. This is the single biggest
-architectural debt in the tree.
+**Status:** the **address map is implemented and verified** on the live f16
+decode path (`0ce36a5`, `INFERNIX_PAGED_KV=1`). The contiguous and paged kernels
+share one `__device__` body with `block_table == nullptr` selecting the old map,
+so they cannot drift.
+
+Verification note worth keeping: an identity block table makes `slot(j) == j`, so
+a kernel that ignored the table entirely would still pass — the same class of
+false positive as testing RoPE at position 0. `INFERNIX_PAGED_SHUFFLE=1` reverses
+the table, giving a consistent map that is nowhere equal to identity. Output is
+byte-identical to the contiguous path over 110 greedy tokens under *both* tables.
+
+Measured cost of the indirection, Ornith-1.0-9B: decode +0.7 %, prefill +2.5 %.
+Only 8 of its 32 layers are attention, so a full-attention model pays more.
+
+**Still open:** `block_allocator.rs` is not yet the source of the table — the
+model installs one table for one sequence. Wiring the allocator, and then
+multi-sequence block tables, is what turns this into continuous batching.
 
 ### 3.4 Multi-head Latent Attention (MLA)
 
@@ -692,20 +749,23 @@ Ordered by (measured impact) / (implementation cost), not by interest.
 | 1.4 | Split-K flash decode (§3.2) | Open. The 4060 has few SMs; decode attention under-occupies them. |
 | 1.5 | Fused Gated-DeltaNet kernel (task #47) | Partially addressed — the gate chain is now one batched launch. `gdn_step` itself is 8.5 % of prefill at 32 us/call; a fused conv+step kernel is the remainder. |
 
-### P2 — wire the research code that already exists (weeks)
+### P2 — continuous batching — THE completeness gap (§1.15)
 
-Directly from `bugs.md`'s "integration first" verdict. Every item here is code
-that exists, compiles, and does nothing.
+This block, not P1, is what "complete engine" means. Until 2.3 lands, a second
+concurrent user halves everyone's throughput (§1.15). Strict dependency order.
 
-| # | Item |
-|---|---|
-| 2.1 | PagedAttention: wire `block_allocator.rs` into the live KV path (§3.3) |
-| 2.2 | Chained hash-block prefix cache on top of 2.1 (§4.4) |
-| 2.3 | Real scheduler: token budget, continuous batching, preempt-by-recompute (§4.2) — replaces the L5 stub |
-| 2.4 | Chunked prefill on top of 2.3 (§4.3) |
-| 2.5 | N-gram speculative decode with correct rejection sampling (§7.1, §7.2.1) |
-| 2.6 | Sliding-window ring-buffer KV for Gemma-family (§3.5) |
-| 2.7 | CUDA graph bucket ladder (§4.5) |
+| # | Item | Status |
+|---|---|---|
+| 2.0 | PagedAttention address map, verified against contiguous | **DONE** `0ce36a5` (§3.3) |
+| 2.1 | Block tables sourced from `BlockAllocator`, one per sequence | next |
+| 2.2 | Batched multi-sequence decode — S sequences x 1 token per forward | |
+| 2.3 | Scheduler with token budget driving the batch (§4.2) — replaces the L5 stub | |
+| 2.4 | Replace `turbo.rs`'s model mutex with a request queue feeding 2.3 | |
+| 2.5 | Chunked prefill on top of 2.3 (§4.3) | |
+| 2.6 | Chained hash-block prefix cache (§4.4) — needs 2.1 | |
+| 2.7 | N-gram speculative decode with correct rejection sampling (§7.1, §7.2.1) | |
+| 2.8 | Sliding-window ring-buffer KV for Gemma-family (§3.5) | |
+| 2.9 | CUDA graph bucket ladder (§4.5) | |
 
 ### P3 — parity breadth (months)
 
