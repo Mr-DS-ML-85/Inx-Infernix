@@ -2558,7 +2558,23 @@ impl LlamaGpuModel {
     /// the context wall mid-turn.
     pub fn max_seq_len(&self) -> usize { self.max_seq_len }
 
+    /// Load a model, then apply the post-construction options that must reach
+    /// EVERY architecture.
+    ///
+    /// The paging hook lives here rather than in the arch branches because
+    /// `from_gguf_inner` returns `Ok(Self { .. })` from many different arch
+    /// arms. Wiring it per branch means missing one — which is exactly what
+    /// happened: it was attached only to the qwen35 arm, so
+    /// `INFERNIX_PAGED_KV=1` silently did nothing on every dense model and an
+    /// A/B against the contiguous path "passed" because both sides were running
+    /// the same contiguous code.
     pub fn from_gguf(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
+        let mut m = Self::from_gguf_inner(gguf, device_ordinal)?;
+        m.maybe_enable_paged_kv();
+        Ok(m)
+    }
+
+    fn from_gguf_inner(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
         init_debug_flags();
         if DEBUG_MITM.load(Ordering::Relaxed) {
             eprintln!("  [MITM] DEBUG MITM ENABLED — checking every buffer after every kernel");
@@ -2655,9 +2671,8 @@ impl LlamaGpuModel {
         // sets moe_logits_buf = None when there are no experts).
         if matches!(arch.as_str(),
             "qwen35" | "qwen35moe" | "qwen3next" | "kimi-linear" | "delta-net-base") {
-            let mut m = Self::from_gguf_qwen35moe(gguf, ctx)?;
-            m.maybe_enable_paged_kv();
-            return Ok(m);
+            // Paging is applied by the `from_gguf` wrapper, for every arch.
+            return Self::from_gguf_qwen35moe(gguf, ctx);
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -3998,6 +4013,11 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn from_gguf_qwen35moe(gguf: &GgufReader, ctx: CudaContextWrapper) -> Result<Self> {
         let dims = Qwen35Dims::from_gguf(gguf);
+        // Log tag reflecting what this model ACTUALLY is. Every line below used
+        // a hardcoded "[qwen35moe]", so a dense 9B announced itself as MoE on
+        // every load line — directly contradicting the `[model-type]` banner two
+        // lines later that correctly says Dense.
+        let mtag = if dims.is_dense_ffn() { "qwen35" } else { "qwen35moe" };
         // Pass the GGUF's own architecture string, not a literal. `from_arch`
         // builds every key as `{arch}.{name}`, so a hardcoded "qwen35moe" made
         // `block_count` miss on a `qwen35` model, leaving `is_recr_per_layer`
@@ -4157,7 +4177,7 @@ impl LlamaGpuModel {
             routed.push(Qwen35RoutedExperts { gate, up, down });
 
             if !quiet && (il % 8 == 0 || il == n_layer_trunk - 1) {
-                eprintln!("[qwen35moe]   loaded layer {il}/{} ({}) — routed RAM so far {:.2} GB",
+                eprintln!("[{mtag}]   loaded layer {il}/{} ({}) — routed RAM so far {:.2} GB",
                     n_layer_trunk - 1,
                     if is_recr { "LinearGdn" } else { "Standard" },
                     host_bytes as f64 / 1e9);
@@ -4315,7 +4335,7 @@ impl LlamaGpuModel {
                         // (`-c N` is a hard number, not a hint).
                         let kv_gb = (max_fit_pos * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
-                            "[qwen35moe] auto-fit: requested ctx {} exceeds VRAM budget \
+                            "[{mtag}] auto-fit: requested ctx {} exceeds VRAM budget \
                              (free {:.2} GB / total {:.2} GB); clamping to ctx={} \
                              ({} std layers, {:.2} GB KV {})",
                             max_seq_len,
@@ -4332,20 +4352,24 @@ impl LlamaGpuModel {
                         // Warn but do NOT clamp — user asked, user gets.
                         let need_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
-                            "[qwen35moe] auto-fit: HONORING explicit -c {} (needs {:.2} GB KV \
-                             {}; free {:.2} GB / total {:.2} GB, budget fit={} tokens). \
-                             If load OOMs, drop -c or raise --gpu-memory-utilization.",
+                            "[{mtag}] auto-fit: -c {} needs {:.2} GB KV {} but only \
+                             {:.2} GB of {:.2} GB is free AFTER the model weights \
+                             ({:.2} GB already resident). Budget fits {} tokens. \
+                             THIS WILL OOM — use -c {} or lower, or raise \
+                             --gpu-memory-utilization.",
                             max_seq_len,
                             need_gb,
                             if kv_f16 { "f16" } else { "f32" },
                             free as f64 / 1e9,
                             total as f64 / 1e9,
+                            total.saturating_sub(free) as f64 / 1e9,
+                            max_fit_pos,
                             max_fit_pos,
                         );
                     } else {
                         let kv_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
-                            "[qwen35moe] auto-fit: ctx={}{} fits (free {:.2} GB, KV {:.2} GB {})",
+                            "[{mtag}] auto-fit: ctx={}{} fits (free {:.2} GB, KV {:.2} GB {})",
                             max_seq_len,
                             if ctx_explicit { " (-c)" } else { " (gguf)" },
                             free as f64 / 1e9,
@@ -4357,7 +4381,7 @@ impl LlamaGpuModel {
                 Err(e) => {
                     // Query failed — don't gamble on an OOM. Cap at a safe default
                     // when the user didn't pin an explicit -c; honor explicit -c.
-                    eprintln!("[qwen35moe] auto-fit: VRAM query failed ({e}); \
+                    eprintln!("[{mtag}] auto-fit: VRAM query failed ({e}); \
                                keeping requested ctx={max_seq_len}");
                 }
             }
@@ -4447,7 +4471,7 @@ impl LlamaGpuModel {
             let recur_mb = (n_lin * (conv_elems + ssm_elems) * 4) as f64 / 1e6;
             let kv_bytes = if kv_f16 { 2 } else { 4 };
             let kv_mb    = (n_std * kv_per_layer * 2 * kv_bytes) as f64 / 1e6;
-            eprintln!("[qwen35moe] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
+            eprintln!("[{mtag}] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
                        routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={})",
                 n_layer_trunk, n_lin, n_std, host_bytes as f64 / 1e9, recur_mb, kv_mb,
                 if kv_f16 { "f16" } else { "f32" }, max_seq_len);
@@ -4815,7 +4839,6 @@ impl LlamaGpuModel {
         let freq_base = dims.rope_freq_base;
         let n_layer_trunk = data.n_layer_trunk;
         let kv_f16 = self.kv_f16;
-        let paged  = self.paged_kv.is_some();
         let hd_h = dims.head_dim * dims.n_head;
         let hd_h2 = hd_h * 2;
         // Q8_1 packs 32 values into a 36-byte block (32 int8 + f16 scale + f16
@@ -5039,15 +5062,9 @@ impl LlamaGpuModel {
                             if kv_f16 {
                                 let kc = &mut (&mut (*kc16_ptr))[il];
                                 let vc = &mut (&mut (*vc16_ptr))[il];
-                                if paged {
-                                    self.gpu_store_cache_paged_f16(kc, &sc.s_k, kvd)?;
-                                    self.gpu_store_cache_paged_f16(vc, &sc.s_v, kvd)?;
-                                    self.gpu_attn_decode_paged_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
-                                } else {
-                                    self.gpu_store_cache_graph_f16(kc, &sc.s_k, kvd)?;
-                                    self.gpu_store_cache_graph_f16(vc, &sc.s_v, kvd)?;
-                                    self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
-                                }
+                                self.gpu_store_cache_graph_f16(kc, &sc.s_k, kvd)?;
+                                self.gpu_store_cache_graph_f16(vc, &sc.s_v, kvd)?;
+                                self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
                             } else {
                                 let kc = &mut (&mut (*kc_ptr))[il];
                                 let vc = &mut (&mut (*vc_ptr))[il];
@@ -5200,8 +5217,6 @@ impl LlamaGpuModel {
         let kc16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let vc16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let kv_f16   = self.kv_f16;
-        // Hoisted: one bool read per token instead of an Option probe per layer.
-        let paged    = self.paged_kv.is_some();
         let moe_logits_ptr = self.moe_logits_buf.as_mut()
             .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_logits_buf missing".into()))?
             as *mut CudaSlice<f32>;
@@ -5372,19 +5387,10 @@ impl LlamaGpuModel {
                         if kv_f16 {
                             let kc = &mut (&mut (*kc16_ptr))[il];
                             let vc = &mut (&mut (*vc16_ptr))[il];
-                            if paged {
-                                // PagedAttention: identical math, KV addressed
-                                // through the block table instead of by raw
-                                // position. With the identity table this is the
-                                // same address map, which is how it is verified.
-                                self.gpu_store_cache_paged_f16(kc, &sc.s_k, dims.kv_dim)?;
-                                self.gpu_store_cache_paged_f16(vc, &sc.s_v, dims.kv_dim)?;
-                                self.gpu_attn_decode_paged_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
-                            } else {
-                                self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
-                                self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
-                                self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
-                            }
+                            // Paging is handled inside these wrappers.
+                            self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
+self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
+self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
                         } else {
                             let kc = &mut (&mut (*kc_ptr))[il];
                             let vc = &mut (&mut (*vc_ptr))[il];
@@ -9530,9 +9536,23 @@ impl LlamaGpuModel {
                                    pos: &CudaView<'_, i32>, n: usize) -> Result<()> {
         let module = self.ctx.get_module("graph_cache_f16")
             .ok_or_else(|| InfernixError::BackendError("graph_cache_f16 not loaded".into()))?;
+        let cfg = LaunchConfig { grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // Paging is decided HERE, once, rather than at each of the eight call
+        // sites across the four forward paths. Branching per call site is how
+        // one path silently keeps the contiguous map while the rest move.
+        if let Some(pk) = self.paged_kv.as_ref() {
+            let func = module.load_function("store_to_cache_paged_f16")
+                .map_err(|e| InfernixError::BackendError(format!("store_to_cache_paged_f16: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(cache).arg(src).arg(pos).arg(&pk.block_table)
+                    .arg(&(self.kv_dim as i32)).arg(&(pk.block_size as i32))
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+                format!("store_to_cache_paged_f16: {e}")));
+        }
         let func = module.load_function("store_to_cache_pos_f16")
             .map_err(|e| InfernixError::BackendError(format!("store_cache_pos_f16: {}", e)))?;
-        let cfg = LaunchConfig { grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(cache).arg(src).arg(pos).arg(&(self.kv_dim as i32))
@@ -9555,9 +9575,23 @@ impl LlamaGpuModel {
         let total = num_kv_heads * (head_dim / 2);
         let module = self.ctx.get_module("fused_rope_store_f16")
             .ok_or_else(|| InfernixError::BackendError("fused_rope_store_f16 not loaded".into()))?;
+        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        if let Some(pk) = self.paged_kv.as_ref() {
+            let func = module.load_function("rope_and_store_cache_paged_f16")
+                .map_err(|e| InfernixError::BackendError(
+                    format!("rope_and_store_cache_paged_f16: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(cache).arg(src).arg(pos).arg(&pk.block_table)
+                    .arg(&(pk.block_size as i32))
+                    .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32))
+                    .arg(&(kv_dim as i32)).arg(&freq_base)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+                format!("rope_and_store_paged_f16: {e}")));
+        }
         let func = module.load_function("rope_and_store_cache_f16")
             .map_err(|e| InfernixError::BackendError(format!("rope_and_store_cache_f16: {}", e)))?;
-        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(cache).arg(src).arg(pos)
@@ -9583,6 +9617,34 @@ impl LlamaGpuModel {
                                    pos: &CudaView<'_, i32>) -> Result<()> {
         let module = self.ctx.get_module("graph_attn_f16")
             .ok_or_else(|| InfernixError::BackendError("graph_attn_f16 not loaded".into()))?;
+        let head_dim = self.spec.head_dim;
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
+        let num_warps = 256u32 / 32;
+        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: (self.spec.num_heads as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        // Single dispatch point for paging — see `gpu_store_cache_graph_f16_v`.
+        if let Some(pk) = self.paged_kv.as_ref() {
+            let func = module.load_function("flash_attn_decode_paged_f16kv")
+                .map_err(|e| InfernixError::BackendError(
+                    format!("flash_attn_decode_paged_f16kv: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(output).arg(q).arg(k).arg(v)
+                    .arg(pos).arg(&pk.block_table)
+                    .arg(&(pk.block_size as i32))
+                    .arg(&(pk.max_blocks_per_seq as i32))
+                    .arg(&(self.spec.num_heads as i32))
+                    .arg(&(self.spec.num_kv_heads as i32))
+                    .arg(&(head_dim as i32))
+                    .arg(&scale)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+                format!("flash_attn_decode_paged_f16kv: {e}")));
+        }
         // v2 (lane-parallel positions) by default: v1 serialized one online
         // softmax step per KV position per warp and profiled at 11 us median
         // for ~33 KB of reads — dependent-chain latency, not bandwidth.
@@ -9595,15 +9657,6 @@ impl LlamaGpuModel {
         } else {
             module.load_function("flash_attn_decode_pos_f16kv")
         }.map_err(|e| InfernixError::BackendError(format!("attn_decode_pos_f16kv: {}", e)))?;
-        let head_dim = self.spec.head_dim;
-        let scale = self.arch_variant.attention_scale_or_default(head_dim);
-        let num_warps = 256u32 / 32;
-        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
-        let cfg = LaunchConfig {
-            grid_dim: (self.spec.num_heads as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: smem,
-        };
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k).arg(v)
@@ -9751,6 +9804,23 @@ impl LlamaGpuModel {
     /// True when the paged KV path is active.
     #[inline]
     pub fn paged_kv_active(&self) -> bool { self.paged_kv.is_some() }
+
+    /// `(layers, hidden)` of the model actually in memory, for logging.
+    ///
+    /// Arches with their own forward (qwen35 and family) leave `self.layers`
+    /// empty and keep their dims in their own data, so a caller reading
+    /// `self.layers.len()` would report 0 on exactly the models where the
+    /// number is most worth seeing.
+    pub fn dims_for_report(&self) -> (usize, usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(ref d) = self.qwen35moe {
+            return (d.n_layer_trunk, d.dims.n_embd);
+        }
+        if !self.layers.is_empty() {
+            return (self.layers.len(), self.spec.hidden_size);
+        }
+        (self.spec.num_layers, self.spec.hidden_size)
+    }
 
     /// Turn paging on if `INFERNIX_PAGED_KV=1`. A failure to enable is reported
     /// and then ignored: the contiguous path is still correct, and refusing to
@@ -11645,7 +11715,19 @@ impl LlamaGpuModel {
                 // pay the sync each time.
                 self.decode_graph = None;
                 self.graph_captured = true;
-                tracing::warn!("[GRAPH] qwen35 capture failed ({e}) — running live body");
+                // Name the cause. The raw driver text is "CUDA 2", which tells
+                // the user nothing; code 2 is CUDA_ERROR_OUT_OF_MEMORY, and by
+                // far the most common way to hit it here is a large -c leaving
+                // no room for the graph's own workspace. Say that.
+                let s = e.to_string();
+                let hint = if s.contains("CUDA 2") || s.to_lowercase().contains("out of memory") {
+                    " — out of VRAM for the graph workspace; lower -c or free device memory"
+                } else { "" };
+                let free_gb = self.ctx.mem_get_info().ok()
+                    .map(|(f, t)| format!(" (free {:.2} / {:.2} GB)", f as f64 / 1e9, t as f64 / 1e9))
+                    .unwrap_or_default();
+                tracing::warn!("[GRAPH] qwen35 capture failed ({e}){hint}{free_gb} \
+                                — running the live forward every step (correct, ~launch-overhead slower)");
             }
         }
         Ok(())

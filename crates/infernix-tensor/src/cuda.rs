@@ -2527,10 +2527,24 @@ __device__ __forceinline__ unsigned short f32_to_f16_kr(float x) {
     return h;
 }
 
-extern "C" __global__ void rope_and_store_cache_f16(
+// `block_table == nullptr` keeps the contiguous address map, so the existing
+// entry point is unchanged; non-null resolves the destination through the
+// PagedAttention map. Only the final store address differs — the RoPE
+// arithmetic is untouched.
+__device__ __forceinline__ size_t kv_store_base_f16(
+    const int* block_table, int block_size, int pos, int kv_dim
+) {
+    if (block_table == nullptr) return (size_t)pos * (size_t)kv_dim;
+    const int slot = block_table[pos / block_size] * block_size + (pos % block_size);
+    return (size_t)slot * (size_t)kv_dim;
+}
+
+__device__ __forceinline__ void rope_and_store_f16_body(
     unsigned short* __restrict__ cache,
     const float*    __restrict__ src,
     const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int block_size,
     int num_heads, int head_dim, int kv_dim,
     float freq_base
 ) {
@@ -2554,9 +2568,33 @@ extern "C" __global__ void rope_and_store_cache_f16(
     float r0 = x0 * cos_val - x1 * sin_val;
     float r1 = x0 * sin_val + x1 * cos_val;
 
-    int offset = pos * kv_dim;
+    size_t offset = kv_store_base_f16(block_table, block_size, pos, kv_dim);
     cache[offset + base]            = f32_to_f16_kr(r0);
     cache[offset + base + half_dim] = f32_to_f16_kr(r1);
+}
+
+extern "C" __global__ void rope_and_store_cache_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    rope_and_store_f16_body(cache, src, pos_buf, nullptr, 0,
+                            num_heads, head_dim, kv_dim, freq_base);
+}
+
+extern "C" __global__ void rope_and_store_cache_paged_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int block_size,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    rope_and_store_f16_body(cache, src, pos_buf, block_table, block_size,
+                            num_heads, head_dim, kv_dim, freq_base);
 }
 "#;
 
