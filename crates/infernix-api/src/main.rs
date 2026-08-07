@@ -263,9 +263,19 @@ struct ModelLoadArgs {
     #[arg(short = 'c', long = "ctx-size", visible_aliases = ["max-model-len"], default_value_t = 0)]
     ctx_size: usize,
 
-    /// Layers to offload to GPU (0 = auto/all). [llama.cpp --gpu-layers/-ngl/--n-gpu-layers]
-    #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"], default_value_t = 0)]
-    gpu_layers: usize,
+    /// Layers to offload to GPU. [llama.cpp --gpu-layers/-ngl/--n-gpu-layers]
+    ///
+    /// `Option` rather than a defaulted `usize` so that "not specified" and an
+    /// explicit `-ngl 0` are distinguishable. They were not: the default was 0
+    /// and the override was built as `if gpu_layers > 0`, so `-ngl 0` — which
+    /// in llama.cpp means CPU ONLY — collapsed into "unset" and the model was
+    /// loaded entirely onto the GPU. Asking for no GPU and silently getting all
+    /// of it is the worst kind of flag bug.
+    ///
+    /// Partial offload is not implemented on the CUDA path, so any explicit
+    /// value is reported as ignored rather than quietly dropped.
+    #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"])]
+    gpu_layers: Option<usize>,
 
     /// Main GPU index for layers that aren't split. [llama.cpp -mg/--main-gpu]
     #[arg(long = "main-gpu", short = 'g', default_value_t = 0)]
@@ -1635,6 +1645,34 @@ impl ModelLoadArgs {
             ("mlock", self.mlock),
             ("numa != none", self.numa != "none"),
         ];
+        // Flags that change NOTHING, and would otherwise vanish without trace.
+        //
+        // "accepted, takes effect when shipped" reads as a promise about a
+        // future release; these are different — the engine has no code path for
+        // them at all, so passing them changes nothing about THIS run. They
+        // were previously in neither list, which is how
+        // `-ngl 0 --op-offload --no-kv-offload` could be passed and produce
+        // output byte-identical to passing nothing. A flag that silently does
+        // nothing is worse than one that errors, because the user builds a
+        // mental model around it and then debugs the wrong thing.
+        let ignored: Vec<String> = {
+            let mut v = Vec::new();
+            if let Some(n) = self.gpu_layers {
+                v.push(format!(
+                    "--ngl {n} (partial GPU offload unimplemented — ALL layers are on GPU{})",
+                    if n == 0 { "; llama.cpp reads -ngl 0 as CPU-only" } else { "" }));
+            }
+            // `--op-offload` is default-ON, so testing it would fire on every
+            // run and report a flag the user never passed. Only the explicit
+            // negation carries signal.
+            if self.no_op_offload { v.push("--no-op-offload".into()); }
+            if self.no_kv_offload { v.push("--no-kv-offload".into()); }
+            if self.split_mode != "layer" { v.push(format!("--split-mode {}", self.split_mode)); }
+            if self.main_gpu != 0 { v.push(format!("--main-gpu {}", self.main_gpu)); }
+            if self.tensor_split.is_some() { v.push("--tensor-split".into()); }
+            v
+        };
+
         let live_on: Vec<_> = live.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
         let deferred_on: Vec<_> = deferred.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
         if !live_on.is_empty() {
@@ -1642,6 +1680,9 @@ impl ModelLoadArgs {
         }
         if !deferred_on.is_empty() {
             eprintln!("[flags] accepted, takes effect when shipped: {}", deferred_on.join(", "));
+        }
+        if !ignored.is_empty() {
+            eprintln!("[flags] IGNORED (no effect on this run): {}", ignored.join(", "));
         }
     }
 }
@@ -3973,7 +4014,7 @@ fn build_flag_overrides(
     no_moe_stackable: bool,
     no_mla: bool,
     ollm: bool,
-    gpu_layers: usize,
+    gpu_layers: Option<usize>,
     kv_bits: u8,
 ) -> FlagOverrides {
     FlagOverrides {
@@ -3983,7 +4024,11 @@ fn build_flag_overrides(
         moe_stackable: if no_moe_stackable { Some(false) } else { None },
         mla: if no_mla { Some(false) } else { None },
         ollm: if ollm { Some(true) } else { None },
-        gpu_layers: if gpu_layers > 0 { Some(gpu_layers) } else { None },
+        // Only a value we can actually honour reaches the engine. Partial
+        // offload is unimplemented on the CUDA path, so an explicit value is
+        // surfaced by `print_acceptance_report` as ignored instead of being
+        // passed on as if it had taken effect.
+        gpu_layers: gpu_layers.filter(|&n| n > 0),
         kv_quant_bits: if kv_bits != 4 { Some(kv_bits) } else { None },
     }
 }

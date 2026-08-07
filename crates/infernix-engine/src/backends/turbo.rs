@@ -64,6 +64,13 @@ impl Backend for TurboBackend {
         let gguf = GgufReader::open(&spec.path)?;
         let model = LlamaGpuModel::from_gguf(&gguf, 0)?;
 
+        // Report what was actually LOADED, not what was requested. `spec` is
+        // the caller's request descriptor and the server leaves its dims at
+        // zero, so this line printed "0 layers, 0 hidden" for every model —
+        // a fabricated pair of numbers sitting directly beneath the real
+        // loader's correct output.
+        let (n_layers, hidden) = model.dims_for_report();
+
         // Tokenizer: sidecar if present, otherwise built straight from the GGUF.
         let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
 
@@ -71,8 +78,7 @@ impl Backend for TurboBackend {
         *self.tokenizer.lock().unwrap() = Some(tokenizer);
         self.loaded.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        tracing::info!("Turbo backend loaded: {} layers, {} hidden, CUDA",
-            spec.num_layers, spec.hidden_size);
+        tracing::info!("Turbo backend loaded: {} layers, {} hidden, CUDA", n_layers, hidden);
         Ok(())
     }
 
