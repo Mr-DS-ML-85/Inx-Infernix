@@ -326,10 +326,121 @@ fn stream_chunk_json(
     .unwrap_or_default()
 }
 
+/// Drop every JSON `null` from an object before typed deserialization.
+///
+/// `#[serde(default = "...")]` fills a MISSING field but not one that is
+/// present and null, so `{"max_tokens": null}` failed with
+/// `invalid type: null, expected usize` and a hard 422. That is not an exotic
+/// request — the OpenAI schema marks most sampling knobs nullable, and the
+/// official SDKs plus most agent frameworks serialize an unset optional as an
+/// explicit `null`. A client that simply did not set `max_tokens` could
+/// therefore never call this server.
+///
+/// Stripping nulls at the edge makes "null" and "absent" mean the same thing
+/// for every field at once, including ones added later — far safer than
+/// annotating thirteen scalars and remembering to annotate the fourteenth.
+/// Nulls inside `messages` are left alone: content shape is the caller's
+/// business and a null there is a real error worth reporting.
+fn strip_top_level_nulls(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.retain(|k, val| !(val.is_null() && k != "content"));
+    }
+    v
+}
+
+/// Legacy `/v1/completions` (text completion).
+///
+/// Still used by autocomplete/FIM features in several coding assistants, and by
+/// older SDK versions. It previously 404'd, which those clients report as "the
+/// endpoint is down" rather than "unsupported".
+///
+/// The prompt is forwarded as a single user message and the chat template is
+/// suppressed, so the model sees the raw text — a completion request means
+/// "continue this string", not "answer this question". Response is remapped to
+/// the `text` shape the legacy schema requires.
+async fn completions(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let mut v = strip_top_level_nulls(raw);
+    // `prompt` may be a string or an array of strings (legacy batch form). Only
+    // the first element is honoured; n>1 prompts are not supported and silently
+    // dropping the rest would be worse than answering the first.
+    let prompt = match v.get("prompt") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(a)) => a.first()
+            .and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        _ => String::new(),
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("prompt");
+        obj.insert("messages".into(), serde_json::json!([
+            {"role": "user", "content": prompt}
+        ]));
+        // Raw continuation, not a chat turn.
+        obj.insert("__raw_completion".into(), serde_json::Value::Bool(true));
+    }
+    let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    if stream {
+        // Streaming legacy completions would need its own chunk shape
+        // (`choices[].text` rather than `choices[].delta`). Rather than emit
+        // chat-shaped chunks a legacy client cannot parse, say so.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {
+                "message": "streaming is not supported on /v1/completions; \
+                            use /v1/chat/completions with stream=true",
+                "type": "invalid_request_error", "code": null, "param": "stream",
+            }})),
+        ).into_response();
+    }
+    let resp = chat_completions(State(state), Json(v)).await.into_response();
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string(),
+                "type": "server_error", "code": null, "param": null}}))).into_response(),
+    };
+    let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (parts.status, bytes).into_response();
+    };
+    // chat shape -> legacy shape: choices[].message.content becomes
+    // choices[].text, and the object tag changes.
+    if let Some(choices) = j.get_mut("choices").and_then(|c| c.as_array_mut()) {
+        for c in choices.iter_mut() {
+            let text = c.get("message").and_then(|m| m.get("content"))
+                .and_then(|t| t.as_str()).unwrap_or("").to_string();
+            if let Some(o) = c.as_object_mut() {
+                o.remove("message");
+                o.insert("text".into(), serde_json::Value::String(text));
+            }
+        }
+    }
+    if let Some(o) = j.as_object_mut() {
+        o.insert("object".into(), serde_json::Value::String("text_completion".into()));
+    }
+    (parts.status, Json(j)).into_response()
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    let req: ChatCompletionRequest = match serde_json::from_value(strip_top_level_nulls(raw)) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": {
+                    "message": format!("invalid request body: {e}"),
+                    "type": "invalid_request_error",
+                    "code": null,
+                    "param": null,
+                }})),
+            ).into_response();
+        }
+    };
     if !state.engine.is_loaded() {
         // OpenAI-spec error: { "error": { "message", "type", "code", "param" } }.
         // Plain `{ "error": "..." }` (string body) trips strict OpenAI clients,
@@ -662,10 +773,31 @@ pub async fn run(engine: Arc<InfernixEngine>) -> Result<(), anyhow::Error> {
 
     let state = AppState { engine };
 
+    // Route aliases matter more than they look. A client configured with a base
+    // URL of `http://host:port` (rather than `.../v1`) hits `/chat/completions`
+    // and got a bare 404 with nothing to explain it; several agent frameworks
+    // and the Ollama-compatible configs default to exactly that. Registering
+    // both spellings costs nothing and removes a whole class of "it just
+    // doesn't connect".
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
+        .route("/completions", post(completions))
         .route("/v1/models", get(list_models))
+        .route("/models", get(list_models))
         .route("/health", get(health))
+        .route("/v1/health", get(health))
+        // Browser-hosted clients (VS Code webviews, local web UIs) send an
+        // OPTIONS preflight before any cross-origin POST. Without a handler
+        // axum answers 405 and the real request is never sent, so the failure
+        // surfaces on the client as an opaque network error.
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any),
+        )
         .with_state(state);
 
     let addr = format!("{host}:{port}");
