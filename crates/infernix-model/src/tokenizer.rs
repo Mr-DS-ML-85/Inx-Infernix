@@ -311,6 +311,11 @@ impl TokenizerWrapper {
         }
     }
 
+    /// Incremental detokenizer for streaming output. See [`StreamDecoder`].
+    pub fn stream_decoder(&self) -> StreamDecoder<'_> {
+        StreamDecoder { tk: self, pending: Vec::new() }
+    }
+
     pub fn vocab_size(&self) -> usize {
         match &self.backend {
             Backend::Bpe(t) => t.get_vocab_size(true),
@@ -902,5 +907,63 @@ mod pretokenizer_tests {
             split_with("some-unreleased-arch", "1234"),
             split_with("gpt-2", "1234")
         );
+    }
+}
+
+/// Incremental detokenizer: turns a stream of token ids into text without
+/// splitting multi-byte characters.
+///
+/// Decoding one id at a time — `decode(&[id])` per token — is wrong for any
+/// character whose UTF-8 encoding spans several tokens. Byte-level BPE splits a
+/// 4-byte emoji into two or more tokens, and decoding each alone hands the
+/// decoder an incomplete byte sequence, which it replaces with U+FFFD. The loss
+/// is permanent: substitution happens inside the tokenizer, so the original
+/// bytes never reach the caller and no amount of care downstream can recover
+/// them. Observed as `☀️` arriving at the client as `��️` while neighbouring
+/// ASCII and 3-byte CJK — which happened to be whole tokens — came through
+/// intact, which is what makes the bug easy to miss.
+///
+/// The fix is to hold ids back until they decode cleanly. The hold-back is
+/// bounded two ways so a genuinely undecodable token can never stall the
+/// stream: a scalar value needs at most 4 bytes, and byte-fallback tokens carry
+/// one byte each, so 8 pending ids is already far past any legitimate sequence;
+/// and `flush` empties whatever remains at end of turn.
+pub struct StreamDecoder<'a> {
+    tk: &'a TokenizerWrapper,
+    pending: Vec<u32>,
+}
+
+impl<'a> StreamDecoder<'a> {
+    /// Longest pending run tolerated before emitting whatever we have. A UTF-8
+    /// scalar is at most 4 bytes; 8 leaves generous headroom for a tokenizer
+    /// that emits one byte per token while still bounding the stall.
+    const MAX_PENDING: usize = 8;
+
+    /// Feed one token id. Returns the text that is now safe to emit, which is
+    /// empty while a multi-byte character is still being assembled.
+    pub fn push(&mut self, id: u32) -> String {
+        self.pending.push(id);
+        match self.tk.decode(&self.pending) {
+            // U+FFFD means the run is still incomplete — keep buffering. A
+            // model that genuinely emits U+FFFD is indistinguishable here, but
+            // MAX_PENDING bounds the cost of guessing wrong.
+            Ok(s) if !s.contains('\u{FFFD}') => { self.pending.clear(); s }
+            Ok(s) if self.pending.len() >= Self::MAX_PENDING => { self.pending.clear(); s }
+            Ok(_) => String::new(),
+            Err(_) if self.pending.len() >= Self::MAX_PENDING => {
+                self.pending.clear();
+                String::new()
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Emit anything still buffered. Call once at end of turn so a truncated
+    /// final character is surfaced rather than silently dropped.
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() { return String::new(); }
+        let s = self.tk.decode(&self.pending).unwrap_or_default();
+        self.pending.clear();
+        s
     }
 }

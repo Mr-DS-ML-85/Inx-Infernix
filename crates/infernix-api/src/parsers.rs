@@ -110,14 +110,62 @@ pub fn parse_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
 }
 
 /// Parse one `{"name": ..., "arguments": ...}` body into a [`ToolCall`].
+///
+/// Strict parse first, then a salvage pass. Models emit malformed tool JSON
+/// routinely, and the most common failure is `arguments` written as a quoted
+/// string whose inner quotes were never escaped:
+///
+/// ```text
+/// {"name": "get_weather", "arguments": "{"city": "Dhaka"}"}
+/// ```
+///
+/// That is not valid JSON — the string value ends at `"{"` and the rest is
+/// garbage — so `serde_json` rejects the whole object and the call used to be
+/// dropped. The visible symptom is not a parse error: the block falls through
+/// as ordinary content, so the client receives the model's broken JSON as
+/// assistant *text*, concludes the SERVER serialized it wrong, and any strict
+/// SDK gives up. Recovering it here is what makes tool calling work with
+/// anything short of a frontier model.
 fn parse_one_tool_call(body: &str) -> Option<ToolCall> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let name = v.get("name")?.as_str()?.to_string();
-    // `arguments` may arrive as an object (normal) or already a string.
-    // OpenAI wants a JSON-encoded string either way.
-    let arguments = match v.get("arguments") {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(other).ok()?,
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+            // `arguments` may arrive as an object (normal) or already a string.
+            // OpenAI wants a JSON-encoded string either way.
+            let arguments = match v.get("arguments") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(other) => serde_json::to_string(other).ok()?,
+                None => "{}".to_string(),
+            };
+            return Some(ToolCall {
+                id: new_tool_call_id(),
+                kind: "function".into(),
+                function: FunctionCall { name: name.to_string(), arguments },
+            });
+        }
+    }
+    salvage_tool_call(body)
+}
+
+/// Best-effort recovery from a tool-call body `serde_json` rejected.
+///
+/// Pulls `name` out with a minimal scan, then takes the balanced `{...}` that
+/// follows `"arguments"` whether or not the model wrapped it in quotes. The
+/// recovered span is re-parsed: if it is valid JSON on its own the canonical
+/// serialization is used, otherwise the raw span is kept.
+///
+/// Either way the value leaves as a Rust `String`, so serde escapes it on the
+/// way out and the emitted response is always valid JSON. The client never sees
+/// the model's malformed bytes.
+fn salvage_tool_call(body: &str) -> Option<ToolCall> {
+    let name = scan_json_string_field(body, "name")?;
+    let arguments = match find_balanced_object_after(body, "arguments") {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => serde_json::to_string(&v).ok()?,
+            // Unparseable even in isolation — pass the span through rather than
+            // inventing arguments. A call with the right name and suspect
+            // arguments is recoverable by the caller; a dropped call is not.
+            Err(_) => raw,
+        },
         None => "{}".to_string(),
     };
     Some(ToolCall {
@@ -125,6 +173,64 @@ fn parse_one_tool_call(body: &str) -> Option<ToolCall> {
         kind: "function".into(),
         function: FunctionCall { name, arguments },
     })
+}
+
+/// Value of `"<key>": "<value>"`, honouring backslash escapes. Only used on
+/// bodies that already failed a strict parse.
+fn scan_json_string_field(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let k = s.find(&pat)?;
+    let rest = &s[k + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let mut it = after.chars();
+    if it.next()? != '"' { return None; }
+    let mut out = String::new();
+    let mut esc = false;
+    for c in it {
+        if esc { out.push(c); esc = false; continue; }
+        match c {
+            '\\' => esc = true,
+            '"' => return Some(out),
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+/// The brace-balanced `{...}` span following `"<key>"`, skipping an opening
+/// quote if the model wrapped the object in one. Brace counting ignores braces
+/// inside strings, so a value like `{"q": "}"}` does not terminate early.
+fn find_balanced_object_after(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let k = s.find(&pat)?;
+    let rest = &s[k + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = &rest[colon + 1..];
+    let start = after.find('{')?;
+    let bytes = after.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for i in start..bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            if esc { esc = false; }
+            else if c == '\\' { esc = true; }
+            else if c == '"' { in_str = false; }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 { return Some(after[start..=i].to_string()); }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Full non-streaming parse: reasoning first (it always precedes the answer),
@@ -194,6 +300,17 @@ impl StreamParser {
             phase: if reasoning { Phase::Detect } else { Phase::Content },
             tools,
         }
+    }
+
+    /// Whether a `<tool_call>` opener has been seen in this turn.
+    ///
+    /// The streaming path needs this to choose `finish_reason` — OpenAI reports
+    /// `"tool_calls"` rather than `"stop"` when a turn ends in tool calls, and
+    /// clients branch on it. Two tests referenced this and it did not exist, so
+    /// the whole `parsers` test module failed to compile and none of its
+    /// coverage — including the tool-call cases — had been running.
+    pub fn saw_tool_call(&self) -> bool {
+        self.tools && self.buf.contains(TOOL_OPEN)
     }
 
     /// Feed the next raw token text. Returns any pieces now safe to emit.
@@ -368,8 +485,48 @@ mod tests {
     }
 
     #[test]
+    /// The exact shape reported from the field: `arguments` quoted but with
+    /// its inner quotes unescaped. Invalid JSON, so the strict parse fails and
+    /// the salvage path must recover it. Before this the whole call was
+    /// dropped and the broken text surfaced as assistant content.
+    #[test]
+    fn tool_unescaped_arguments_string_is_salvaged() {
+        let raw = r#"<tool_call>{"name": "get_weather", "arguments": "{"city": "Dhaka"}"}</tool_call>"#;
+        let (calls, _) = parse_tool_calls(raw);
+        assert_eq!(calls.len(), 1, "salvage must recover the call, not drop it");
+        assert_eq!(calls[0].function.name, "get_weather");
+        // Canonicalised, because the inner span parses on its own.
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Dhaka"}"#);
+        // And the emitted JSON must be parseable by a strict client, with
+        // `arguments` a STRING (OpenAI spec), not a nested object.
+        let j = serde_json::to_string(&calls[0]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&j).expect("must be valid JSON");
+        let args = v["function"]["arguments"].as_str().expect("arguments must be a string");
+        assert_eq!(args, r#"{"city":"Dhaka"}"#);
+        let inner: serde_json::Value = serde_json::from_str(args).unwrap();
+        assert_eq!(inner["city"], "Dhaka");
+    }
+
+    /// Braces inside a string value must not end the balanced span early.
+    #[test]
+    fn tool_salvage_respects_braces_in_strings() {
+        let raw = r#"<tool_call>{"name": "f", "arguments": "{"q": "a}b", "n": 1}"}</tool_call>"#;
+        let (calls, _) = parse_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        let v: serde_json::Value =
+            serde_json::from_str(&calls[0].function.arguments).expect("balanced span");
+        assert_eq!(v["q"], "a}b");
+        assert_eq!(v["n"], 1);
+    }
+
+    /// Salvage recovers malformed JSON, but a body with no recoverable `name`
+    /// is still dropped — the fallback must not invent a call out of prose.
+    #[test]
     fn tool_malformed_is_skipped() {
         let (calls, _) = parse_tool_calls("<tool_call>not json</tool_call>");
+        assert!(calls.is_empty());
+        // Nor from a body that merely mentions the word.
+        let (calls, _) = parse_tool_calls("<tool_call>{arguments: oops}</tool_call>");
         assert!(calls.is_empty());
     }
 

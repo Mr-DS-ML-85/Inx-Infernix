@@ -160,17 +160,35 @@ impl Backend for TurboBackend {
             0.0
         };
 
-        // Build token outputs
-        let tokens: Vec<TokenOutput> = generated_ids.iter().map(|&id| {
-            let tok_text = tokenizer.decode(&[id]).unwrap_or_default();
+        // Build token outputs.
+        //
+        // Detokenized through a StreamDecoder, not `decode(&[id])` per token.
+        // Byte-level BPE splits a 4-byte emoji across two or more tokens, and
+        // decoding each in isolation hands the decoder an incomplete byte
+        // sequence which it replaces with U+FFFD — permanently, inside the
+        // tokenizer, before the caller ever sees the bytes. That is how `☀️`
+        // reached clients as `��️` while the ASCII and 3-byte CJK either side
+        // of it (whole tokens, so decodable alone) came through clean.
+        //
+        // The decoder emits nothing for a token that only half-completes a
+        // character and emits the whole character once the run closes, so a
+        // consumer that concatenates `text` gets exactly the right string.
+        let mut dec = tokenizer.stream_decoder();
+        let mut tokens: Vec<TokenOutput> = generated_ids.iter().map(|&id| {
             TokenOutput {
                 token_id: id,
-                text: tok_text,
+                text: dec.push(id),
                 finished: false,
                 finish_reason: None,
                 logprob: 0.0,
             }
         }).collect();
+        // A character left half-assembled at end of turn is surfaced on the
+        // last token rather than dropped.
+        let tail = dec.flush();
+        if !tail.is_empty() {
+            if let Some(last) = tokens.last_mut() { last.text.push_str(&tail); }
+        }
 
         Ok(GenerationResult {
             request_id: request.request_id.clone(),

@@ -490,6 +490,18 @@ impl CudaContextWrapper {
             .map_err(|e| format!("GPU alloc failed: {}", e))
     }
 
+    /// Zeroed signed-byte buffer — INT8 KV cache quants.
+    pub fn alloc_i8(&self, len: usize) -> Result<CudaSlice<i8>, String> {
+        self.stream.alloc_zeros::<i8>(len)
+            .map_err(|e| format!("GPU alloc failed: {}", e))
+    }
+
+    /// Zeroed f16 buffer — INT8 KV cache per-head scales.
+    pub fn alloc_f16(&self, len: usize) -> Result<CudaSlice<half::f16>, String> {
+        self.stream.alloc_zeros::<half::f16>(len)
+            .map_err(|e| format!("GPU alloc failed: {}", e))
+    }
+
     pub fn host_to_device_i32(&self, data: &[i32]) -> Result<CudaSlice<i32>, String> {
         self.stream.clone_htod(data)
             .map_err(|e| format!("H2D copy failed: {}", e))
@@ -2595,6 +2607,280 @@ extern "C" __global__ void rope_and_store_cache_paged_f16(
 ) {
     rope_and_store_f16_body(cache, src, pos_buf, block_table, block_size,
                             num_heads, head_dim, kv_dim, freq_base);
+}
+"#;
+
+/// INT8 KV cache — store + flash-decode.
+///
+/// Halves KV memory against f16, which on a hybrid model whose context cost is
+/// dominated by a handful of attention layers is the difference between a
+/// context that fits and one that does not. Measured on Ornith-1.0-9B (8 of 32
+/// layers carry KV): f16 costs 34,360 bytes/token and fits ~72k tokens in the
+/// 2.48 GB left after weights; int8 costs ~17,400 and fits ~136k.
+///
+/// The alternative — offloading layers to host RAM — was measured against the
+/// same target and rejected: reaching 200k context that way requires moving
+/// 4.39 GB of 5.70 GB (77% of layers) to the CPU, i.e. ~25 of 32 layers on
+/// host per token. That fits, and is unusably slow.
+///
+/// Scale granularity is per (slot, kv_head): one f16 for each head's
+/// `head_dim` values. Coarser than llama.cpp's q8_0 (one scale per 32), and
+/// deliberately so — a KV head's values share a magnitude scale, the attention
+/// kernel already iterates one kv_head per block so the scale is a single
+/// broadcast load rather than one per 32 elements, and it keeps the row
+/// contiguous so the existing uint-wide load pattern survives.
+///
+/// Layout per layer:
+///   quant  [num_slots * kv_dim]        i8
+///   scale  [num_slots * num_kv_heads]  f16
+#[cfg(feature = "cuda")]
+pub const KV_Q8_KERNEL: &str = r#"
+#define WARP_SIZE 32
+#define NUM_THREADS 256
+
+__device__ __forceinline__ float f16_to_f32_q8(unsigned short h) {
+    float f;
+    asm("{ .reg .f16 t; mov.b16 t, %1; cvt.f32.f16 %0, t; }" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ __forceinline__ unsigned short f32_to_f16_q8(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ int kv_slot_q8(
+    const int* block_table, int block_size, int pos
+) {
+    if (block_table == nullptr) return pos;
+    return block_table[pos / block_size] * block_size + (pos % block_size);
+}
+
+// One block per KV head. Reduces absmax over that head's head_dim values,
+// writes the f16 scale and the int8 quants.
+//
+// Symmetric quantization (no zero point): K and V are centred near zero after
+// RMSNorm and RoPE, so an asymmetric range would spend a bit encoding an offset
+// that is almost always ~0.
+__device__ __forceinline__ void store_kv_q8_body(
+    signed char*    __restrict__ quant,
+    unsigned short* __restrict__ scale,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int block_size, int num_kv_heads, int head_dim, int seq
+) {
+    const int h   = blockIdx.x;
+    if (h >= num_kv_heads) return;
+    const int pos  = pos_buf[seq];
+    const int slot = kv_slot_q8(block_table, block_size, pos);
+    const int kv_dim = num_kv_heads * head_dim;
+    const float* row = src + (size_t)seq * kv_dim + (size_t)h * head_dim;
+
+    __shared__ float s_max[NUM_THREADS / WARP_SIZE];
+    float m = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) m = fmaxf(m, fabsf(row[d]));
+    #pragma unroll
+    for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, off));
+    const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) s_max[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < blockDim.x / WARP_SIZE) ? s_max[lane] : 0.0f;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, off));
+        if (lane == 0) s_max[0] = t;
+    }
+    __syncthreads();
+
+    const float absmax = s_max[0];
+    // An all-zero head would divide by zero; emit scale 0 so dequant yields 0.
+    const float sc  = absmax > 0.0f ? absmax / 127.0f : 0.0f;
+    const float inv = absmax > 0.0f ? 127.0f / absmax : 0.0f;
+    if (threadIdx.x == 0) scale[(size_t)slot * num_kv_heads + h] = f32_to_f16_q8(sc);
+
+    signed char* q = quant + (size_t)slot * kv_dim + (size_t)h * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float v = row[d] * inv;
+        // rintf gives round-half-to-even, matching the f16 path's cvt.rn.
+        int qi = (int)rintf(v);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        q[d] = (signed char)qi;
+    }
+}
+
+extern "C" __global__ void store_to_cache_q8(
+    signed char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    int num_kv_heads, int head_dim
+) {
+    store_kv_q8_body(quant, scale, src, pos_buf, nullptr, 0, num_kv_heads, head_dim, 0);
+}
+
+extern "C" __global__ void store_to_cache_q8_paged(
+    signed char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    const int* __restrict__ block_table, int block_size,
+    int num_kv_heads, int head_dim
+) {
+    store_kv_q8_body(quant, scale, src, pos_buf, block_table, block_size,
+                     num_kv_heads, head_dim, 0);
+}
+
+// Flash decode over an int8 KV cache. Same online-softmax recurrence and the
+// same warp-strided position map as the f16 kernel; only the dequant differs.
+__device__ __forceinline__ void flash_decode_q8kv_body(
+    float*             __restrict__ out,
+    const float*       __restrict__ q,
+    const signed char* __restrict__ k_q,
+    const unsigned short* __restrict__ k_s,
+    const signed char* __restrict__ v_q,
+    const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale
+) {
+    const int bh        = blockIdx.x;
+    const int batch_idx = bh / num_heads;
+    const int head_idx  = bh % num_heads;
+    const int kv_len    = pos_buf[batch_idx] + 1;
+    const int* seq_bt   = (block_table == nullptr)
+        ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
+
+    const int group_size  = num_heads / num_kv_heads;
+    const int kv_head_idx = head_idx / group_size;
+    const int tid = threadIdx.x;
+    const int warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m = Q_smem + head_dim;
+    float* s_l = s_m + num_warps;
+    float* s_O = s_l + num_warps;
+
+    const int q_seq_stride = num_heads * head_dim;
+    const int q_base = (size_t)batch_idx * q_seq_stride + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) Q_smem[d] = q[q_base + d];
+    __syncthreads();
+
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t head_off = (size_t)kv_head_idx * head_dim;
+
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+      for (int s = 0; s < n; s++) o_w[s] = 0.0f; }
+
+    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+        const int my_j = j0 + num_warps * lane_id;
+        float s_j = -1e30f;
+        if (my_j < kv_len) {
+            const int slot = (seq_bt == nullptr) ? my_j
+                : seq_bt[my_j / block_size] * block_size + (my_j % block_size);
+            const signed char* kj = k_q + (size_t)slot * kv_dim + head_off;
+            const float ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kv_head_idx]);
+            float acc = 0.0f, acc1 = 0.0f;
+            // char4 loads: 4 int8 per transaction, dual accumulators to break
+            // the serial FMA dependency, same shape as the f16 uint4 path.
+            if ((head_dim & 3) == 0) {
+                const char4* k4 = reinterpret_cast<const char4*>(kj);
+                const int n4 = head_dim >> 2;
+                for (int i = 0; i < n4; i++) {
+                    const char4 kk = k4[i];
+                    const int d = i << 2;
+                    acc  += Q_smem[d+0] * (float)kk.x;
+                    acc1 += Q_smem[d+1] * (float)kk.y;
+                    acc  += Q_smem[d+2] * (float)kk.z;
+                    acc1 += Q_smem[d+3] * (float)kk.w;
+                }
+            } else {
+                for (int d = 0; d < head_dim; d++) acc += Q_smem[d] * (float)kj[d];
+            }
+            s_j = (acc + acc1) * ks * scale;
+        }
+
+        float bmax = s_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, off));
+        const float m_new = fmaxf(m_w, bmax);
+        const float p_j = expf(s_j - m_new);
+        float psum = p_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            psum += __shfl_xor_sync(0xffffffff, psum, off);
+        const float alpha = expf(m_w - m_new);
+        l_w = alpha * l_w + psum;
+        { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+          for (int s = 0; s < n; s++) o_w[s] *= alpha; }
+        m_w = m_new;
+
+        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        for (int jj = 0; jj < jn; jj++) {
+            const float pj = __shfl_sync(0xffffffff, p_j, jj);
+            const int vj = j0 + num_warps * jj;
+            const int slot = (seq_bt == nullptr) ? vj
+                : seq_bt[vj / block_size] * block_size + (vj % block_size);
+            const signed char* vjp = v_q + (size_t)slot * kv_dim + head_off;
+            const float vs = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kv_head_idx]);
+            int sidx = 0;
+            for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+                o_w[sidx] += pj * (float)vjp[d] * vs;
+                sidx++;
+            }
+        }
+    }
+
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    { int sidx = 0;
+      for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+          s_O[warp_id * head_dim + d] = o_w[sidx]; sidx++; } }
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    const float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
+    const int out_base = (size_t)batch_idx * q_seq_stride + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
+}
+
+extern "C" __global__ void flash_attn_decode_q8kv(
+    float* __restrict__ out, const float* __restrict__ q,
+    const signed char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const signed char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
+                           num_heads, num_kv_heads, head_dim, scale);
+}
+
+extern "C" __global__ void flash_attn_decode_q8kv_paged(
+    float* __restrict__ out, const float* __restrict__ q,
+    const signed char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const signed char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
+                           block_table, block_size, max_blocks_per_seq,
+                           num_heads, num_kv_heads, head_dim, scale);
 }
 "#;
 
