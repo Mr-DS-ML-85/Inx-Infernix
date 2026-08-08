@@ -950,6 +950,16 @@ pub struct PagedKv {
     /// Logical→physical map for the one resident sequence. Multi-sequence
     /// batching replaces this with one table per sequence.
     pub table: crate::block_allocator::BlockTable,
+    /// Per-slot logical→physical maps for batched decode. Slot `s` owns
+    /// `block_table[s * max_blocks_per_seq ..]` on device. Empty until
+    /// `paged_reserve_slots` runs.
+    ///
+    /// Kept beside `table` rather than replacing it so the single-sequence path
+    /// (every current caller) is untouched while the batched path is proven.
+    pub slots: Vec<crate::block_allocator::BlockTable>,
+    /// Positions of the resident batch, one per slot. Device-side because the
+    /// batched store and attention kernels index it by `blockIdx`.
+    pub pos_batch: Option<CudaSlice<i32>>,
 }
 
 /// Whether `gemv_*_mmvq_ncols_f32` exists for this format AND the inner
@@ -9838,7 +9848,177 @@ impl LlamaGpuModel {
             // Multi-sequence divides this among the batch slots.
             max_blocks_per_seq: num_blocks,
             table_host, allocator, table,
+            slots: Vec::new(), pos_batch: None,
         });
+        Ok(())
+    }
+
+    /// Carve the block pool into `n_slots` independent sequence slots.
+    ///
+    /// Each slot gets its own `BlockTable` and its own row of the device block
+    /// table, so slot `s` reads `block_table[s * max_blocks_per_seq ..]`. That
+    /// row stride is what the batched kernels index by `blockIdx`, and it is the
+    /// mechanism by which sequences of DIFFERENT lengths coexist in one launch.
+    ///
+    /// Splitting the pool evenly caps each sequence at `num_blocks / n_slots`
+    /// blocks. That is a real ceiling and it is deliberate for a first cut: a
+    /// shared free list with per-sequence tables of unequal length is what
+    /// continuous batching eventually needs, but it also needs preemption to
+    /// handle a sequence outgrowing its share, and shipping the growth path
+    /// without the preemption path would fail at an unpredictable position
+    /// rather than at a stated limit.
+    #[cfg(feature = "cuda")]
+    pub fn paged_reserve_slots(&mut self, n_slots: usize) -> Result<()> {
+        if n_slots == 0 {
+            return Err(InfernixError::BackendError("paged_reserve_slots: n_slots = 0".into()));
+        }
+        let Some(pk) = self.paged_kv.as_mut() else {
+            return Err(InfernixError::BackendError(
+                "paged_reserve_slots needs INFERNIX_PAGED_KV=1".into()));
+        };
+        let per_seq = pk.num_blocks / n_slots;
+        if per_seq == 0 {
+            return Err(InfernixError::BackendError(format!(
+                "paged_reserve_slots: {n_slots} slots over {} blocks leaves none per slot; \
+                 raise -c or lower the batch size", pk.num_blocks)));
+        }
+        // Hand back anything the single-sequence path holds, so the pool is
+        // fully available to the slots.
+        if !pk.table.blocks.is_empty() {
+            let b = std::mem::take(&mut pk.table.blocks);
+            pk.allocator.free(&b);
+        }
+        pk.max_blocks_per_seq = per_seq;
+        pk.slots = (0..n_slots)
+            .map(|_| crate::block_allocator::BlockTable::new(pk.block_size))
+            .collect();
+        pk.table_host = vec![0; n_slots * per_seq];
+        pk.block_table = self.ctx.host_to_device_i32(&pk.table_host)
+            .map_err(InfernixError::BackendError)?;
+        pk.pos_batch = Some(self.ctx.alloc_i32(n_slots).map_err(InfernixError::BackendError)?);
+        Ok(())
+    }
+
+    /// Ensure slot `s` has blocks covering `[0, tokens)`, then push the whole
+    /// device table. Mirrors `paged_ensure_capacity` for the batched path.
+    #[cfg(feature = "cuda")]
+    fn paged_slot_ensure(&mut self, s: usize, tokens: usize) -> Result<()> {
+        let Some(pk) = self.paged_kv.as_mut() else { return Ok(()) };
+        let per_seq = pk.max_blocks_per_seq;
+        let bs = pk.block_size;
+        let slot = pk.slots.get(s).ok_or_else(|| InfernixError::BackendError(
+            format!("paged slot {s} out of range ({} reserved)", pk.slots.len())))?;
+        let need = crate::block_allocator::BlockTable::blocks_needed_for(tokens, bs);
+        if need <= slot.blocks.len() { return Ok(()); }
+        if need > per_seq {
+            return Err(InfernixError::BackendError(format!(
+                "paged slot {s}: {tokens} tokens needs {need} blocks but each slot holds \
+                 {per_seq} ({} positions). Lower the batch size or raise -c.", per_seq * bs)));
+        }
+        let extra = need - pk.slots[s].blocks.len();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let ids = pk.allocator.allocate(extra, now).map_err(|e| {
+            InfernixError::BackendError(format!("paged slot {s}: {e}"))
+        })?;
+        pk.slots[s].blocks.extend(ids);
+        pk.slots[s].num_tokens = tokens;
+        for (i, &b) in pk.slots[s].blocks.iter().enumerate() {
+            pk.table_host[s * per_seq + i] = b as i32;
+        }
+        self.ctx.memcpy_htod_i32(&pk.table_host, &mut pk.block_table)
+            .map_err(|e| InfernixError::BackendError(format!("paged slot table h2d: {e}")))?;
+        Ok(())
+    }
+
+    /// Release slot `s` back to the shared pool.
+    #[cfg(feature = "cuda")]
+    pub fn paged_slot_free(&mut self, s: usize) {
+        if let Some(pk) = self.paged_kv.as_mut() {
+            if let Some(t) = pk.slots.get_mut(s) {
+                if !t.blocks.is_empty() {
+                    let b = std::mem::take(&mut t.blocks);
+                    pk.allocator.free(&b);
+                }
+                t.num_tokens = 0;
+            }
+        }
+    }
+
+    /// Blocks still free in the pool — for a scheduler's admission test.
+    #[cfg(feature = "cuda")]
+    pub fn paged_free_blocks(&self) -> usize {
+        self.paged_kv.as_ref().map(|p| p.allocator.free_blocks()).unwrap_or(0)
+    }
+
+    /// Self-check for multi-slot block allocation (`INX_VALIDATE_PAGED=1`).
+    ///
+    /// Reserves three slots, grows them to DIFFERENT lengths, and asserts the
+    /// property continuous batching depends on: no physical block is ever shared
+    /// between two sequences. A duplicate here would not crash — it would make
+    /// one sequence silently read another's KV, i.e. answer with a different
+    /// user's context. That failure is invisible in throughput numbers and
+    /// catastrophic in a served deployment, so it is worth asserting directly
+    /// rather than inferring from output that happens to look fine.
+    #[cfg(feature = "cuda")]
+    pub fn validate_paged_slots(&mut self) -> Result<()> {
+        if self.paged_kv.is_none() {
+            return Err(InfernixError::BackendError(
+                "validate_paged_slots needs INFERNIX_PAGED_KV=1".into()));
+        }
+        let (saved_mbps, bs, nblk) = {
+            let pk = self.paged_kv.as_ref().unwrap();
+            (pk.max_blocks_per_seq, pk.block_size, pk.num_blocks)
+        };
+        if nblk < 6 {
+            return Err(InfernixError::BackendError(format!(
+                "validate_paged_slots needs >= 6 blocks, pool has {nblk}")));
+        }
+        self.paged_reserve_slots(3)?;
+        // Deliberately unequal: 1 block, 2 blocks, 1 block. Equal lengths would
+        // not exercise the ragged case that motivates paging at all.
+        let want = [bs, 2 * bs, bs / 2 + 1];
+        for (s, &t) in want.iter().enumerate() { self.paged_slot_ensure(s, t)?; }
+
+        let pk = self.paged_kv.as_ref().unwrap();
+        let per_seq = pk.max_blocks_per_seq;
+        let mut seen: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+        let mut report = Vec::new();
+        for (s, t) in pk.slots.iter().enumerate() {
+            let need = crate::block_allocator::BlockTable::blocks_needed_for(want[s], bs);
+            if t.blocks.len() != need {
+                return Err(InfernixError::BackendError(format!(
+                    "slot {s}: {} blocks for {} tokens, expected {need}",
+                    t.blocks.len(), want[s])));
+            }
+            for (i, &b) in t.blocks.iter().enumerate() {
+                if let Some(prev) = seen.insert(b as i32, s) {
+                    return Err(InfernixError::BackendError(format!(
+                        "block {b} handed to BOTH slot {prev} and slot {s} — sequences \
+                         would read each other's KV")));
+                }
+                // The device row must mirror the host table exactly; a stale
+                // row is how a correct allocator still produces wrong reads.
+                let at = pk.table_host[s * per_seq + i];
+                if at != b as i32 {
+                    return Err(InfernixError::BackendError(format!(
+                        "slot {s} entry {i}: table_host has {at}, allocator has {b}")));
+                }
+            }
+            report.push(format!("s{s}={:?}", t.blocks));
+        }
+        eprintln!("[paged-slots] OK — 3 slots, {} blocks/slot, disjoint: {}",
+            per_seq, report.join(" "));
+
+        // Restore single-sequence layout so the check leaves no trace.
+        for s in 0..3 { self.paged_slot_free(s); }
+        let pk = self.paged_kv.as_mut().unwrap();
+        pk.slots.clear();
+        pk.pos_batch = None;
+        pk.max_blocks_per_seq = saved_mbps;
+        pk.table_host = vec![0; nblk];
+        pk.block_table = self.ctx.host_to_device_i32(&pk.table_host)
+            .map_err(InfernixError::BackendError)?;
         Ok(())
     }
 
@@ -9933,6 +10113,9 @@ impl LlamaGpuModel {
                 if std::env::var("INX_VALIDATE_PAGED").as_deref() == Ok("1") {
                     if let Err(e) = self.validate_paged_batch() {
                         eprintln!("[paged-batch] {e}");
+                    }
+                    if let Err(e) = self.validate_paged_slots() {
+                        eprintln!("[paged-slots] {e}");
                     }
                 }
             }
