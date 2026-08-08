@@ -1160,6 +1160,16 @@ pub struct LlamaGpuModel {
     /// PagedAttention state. `None` = contiguous KV (the historical layout).
     /// See `PagedKv`.
     paged_kv: Option<PagedKv>,
+    /// INT8 KV cache. Halves KV bytes against f16, which on a model whose
+    /// context ceiling is set by a few attention layers is the difference
+    /// between a context that fits and one that does not. Mutually exclusive
+    /// with `kv_f16`; when set, `k_cache_q8`/`v_cache_q8` hold the quants and
+    /// `k_scale_q8`/`v_scale_q8` one f16 per (slot, kv_head).
+    kv_q8: bool,
+    k_cache_q8: Vec<CudaSlice<i8>>,
+    v_cache_q8: Vec<CudaSlice<i8>>,
+    k_scale_q8: Vec<CudaSlice<half::f16>>,
+    v_scale_q8: Vec<CudaSlice<half::f16>>,
     /// Q8_1 pre-quantized activation buffer. Sized for the LARGEST projection
     /// input we'll ever need (FFN intermediate ≥ hidden). 36 bytes per 32
     /// weights. Filled once per FFN by `gpu_quantize_q8_1`; consumed by every
@@ -3982,6 +3992,9 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            kv_q8: false,
+            k_cache_q8: Vec::new(), v_cache_q8: Vec::new(),
+            k_scale_q8: Vec::new(), v_scale_q8: Vec::new(),
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -4304,9 +4317,18 @@ impl LlamaGpuModel {
         let n_std_layers = (0..n_layer_trunk)
             .filter(|&il| !arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true))
             .count();
-        let kv_byte = if kv_f16 { 2usize } else { 4usize };
-        // bytes per position = std layers x kv_dim x (K+V) x element size
-        let bytes_per_pos = n_std_layers.max(1) * dims.kv_dim * 2 * kv_byte;
+        // INT8 KV. Read here, before the budget is computed, because the budget
+        // IS the point of it — planning against f16 bytes and then allocating
+        // int8 would refuse contexts that fit perfectly well.
+        let kv_q8 = std::env::var("INFERNIX_KV_Q8").as_deref() == Ok("1");
+        // bytes per position = std layers x (K+V) x element size, plus, for
+        // int8, one f16 scale per kv_head per side.
+        let bytes_per_pos = if kv_q8 {
+            n_std_layers.max(1) * (2 * dims.kv_dim + 4 * dims.n_head_kv)
+        } else {
+            let kv_byte = if kv_f16 { 2usize } else { 4usize };
+            n_std_layers.max(1) * dims.kv_dim * 2 * kv_byte
+        };
         if bytes_per_pos > 0 {
             match ctx.mem_get_info() {
                 Ok((free, total)) => {
@@ -4344,7 +4366,7 @@ impl LlamaGpuModel {
                             max_fit_pos,
                             n_std_layers,
                             kv_gb,
-                            if kv_f16 { "f16" } else { "f32" },
+                            if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" },
                         );
                         max_seq_len = max_fit_pos;
                     } else if max_seq_len > max_fit_pos && ctx_explicit {
@@ -4355,11 +4377,11 @@ impl LlamaGpuModel {
                             "[{mtag}] auto-fit: -c {} needs {:.2} GB KV {} but only \
                              {:.2} GB of {:.2} GB is free AFTER the model weights \
                              ({:.2} GB already resident). Budget fits {} tokens. \
-                             THIS WILL OOM — use -c {} or lower, or raise \
-                             --gpu-memory-utilization.",
+                             exceeds the safety budget — if it OOMs use -c {} or lower, \
+                             or raise --gpu-memory-utilization.",
                             max_seq_len,
                             need_gb,
-                            if kv_f16 { "f16" } else { "f32" },
+                            if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" },
                             free as f64 / 1e9,
                             total as f64 / 1e9,
                             total.saturating_sub(free) as f64 / 1e9,
@@ -4374,7 +4396,7 @@ impl LlamaGpuModel {
                             if ctx_explicit { " (-c)" } else { " (gguf)" },
                             free as f64 / 1e9,
                             kv_gb,
-                            if kv_f16 { "f16" } else { "f32" },
+                            if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" },
                         );
                     }
                 }
@@ -4399,9 +4421,18 @@ impl LlamaGpuModel {
                     .map_err(|e| InfernixError::BackendError(format!("graph_attn_f16: {e}")))?;
             }
         }
+        if kv_q8 && !ctx.has_module("kv_q8") {
+            ctx.load_ptx("kv_q8", infernix_tensor::cuda::KV_Q8_KERNEL)
+                .map_err(|e| InfernixError::BackendError(format!("kv_q8: {e}")))?;
+        }
         let conv_elems = dims.conv_dim * (dims.d_conv - 1);              // 8192*3
         let ssm_elems  = dims.head_k_dim * dims.head_k_dim * dims.n_v_heads; // 128*128*32
         let kv_per_layer = max_seq_len * dims.kv_dim;
+        let kv_scales_per_layer = max_seq_len * dims.n_head_kv;
+        let mut k_cache_q8: Vec<CudaSlice<i8>> = Vec::with_capacity(n_layer_trunk);
+        let mut v_cache_q8: Vec<CudaSlice<i8>> = Vec::with_capacity(n_layer_trunk);
+        let mut k_scale_q8: Vec<CudaSlice<half::f16>> = Vec::with_capacity(n_layer_trunk);
+        let mut v_scale_q8: Vec<CudaSlice<half::f16>> = Vec::with_capacity(n_layer_trunk);
         let mut conv_state: Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
         let mut ssm_state:  Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::with_capacity(n_layer_trunk);
@@ -4410,6 +4441,18 @@ impl LlamaGpuModel {
         let mut v_cache_f16: Vec<CudaSlice<half::f16>> = Vec::with_capacity(n_layer_trunk);
         for il in 0..n_layer_trunk {
             let is_recr = arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            // INT8 KV allocation, parallel to the f16/f32 vecs so per-layer
+            // indexing stays aligned. Recurrent layers get 1-element stubs for
+            // the same reason the other two vecs do.
+            {
+                let (q_elems, s_elems) = if kv_q8 && !is_recr {
+                    (kv_per_layer, kv_scales_per_layer)
+                } else { (1, 1) };
+                k_cache_q8.push(ctx.alloc_i8(q_elems).map_err(InfernixError::BackendError)?);
+                v_cache_q8.push(ctx.alloc_i8(q_elems).map_err(InfernixError::BackendError)?);
+                k_scale_q8.push(ctx.alloc_f16(s_elems).map_err(InfernixError::BackendError)?);
+                v_scale_q8.push(ctx.alloc_f16(s_elems).map_err(InfernixError::BackendError)?);
+            }
             if is_recr {
                 conv_state.push(ctx.alloc_f32(conv_elems).map_err(InfernixError::BackendError)?);
                 ssm_state.push(ctx.alloc_f32(ssm_elems).map_err(InfernixError::BackendError)?);
@@ -4424,7 +4467,18 @@ impl LlamaGpuModel {
             } else {
                 conv_state.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
                 ssm_state.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
-                if kv_f16 {
+                if kv_q8 {
+                    // INT8 owns the cache for this layer; the f16 and f32 vecs
+                    // get stubs. Allocating a real buffer in any of the other
+                    // two here would silently double (or triple) the KV
+                    // footprint — the exact thing this mode exists to shrink.
+                    k_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                    v_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
+                    k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv stub: {e}")))?);
+                    v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv stub: {e}")))?);
+                } else if kv_f16 {
                     k_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
                     v_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
                     k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(kv_per_layer)
@@ -4469,12 +4523,17 @@ impl LlamaGpuModel {
         let n_lin  = n_layer_trunk - n_std;
         if !quiet {
             let recur_mb = (n_lin * (conv_elems + ssm_elems) * 4) as f64 / 1e6;
-            let kv_bytes = if kv_f16 { 2 } else { 4 };
-            let kv_mb    = (n_std * kv_per_layer * 2 * kv_bytes) as f64 / 1e6;
+            // Report the size and dtype ACTUALLY allocated. This computed from
+            // `kv_f16` alone, so with int8 on it printed the f16 figure under
+            // the label "f16" for a cache that was neither — a wrong number
+            // beside a wrong name. `bytes_per_pos` is the same quantity the
+            // auto-fit budget used, so the two lines can no longer disagree.
+            let kv_mb   = (max_seq_len * bytes_per_pos) as f64 / 1e6;
+            let kv_name = if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" };
             eprintln!("[{mtag}] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
                        routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={})",
                 n_layer_trunk, n_lin, n_std, host_bytes as f64 / 1e9, recur_mb, kv_mb,
-                if kv_f16 { "f16" } else { "f32" }, max_seq_len);
+                kv_name, max_seq_len);
         }
 
         // ── Forward scratch (Qwen35Scratch) ──
@@ -4551,6 +4610,8 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            kv_q8,
+            k_cache_q8, v_cache_q8, k_scale_q8, v_scale_q8,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -4839,6 +4900,7 @@ impl LlamaGpuModel {
         let freq_base = dims.rope_freq_base;
         let n_layer_trunk = data.n_layer_trunk;
         let kv_f16 = self.kv_f16;
+        let kv_q8 = self.kv_q8;
         let hd_h = dims.head_dim * dims.n_head;
         let hd_h2 = hd_h * 2;
         // Q8_1 packs 32 values into a 36-byte block (32 int8 + f16 scale + f16
@@ -4904,6 +4966,10 @@ impl LlamaGpuModel {
         let vc_ptr   = &mut self.v_cache    as *mut Vec<CudaSlice<f32>>;
         let kc16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let vc16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let kq8_ptr  = &mut self.k_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let vq8_ptr  = &mut self.v_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let ks8_ptr  = &mut self.k_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
+        let vs8_ptr  = &mut self.v_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
         let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
         let pos_buf_ptr = &mut self.pos_buf as *mut CudaSlice<i32>;
 
@@ -5059,7 +5125,17 @@ impl LlamaGpuModel {
                                 &*(&sc.rope_sections as *const CudaSlice<i32>),
                                 dims.n_head_kv, dims.head_dim, dims.rope_dim, freq_base, true)?;
 
-                            if kv_f16 {
+                            if kv_q8 {
+                                let kq = &mut (&mut (*kq8_ptr))[il];
+                                let vq = &mut (&mut (*vq8_ptr))[il];
+                                let ks = &mut (&mut (*ks8_ptr))[il];
+                                let vs = &mut (&mut (*vs8_ptr))[il];
+                                let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
+                                self.gpu_store_cache_q8(kq, ks, &sc.s_k.as_view(), &pv)?;
+                                self.gpu_store_cache_q8(vq, vs, &sc.s_v.as_view(), &pv)?;
+                                self.gpu_attn_decode_q8(&sc.s_q.as_view(), kq, ks, vq, vs,
+                                    &mut sc.s_attn.as_view_mut(), &pv)?;
+                            } else if kv_f16 {
                                 let kc = &mut (&mut (*kc16_ptr))[il];
                                 let vc = &mut (&mut (*vc16_ptr))[il];
                                 self.gpu_store_cache_graph_f16(kc, &sc.s_k, kvd)?;
@@ -5216,7 +5292,12 @@ impl LlamaGpuModel {
         let vc_ptr   = &mut self.v_cache    as *mut Vec<CudaSlice<f32>>;
         let kc16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let vc16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let kq8_ptr  = &mut self.k_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let vq8_ptr  = &mut self.v_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let ks8_ptr  = &mut self.k_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
+        let vs8_ptr  = &mut self.v_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
         let kv_f16   = self.kv_f16;
+        let kv_q8    = self.kv_q8;
         let moe_logits_ptr = self.moe_logits_buf.as_mut()
             .ok_or_else(|| InfernixError::BackendError("qwen35moe: moe_logits_buf missing".into()))?
             as *mut CudaSlice<f32>;
@@ -5384,13 +5465,24 @@ impl LlamaGpuModel {
                         // (kq_scale = 1/sqrt(head_dim)). f16 KV halves cache VRAM
                         // (10.7 GB→5.37 GB at 262K ctx) so full context fits 8 GB;
                         // the f16 kernels read offset/kv_len from pos_buf (set above).
-                        if kv_f16 {
+                        if kv_q8 {
+                            // INT8 KV: quants + one f16 scale per (slot, head).
+                            let kq = &mut (&mut (*kq8_ptr))[il];
+                            let vq = &mut (&mut (*vq8_ptr))[il];
+                            let ks = &mut (&mut (*ks8_ptr))[il];
+                            let vs = &mut (&mut (*vs8_ptr))[il];
+                            let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
+                            self.gpu_store_cache_q8(kq, ks, &sc.s_k.as_view(), &pv)?;
+                            self.gpu_store_cache_q8(vq, vs, &sc.s_v.as_view(), &pv)?;
+                            self.gpu_attn_decode_q8(&sc.s_q.as_view(), kq, ks, vq, vs,
+                                &mut sc.s_attn.as_view_mut(), &pv)?;
+                        } else if kv_f16 {
                             let kc = &mut (&mut (*kc16_ptr))[il];
                             let vc = &mut (&mut (*vc16_ptr))[il];
                             // Paging is handled inside these wrappers.
                             self.gpu_store_cache_graph_f16(kc, &sc.s_k, dims.kv_dim)?;
-self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
-self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
+                            self.gpu_store_cache_graph_f16(vc, &sc.s_v, dims.kv_dim)?;
+                            self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
                         } else {
                             let kc = &mut (&mut (*kc_ptr))[il];
                             let vc = &mut (&mut (*vc_ptr))[il];
@@ -5904,6 +5996,7 @@ self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
         let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
         // F16 KV dispatch (same shape as forward_decode).
         let kv_f16 = self.kv_f16;
+        let kv_q8 = self.kv_q8;
         let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
         let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
@@ -10135,6 +10228,92 @@ self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
         Ok(())
     }
 
+    /// INT8 KV store for one position. Quantizes per (slot, kv_head): one f16
+    /// scale covering that head's `head_dim` values, then symmetric int8.
+    ///
+    /// `pos` is a view so the batched-prefill column loop can point it at its
+    /// own position, exactly as the f16 store does.
+    #[cfg(feature = "cuda")]
+    fn gpu_store_cache_q8(&self, quant: &mut CudaSlice<i8>, scale: &mut CudaSlice<half::f16>,
+                          src: &CudaView<'_, f32>, pos: &CudaView<'_, i32>) -> Result<()> {
+        let module = self.ctx.get_module("kv_q8")
+            .ok_or_else(|| InfernixError::BackendError("kv_q8 not loaded".into()))?;
+        let n_kv = self.spec.num_kv_heads;
+        let hd = self.spec.head_dim;
+        let cfg = LaunchConfig {
+            grid_dim: (n_kv as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+        };
+        if let Some(pk) = self.paged_kv.as_ref() {
+            let func = module.load_function("store_to_cache_q8_paged")
+                .map_err(|e| InfernixError::BackendError(format!("store_to_cache_q8_paged: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(quant).arg(scale).arg(src).arg(pos)
+                    .arg(&pk.block_table).arg(&(pk.block_size as i32))
+                    .arg(&(n_kv as i32)).arg(&(hd as i32))
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+                format!("store_to_cache_q8_paged: {e}")));
+        }
+        let func = module.load_function("store_to_cache_q8")
+            .map_err(|e| InfernixError::BackendError(format!("store_to_cache_q8: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(quant).arg(scale).arg(src).arg(pos)
+                .arg(&(n_kv as i32)).arg(&(hd as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("store_to_cache_q8: {e}")))
+    }
+
+    /// Flash decode over an INT8 KV cache.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_attn_decode_q8(&self, q: &CudaView<'_, f32>,
+                          k_q: &CudaSlice<i8>, k_s: &CudaSlice<half::f16>,
+                          v_q: &CudaSlice<i8>, v_s: &CudaSlice<half::f16>,
+                          output: &mut CudaViewMut<'_, f32>,
+                          pos: &CudaView<'_, i32>) -> Result<()> {
+        let module = self.ctx.get_module("kv_q8")
+            .ok_or_else(|| InfernixError::BackendError("kv_q8 not loaded".into()))?;
+        let head_dim = self.spec.head_dim;
+        let scale = self.arch_variant.attention_scale_or_default(head_dim);
+        let num_warps = 256u32 / 32;
+        let smem = (head_dim as u32 + 2 * num_warps + num_warps * head_dim as u32) * 4;
+        let cfg = LaunchConfig {
+            grid_dim: (self.spec.num_heads as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        if let Some(pk) = self.paged_kv.as_ref() {
+            let func = module.load_function("flash_attn_decode_q8kv_paged")
+                .map_err(|e| InfernixError::BackendError(
+                    format!("flash_attn_decode_q8kv_paged: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(output).arg(q).arg(k_q).arg(k_s).arg(v_q).arg(v_s)
+                    .arg(pos).arg(&pk.block_table)
+                    .arg(&(pk.block_size as i32)).arg(&(pk.max_blocks_per_seq as i32))
+                    .arg(&(self.spec.num_heads as i32))
+                    .arg(&(self.spec.num_kv_heads as i32))
+                    .arg(&(head_dim as i32)).arg(&scale)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+                format!("flash_attn_decode_q8kv_paged: {e}")));
+        }
+        let func = module.load_function("flash_attn_decode_q8kv")
+            .map_err(|e| InfernixError::BackendError(format!("flash_attn_decode_q8kv: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(q).arg(k_q).arg(k_s).arg(v_q).arg(v_s)
+                .arg(pos)
+                .arg(&(self.spec.num_heads as i32))
+                .arg(&(self.spec.num_kv_heads as i32))
+                .arg(&(head_dim as i32)).arg(&scale)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("flash_attn_decode_q8kv: {e}")))
+    }
+
     /// Batched paged KV store: `n_seq` sequences, one new position each.
     #[cfg(feature = "cuda")]
     #[allow(dead_code)]
@@ -10215,6 +10394,7 @@ self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
         // KV cache dispatch — kv_f16 picks the f16 variant. Both Vecs exist
         // as fields; only the active side is populated.
         let kv_f16 = self.kv_f16;
+        let kv_q8 = self.kv_q8;
         let k_cache_ptr = &mut self.k_cache as *mut Vec<CudaSlice<f32>>;
         let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
@@ -10671,6 +10851,7 @@ self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
         let kv_dim = self.kv_dim;
         let freq_base = self.spec.rope_theta;
         let kv_f16 = self.kv_f16;
+        let kv_q8 = self.kv_q8;
         let q_rows = num_heads * head_dim;
         let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
 
@@ -11131,6 +11312,7 @@ self.gpu_attn_decode_graph_f16(&sc.s_q, kc, vc, &mut sc.s_attn)?;
         let logits_ptr     = &mut self.logits_buf       as *mut CudaSlice<f32>;
         let lm_head_ptr    = &self.lm_head              as *const CudaSlice<half::f16>;
         let kv_f16 = self.kv_f16;
+        let kv_q8 = self.kv_q8;
         let k_cache_ptr     = &mut self.k_cache          as *mut Vec<CudaSlice<f32>>;
         let v_cache_ptr     = &mut self.v_cache          as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16      as *mut Vec<CudaSlice<half::f16>>;

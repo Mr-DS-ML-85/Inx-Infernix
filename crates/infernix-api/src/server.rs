@@ -798,6 +798,21 @@ pub async fn run(engine: Arc<InfernixEngine>) -> Result<(), anyhow::Error> {
                 .allow_methods(tower_http::cors::Any)
                 .allow_headers(tower_http::cors::Any),
         )
+        // JSON is UTF-8 by RFC 8259 and axum omits the parameter, which is
+        // legal. Some clients nonetheless decode by the header alone and fall
+        // back to latin-1 without it, mangling every non-ASCII byte. Stating it
+        // costs one header and removes a whole class of encoding complaint.
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let mut resp = next.run(req).await;
+            let h = resp.headers_mut();
+            if let Some(ct) = h.get(axum::http::header::CONTENT_TYPE) {
+                if ct.as_bytes() == b"application/json" {
+                    h.insert(axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+                }
+            }
+            resp
+        }))
         .with_state(state);
 
     let addr = format!("{host}:{port}");
