@@ -628,8 +628,59 @@ The original code used the second branch unconditionally, making every denormal
 regression test recommended by `BUG_REPORT.md` #1.
 
 **Status:** codec correct, **not wired to the live KV cache**. F16 KV is wired
-(task #20). FP8 KV halves KV bandwidth again, which on a 272 GB/s card is
-directly a token-rate win at long context.
+(task #20).
+
+### 5.5b INT8 KV cache — implemented and measured
+
+Symmetric int8 with one f16 scale per (slot, kv_head):
+
+$$s = \frac{\max_d |x_d|}{127}, \qquad q_d = \mathrm{round}(x_d / s), \qquad \hat{x}_d = q_d\, s$$
+
+Coarser than llama.cpp's q8_0 (one scale per 32 values) and deliberately so: the
+attention kernel already iterates one kv_head per block, so the scale is a single
+broadcast load rather than one per 32 elements, and the row stays contiguous for
+the wide-load path.
+
+**Measured, Ornith-1.0-9B, pp2048/tg64 at ctx 8192:**
+
+| | KV size | prefill | decode_raw | decode_real |
+|---|---|---|---|---|
+| f16 | 268.4 MB | 123.7 tok/s | 40.7 | 41.7 |
+| int8 | 135.3 MB | 117.7 tok/s | 40.4 | 41.5 |
+
+**It is a memory feature, not a speed feature — and slightly negative on speed.**
+Prefill is 4.8 % slower (the store adds a per-head absmax reduction per token),
+decode 0.5 % slower. That is expected once the ratio is written down: at
+kv_len 2048 the KV read is 8 layers x 2048 x 1024 x 2 x 2 B ~= 67 MB against
+~4.2 GB of weight traffic per token, i.e. **1.6 %** of the total. Halving 1.6 %
+is unmeasurable. Weight and KV traffic only equalise around
+$4.2\,\text{GB} / 32768\,\text{B} \approx 128\text{k}$ positions, so a decode
+speed win needs contexts past ~100k.
+
+What it does buy is exactly 2x the context: the 9B loads at `-c 100000`, where
+f16 OOMs at ~50k.
+
+**Quality — not lossless, unlike f16.** Against an f32-KV reference on a 1426
+character greedy generation:
+
+| | vs f32 reference |
+|---|---|
+| f16 | **byte-identical** (100 %) |
+| int8 | diverges at char 816 (57.2 % common prefix) |
+
+Greedy divergence compounds, so a single early token flip rewrites everything
+after it and the common-prefix figure is harsh. The post-divergence text is
+fluent and semantically equivalent, and a six-question factual battery
+(arithmetic, capitals, geometry, chemistry) returned identical answers under
+both. But no perplexity or benchmark accuracy was measured, so the honest claim
+is "no degradation observed on short factual answers", **not** "no quality loss".
+
+Follow-ups worth doing before this becomes a default: a real perplexity harness
+(there is no `inx perplexity` subcommand), and per-32-block scales to see how
+much of the divergence is the coarse scale granularity rather than 8 bits.
+
+FP8 E4M3 KV remains a separate item — same halving, different codec, and the
+denormal branch of §5.5 already exists and is correct.
 
 ### 5.6 AWQ / GPTQ / Marlin
 

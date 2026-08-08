@@ -24,3 +24,4 @@
 *.nsys-rep
 *.qdstrm
 *.sqlite
+.aider*
