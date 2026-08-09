@@ -278,6 +278,33 @@ impl InfernixEngine {
         self.backend.generate(request).await
     }
 
+    /// Drive one short generation so lazily-built resources exist before real
+    /// traffic arrives.
+    ///
+    /// The expensive one is CUDA-graph capture, which happens inside the decode
+    /// loop the first time `pos >= 2` and costs 50-120 s on a 35B. Without this,
+    /// `serve` accepts connections immediately and hands that bill to the first
+    /// paying request, which health checks and load tests read as a hang.
+    ///
+    /// `max_tokens = 4` is deliberate: it is the smallest value that reaches
+    /// `pos >= 2` and therefore actually triggers capture. A 1-token warmup
+    /// returns fast and leaves the cost exactly where it was.
+    pub async fn warmup(&self) -> Result<()> {
+        if !self.is_loaded() {
+            return Err(infernix_core::InfernixError::BackendError(
+                "warmup: no model loaded".into()));
+        }
+        let req = RequestContext {
+            request_id: "warmup".into(),
+            model_id: self.loaded_model_path.clone().unwrap_or_default(),
+            prompt: "hi".into(),
+            max_tokens: 4,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        self.backend.generate(&req).await.map(|_| ())
+    }
+
     /// Stream tokens.
     pub async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
         self.backend.stream_tokens(request).await
