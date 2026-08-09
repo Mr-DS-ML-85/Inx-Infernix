@@ -277,6 +277,27 @@ struct ModelLoadArgs {
     #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"])]
     gpu_layers: Option<usize>,
 
+    /// KV cache element type: `f32`, `f16` (default) or `int8`.
+    ///
+    /// `int8` halves KV memory against f16, roughly doubling the context that
+    /// fits. It is a MEMORY win, not a speed one — measured on Ornith-1.0-9B it
+    /// costs ~1% decode and ~5% prefill, because at moderate context the KV is
+    /// only a low single-digit percentage of per-token traffic. It is also not
+    /// lossless: f16 reproduces f32 exactly on this model, int8 does not.
+    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8"], default_value = "f16")]
+    kv_type: String,
+
+    /// PagedAttention KV cache (vLLM-style block table indirection).
+    ///
+    /// Prerequisite for serving several sequences from one pool. On a single
+    /// sequence it only adds indirection (~0.7% decode, ~2.5% prefill).
+    #[arg(long = "paged-kv")]
+    paged_kv: bool,
+
+    /// Positions per KV block when `--paged-kv` is on. Power of two.
+    #[arg(long = "paged-block", default_value_t = 256)]
+    paged_block: usize,
+
     /// Main GPU index for layers that aren't split. [llama.cpp -mg/--main-gpu]
     #[arg(long = "main-gpu", short = 'g', default_value_t = 0)]
     main_gpu: usize,
@@ -1617,6 +1638,33 @@ impl ModelLoadArgs {
         if self.yarn_beta_slow   > -1.0{ std::env::set_var("INFERNIX_YARN_BETA_SLOW",  self.yarn_beta_slow.to_string()); }
         if self.yarn_beta_fast   > -1.0{ std::env::set_var("INFERNIX_YARN_BETA_FAST",  self.yarn_beta_fast.to_string()); }
         std::env::set_var("INFERNIX_FLASH_ATTN", &self.flash_attn);
+
+        // ── KV cache + paging: FLAGS, not environment variables ──
+        //
+        // These were reachable only through INFERNIX_KV_Q8 / INFERNIX_PAGED_KV /
+        // INFERNIX_PAGED_BLOCK, which is not a user interface — an option nobody
+        // can discover from `--help` may as well not exist. The env vars are now
+        // an internal transport between this function and the engine, set from
+        // the flags, exactly as every other option here already works.
+        match self.kv_type.as_str() {
+            "int8" => {
+                std::env::set_var("INFERNIX_KV_Q8", "1");
+                std::env::set_var("INFERNIX_KV_F16", "0");
+            }
+            "f32" => {
+                std::env::set_var("INFERNIX_KV_Q8", "0");
+                std::env::set_var("INFERNIX_KV_F16", "0");
+            }
+            // f16 is the default and the only lossless option measured so far.
+            _ => {
+                std::env::set_var("INFERNIX_KV_Q8", "0");
+                std::env::set_var("INFERNIX_KV_F16", "1");
+            }
+        }
+        if self.paged_kv {
+            std::env::set_var("INFERNIX_PAGED_KV", "1");
+            std::env::set_var("INFERNIX_PAGED_BLOCK", self.paged_block.to_string());
+        }
     }
 
     /// One-line transparency report — print which flags landed on a live
@@ -1627,6 +1675,9 @@ impl ModelLoadArgs {
             ("ctx_size", self.ctx_size > 0),
             ("gpu_memory_utilization (display only)", true),
             ("kv-cache f16 (-c f16)", self.cache_type_k.eq_ignore_ascii_case("f16")),
+            ("kv-type int8 (2x context, ~1% slower, lossy)", self.kv_type == "int8"),
+            ("kv-type f32", self.kv_type == "f32"),
+            ("paged-kv (block-table KV)", self.paged_kv),
             ("turboquant", !self.no_turboquant),
             ("flash_attn", !self.no_fa),
         ];
@@ -2139,6 +2190,29 @@ async fn main() -> Result<()> {
                 // Empty tokenizer path → backend builds it from GGUF metadata.
                 let t = tok_path.clone().unwrap_or_default();
                 engine.load_model(m, &t).await?;
+
+                // Warm up BEFORE listening.
+                //
+                // CUDA-graph capture is lazy: it happens inside the decode loop
+                // the first time `pos >= 2`. `serve` used to go straight from
+                // load_model to accepting connections, so that one-time cost —
+                // measured at 50-120 s on the 35B — was paid by the FIRST PAYING
+                // REQUEST. The CLI never showed it because an interactive
+                // session warms up while the user is still typing.
+                //
+                // The work is identical, it just moves to startup where it
+                // belongs: health checks, autoscalers and load tests all treat a
+                // 60 s first response as a hang. Failure is non-fatal — a model
+                // that cannot warm up can still serve, just slowly on request
+                // one, and refusing to start would be worse.
+                let t0 = std::time::Instant::now();
+                eprintln!("[warmup] priming decode path (CUDA graph capture)...");
+                match engine.warmup().await {
+                    Ok(()) => eprintln!("[warmup] ready in {:.1}s — first request will not pay \
+                                         graph-capture cost", t0.elapsed().as_secs_f64()),
+                    Err(e) => eprintln!("[warmup] skipped ({e}); the first request will pay \
+                                         the one-time capture cost instead"),
+                }
             }
 
             let engine = Arc::new(engine);

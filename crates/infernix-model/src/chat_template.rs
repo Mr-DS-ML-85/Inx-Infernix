@@ -156,7 +156,20 @@ pub fn render_messages(
         match t.render(messages, add_generation_prompt) {
             Ok(s) => return s,
             Err(e) => {
-                tracing::warn!("chat template render failed ({e}); falling back to built-in {arch} template");
+                // Warn ONCE per process, not once per turn.
+                //
+                // Whether the model's own template accepts our message shape is
+                // a property of the pair, so it fails on every request or none.
+                // Printing it per turn puts a line of noise between the user's
+                // prompt and the reply for the whole session while adding
+                // nothing after the first. The fallback produces a correct
+                // prompt, so this is informational rather than an error.
+                static TEMPLATE_WARNED: std::sync::Once = std::sync::Once::new();
+                TEMPLATE_WARNED.call_once(|| {
+                    tracing::warn!(
+                        "chat template render failed ({e}); using the built-in {arch} \
+                         template for this session (further occurrences suppressed)");
+                });
             }
         }
     }
