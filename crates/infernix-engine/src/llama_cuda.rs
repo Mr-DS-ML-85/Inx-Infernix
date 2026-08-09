@@ -960,6 +960,14 @@ pub struct PagedKv {
     /// Positions of the resident batch, one per slot. Device-side because the
     /// batched store and attention kernels index it by `blockIdx`.
     pub pos_batch: Option<CudaSlice<i32>>,
+    /// One vocab-wide staging buffer for the per-column LM head.
+    ///
+    /// `gpu_lm_head` writes a whole `CudaSlice` and dispatches across several
+    /// kernels with different shared-memory budgets; giving it a view would mean
+    /// duplicating that whole function just to change one parameter type. One
+    /// staging buffer plus a device-to-device copy per column is ~1 MB and a few
+    /// microseconds, against a vocab-sized GEMV that dominates either way.
+    pub logits_one: Option<CudaSlice<f32>>,
 }
 
 /// Whether `gemv_*_mmvq_ncols_f32` exists for this format AND the inner
@@ -4650,6 +4658,22 @@ impl LlamaGpuModel {
     /// `run_gpu_embedding` before dispatching here through `forward`.
     #[cfg(feature = "cuda")]
     fn forward_qwen35moe(&mut self, pos: usize) -> Result<()> {
+        // Paged bookkeeping MUST happen here too, not only in the public
+        // `qwen35_prologue`.
+        //
+        // This is the per-token entry, and it is what PREFILL uses on any model
+        // the batched chunker rejects — every routed-MoE member of the family.
+        // Without this call prefill ran with an all-zero block table, so
+        // slot(j) collapsed to `j % block_size`; decode then went through
+        // `qwen35_prologue`, allocated a real block, and read from wherever that
+        // block landed. The prompt's KV was silently abandoned.
+        //
+        // It hid because an identity allocation maps logical block 0 to physical
+        // 0, making the zero-table and the real table agree by coincidence —
+        // the same false pass as an identity block table, one level up. Only a
+        // non-identity allocation on a model that takes the per-token prefill
+        // path (Ornith-1.0-35B) exposes it.
+        self.paged_prepare(pos)?;
         // Take the model data out so the borrow checker sees it as disjoint from
         // `self` (whose recurrent state vecs + gpu methods we also need). Always
         // put it back before returning, even on error.
@@ -9848,7 +9872,7 @@ impl LlamaGpuModel {
             // Multi-sequence divides this among the batch slots.
             max_blocks_per_seq: num_blocks,
             table_host, allocator, table,
-            slots: Vec::new(), pos_batch: None,
+            slots: Vec::new(), pos_batch: None, logits_one: None,
         });
         Ok(())
     }
@@ -9896,7 +9920,340 @@ impl LlamaGpuModel {
         pk.block_table = self.ctx.host_to_device_i32(&pk.table_host)
             .map_err(InfernixError::BackendError)?;
         pk.pos_batch = Some(self.ctx.alloc_i32(n_slots).map_err(InfernixError::BackendError)?);
+        let v = self.spec.vocab_size;
+        pk.logits_one = Some(self.ctx.alloc_f32(v).map_err(InfernixError::BackendError)?);
+        // Logits for every slot, not just one. Widening the existing buffer
+        // rather than adding a second one keeps the single-token paths working
+        // unchanged — they read the first `vocab_size` entries either way.
+        let vocab = self.spec.vocab_size;
+        self.logits_buf = self.ctx.alloc_f32(n_slots * vocab)
+            .map_err(InfernixError::BackendError)?;
         Ok(())
+    }
+
+    /// **Batched multi-sequence decode.** `S` independent sequences, one token
+    /// each, through one pass of the layer stack.
+    ///
+    /// This is the step where paging stops being plumbing. A single-sequence
+    /// decode pays the model's entire weight traffic (~4.2 GB on the 9B) to
+    /// produce ONE token; batching S sequences pays it once for S tokens, so
+    /// aggregate throughput scales with S until the GEMMs become compute bound.
+    /// It is the same amortization the batched prefill already exploits — N
+    /// columns through one weight read — with two differences: the columns
+    /// belong to different sequences rather than consecutive positions, and
+    /// every column needs logits rather than just the last.
+    ///
+    /// Column `c` IS slot `c`: the batched kernels derive their table row and
+    /// their position from `blockIdx`, so the caller places sequence `c` in slot
+    /// `c`. A scheduler assigns slots anyway, and any other mapping would need
+    /// an indirection the kernels do not have.
+    ///
+    /// Requires paged KV with reserved slots — a contiguous cache has nowhere
+    /// to put a second sequence, which is the whole reason this could not exist
+    /// before.
+    #[cfg(feature = "cuda")]
+    pub fn forward_decode_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 { return Ok(()); }
+        if positions.len() != n {
+            return Err(InfernixError::BackendError(format!(
+                "forward_decode_batch: {n} tokens but {} positions", positions.len())));
+        }
+        if n > PREFILL_MAX_N {
+            return Err(InfernixError::BackendError(format!(
+                "forward_decode_batch: batch {n} > PREFILL_MAX_N {PREFILL_MAX_N}")));
+        }
+        if !self.kv_f16 {
+            return Err(InfernixError::BackendError(
+                "forward_decode_batch currently requires the f16 KV cache".into()));
+        }
+        match self.paged_kv.as_ref() {
+            None => return Err(InfernixError::BackendError(
+                "forward_decode_batch needs INFERNIX_PAGED_KV=1".into())),
+            Some(pk) if pk.slots.len() < n => return Err(InfernixError::BackendError(format!(
+                "forward_decode_batch: batch {n} > {} reserved slots (call paged_reserve_slots)",
+                pk.slots.len()))),
+            _ => {}
+        }
+        self.ensure_prefill_batch()?;
+        // Each sequence must own blocks covering its new position before any
+        // layer stores K/V for it.
+        for (c, &p) in positions.iter().enumerate() { self.paged_slot_ensure(c, p + 1)?; }
+
+        let hidden_dim = self.spec.hidden_size;
+        let head_dim   = self.spec.head_dim;
+        let num_heads  = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let kv_dim     = self.kv_dim;
+        let freq_base  = self.spec.rope_theta;
+        let q_rows     = num_heads * head_dim;
+        let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
+        let vocab = self.spec.vocab_size;
+
+        let mut pos_host = [0i32; PREFILL_MAX_N];
+        for (i, &p) in positions.iter().enumerate() { pos_host[i] = p as i32; }
+
+        let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
+        let ctx_ptr = &self.ctx as *const CudaContextWrapper;
+        let embed_tbl_ptr = &self.embed_tokens as *const CudaSlice<half::f16>;
+        let embed_buf_ptr = &mut self.embed_buf as *mut CudaSlice<f32>;
+        let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
+        let k16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let v16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+
+        unsafe {
+            let pb = &mut *pb_ptr;
+            let ctx = &*ctx_ptr;
+            ctx.memcpy_htod_i32(&pos_host, &mut pb.pos).map_err(InfernixError::BackendError)?;
+            for (c, &tok) in tokens.iter().enumerate() {
+                run_gpu_embedding(ctx, &*embed_tbl_ptr, tok, &mut *embed_buf_ptr, hidden_dim)?;
+                let mut dst = pb.hidden.slice_mut(c * hidden_dim..(c + 1) * hidden_dim);
+                ctx.stream.memcpy_dtod(&*(embed_buf_ptr as *const CudaSlice<f32>), &mut dst)
+                    .map_err(|e| InfernixError::BackendError(format!("batch embed dtod: {e}")))?;
+            }
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe {
+                let pb = &mut *pb_ptr;
+
+                // ── Projections: one weight read for all S columns ──
+                self.gpu_rms_norm_rows_v(
+                    &pb.hidden.slice(0..n * hidden_dim), &layer.attn_norm,
+                    &mut pb.norm.slice_mut(0..n * hidden_dim), n, hidden_dim)?;
+                self.gpu_quantize_q8_1(&pb.norm, n * hidden_dim)?;
+                let stride_h = ((hidden_dim / 32) * 36) as u64;
+                self.ncols_gemm(&layer.q_proj, &mut pb.q, layer.q_rows, layer.q_cols,
+                                layer.q_fmt, n, stride_h, layer_idx, "q_proj")?;
+                self.ncols_gemm(&layer.k_proj, &mut pb.k, layer.k_rows, layer.k_cols,
+                                layer.k_fmt, n, stride_h, layer_idx, "k_proj")?;
+                self.ncols_gemm(&layer.v_proj, &mut pb.v, layer.v_rows, layer.v_cols,
+                                layer.v_fmt, n, stride_h, layer_idx, "v_proj")?;
+
+                if let Some(ref qb) = layer.q_bias {
+                    for c in 0..n {
+                        let mut w = pb.q.slice_mut(c * q_rows..(c + 1) * q_rows);
+                        self.gpu_add_into_v(&mut w, qb, q_rows)?;
+                    }
+                }
+                if let Some(ref kb) = layer.k_bias {
+                    for c in 0..n {
+                        let mut w = pb.k.slice_mut(c * kv_dim..(c + 1) * kv_dim);
+                        self.gpu_add_into_v(&mut w, kb, kv_dim)?;
+                    }
+                }
+                if let Some(ref vb) = layer.v_bias {
+                    for c in 0..n {
+                        let mut w = pb.v.slice_mut(c * kv_dim..(c + 1) * kv_dim);
+                        self.gpu_add_into_v(&mut w, vb, kv_dim)?;
+                    }
+                }
+                if let Some(ref qn) = layer.q_norm {
+                    let qp = &mut pb.q as *mut CudaSlice<f32>;
+                    for c in 0..n {
+                        let (lo, hi) = (c * q_rows, (c + 1) * q_rows);
+                        let src = (*(qp as *const CudaSlice<f32>)).slice(lo..hi);
+                        let mut dst = (*qp).slice_mut(lo..hi);
+                        if per_head_qk_norm {
+                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, num_heads, head_dim)?;
+                        } else {
+                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, 1, q_rows)?;
+                        }
+                    }
+                }
+                if let Some(ref kn) = layer.k_norm {
+                    let kp = &mut pb.k as *mut CudaSlice<f32>;
+                    for c in 0..n {
+                        let (lo, hi) = (c * kv_dim, (c + 1) * kv_dim);
+                        let src = (*(kp as *const CudaSlice<f32>)).slice(lo..hi);
+                        let mut dst = (*kp).slice_mut(lo..hi);
+                        if per_head_qk_norm {
+                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, num_kv_heads, head_dim)?;
+                        } else {
+                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, 1, kv_dim)?;
+                        }
+                    }
+                }
+
+                // ── RoPE per column, then ONE store and ONE attention ──
+                // RoPE has to be per column because each sequence sits at its
+                // own absolute position. The store and the attention do not:
+                // the batched kernels read pos_buf[s] and block_table row s
+                // themselves, which is exactly what 2.2a verified. That turns
+                // 3S launches per layer into 2S + 2.
+                for c in 0..n {
+                    let pos_v = pb.pos.slice(c..c + 1);
+                    {
+                        let mut qw = pb.q.slice_mut(c * q_rows..(c + 1) * q_rows);
+                        self.gpu_rope_v(&mut qw, &pos_v, num_heads, head_dim, freq_base)?;
+                    }
+                    let mut kw = pb.k.slice_mut(c * kv_dim..(c + 1) * kv_dim);
+                    self.gpu_rope_v(&mut kw, &pos_v, num_kv_heads, head_dim, freq_base)?;
+                }
+                let k16 = &mut *k16_ptr;
+                let v16 = &mut *v16_ptr;
+                self.gpu_store_cache_paged_batch_f16(&mut k16[layer_idx], &pb.k, kv_dim, &pb.pos, n)?;
+                self.gpu_store_cache_paged_batch_f16(&mut v16[layer_idx], &pb.v, kv_dim, &pb.pos, n)?;
+                self.gpu_attn_decode_paged_batch_f16(&pb.q, &k16[layer_idx], &v16[layer_idx],
+                                                     &mut pb.attn, &pb.pos, n)?;
+
+                // ── O-projection + FFN, all batched ──
+                self.gpu_quantize_q8_1(&pb.attn, n * layer.o_cols)?;
+                let stride_o = ((layer.o_cols / 32) * 36) as u64;
+                self.ncols_gemm(&layer.o_proj, &mut pb.o, layer.o_rows, layer.o_cols,
+                                layer.o_fmt, n, stride_o, layer_idx, "o_proj")?;
+                {
+                    let span = n * hidden_dim;
+                    let mut hw = pb.hidden.slice_mut(0..span);
+                    let ov = pb.o.slice(0..span);
+                    let mut fw = pb.ffn.slice_mut(0..span);
+                    self.gpu_fused_residual_rmsnorm_rows(&mut hw, &ov, &layer.ffn_norm, &mut fw, n)?;
+                }
+                let d = match &layer.ffn {
+                    FfnKind::Dense(d) => d,
+                    _ => return Err(InfernixError::BackendError(format!(
+                        "layer {layer_idx}: non-dense FFN in batched decode"))),
+                };
+                let inter = d.gate.rows;
+                self.gpu_quantize_q8_1(&pb.ffn, n * hidden_dim)?;
+                let stride_g = ((d.gate.cols / 32) * 36) as u64;
+                self.ncols_gemm(&d.gate.buf, &mut pb.gate, d.gate.rows, d.gate.cols,
+                                d.gate.fmt, n, stride_g, layer_idx, "gate_proj")?;
+                self.ncols_gemm(&d.up.buf, &mut pb.up, d.up.rows, d.up.cols,
+                                d.up.fmt, n, stride_g, layer_idx, "up_proj")?;
+                self.gpu_silu_mul_n(&mut pb.gate, &pb.up, n * inter)?;
+                self.gpu_quantize_q8_1(&pb.gate, n * inter)?;
+                let stride_d = ((d.down.cols / 32) * 36) as u64;
+                self.ncols_gemm(&d.down.buf, &mut pb.down, d.down.rows, d.down.cols,
+                                d.down.fmt, n, stride_d, layer_idx, "down_proj")?;
+                let mut hw = pb.hidden.slice_mut(0..n * hidden_dim);
+                self.gpu_add_into_v(&mut hw, &pb.down, n * hidden_dim)?;
+            }
+        }
+
+        // Final norm + LM head for EVERY column. Unlike prefill, which discards
+        // interior logits, each sequence here needs its own next-token
+        // distribution. `logits_buf` is `n_slots * vocab` wide (see
+        // paged_reserve_slots), so column c lands at c * vocab.
+        let one_ptr = self.paged_kv.as_mut().and_then(|p| p.logits_one.as_mut())
+            .ok_or_else(|| InfernixError::BackendError(
+                "forward_decode_batch: logits staging buffer missing".into()))?
+            as *mut CudaSlice<f32>;
+        unsafe {
+            let pb = &*pb_ptr;
+            for c in 0..n {
+                let scratch = &mut *scratch_ptr;
+                self.gpu_rms_norm_rows_v(
+                    &pb.hidden.slice(c * hidden_dim..(c + 1) * hidden_dim),
+                    &self.norm, &mut scratch.as_view_mut(), 1, hidden_dim)?;
+                self.gpu_lm_head(&*(scratch_ptr as *const CudaSlice<f32>), &*lm_head_ptr,
+                                 &mut *one_ptr, vocab, hidden_dim)?;
+                let mut out = (*logits_ptr).slice_mut(c * vocab..(c + 1) * vocab);
+                self.ctx.stream.memcpy_dtod(&*(one_ptr as *const CudaSlice<f32>), &mut out)
+                    .map_err(|e| InfernixError::BackendError(format!("batch logits dtod: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Self-check for batched multi-sequence decode (`INX_VALIDATE_BATCH=1`).
+    ///
+    /// Two DIFFERENT prompts of DIFFERENT lengths are decoded together, and each
+    /// slot's logits are compared against decoding that same prompt alone.
+    ///
+    /// This is the property continuous batching lives or dies on: batching must
+    /// not change any individual sequence's output. The failure it catches is
+    /// cross-contamination — slot 0 reading slot 1's KV — which does not crash
+    /// and does not look wrong in isolation, because each answer is still fluent.
+    /// It only shows up as a user occasionally receiving a reply shaped by
+    /// somebody else's conversation, which is the worst possible bug to find in
+    /// production and the easiest to miss in a throughput benchmark.
+    ///
+    /// Sequences are given different lengths on purpose: equal lengths would let
+    /// a kernel that ignored per-sequence `kv_len` pass.
+    #[cfg(feature = "cuda")]
+    pub fn validate_decode_batch(&mut self) -> Result<()> {
+        if self.layers.is_empty() {
+            return Err(InfernixError::BackendError(
+                "validate_decode_batch: generic dense path only (this model owns its forward)".into()));
+        }
+        // Two prompts, deliberately unequal length and different content.
+        let seq_a: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70];
+        let seq_b: Vec<u32> = vec![11, 22, 33];
+        self.paged_reserve_slots(2)?;
+
+        // ── Reference: each sequence alone, in slot 0 ──
+        let mut want: Vec<Vec<f32>> = Vec::new();
+        for seq in [&seq_a, &seq_b] {
+            self.paged_slot_free(0);
+            for (i, &t) in seq.iter().enumerate() {
+                self.forward_decode_batch(&[t], &[i])?;
+            }
+            self.ctx.sync().map_err(InfernixError::BackendError)?;
+            want.push(self.batch_logits(0)?);
+        }
+
+        // ── Batched: both sequences together, one slot each ──
+        self.paged_slot_free(0);
+        self.paged_slot_free(1);
+        let steps = seq_a.len().max(seq_b.len());
+        let mut got: Vec<Vec<f32>> = vec![Vec::new(); 2];
+        for i in 0..steps {
+            // Both sequences advance together while both have tokens left; once
+            // the short one is exhausted the batch narrows to the long one,
+            // which is exactly the ragged case a real scheduler produces.
+            if i < seq_b.len() {
+                self.forward_decode_batch(&[seq_a[i], seq_b[i]], &[i, i])?;
+                self.ctx.sync().map_err(InfernixError::BackendError)?;
+                if i == seq_b.len() - 1 { got[1] = self.batch_logits(1)?; }
+            } else {
+                self.forward_decode_batch(&[seq_a[i]], &[i])?;
+                self.ctx.sync().map_err(InfernixError::BackendError)?;
+            }
+            if i == seq_a.len() - 1 { got[0] = self.batch_logits(0)?; }
+        }
+
+        let mut worst = [0.0f32; 2];
+        for s in 0..2 {
+            if got[s].len() != want[s].len() {
+                return Err(InfernixError::BackendError(format!(
+                    "validate_decode_batch: slot {s} logits {} vs reference {}",
+                    got[s].len(), want[s].len())));
+            }
+            for (a, b) in want[s].iter().zip(got[s].iter()) {
+                worst[s] = worst[s].max((a - b).abs());
+            }
+        }
+        // Batched and single-sequence run the SAME kernels over the same values,
+        // so the only expected difference is float reassociation inside the
+        // ncols GEMM. Anything past this is a real divergence, not noise.
+        let tol = 5e-3f32;
+        self.paged_slot_free(0);
+        self.paged_slot_free(1);
+        if worst[0] > tol || worst[1] > tol {
+            return Err(InfernixError::BackendError(format!(
+                "validate_decode_batch FAILED — max |batched - alone| = [{:.5}, {:.5}] > {tol}. \
+                 Sequences of length {} and {} were batched together.",
+                worst[0], worst[1], seq_a.len(), seq_b.len())));
+        }
+        eprintln!("[decode-batch] OK — 2 seqs (len {}, {}) batched vs alone: max err [{:.2e}, {:.2e}]",
+            seq_a.len(), seq_b.len(), worst[0], worst[1]);
+        Ok(())
+    }
+
+    /// Logits for slot `c` from the last `forward_decode_batch`.
+    #[cfg(feature = "cuda")]
+    pub fn batch_logits(&self, c: usize) -> Result<Vec<f32>> {
+        let v = self.spec.vocab_size;
+        let all = self.ctx.device_to_host(&self.logits_buf)
+            .map_err(InfernixError::BackendError)?;
+        if (c + 1) * v > all.len() {
+            return Err(InfernixError::BackendError(format!(
+                "batch_logits: slot {c} beyond a {}-slot logits buffer", all.len() / v.max(1))));
+        }
+        Ok(all[c * v..(c + 1) * v].to_vec())
     }
 
     /// Ensure slot `s` has blocks covering `[0, tokens)`, then push the whole
@@ -10116,6 +10473,11 @@ impl LlamaGpuModel {
                     }
                     if let Err(e) = self.validate_paged_slots() {
                         eprintln!("[paged-slots] {e}");
+                    }
+                }
+                if std::env::var("INX_VALIDATE_BATCH").as_deref() == Ok("1") {
+                    if let Err(e) = self.validate_decode_batch() {
+                        eprintln!("[decode-batch] {e}");
                     }
                 }
             }
