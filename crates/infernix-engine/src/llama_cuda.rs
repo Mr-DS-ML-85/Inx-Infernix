@@ -1230,6 +1230,28 @@ pub struct LlamaGpuModel {
     /// `[m x vocab]` staging for the per-column LM head during verify.
     verify_logits: Option<CudaSlice<f32>>,
 
+    /// Tokens the KV cache and recurrent state currently hold, in order.
+    ///
+    /// A chat turn's prompt is the previous turn's text plus a new message, so
+    /// almost all of it is already resident. Without this the server re-prefills
+    /// the whole conversation every request — measured on the 9B, a ~1200-token
+    /// prompt costs 9.85 s against 1.71 s for a 9-token one, for the same reply.
+    cache_tokens: Vec<u32>,
+    /// Recurrent state as of the end of `cache_tokens`.
+    ///
+    /// KV alone is not enough to resume a hybrid arch: a Gated-DeltaNet layer's
+    /// state is a function of every preceding token and cannot be reconstructed
+    /// from a cache slice. One snapshot at the end of the resident prefix is
+    /// what makes resumption legal, and is also why the reuse is all-or-nothing
+    /// on recurrent models — there is no snapshot at an interior position.
+    cache_snap: Option<RecurrentSnapshot>,
+    /// Recurrent state at the end of the last PROMPT (before generation).
+    cache_snap_prompt: Option<RecurrentSnapshot>,
+    /// Length of the last prompt — the position `cache_snap_prompt` belongs to.
+    cache_prompt_len: usize,
+    /// Off switch for the prefix cache (`--no-prefix-cache`), for A/B only.
+    pub prefix_cache_disabled: bool,
+
     // Global weights
     embed_tokens: CudaSlice<half::f16>,  // F16: 272MB vs 544MB f32
     lm_head: CudaSlice<half::f16>,      // F16: 272MB vs 544MB f32 (for tied: same buffer)
@@ -4110,6 +4132,9 @@ impl LlamaGpuModel {
         Ok(Self {
             verify_snap: None, verify_snap_depth: 0,
             verify_all_logits: false, verify_logits: None,
+            cache_tokens: Vec::new(), cache_snap: None,
+            cache_snap_prompt: None, cache_prompt_len: 0,
+            prefix_cache_disabled: false,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
@@ -4741,6 +4766,9 @@ impl LlamaGpuModel {
         Ok(Self {
             verify_snap: None, verify_snap_depth: 0,
             verify_all_logits: false, verify_logits: None,
+            cache_tokens: Vec::new(), cache_snap: None,
+            cache_snap_prompt: None, cache_prompt_len: 0,
+            prefix_cache_disabled: false,
             ctx,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
@@ -5140,6 +5168,230 @@ impl LlamaGpuModel {
             self.verify_snap_restore(n_accepted)?;
         }
         self.rollback_to(pos0 + n_accepted + 1)
+    }
+
+    /// Does this model carry recurrent state that a KV slice cannot reconstruct?
+    ///
+    /// Tested structurally — a real per-layer state buffer rather than a
+    /// 1-element stub — so it stays right for any arch, including ones added
+    /// later that forget to set `is_recr_per_layer`.
+    #[cfg(feature = "cuda")]
+    fn has_recurrent_state(&self) -> bool {
+        self.conv_state.iter().any(|b| b.len() > 1)
+            || self.ssm_state.iter().any(|b| b.len() > 1)
+    }
+
+    /// Save the recurrent state as the prefix cache's resume point.
+    #[cfg(feature = "cuda")]
+    fn cache_state_save(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.cache_snap.is_none() {
+            let n_layer = self.conv_state.len();
+            let mut conv = Vec::with_capacity(n_layer);
+            let mut ssm  = Vec::with_capacity(n_layer);
+            let mut conv_len = Vec::with_capacity(n_layer);
+            let mut ssm_len  = Vec::with_capacity(n_layer);
+            for il in 0..n_layer {
+                let cl = self.conv_state[il].len();
+                let sl = self.ssm_state[il].len();
+                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
+                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
+                conv_len.push(cl);
+                ssm_len.push(sl);
+            }
+            self.cache_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len });
+        }
+        for il in 0..self.conv_state.len() {
+            // SAFETY: the live state and the snapshot are disjoint allocations;
+            // both copies go on the one stream that orders this work.
+            let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
+            let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
+            let snap = unsafe { &mut *(self.cache_snap.as_mut().unwrap() as *mut RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix cache conv save: {e}")))?;
+            self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm save: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Restore the recurrent state to the prefix cache's resume point.
+    #[cfg(feature = "cuda")]
+    fn cache_state_restore(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.cache_snap.is_none() {
+            return Err(InfernixError::BackendError(
+                "prefix cache: recurrent model has no state snapshot to resume from".into()));
+        }
+        for il in 0..self.conv_state.len() {
+            let snap = unsafe { &*(self.cache_snap.as_ref().unwrap() as *const RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix cache conv restore: {e}")))?;
+            self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm restore: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Save/restore the PROMPT-boundary checkpoint. Same mechanism as
+    /// `cache_state_save`/`restore`, a second slot.
+    #[cfg(feature = "cuda")]
+    fn cache_state_save_prompt(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.cache_snap_prompt.is_none() {
+            let n_layer = self.conv_state.len();
+            let (mut conv, mut ssm) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
+            let (mut cl_v, mut sl_v) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
+            for il in 0..n_layer {
+                let cl = self.conv_state[il].len();
+                let sl = self.ssm_state[il].len();
+                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
+                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
+                cl_v.push(cl); sl_v.push(sl);
+            }
+            self.cache_snap_prompt = Some(RecurrentSnapshot {
+                depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v });
+        }
+        for il in 0..self.conv_state.len() {
+            // SAFETY: live state and snapshot are disjoint allocations, one stream.
+            let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
+            let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
+            let snap = unsafe { &mut *(self.cache_snap_prompt.as_mut().unwrap() as *mut RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix prompt conv save: {e}")))?;
+            self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix prompt ssm save: {e}")))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cache_state_restore_prompt(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.cache_snap_prompt.is_none() {
+            return Err(InfernixError::BackendError(
+                "prefix cache: no prompt-boundary snapshot to resume from".into()));
+        }
+        for il in 0..self.conv_state.len() {
+            let snap = unsafe { &*(self.cache_snap_prompt.as_ref().unwrap() as *const RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix prompt conv restore: {e}")))?;
+            self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("prefix prompt ssm restore: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Drop the prefix cache. Call whenever the KV pool is reset or resized
+    /// under it, so a stale resume point can never be trusted.
+    pub fn prefix_cache_clear(&mut self) {
+        self.cache_tokens.clear();
+        self.cache_prompt_len = 0;
+    }
+
+    /// Prefill `tokens`, reusing whatever prefix is already resident.
+    ///
+    /// Returns the number of tokens served from cache. Semantics are identical
+    /// to `prefill_prompt(tokens, 0)`: on return the KV holds every position and
+    /// `logits_buf` holds the LAST token's logits, so callers cannot tell the
+    /// difference except in latency.
+    ///
+    /// Two constraints shape this.
+    ///
+    /// Reuse is capped at `tokens.len() - 1`. The caller draws its first token
+    /// from the prefill logits, so at least one position must actually be
+    /// computed; reusing the whole prompt would leave `logits_buf` holding the
+    /// PREVIOUS request's distribution — a fluent wrong answer with no error
+    /// anywhere, which is the failure mode worth designing against.
+    ///
+    /// On a recurrent arch the reuse is all-or-nothing against the resident
+    /// prefix, because the state snapshot exists only at its end. A conversation
+    /// extends its prompt, so that is exactly the case that matters; an edited
+    /// history falls back to a full prefill, which is correct and no slower than
+    /// today.
+    pub fn prefill_prompt_cached(&mut self, tokens: &[u32]) -> Result<usize> {
+        if tokens.is_empty() { return Ok(0); }
+        let mut reuse = 0usize;
+        let mut from_prompt_ckpt = false;
+        if !self.prefix_cache_disabled && !self.cache_tokens.is_empty() {
+            let lcp = self.cache_tokens.iter().zip(tokens.iter())
+                .take_while(|(a, b)| a == b).count();
+            let cap = tokens.len() - 1;
+            reuse = if self.has_recurrent_state() {
+                // Resumption is only legal AT a checkpoint, because that is the
+                // only place a recurrent state snapshot exists. Two are kept:
+                //
+                //   gen_ckpt    end of the last generation (the whole resident
+                //               sequence) — hit when the client echoes the reply
+                //               back verbatim, i.e. a plain chat continuation
+                //   prompt_ckpt end of the last PROMPT — hit when it does not
+                //
+                // The second one is what makes this work in practice. A
+                // reasoning model returns `content` while the tokens that were
+                // actually generated include the whole `<think>` block, so the
+                // next turn's prompt does NOT extend the generated sequence and
+                // `lcp` lands short of it. Without a prompt checkpoint that is a
+                // total miss — measured: 921-token prompt, 48 generated, so the
+                // resident was 968 while the next prompt was 938, and the strict
+                // "lcp == resident length" rule reused nothing at all.
+                let gen_ckpt = self.cache_tokens.len();
+                let prompt_ckpt = self.cache_prompt_len;
+                if lcp >= gen_ckpt {
+                    gen_ckpt.min(cap)
+                } else if prompt_ckpt > 0 && lcp >= prompt_ckpt {
+                    from_prompt_ckpt = true;
+                    prompt_ckpt.min(cap)
+                } else { 0 }
+            } else {
+                lcp.min(cap)
+            };
+            // `min(cap)` can pull the resume point below its checkpoint, and a
+            // recurrent state is only valid AT the checkpoint. Give up rather
+            // than resume from a state that belongs to a later position.
+            if self.has_recurrent_state() {
+                let ckpt = if from_prompt_ckpt { self.cache_prompt_len } else { self.cache_tokens.len() };
+                if reuse != ckpt { reuse = 0; }
+            }
+        }
+
+        if reuse > 0 {
+            if from_prompt_ckpt { self.cache_state_restore_prompt()?; }
+            else { self.cache_state_restore()?; }
+            self.rollback_to(reuse)?;
+            if DEBUG_TOKENS.load(Ordering::Relaxed) {
+                eprintln!("  [PREFIX] reused {reuse}/{} prompt tokens ({} to compute)",
+                    tokens.len(), tokens.len() - reuse);
+            }
+            self.prefill_prompt(&tokens[reuse..], reuse)?;
+        } else {
+            if DEBUG_TOKENS.load(Ordering::Relaxed) && !self.cache_tokens.is_empty() {
+                eprintln!("  [PREFIX] miss — full prefill of {} tokens", tokens.len());
+            }
+            self.prefill_prompt(tokens, 0)?;
+        }
+        // Resident through the whole prompt now. Take the PROMPT checkpoint here,
+        // before any generation runs — this is the resume point that survives a
+        // client which does not echo the generated tokens back.
+        self.cache_tokens.clear();
+        self.cache_tokens.extend_from_slice(tokens);
+        self.cache_prompt_len = tokens.len();
+        self.cache_state_save()?;
+        self.cache_state_save_prompt()?;
+        Ok(reuse)
+    }
+
+    /// Record the full sequence (prompt + generated) as resident.
+    ///
+    /// The last element is excluded on purpose: a decode step at position `p`
+    /// CONSUMES the token at index `p` and PRODUCES the one at `p+1`, so the
+    /// final token has never been fed through a forward and no state reflects
+    /// it. Including it would resume one position too far and silently drop a
+    /// token of context.
+    pub fn prefix_cache_commit(&mut self, all_tokens: &[u32]) -> Result<()> {
+        if self.prefix_cache_disabled || all_tokens.len() < 2 { return Ok(()); }
+        self.cache_tokens.clear();
+        self.cache_tokens.extend_from_slice(&all_tokens[..all_tokens.len() - 1]);
+        self.cache_state_save()
     }
 
     /// Allocate recurrent-state snapshot slots for a verify of `depth` columns.
@@ -13494,12 +13746,20 @@ impl LlamaGpuModel {
         // Batched multi-token prefill (T-PrefBatch) when the model is eligible,
         // per-token otherwise — `prefill_prompt` owns that decision so the
         // REPL, the server and the benchmark cannot drift apart.
+        //
+        // Prefix cache: a chat turn's prompt is the previous turn's text plus a
+        // new message, so almost all of it is already resident. Restarting at
+        // position 0 every request is what made a conversation get slower every
+        // turn — measured on the 9B, a ~1200-token prompt cost 9.85 s against
+        // 1.71 s for a 9-token one, for the same 64-token reply.
         let pf0 = std::time::Instant::now();
-        self.prefill_prompt(tokens, 0)?;
+        let reused = self.prefill_prompt_cached(tokens)?;
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
             let t_ms = pf0.elapsed().as_secs_f64() * 1000.0;
-            eprintln!("  [GEN] prefill {} tokens in {:.3}ms ({:.3}ms/tok)",
-                tokens.len(), t_ms, t_ms / tokens.len().max(1) as f64);
+            let computed = tokens.len() - reused;
+            eprintln!("  [GEN] prefill {} tokens in {:.3}ms ({} reused, {} computed, {:.3}ms/computed-tok)",
+                tokens.len(), t_ms, reused, computed,
+                t_ms / computed.max(1) as f64);
         }
 
         // First token from prefill logits.
@@ -13577,6 +13837,13 @@ impl LlamaGpuModel {
                 }
             }
         }
+
+        // Publish the resident prefix for the NEXT request. A decode step at
+        // position p consumes index p and produces index p+1, so the final token
+        // has never been through a forward — hence `[..len-1]`. After a
+        // stop-string trim this under-reports by one, which costs one token of
+        // recompute and is the right direction to be wrong in.
+        self.prefix_cache_commit(&all_tokens)?;
 
         self.total_time_ms += start.elapsed().as_secs_f64() * 1000.0;
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
