@@ -521,6 +521,17 @@ impl CudaContextWrapper {
             .map_err(|e| format!("H2D memcpy f32 failed: {}", e))
     }
 
+    /// H2D into a SUB-RANGE of a device buffer. Counterpart to
+    /// `memcpy_dtoh_f32_view`; `memcpy_htod_f32` writes the whole `CudaSlice`.
+    pub fn memcpy_htod_f32_view(
+        &self,
+        data: &[f32],
+        dst: &mut cudarc::driver::safe::CudaViewMut<'_, f32>,
+    ) -> Result<(), String> {
+        self.stream.memcpy_htod(data, dst)
+            .map_err(|e| format!("H2D memcpy f32 view failed: {}", e))
+    }
+
     /// Copy i32 device data into a host slice (no allocation).
     /// Mirrors `memcpy_htod_i32`; used by the CPU MoE path to pull the
     /// top-k expert ids back to host.
@@ -534,6 +545,32 @@ impl CudaContextWrapper {
     pub fn memcpy_dtoh_f32(&self, src: &CudaSlice<f32>, dst: &mut [f32]) -> Result<(), String> {
         self.stream.memcpy_dtoh(src, dst)
             .map_err(|e| format!("D2H memcpy f32 failed: {}", e))
+    }
+
+    /// D2H of a SUB-RANGE of a device buffer.
+    ///
+    /// `memcpy_dtoh_f32` copies the whole `CudaSlice`, so a buffer sized for the
+    /// largest chunk pays full price on every short one. The batched-prefill MoE
+    /// path pulls one `m x n_embd` activation block per layer out of a buffer
+    /// sized for the maximum `m`; without this it would move the maximum every
+    /// time regardless of the prompt.
+    pub fn memcpy_dtoh_f32_view(
+        &self,
+        src: &cudarc::driver::safe::CudaView<'_, f32>,
+        dst: &mut [f32],
+    ) -> Result<(), String> {
+        self.stream.memcpy_dtoh(src, dst)
+            .map_err(|e| format!("D2H memcpy f32 view failed: {}", e))
+    }
+
+    /// D2H of a sub-range of an i32 device buffer. See `memcpy_dtoh_f32_view`.
+    pub fn memcpy_dtoh_i32_view(
+        &self,
+        src: &cudarc::driver::safe::CudaView<'_, i32>,
+        dst: &mut [i32],
+    ) -> Result<(), String> {
+        self.stream.memcpy_dtoh(src, dst)
+            .map_err(|e| format!("D2H memcpy i32 view failed: {}", e))
     }
 
     pub fn host_to_device(&self, data: &[f32]) -> Result<CudaSlice<f32>, String> {
