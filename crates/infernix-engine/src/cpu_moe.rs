@@ -1124,6 +1124,162 @@ pub fn cpu_gemv_multi_repacked_q4k(
 }
 
 // ============================================================================
+// Expert-grouped GEMV — the prefill lever
+// ----------------------------------------------------------------------------
+// The per-token MoE path reads a whole expert slab for every (token, slot)
+// pair, so prefilling T tokens costs T*K slab reads. Nothing in the maths
+// requires that order: within one layer every token's expert FFN is independent
+// given that layer's input, so the (token, slot) pairs may be visited in any
+// order. Sorting them by EXPERT and looping row-outer / pair-inner reads each
+// expert's rows once for the whole chunk.
+//
+//   per-token : T * K                  slab reads
+//   grouped   : E * (1 - e^(-T*K/E))   slab reads, saturating at E
+//
+// With E=256 experts and K=8 the cap is effectively reached by T=256, so a
+// 1024-token chunk touches the expert set ONCE rather than 8192 times. The
+// weight bytes are the whole cost here (18 GB per layer-sweep on Ornith-35B at
+// ~20 GB/s host bandwidth), which is why this is worth a sort.
+//
+// Results are bit-identical to the per-token path: the same `dot_product` over
+// the same (weight row, activation) pairs, only visited in a different order,
+// and the caller re-accumulates in the original slot order. That is the
+// verification — same prompt, same greedy output, byte for byte — not an
+// approximate-equality check.
+// ============================================================================
+
+/// `y[j*rows + r] = <W[experts[g]][r, :], act[act_idx[j]]>` for every pair `j`
+/// in group `g` (`offsets[g] .. offsets[g+1]`).
+///
+/// `experts` lists the DISTINCT experts with at least one assigned pair, and
+/// `act_idx` is the pair list sorted so each group's entries are contiguous.
+/// `act_stride` is the per-activation byte stride and must be non-zero (unlike
+/// [`cpu_gemv_multi`], every pair here has its own activation).
+///
+/// The row block is deliberately small: the point is to hold one weight row in
+/// L1 while sweeping every activation routed to that expert, so the pair loop is
+/// innermost and the row loop is what gets tiled.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gemv_grouped(
+    fmt: CpuQuantFormat,
+    data: &[u8],
+    expert_stride: usize,
+    experts: &[u32],
+    offsets: &[u32],
+    act_idx: &[u32],
+    act: &[u8],
+    act_stride: usize,
+    cols: usize,
+    rows: usize,
+    y: &mut [f32],
+) {
+    let block_bytes = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let row_bytes = (cols / QK_K) * block_bytes;
+    debug_assert_eq!(offsets.len(), experts.len() + 1);
+    debug_assert_eq!(y.len(), act_idx.len() * rows);
+    debug_assert!(act_stride > 0);
+    if experts.is_empty() || rows == 0 { return; }
+
+    const RB: usize = 16;
+    let row_blocks = rows.div_ceil(RB);
+    let total = experts.len() * row_blocks;
+    // usize address rather than a raw pointer: 2021 disjoint capture would
+    // otherwise grab the `*mut f32` field directly and trip `!Sync`.
+    let y_addr = y.as_mut_ptr() as usize;
+
+    use rayon::prelude::*;
+    (0..total).into_par_iter().for_each(|t| {
+        let g = t / row_blocks;
+        let js = offsets[g] as usize;
+        let je = offsets[g + 1] as usize;
+        if js == je { return; }
+        let e = experts[g] as usize;
+        let rb = t % row_blocks;
+        let r0 = rb * RB;
+        let r1 = (r0 + RB).min(rows);
+        let yptr = y_addr as *mut f32;
+        for r in r0..r1 {
+            let wbase = e * expert_stride + r * row_bytes;
+            let row = &data[wbase..wbase + row_bytes];
+            for j in js..je {
+                let a0 = act_idx[j] as usize * act_stride;
+                let v = dot_product(fmt, cols, row, &act[a0..a0 + act_stride]);
+                // SAFETY: (j, r) is unique across work items — the groups
+                // partition the pair space and the row blocks the row space.
+                unsafe { *yptr.add(j * rows + r) = v; }
+            }
+        }
+    });
+}
+
+/// Expert-grouped form of [`cpu_gemv_multi_repacked_q4k`]: 8 output rows per
+/// pass over the interleaved `block_q4_Kx8` layout, with every activation
+/// routed to the expert swept against the same resident 8-row group.
+///
+/// One group is `nblocks * 1152` bytes (9 KB at cols=2048), so it stays in L1
+/// across the whole pair loop — the reuse the per-token path cannot have.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gemv_grouped_repacked_q4k(
+    data: &[u8],
+    expert_stride: usize,
+    experts: &[u32],
+    offsets: &[u32],
+    act_idx: &[u32],
+    act: &[u8],
+    act_stride: usize,
+    cols: usize,
+    rows: usize,
+    y: &mut [f32],
+) {
+    let nblocks = cols / QK_K;
+    let row_groups = rows / 8;
+    let group_bytes = nblocks * Q4_KX8_BYTES;
+    debug_assert_eq!(offsets.len(), experts.len() + 1);
+    debug_assert_eq!(y.len(), act_idx.len() * rows);
+    debug_assert_eq!(rows % 8, 0, "repacked Q4_K GEMV needs rows divisible by 8");
+    if experts.is_empty() || row_groups == 0 { return; }
+
+    let avx = {
+        #[cfg(target_arch = "x86_64")]
+        { std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    };
+    let total = experts.len() * row_groups;
+    let y_addr = y.as_mut_ptr() as usize;
+
+    use rayon::prelude::*;
+    (0..total).into_par_iter().for_each(|t| {
+        let g = t / row_groups;
+        let js = offsets[g] as usize;
+        let je = offsets[g + 1] as usize;
+        if js == je { return; }
+        let e = experts[g] as usize;
+        let rg = t % row_groups;
+        let wbase = e * expert_stride + rg * group_bytes;
+        let wx = &data[wbase..wbase + group_bytes];
+        let yptr = y_addr as *mut f32;
+        let mut o8 = [0f32; 8];
+        for j in js..je {
+            let a0 = act_idx[j] as usize * act_stride;
+            let q8 = &act[a0..a0 + act_stride];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if avx { unsafe { gemv_q4k_8x8_group_avx2(&mut o8, wx, q8, nblocks); } }
+                else { gemv_q4k_8x8_group_scalar(&mut o8, wx, q8, nblocks); }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { let _ = avx; gemv_q4k_8x8_group_scalar(&mut o8, wx, q8, nblocks); }
+            // SAFETY: (j, rg) is unique across work items → disjoint 8-float runs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    o8.as_ptr(), yptr.add(j * rows + rg * 8), 8);
+            }
+        }
+    });
+}
+
+// ============================================================================
 // Persistent spin-wait threadpool (SpinPool)
 // ----------------------------------------------------------------------------
 // Ports the *algorithm* of llama.cpp's ggml threadpool (ggml-cpu.c): worker
