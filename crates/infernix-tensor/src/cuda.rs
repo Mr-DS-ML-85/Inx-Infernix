@@ -2882,6 +2882,235 @@ extern "C" __global__ void flash_attn_decode_q8kv_paged(
                            block_table, block_size, max_blocks_per_seq,
                            num_heads, num_kv_heads, head_dim, scale);
 }
+
+// ─── INT4 KV ────────────────────────────────────────────────────────────────
+//
+// Quarter of f16, half of int8: ~4x the context of f16 for the same VRAM.
+// Same per-(slot, kv_head) scale as int8, values packed two per byte.
+//
+// The magnitude range is only [-7, 7], so the quantization step is 8x coarser
+// than int8's. int8 already diverges from an f32 reference partway through a
+// greedy generation on this model; int4 will diverge sooner. It is offered for
+// the case where the choice is "int4 or the context does not fit", not as a
+// default — see the roadmap for the measured int8 numbers.
+//
+// `head_dim` is even on every supported arch and a head's base offset is
+// h*head_dim, so a head never starts mid-byte and packing stays simple.
+__device__ __forceinline__ void store_kv_q4_body(
+    unsigned char*  __restrict__ quant,
+    unsigned short* __restrict__ scale,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int block_size, int num_kv_heads, int head_dim, int seq
+) {
+    const int h = blockIdx.x;
+    if (h >= num_kv_heads) return;
+    const int pos    = pos_buf[seq];
+    const int slot   = kv_slot_q8(block_table, block_size, pos);
+    const int kv_dim = num_kv_heads * head_dim;
+    const float* row = src + (size_t)seq * kv_dim + (size_t)h * head_dim;
+
+    __shared__ float s_max[NUM_THREADS / WARP_SIZE];
+    float m = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) m = fmaxf(m, fabsf(row[d]));
+    #pragma unroll
+    for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, off));
+    const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) s_max[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < blockDim.x / WARP_SIZE) ? s_max[lane] : 0.0f;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, off));
+        if (lane == 0) s_max[0] = t;
+    }
+    __syncthreads();
+
+    const float absmax = s_max[0];
+    const float sc  = absmax > 0.0f ? absmax / 7.0f : 0.0f;
+    const float inv = absmax > 0.0f ? 7.0f / absmax : 0.0f;
+    if (threadIdx.x == 0) scale[(size_t)slot * num_kv_heads + h] = f32_to_f16_q8(sc);
+
+    // One thread per PAIR: both nibbles of a byte are written by the same
+    // thread, so no read-modify-write race on the shared byte.
+    const size_t base = (size_t)slot * (size_t)kv_dim + (size_t)h * head_dim;
+    for (int p = threadIdx.x; p < head_dim / 2; p += blockDim.x) {
+        int q0 = (int)rintf(row[2*p + 0] * inv);
+        int q1 = (int)rintf(row[2*p + 1] * inv);
+        q0 = q0 < -7 ? -7 : (q0 > 7 ? 7 : q0);
+        q1 = q1 < -7 ? -7 : (q1 > 7 ? 7 : q1);
+        quant[(base >> 1) + p] = (unsigned char)((q0 & 0xF) | ((q1 & 0xF) << 4));
+    }
+}
+
+extern "C" __global__ void store_to_cache_q4(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    int num_kv_heads, int head_dim
+) {
+    store_kv_q4_body(quant, scale, src, pos_buf, nullptr, 0, num_kv_heads, head_dim, 0);
+}
+
+extern "C" __global__ void store_to_cache_q4_paged(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    const int* __restrict__ block_table, int block_size,
+    int num_kv_heads, int head_dim
+) {
+    store_kv_q4_body(quant, scale, src, pos_buf, block_table, block_size,
+                     num_kv_heads, head_dim, 0);
+}
+
+// Sign-extend a 4-bit two's-complement nibble to int.
+__device__ __forceinline__ int nib_to_int(unsigned int nib) {
+    return (nib & 0x8u) ? (int)(nib | ~0xFu) : (int)nib;
+}
+
+__device__ __forceinline__ void flash_decode_q4kv_body(
+    float*                __restrict__ out,
+    const float*          __restrict__ q,
+    const unsigned char*  __restrict__ k_q,
+    const unsigned short* __restrict__ k_s,
+    const unsigned char*  __restrict__ v_q,
+    const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale
+) {
+    const int bh        = blockIdx.x;
+    const int batch_idx = bh / num_heads;
+    const int head_idx  = bh % num_heads;
+    const int kv_len    = pos_buf[batch_idx] + 1;
+    const int* seq_bt   = (block_table == nullptr)
+        ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
+
+    const int group_size  = num_heads / num_kv_heads;
+    const int kv_head_idx = head_idx / group_size;
+    const int tid = threadIdx.x;
+    const int warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m = Q_smem + head_dim;
+    float* s_l = s_m + num_warps;
+    float* s_O = s_l + num_warps;
+
+    const int q_seq_stride = num_heads * head_dim;
+    const int q_base = (size_t)batch_idx * q_seq_stride + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) Q_smem[d] = q[q_base + d];
+    __syncthreads();
+
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t head_off = (size_t)kv_head_idx * head_dim;
+
+    float m_w = -1e30f, l_w = 0.0f;
+    float o_w[8];
+    { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+      for (int s = 0; s < n; s++) o_w[s] = 0.0f; }
+
+    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+        const int my_j = j0 + num_warps * lane_id;
+        float s_j = -1e30f;
+        if (my_j < kv_len) {
+            const int slot = (seq_bt == nullptr) ? my_j
+                : seq_bt[my_j / block_size] * block_size + (my_j % block_size);
+            const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
+            const float ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kv_head_idx]);
+            float acc = 0.0f, acc1 = 0.0f;
+            for (int p = 0; p < head_dim / 2; p++) {
+                const unsigned int b = k_q[nb + p];
+                acc  += Q_smem[2*p + 0] * (float)nib_to_int(b & 0xFu);
+                acc1 += Q_smem[2*p + 1] * (float)nib_to_int((b >> 4) & 0xFu);
+            }
+            s_j = (acc + acc1) * ks * scale;
+        }
+
+        float bmax = s_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, off));
+        const float m_new = fmaxf(m_w, bmax);
+        const float p_j = expf(s_j - m_new);
+        float psum = p_j;
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            psum += __shfl_xor_sync(0xffffffff, psum, off);
+        const float alpha = expf(m_w - m_new);
+        l_w = alpha * l_w + psum;
+        { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
+          for (int s = 0; s < n; s++) o_w[s] *= alpha; }
+        m_w = m_new;
+
+        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        for (int jj = 0; jj < jn; jj++) {
+            const float pj = __shfl_sync(0xffffffff, p_j, jj);
+            const int vj = j0 + num_warps * jj;
+            const int slot = (seq_bt == nullptr) ? vj
+                : seq_bt[vj / block_size] * block_size + (vj % block_size);
+            const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
+            const float vs = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kv_head_idx]);
+            int sidx = 0;
+            for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+                const unsigned int b = v_q[nb + (d >> 1)];
+                const unsigned int nib = (d & 1) ? ((b >> 4) & 0xFu) : (b & 0xFu);
+                o_w[sidx] += pj * (float)nib_to_int(nib) * vs;
+                sidx++;
+            }
+        }
+    }
+
+    if (lane_id == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+    { int sidx = 0;
+      for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+          s_O[warp_id * head_dim + d] = o_w[sidx]; sidx++; } }
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    const float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+
+    const int out_base = (size_t)batch_idx * q_seq_stride + (size_t)head_idx * head_dim;
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        out[out_base + d] = num * inv;
+    }
+}
+
+extern "C" __global__ void flash_attn_decode_q4kv(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
+                           num_heads, num_kv_heads, head_dim, scale);
+}
+
+extern "C" __global__ void flash_attn_decode_q4kv_paged(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
+                           block_table, block_size, max_blocks_per_seq,
+                           num_heads, num_kv_heads, head_dim, scale);
+}
 "#;
 
 /// Flash-decode attention reading f16 K/V cache (dequantize inline).

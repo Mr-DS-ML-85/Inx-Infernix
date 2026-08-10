@@ -277,14 +277,14 @@ struct ModelLoadArgs {
     #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"])]
     gpu_layers: Option<usize>,
 
-    /// KV cache element type: `f32`, `f16` (default) or `int8`.
+    /// KV cache element type: `f32`, `f16` (default), `int8` or `int4`.
     ///
     /// `int8` halves KV memory against f16, roughly doubling the context that
     /// fits. It is a MEMORY win, not a speed one — measured on Ornith-1.0-9B it
     /// costs ~1% decode and ~5% prefill, because at moderate context the KV is
     /// only a low single-digit percentage of per-token traffic. It is also not
     /// lossless: f16 reproduces f32 exactly on this model, int8 does not.
-    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8"], default_value = "f16")]
+    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "int4"], default_value = "f16")]
     kv_type: String,
 
     /// PagedAttention KV cache (vLLM-style block table indirection).
@@ -1647,16 +1647,24 @@ impl ModelLoadArgs {
         // an internal transport between this function and the engine, set from
         // the flags, exactly as every other option here already works.
         match self.kv_type.as_str() {
+            "int4" => {
+                std::env::set_var("INFERNIX_KV_Q4", "1");
+                std::env::set_var("INFERNIX_KV_Q8", "0");
+                std::env::set_var("INFERNIX_KV_F16", "0");
+            }
             "int8" => {
+                std::env::set_var("INFERNIX_KV_Q4", "0");
                 std::env::set_var("INFERNIX_KV_Q8", "1");
                 std::env::set_var("INFERNIX_KV_F16", "0");
             }
             "f32" => {
+                std::env::set_var("INFERNIX_KV_Q4", "0");
                 std::env::set_var("INFERNIX_KV_Q8", "0");
                 std::env::set_var("INFERNIX_KV_F16", "0");
             }
             // f16 is the default and the only lossless option measured so far.
             _ => {
+                std::env::set_var("INFERNIX_KV_Q4", "0");
                 std::env::set_var("INFERNIX_KV_Q8", "0");
                 std::env::set_var("INFERNIX_KV_F16", "1");
             }
@@ -1676,6 +1684,7 @@ impl ModelLoadArgs {
             ("gpu_memory_utilization (display only)", true),
             ("kv-cache f16 (-c f16)", self.cache_type_k.eq_ignore_ascii_case("f16")),
             ("kv-type int8 (2x context, ~1% slower, lossy)", self.kv_type == "int8"),
+            ("kv-type int4 (4x context, MORE lossy than int8)", self.kv_type == "int4"),
             ("kv-type f32", self.kv_type == "f32"),
             ("paged-kv (block-table KV)", self.paged_kv),
             ("turboquant", !self.no_turboquant),
