@@ -12541,7 +12541,33 @@ impl LlamaGpuModel {
         max_new_tokens: usize,
         eos_ids: &[u32],
         sampler: Option<&crate::sampler::Sampler>,
+        grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+    ) -> Result<Vec<u32>> {
+        self.generate_sampled_stop(tokens, max_new_tokens, eos_ids, sampler, grammar, &[], None)
+    }
+
+    /// `generate_sampled` plus OpenAI/llama.cpp `stop` SUBSTRINGS.
+    ///
+    /// Stop strings cannot be checked against token ids: a stop sequence is
+    /// text, and its bytes routinely straddle a token boundary ("hello" may
+    /// arrive as "hel" + "lo"). They have to be tested against the decoded
+    /// suffix, which is why this needs the tokenizer.
+    ///
+    /// Until now `request.stop` was honoured only by the CPU Lite backend, so
+    /// on the CUDA path — i.e. every real deployment — it was silently ignored
+    /// and generation ran to `max_tokens`. Silently, because the response still
+    /// looks well-formed; it is just longer than the caller asked for and
+    /// contains the text they wanted to cut at.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_stop(
+        &mut self,
+        tokens: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
         mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+        stop: &[String],
+        tokenizer: Option<&infernix_model::TokenizerWrapper>,
     ) -> Result<Vec<u32>> {
         let start = std::time::Instant::now();
         let hidden_dim = self.spec.hidden_size;
@@ -12589,9 +12615,24 @@ impl LlamaGpuModel {
             return Ok(all_tokens);
         }
 
-        // Decode: embed + forward + sync + argmax for each new token
-        // Uses CUDA Graphs: warmup on first 2 calls, then replay for remaining
-        for pos in tokens.len()..tokens.len() + max_new_tokens {
+        // Stop-string state. Only the decoded TAIL needs checking, but a stop
+        // sequence can straddle tokens, so we keep a window as long as the
+        // longest stop string and slide it.
+        let stop_active = !stop.is_empty() && tokenizer.is_some();
+        let stop_window = stop.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut tail = String::new();
+        let mut sdec = tokenizer.map(|t| t.stream_decoder());
+        if stop_active {
+            if let Some(d) = sdec.as_mut() { tail.push_str(&d.push(first)); }
+        }
+
+        // Decode loop. `max_new_tokens - 1` because the first token was already
+        // drawn from the PREFILL logits above and pushed. Running the full count
+        // here produced `max_tokens + 1` completion tokens on every response
+        // that did not stop early — measured 8 -> 9, 32 -> 33, 2000 -> 2001 —
+        // which breaks strict client-side token accounting and overruns budgets.
+        let decode_steps = max_new_tokens.saturating_sub(1);
+        for pos in tokens.len()..tokens.len() + decode_steps {
             let t0 = std::time::Instant::now();
             let tok = *all_tokens.last().unwrap();
             self.embed_and_forward_graph(tok, pos)?;
@@ -12609,6 +12650,30 @@ impl LlamaGpuModel {
                     eprintln!("  [GEN] EOS at pos={} (token={})", pos, next_token);
                 }
                 break;
+            }
+            // Stop substrings. Matching llama.cpp / OpenAI: the stop text is
+            // NOT part of the completion, so the tokens that produced it are
+            // trimmed off before returning.
+            if stop_active {
+                if let Some(d) = sdec.as_mut() { tail.push_str(&d.push(next_token)); }
+                if let Some(hit) = stop.iter().find(|s| tail.contains(s.as_str())) {
+                    if DEBUG_TOKENS.load(Ordering::Relaxed) {
+                        eprintln!("  [GEN] stop string {hit:?} at pos={pos}");
+                    }
+                    // Drop the token that completed the stop sequence. Finer
+                    // trimming would need a token->byte map the decoder does not
+                    // expose; the caller re-decodes and truncates at the stop
+                    // string anyway, and keeping it would leak the marker.
+                    all_tokens.pop();
+                    break;
+                }
+                // Keep only what a future stop string could still match.
+                if tail.len() > stop_window * 2 {
+                    let cut = tail.len() - stop_window;
+                    // Never split a char boundary.
+                    let cut = (0..=cut).rev().find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
+                    tail.drain(..cut);
+                }
             }
         }
 

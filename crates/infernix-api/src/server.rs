@@ -419,6 +419,13 @@ async fn completions(
     }
     if let Some(o) = j.as_object_mut() {
         o.insert("object".into(), serde_json::Value::String("text_completion".into()));
+        // Legacy completions ids are `cmpl-`, not `chatcmpl-`. Some SDKs assert
+        // on the prefix to tell the two response shapes apart, so returning the
+        // chat prefix here fails them even though the body is otherwise right.
+        if let Some(id) = o.get("id").and_then(|v| v.as_str()) {
+            let fixed = id.strip_prefix("chat").unwrap_or(id).to_string();
+            o.insert("id".into(), serde_json::Value::String(fixed));
+        }
     }
     (parts.status, Json(j)).into_response()
 }
@@ -441,6 +448,21 @@ async fn chat_completions(
             ).into_response();
         }
     };
+    // OpenAI requires at least one message. Accepting an empty array and
+    // generating from nothing produced a 200 with an invented reply, which is
+    // worse than an error: the caller believes their (dropped) messages were
+    // used.
+    if req.messages.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {
+                "message": "'messages' must contain at least one message",
+                "type": "invalid_request_error",
+                "code": null,
+                "param": "messages",
+            }})),
+        ).into_response();
+    }
     if !state.engine.is_loaded() {
         // OpenAI-spec error: { "error": { "message", "type", "code", "param" } }.
         // Plain `{ "error": "..." }` (string body) trips strict OpenAI clients,

@@ -136,12 +136,18 @@ impl Backend for TurboBackend {
             None => None,
         };
 
-        let all_token_ids = model.generate_sampled(
+        // `stop` substrings now reach the CUDA decode loop. They used to be
+        // consulted only by the CPU Lite backend, so on this path — the one
+        // every GPU deployment uses — they were silently ignored and generation
+        // ran to max_tokens with the stop text embedded in the reply.
+        let all_token_ids = model.generate_sampled_stop(
             &prompt_ids,
             request.max_tokens,
             &eos_ids,
             Some(&sampler),
             grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend),
+            request.stop.as_deref().unwrap_or(&[]),
+            Some(tokenizer),
         )?;
 
         // Extract the newly-generated ids. Per-token detokenize happens in the
