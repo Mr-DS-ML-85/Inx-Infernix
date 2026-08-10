@@ -35,7 +35,7 @@ section, do not go read the C++.
 
 | Metric | Measured | % of memory-bound ceiling |
 |---|---|---|
-| pp512 (prefill) | 39.1 tok/s → **130.3 tok/s** after D2 (§1.1) | 79 % |
+| pp512 (prefill, dense 9B) | 39.1 → **130.9 tok/s** after D2 (§1.1). Reference implementations reach ~300-1000 on this GPU; the gap is §5.2. | 79 % |
 | tg128 `decode_raw` (GPU only) | 38.8 tok/s, 25.78 ms, p95 26.38, p99 27.11 | 79 % |
 | tg128 `graph_raw` | 39.7 tok/s, 25.18 ms, p95 26.12 | 80 % — **`captured=false`** |
 | tg128 `decode_real` (what a user sees) | 40.2 tok/s, 24.90 ms, p95 26.14 | 81 % |
@@ -457,6 +457,68 @@ layers batch immediately) and a hard half (24 recurrent layers need the chunked
 scan). A hybrid prefill that batches attention layers and streams recurrent ones
 is the correct first step and is worth doing before the scan lands.
 
+### 4.1b MoE prefill: expert grouping over a WIDE chunk — the 28x item
+
+The single largest measured gap in this engine. Prefill on Ornith-1.0-35B runs
+at ~33-40 tok/s, the same rate as decode. A validated model says ~1130 tok/s is
+available.
+
+Why decode and prefill differ for MoE. Decode reads the 8 active experts of each
+layer to produce ONE token — hopeless arithmetic intensity. Prefill over a chunk
+of $N$ tokens can instead **group columns by expert**: read expert $e$'s weights
+once and apply them to every column routed to $e$. The saving is governed by how
+many distinct experts a chunk touches:
+
+$$\mathbb{E}[\text{distinct}] = E\left(1 - e^{-NK/E}\right), \qquad E = 256,\ K = 8$$
+
+Once $NK \gg E$ every expert is touched anyway, so the cost floors at "read all
+experts once per chunk" and throughput scales linearly with $N$:
+
+| chunk $N$ | draws $NK$ | distinct | predicted prefill |
+|---|---|---|---|
+| **8 (today)** | 64 | 57 | **40 tok/s** |
+| 64 | 512 | 221 | 82 |
+| 256 | 2048 | 256 | 283 |
+| 512 | 4096 | 256 | 565 |
+| **1024** | 8192 | 256 | **1130** |
+| 2048 | 16384 | 256 | 2261 |
+
+Expert weights: $256 \times 3 \times 512 \times 2048 \times 0.5625\,\text{B} =
+453$ MB/layer, $\times 40 = 18.1$ GB; at ~20 GB/s host read that is 0.91 s to
+touch all of them once, amortized over the chunk.
+
+**The model is validated at the operating point we have**: it predicts 40 tok/s
+at $N=8$ and the measured value is 33-40. That is why the 1130 figure at
+$N=1024$ is worth building for rather than arguing about.
+
+**Why grouping alone is not the fix.** At the current `PREFILL_MAX_N = 8` the
+saving is only 12 % — 64 draws touch 57 distinct experts, so there is almost
+nothing to reuse. The chunk width IS the variable; grouping at width 8 is close
+to pointless. This was got wrong once already by holding $N$ fixed and concluding
+the whole idea was low value.
+
+**Design.** The blocker is loop order. Today it is `for chunk { for layer { … } }`
+with the chunk capped at 8 by `MMVQ_MAX_NCOLS`. It needs to become, per
+super-chunk of $M \approx 1024$ tokens:
+
+```
+for layer:
+    for sub-chunk of 8 in M:      # GPU parts, unchanged, ncols kernel still caps at 8
+        norm, projections, GDN/attention, shared expert
+    expert FFN for ALL M columns, grouped by expert   # one weight read per expert
+```
+
+Two things make this safe: within a layer the expert FFN of every token is
+independent given that layer's input, so grouping across $M$ changes no maths;
+and the GDN recurrence plus KV writes stay in token order inside the sub-chunk
+loop, exactly as now. Activation cost is trivial — $1024 \times 2048 \times 4 =
+8$ MB.
+
+Needs a batched expert entry point in `cpu_moe.rs` taking
+`(expert_id, [(column, weight)])` instead of the current per-token top-8 call.
+Verification is the same as every other step here: byte-identical greedy output
+against `INFERNIX_NO_QWEN_PREFILL_BATCH=1`.
+
 ### 4.2 Continuous batching (vLLM) + zero-overhead scheduling (SGLang)
 
 Per iteration: sequences that finished leave the batch, queued sequences join —
@@ -796,6 +858,7 @@ Ordered by (measured impact) / (implementation cost), not by interest.
 |---|---|---|
 | 1.1 | qwen35 CUDA graph capture (D1) | DONE `a2d0cd0`. Capability fixed; **no speed win on this model** (bandwidth bound, not launch bound). Real on small models. |
 | 1.2 | qwen35 batched prefill (D2) | DONE `c19f203` + `c769dba`. **pp256 40.0 → 130.3 tok/s (3.3x)**, output byte-identical. |
+| **1.2b** | **MoE prefill: expert grouping over a wide chunk (§4.1b)** | **Largest measured gap. 33-40 tok/s today; validated model says ~1130 at chunk 1024 — a 28x. Needs the prefill loop order inverted to layer-outer and a batched expert entry point in `cpu_moe.rs`.** |
 | **1.3** | **Tiled MMQ GEMM with shared-memory staging + `mma.m16n8k32` (§5.2)** | **Now the top perf item.** Profiling shows the `ncols` GEMV-extension is 64 % of prefill and runs at ~half the per-weight-byte efficiency of the single-column kernel. A two-rows-per-block variant was tried and was 30 % *slower* — the row-per-block decomposition cannot be tuned out of this. Unblocks prefill for **every** model, not just qwen35. |
 | 1.4 | Split-K flash decode (§3.2) | Open. The 4060 has few SMs; decode attention under-occupies them. |
 | 1.5 | Fused Gated-DeltaNet kernel (task #47) | Partially addressed — the gate chain is now one batched launch. `gdn_step` itself is 8.5 % of prefill at 32 us/call; a fused conv+step kernel is the remainder. |
