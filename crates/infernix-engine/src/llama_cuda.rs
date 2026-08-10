@@ -1196,9 +1196,39 @@ enum FfnKind {
 // MODEL
 // ═══════════════════════════════════════════════════════════
 
+/// Recurrent-state snapshots taken during a speculative verify.
+///
+/// A hybrid model carries a Gated-DeltaNet recurrence that is mutated IN PLACE
+/// per token. A rejected draft therefore corrupts state that the KV rollback
+/// cannot touch — which is why speculative decoding was previously refused on
+/// every recurrent arch. Snapshot slot `c` holds the conv+ssm state as it stood
+/// after verify column `c`, so accepting `k` of `D` drafts restores exactly the
+/// state that a non-speculative run would have reached.
+///
+/// Per layer the buffer is `depth * len` elements; slot `c` lives at
+/// `c * len`. Only recurrent layers get real storage.
+#[cfg(feature = "cuda")]
+pub struct RecurrentSnapshot {
+    pub depth: usize,
+    pub conv: Vec<CudaSlice<f32>>,
+    pub ssm: Vec<CudaSlice<f32>>,
+    pub conv_len: Vec<usize>,
+    pub ssm_len: Vec<usize>,
+}
+
 #[cfg(feature = "cuda")]
 pub struct LlamaGpuModel {
     pub ctx: CudaContextWrapper,
+
+    /// Speculative-verify state. `snap_depth > 0` puts the batched prefill into
+    /// verify mode: it snapshots the recurrent state at each column boundary
+    /// and emits logits for every column instead of only the last. Zero on
+    /// every non-speculative path, so prefill pays nothing for this.
+    verify_snap: Option<RecurrentSnapshot>,
+    verify_snap_depth: usize,
+    verify_all_logits: bool,
+    /// `[m x vocab]` staging for the per-column LM head during verify.
+    verify_logits: Option<CudaSlice<f32>>,
 
     // Global weights
     embed_tokens: CudaSlice<half::f16>,  // F16: 272MB vs 544MB f32
@@ -4078,6 +4108,8 @@ impl LlamaGpuModel {
         };
 
         Ok(Self {
+            verify_snap: None, verify_snap_depth: 0,
+            verify_all_logits: false, verify_logits: None,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
@@ -4707,6 +4739,8 @@ impl LlamaGpuModel {
         }
 
         Ok(Self {
+            verify_snap: None, verify_snap_depth: 0,
+            verify_all_logits: false, verify_logits: None,
             ctx,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
@@ -5017,6 +5051,185 @@ impl LlamaGpuModel {
         r
     }
 
+    /// Whether this model can run a batched speculative verify.
+    ///
+    /// Requires the qwen35 batched prefill (the N-column forward that reads each
+    /// weight once — the entire reason a verify is cheaper than N decodes) and
+    /// an `ncols`-capable LM head, without which the per-column logits would
+    /// cost N sweeps of a ~570 MB tensor and hand the win back.
+    #[cfg(feature = "cuda")]
+    pub fn qwen35_verify_eligible(&self) -> bool {
+        let Some(ref d) = self.qwen35moe else { return false };
+        if !self.qwen35_prefill_eligible() { return false; }
+        match d.output_head.as_ref() {
+            Some(h) => ncols_capable(h.fmt, h.cols),
+            None => false,
+        }
+    }
+
+    /// Batched speculative verify: run `tokens` at `pos0..pos0+N` in ONE weight
+    /// sweep and return the logits at every column.
+    ///
+    /// `tokens[0]` is the last accepted token and `tokens[1..]` are the drafts,
+    /// so `logits[i]` is the model's distribution for the token that FOLLOWS
+    /// `tokens[i]`. The caller compares `argmax(logits[i])` against
+    /// `tokens[i+1]` to find the accepted prefix.
+    ///
+    /// Cost, measured on Ornith-9B (RTX 4060): an N-column sweep costs
+    /// `20.6 + 5.4*N` ms against `26.0` ms for a single decode step, so N=4
+    /// buys up to 4 tokens for 1.5x the time of one. That ratio is the whole
+    /// mechanism by which speculation beats the per-token DRAM ceiling — the
+    /// weights are read once regardless of N.
+    ///
+    /// On return the recurrent state and KV have advanced through ALL N columns.
+    /// The caller MUST call `verify_commit` to settle them to the accepted
+    /// prefix before the next step.
+    #[cfg(feature = "cuda")]
+    pub fn forward_qwen35_verify(&mut self, tokens: &[u32], pos0: usize)
+        -> Result<Vec<Vec<f32>>> {
+        let n = tokens.len();
+        if n == 0 || n > PREFILL_MAX_N {
+            return Err(InfernixError::BackendError(format!(
+                "forward_qwen35_verify: {n} columns outside 1..={PREFILL_MAX_N}")));
+        }
+        let vocab = self.qwen35moe.as_ref()
+            .and_then(|d| d.output_head.as_ref())
+            .map(|h| h.rows)
+            .ok_or_else(|| InfernixError::BackendError("verify: no lm_head".into()))?;
+
+        // Snapshots for columns 0..n-1. Column n-1 needs none: if every draft is
+        // accepted the live state is already the right one.
+        self.verify_snap_alloc(n.saturating_sub(1).max(1))?;
+        if self.verify_logits.as_ref().map(|b| b.len()).unwrap_or(0) < n * vocab {
+            self.verify_logits = Some(self.ctx.alloc_f32(PREFILL_MAX_N * vocab)
+                .map_err(InfernixError::BackendError)?);
+        }
+
+        self.verify_snap_depth = n.saturating_sub(1);
+        self.verify_all_logits = true;
+        // The sub-chunk width must cover the whole verify in ONE pass, otherwise
+        // the columns would be split across sweeps and re-read the weights.
+        let r = self.forward_qwen35_prefill_chunk(tokens, pos0);
+        self.verify_snap_depth = 0;
+        self.verify_all_logits = false;
+        r?;
+
+        let vbuf = self.verify_logits.as_ref().unwrap();
+        let mut flat = vec![0f32; n * vocab];
+        self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("verify sync: {e}")))?;
+        self.ctx.memcpy_dtoh_f32_view(&vbuf.slice(0..n * vocab), &mut flat)
+            .map_err(|e| InfernixError::BackendError(format!("verify logits d2h: {e}")))?;
+        Ok(flat.chunks(vocab).map(|c| c.to_vec()).collect())
+    }
+
+    /// Settle engine state to an accepted prefix of `n_accepted` DRAFT tokens
+    /// after a verify of `n_cols` columns starting at `pos0`.
+    ///
+    /// Two things have to be undone when not every draft was accepted: the
+    /// recurrence, which ran past the accepted prefix and cannot be rolled back
+    /// arithmetically (hence the snapshots), and the position pointer, so the
+    /// next write overwrites the rejected KV slots rather than appending after
+    /// them. KV needs no scrubbing — the rejected slots are simply overwritten,
+    /// and nothing reads past `pos`.
+    #[cfg(feature = "cuda")]
+    pub fn verify_commit(&mut self, pos0: usize, n_cols: usize, n_accepted: usize) -> Result<()> {
+        debug_assert!(n_accepted < n_cols, "n_accepted counts DRAFTS, so < n_cols");
+        if n_accepted + 1 < n_cols {
+            // Slot k holds the state after column k, which is the state after
+            // consuming the last ACCEPTED token.
+            self.verify_snap_restore(n_accepted)?;
+        }
+        self.rollback_to(pos0 + n_accepted + 1)
+    }
+
+    /// Allocate recurrent-state snapshot slots for a verify of `depth` columns.
+    ///
+    /// Sized from the live state buffers rather than from `Qwen35Dims`, so a
+    /// model whose recurrent layers are laid out differently cannot silently get
+    /// a short buffer. Non-recurrent layers get a 1-element stub to keep the
+    /// per-layer indexing aligned, exactly like `conv_state`/`ssm_state`.
+    #[cfg(feature = "cuda")]
+    fn verify_snap_alloc(&mut self, depth: usize) -> Result<()> {
+        if let Some(ref s) = self.verify_snap {
+            if s.depth >= depth && s.conv.len() == self.conv_state.len() { return Ok(()); }
+        }
+        let n_layer = self.conv_state.len();
+        let mut conv = Vec::with_capacity(n_layer);
+        let mut ssm  = Vec::with_capacity(n_layer);
+        let mut conv_len = Vec::with_capacity(n_layer);
+        let mut ssm_len  = Vec::with_capacity(n_layer);
+        for il in 0..n_layer {
+            let recr = self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
+            let cl = if recr { self.conv_state[il].len() } else { 1 };
+            let sl = if recr { self.ssm_state[il].len() } else { 1 };
+            conv.push(self.ctx.alloc_f32(cl * depth).map_err(InfernixError::BackendError)?);
+            ssm.push(self.ctx.alloc_f32(sl * depth).map_err(InfernixError::BackendError)?);
+            conv_len.push(cl);
+            ssm_len.push(sl);
+        }
+        self.verify_snap = Some(RecurrentSnapshot { depth, conv, ssm, conv_len, ssm_len });
+        Ok(())
+    }
+
+    /// Save layer `il`'s recurrent state into snapshot slot `slot`.
+    ///
+    /// Called from inside the verify batch's per-column loop, right after that
+    /// column's recurrent step, because the layer loop is the OUTER one: "the
+    /// state after column c" only exists, per layer, at that moment.
+    #[cfg(feature = "cuda")]
+    fn verify_snap_save(&mut self, il: usize, slot: usize) -> Result<()> {
+        if !self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true) { return Ok(()); }
+        // SAFETY: `conv_state`/`ssm_state` and the snapshot buffers are disjoint
+        // allocations; both copies go on the one stream that orders this work.
+        let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
+        let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
+        let snap = unsafe {
+            match self.verify_snap.as_mut() {
+                Some(s) => &mut *(s as *mut RecurrentSnapshot),
+                None => return Ok(()),
+            }
+        };
+        if slot >= snap.depth { return Ok(()); }
+        let cl = snap.conv_len[il];
+        let sl = snap.ssm_len[il];
+        self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il].slice_mut(slot * cl..(slot + 1) * cl))
+            .map_err(|e| InfernixError::BackendError(format!("verify snap conv save: {e}")))?;
+        self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il].slice_mut(slot * sl..(slot + 1) * sl))
+            .map_err(|e| InfernixError::BackendError(format!("verify snap ssm save: {e}")))?;
+        Ok(())
+    }
+
+    /// Restore every recurrent layer's state from snapshot slot `slot`.
+    ///
+    /// This is what makes speculative decoding legal on a hybrid arch. Accepting
+    /// `k` of `D` drafts leaves the recurrence advanced by `D+1` columns; slot
+    /// `k` holds exactly the state a non-speculative run would have reached, so
+    /// restoring it makes the accepted prefix indistinguishable from a plain
+    /// token-by-token decode.
+    #[cfg(feature = "cuda")]
+    fn verify_snap_restore(&mut self, slot: usize) -> Result<()> {
+        let n_layer = self.conv_state.len();
+        for il in 0..n_layer {
+            if !self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true) { continue; }
+            let snap = unsafe {
+                match self.verify_snap.as_ref() {
+                    Some(s) => &*(s as *const RecurrentSnapshot),
+                    None => return Ok(()),
+                }
+            };
+            if slot >= snap.depth { return Ok(()); }
+            let cl = snap.conv_len[il];
+            let sl = snap.ssm_len[il];
+            self.ctx.stream.memcpy_dtod(
+                &snap.conv[il].slice(slot * cl..(slot + 1) * cl), &mut self.conv_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("verify snap conv restore: {e}")))?;
+            self.ctx.stream.memcpy_dtod(
+                &snap.ssm[il].slice(slot * sl..(slot + 1) * sl), &mut self.ssm_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("verify snap ssm restore: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Ensure the super-chunk buffers exist and cover `m` columns.
     ///
     /// Sized to the ACTUAL chunk width, not to `PREFILL_SUPER_M`. A dense qwen35
@@ -5280,6 +5493,13 @@ impl LlamaGpuModel {
                                     &*(&sc.s_z as *const CudaSlice<f32>),
                                     &mut (&mut *b_ptr).zbuf.slice_mut(c * vd..(c + 1) * vd))
                                     .map_err(|e| InfernixError::BackendError(format!("prefill z wb: {e}")))?;
+                                // Verify mode: the recurrence has just advanced
+                                // past column `s0 + c`, so this is the only
+                                // moment this layer's "state after that column"
+                                // exists. Off (depth 0) on every normal prefill.
+                                if self.verify_snap_depth > 0 && s0 + c < self.verify_snap_depth {
+                                    self.verify_snap_save(il, s0 + c)?;
+                                }
                             }
 
                             // ── [D] Batched output projection + residual ──
@@ -5607,14 +5827,37 @@ impl LlamaGpuModel {
             // for output nothing reads. Once per SUPER-chunk rather than once per
             // 8 columns, which on a 1814-token prompt is 2 passes instead of 227.
             let sc = &mut *sc_ptr;
-            let last = (*(sup_ptr as *const Qwen35Super)).hidden
-                .slice((m - 1) * n_embd..m * n_embd);
-            self.gpu_rms_norm_rows_v(&last, &(*dptr).output_norm,
-                &mut sc.s_normed.as_view_mut(), 1, n_embd)?;
             let head = (*dptr).output_head.as_ref().ok_or_else(|| InfernixError::BackendError(
                 "qwen35: output.weight (lm_head) missing".into()))?;
-            self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
-                head.rows, head.cols, head.blocks, head.fmt)?;
+            if self.verify_all_logits {
+                // Speculative verify needs logits at EVERY drafted position, not
+                // just the last — that is what lets one weight sweep decide up to
+                // `m` tokens. `ncols_gemm` reads the ~570 MB head ONCE for all m
+                // columns; without it the verify would pay m head passes and give
+                // most of the win straight back.
+                let vbuf = self.verify_logits.as_mut().ok_or_else(|| InfernixError::BackendError(
+                    "verify: logits buffer missing".into()))? as *mut CudaSlice<f32>;
+                self.gpu_rms_norm_rows_v(
+                    &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
+                    &(*dptr).output_norm,
+                    &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
+                self.ncols_gemm(&head.buf, &mut *vbuf, head.rows, head.cols,
+                                head.fmt, m, qstride(n_embd), 0, "lm_head_verify")?;
+                // Keep `logits_buf` holding the LAST column, so callers that only
+                // look there behave identically to the non-verify path.
+                self.ctx.stream.memcpy_dtod(
+                    &(*(vbuf as *const CudaSlice<f32>)).slice((m - 1) * head.rows..m * head.rows),
+                    &mut (*logits_ptr).slice_mut(0..head.rows))
+                    .map_err(|e| InfernixError::BackendError(format!("verify logits tail: {e}")))?;
+            } else {
+                let last = (*(sup_ptr as *const Qwen35Super)).hidden
+                    .slice((m - 1) * n_embd..m * n_embd);
+                self.gpu_rms_norm_rows_v(&last, &(*dptr).output_norm,
+                    &mut sc.s_normed.as_view_mut(), 1, n_embd)?;
+                self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
+                    head.rows, head.cols, head.blocks, head.fmt)?;
+            }
 
             // Leave `pos_buf` at the chunk's last position so a following
             // per-token decode step reads a consistent value.

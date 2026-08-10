@@ -2615,9 +2615,91 @@ async fn main() -> Result<()> {
                     let mut pos = tokens.len();
                     let mut spec_attempts = 0u64;
                     let mut spec_accepts  = 0u64;
+                    let mut spec_drafted  = 0u64;
+                    // Batched chain verify — available when the model has the
+                    // N-column forward AND an ncols-capable LM head.
+                    let spec_batched = use_spec && gpu_model.qwen35_verify_eligible();
+                    let draft_max = std::env::var("INFERNIX_SPEC_DRAFT_N_MAX").ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(3)
+                        .clamp(1, infernix_engine::llama_cuda::PREFILL_MAX_N - 1);
+                    if debug {
+                        eprintln!("  [SPEC] use_spec={use_spec} batched={spec_batched} draft_max={draft_max}");
+                    }
                     while pos < target_end {
                         let last_tok = *tokens.last().unwrap();
-                        let draft_opt = if use_spec {
+
+                        // ── Batched chain verify ──
+                        // Walk the n-gram cache forward to build a chain of up to
+                        // `draft_max` drafts, then check them ALL in one weight
+                        // sweep. This is the difference between speculation that
+                        // pays and speculation that does not: the old path ran two
+                        // SEQUENTIAL forwards, reading every weight twice to
+                        // produce at most two tokens, and was measured 13.7%
+                        // SLOWER than plain decode at a 75.7% accept rate.
+                        if spec_batched {
+                            let mut chain: Vec<u32> = Vec::with_capacity(draft_max);
+                            {
+                                let mut prev = if tokens.len() >= 2 {
+                                    Some(tokens[tokens.len() - 2]) } else { None };
+                                let mut cur = last_tok;
+                                for _ in 0..draft_max {
+                                    let nxt = prev.and_then(|p| ngram2.get(&(p, cur)).copied())
+                                        .or_else(|| ngram1.get(&cur).copied());
+                                    match nxt {
+                                        Some(t) => { chain.push(t); prev = Some(cur); cur = t; }
+                                        None => break,
+                                    }
+                                }
+                            }
+                            if !chain.is_empty() && pos + chain.len() < target_end {
+                                let mut cols = Vec::with_capacity(chain.len() + 1);
+                                cols.push(last_tok);
+                                cols.extend_from_slice(&chain);
+                                let lg = gpu_model.forward_qwen35_verify(&cols, pos)?;
+                                spec_attempts += 1;
+                                spec_drafted += chain.len() as u64;
+
+                                // `lg[i]` is the distribution AFTER `cols[i]`, so
+                                // `argmax(lg[i])` is the true continuation and
+                                // `chain[i]` is what we guessed. Accept the
+                                // longest matching prefix — for greedy decoding
+                                // that is exactly equivalent to having decoded
+                                // those tokens one at a time.
+                                let mut emitted: Vec<u32> = Vec::new();
+                                let mut n_acc = 0usize;
+                                for (i, l) in lg.iter().enumerate() {
+                                    let t = argmax(l);
+                                    emitted.push(t);
+                                    if i < chain.len() && t == chain[i] { n_acc += 1; } else { break; }
+                                }
+                                spec_accepts += n_acc as u64;
+                                // Settle the recurrence and the position pointer
+                                // before anything else touches the engine.
+                                gpu_model.verify_commit(pos, cols.len(), n_acc)?;
+
+                                let mut hit_stop = false;
+                                for &t in &emitted {
+                                    if stop_ids.contains(&t) { hit_stop = true; break; }
+                                    let p1 = tokens.last().copied();
+                                    let p2 = if tokens.len() >= 2 {
+                                        Some(tokens[tokens.len() - 2]) } else { None };
+                                    tokens.push(t);
+                                    if let Some(p) = p1 {
+                                        ngram1.insert(p, t);
+                                        if let Some(pp) = p2 { ngram2.insert((pp, p), t); }
+                                    }
+                                    print!("{}", tokenizer.decode(&[t]).unwrap_or_default());
+                                    tok_since_flush += 1;
+                                    flush_now(&mut stdout, &mut tok_since_flush, false)?;
+                                }
+                                pos += n_acc + 1;
+                                if hit_stop { break; }
+                                continue;
+                            }
+                        }
+
+                        let draft_opt = if use_spec && !spec_batched {
                             // 2-gram first; fall back to 1-gram if no 2-gram match.
                             if tokens.len() >= 2 {
                                 let prev_tok = tokens[tokens.len() - 2];
@@ -2698,9 +2780,16 @@ async fn main() -> Result<()> {
                     // before the summary line.
                     flush_now(&mut stdout, &mut tok_since_flush, true)?;
                     if use_spec && spec_attempts > 0 {
-                        eprintln!("  [SPEC] attempts={} accepts={} accept_rate={:.1}%",
-                            spec_attempts, spec_accepts,
-                            (spec_accepts as f64 / spec_attempts as f64) * 100.0);
+                        // Per-DRAFT acceptance, not per-attempt: with a chain of
+                        // length D an attempt can accept 0..D, so dividing by
+                        // attempts would report >100% and hide the shape of the
+                        // distribution. `tokens/verify` is the number that
+                        // actually predicts the speedup.
+                        let denom = if spec_drafted > 0 { spec_drafted } else { spec_attempts };
+                        eprintln!("  [SPEC] verifies={} drafted={} accepted={} accept_rate={:.1}% tokens/verify={:.2}",
+                            spec_attempts, spec_drafted, spec_accepts,
+                            (spec_accepts as f64 / denom as f64) * 100.0,
+                            (spec_accepts + spec_attempts) as f64 / spec_attempts as f64);
                     }
                     let elapsed = start.elapsed().as_secs_f64();
                     let generated = tokens.len() - token_ids.len();
