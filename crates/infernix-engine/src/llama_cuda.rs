@@ -4613,7 +4613,7 @@ impl LlamaGpuModel {
         // N-token prefill buffers. Only for dense-FFN members: the routed-MoE
         // FFN runs its experts on the host, so batching its projections would
         // amortize nothing. ~1.6 MB at N=8 on the 9B, allocated once.
-        if dims.is_dense_ffn() && dims.n_ff > 0 {
+        if dims.n_ff > 0 || dims.n_expert > 0 {
             let n = PREFILL_MAX_N;
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let hd_h2 = dims.head_dim * dims.n_head * 2;
@@ -4631,8 +4631,8 @@ impl LlamaGpuModel {
                 vbuf:    af(dims.kv_dim)?,
                 beta:    af(dims.n_v_heads.max(1))?,
                 gbuf:    af(dims.n_v_heads.max(1))?,
-                ff_gate: af(dims.n_ff)?,
-                ff_up:   af(dims.n_ff)?,
+                ff_gate: af(dims.n_ff.max(dims.n_ff_shexp))?,
+                ff_up:   af(dims.n_ff.max(dims.n_ff_shexp))?,
             };
             if let Some(ref mut sc) = data.scratch { sc.batch = Some(Box::new(batch)); }
         }
@@ -4858,8 +4858,11 @@ impl LlamaGpuModel {
         if crate::mitm::dump_enabled() || crate::mitm::enabled() {
             return Some("MITM/activation dump armed — per-token path is the observable one".into());
         }
-        if !d.dims.is_dense_ffn() { return Some("routed MoE (experts run on host)".into()); }
-        if !d.routed.is_empty() { return Some("routed experts present".into()); }
+        // Routed MoE is ALLOWED now. Only the expert FFN is host-resident; the
+        // GDN and attention projections and the shared expert are on GPU and
+        // amortize across the chunk like any dense model. Rejecting the whole
+        // model because part of one sub-block cannot batch is what pinned 35B
+        // prefill to decode speed.
         match d.scratch.as_ref() {
             None => return Some("scratch missing".into()),
             Some(sc) if sc.batch.is_none() => return Some("N-token batch scratch not allocated".into()),
@@ -4892,7 +4895,8 @@ impl LlamaGpuModel {
                         return Some("dense FFN format has no ncols kernel".into());
                     }
                 }
-                Qwen35Ffn::Moe { .. } => return Some("MoE FFN layer".into()),
+                // MoE FFN is handled per column inside the chunker.
+                Qwen35Ffn::Moe { .. } => {}
             }
         }
         None
@@ -5028,6 +5032,25 @@ impl LlamaGpuModel {
         let vs8_ptr  = &mut self.v_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
         let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
         let pos_buf_ptr = &mut self.pos_buf as *mut CudaSlice<i32>;
+        // Scratch the routed-MoE expert path needs. Same disjoint-field
+        // discipline as the single-token forward; every launch is on one stream.
+        let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        let moe_logits_ptr = self.moe_logits_buf.as_mut()
+            .map(|b| b as *mut CudaSlice<f32>).unwrap_or(std::ptr::null_mut());
+        let moe_ids_ptr = self.moe_ids_buf.as_mut()
+            .map(|b| b as *mut CudaSlice<i32>).unwrap_or(std::ptr::null_mut());
+        let moe_w_ptr = self.moe_w_buf.as_mut()
+            .map(|b| b as *mut CudaSlice<f32>).unwrap_or(std::ptr::null_mut());
+        let moe_acc_ptr = self.moe_acc_buf.as_mut()
+            .map(|b| b as *mut CudaSlice<f32>).unwrap_or(std::ptr::null_mut());
+        // A routed-MoE model without these buffers would dereference null in the
+        // expert arm below. Refuse here, where the message can say why.
+        if !data.dims.is_dense_ffn()
+            && (moe_logits_ptr.is_null() || moe_ids_ptr.is_null()
+                || moe_w_ptr.is_null() || moe_acc_ptr.is_null()) {
+            return Err(InfernixError::BackendError(
+                "qwen35 batched prefill: routed-MoE scratch buffers missing".into()));
+        }
 
         unsafe {
             let sc_ptr = (*dptr).scratch.as_mut()
@@ -5265,10 +5288,94 @@ impl LlamaGpuModel {
                         let mut dst = b.hidden.slice_mut(0..n * n_embd);
                         self.gpu_add_into_vv(&mut dst, &src, n * n_embd)?;
                     }
-                    Qwen35Ffn::Moe { .. } => {
-                        return Err(InfernixError::BackendError(
-                            "qwen35 batched prefill reached a MoE FFN layer — \
-                             eligibility screen and dispatcher disagree".into()));
+                    Qwen35Ffn::Moe { ffn_gate_inp, ffn_gate_inp_shexp,
+                                     ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp } => {
+                        // Routed MoE under batched prefill.
+                        //
+                        // The eligibility screen used to reject this outright, on
+                        // the reasoning that "batching routed-MoE projections
+                        // amortizes nothing". That was wrong, and it is why prefill
+                        // on the 35B ran at decode speed: only the ROUTED EXPERT
+                        // FFN lives on the host. Everything else in the layer — the
+                        // GDN and attention projections above, and the shared
+                        // expert here — is on the GPU and amortizes across the
+                        // chunk exactly like a dense model. On this model the
+                        // non-expert weights are comparable in size to the 8 active
+                        // experts, so batching the GPU half is worth roughly half
+                        // the prefill.
+                        //
+                        // The routed experts stay per column: each token routes to
+                        // its own top-8, so there is no shared weight read to
+                        // amortize without first grouping columns by expert. That
+                        // grouping is a separate step.
+                        //
+                        // POST-attention norm FIRST. `b.norm` still holds the
+                        // PRE-attention norm from the top of the layer; the dense
+                        // arm recomputes it and so must this one. Reusing the stale
+                        // buffer fed the experts the wrong activations and produced
+                        // fluent but DIFFERENT text — no error, no crash, just a
+                        // divergent answer. That is the failure mode that hides.
+                        {
+                            let b = &mut *b_ptr;
+                            self.gpu_rms_norm_rows_v(
+                                &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
+                                &layer.post_attention_norm,
+                                &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
+                        }
+                        for c in 0..n {
+                            let bc = &*(b_ptr as *const Qwen35Batch);
+                            // The per-token expert path reads `s_normed_ffn` and
+                            // accumulates into `hidden`; hand it this column.
+                            self.ctx.stream.memcpy_dtod(
+                                &bc.norm.slice(c * n_embd..(c + 1) * n_embd),
+                                &mut sc.s_normed_ffn)
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("prefill moe norm cp: {e}")))?;
+                            self.ctx.stream.memcpy_dtod(
+                                &bc.hidden.slice(c * n_embd..(c + 1) * n_embd),
+                                &mut *hidden_ptr)
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("prefill moe hidden cp: {e}")))?;
+                            self.cpu_moe_qwen(
+                                ffn_gate_inp, &(&(*dptr).routed)[il],
+                                dims.n_expert, dims.n_expert_used,
+                                &sc.s_normed_ffn,
+                                &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
+                                &mut *moe_acc_ptr, &mut *hidden_ptr)?;
+                            // Shared expert for this column, then residual. Kept
+                            // per column rather than batched because the scalar
+                            // gate is a 1-row GEMV with nothing to amortize, and
+                            // splitting the two halves would need a second pass
+                            // over the same columns.
+                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf,
+                                &mut sc.s_ff_gate, ffn_gate_shexp.rows,
+                                ffn_gate_shexp.cols, ffn_gate_shexp.blocks,
+                                ffn_gate_shexp.fmt)?;
+                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_up_shexp.buf,
+                                &mut sc.s_ff_up, ffn_up_shexp.rows,
+                                ffn_up_shexp.cols, ffn_up_shexp.blocks,
+                                ffn_up_shexp.fmt)?;
+                            self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+                            self.gpu_gemv(&sc.s_ff_gate, &ffn_down_shexp.buf,
+                                &mut sc.s_shexp, ffn_down_shexp.rows,
+                                ffn_down_shexp.cols, ffn_down_shexp.blocks,
+                                ffn_down_shexp.fmt)?;
+                            let gi_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
+                                as *const CudaSlice<f32> as *const CudaSlice<u8>);
+                            self.gpu_gemv_f32(&sc.s_normed_ffn, gi_u8,
+                                              &mut sc.s_scalar, 1, n_embd)?;
+                            self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp,
+                                &*(&sc.s_scalar as *const CudaSlice<f32>),
+                                ffn_down_shexp.rows)?;
+                            self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
+                            // Write the column back.
+                            self.ctx.stream.memcpy_dtod(
+                                &*(&*hidden_ptr as *const CudaSlice<f32>),
+                                &mut (&mut *b_ptr).hidden
+                                    .slice_mut(c * n_embd..(c + 1) * n_embd))
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("prefill moe hidden wb: {e}")))?;
+                        }
                     }
                 }
             }
