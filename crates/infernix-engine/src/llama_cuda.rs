@@ -5685,14 +5685,14 @@ impl LlamaGpuModel {
                         let gi_shexp_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
                             as *const CudaSlice<f32> as *const CudaSlice<u8>);
                         self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
-                        self.ctx.sync().map_err(|e| InfernixError::BackendError(
-                            format!("qwen35moe shexp gate sync: {e}")))?;
-                        let sgv = self.ctx.device_to_host(&sc.s_scalar)
-                            .map_err(|e| InfernixError::BackendError(format!("qwen35moe shexp gate d2h: {e}")))?;
-                        let sg = 1.0f32 / (1.0f32 + (-sgv[0]).exp());
                         if mitm { self.qmitm(&format!("layer{}.shexp", il), &sc.s_shexp,
                             ffn_down_shexp.rows, pos); }
-                        self.gpu_scale_inplace(&mut sc.s_shexp, sg)?;
+                        // Sigmoid + scale on device. This used to sync the
+                        // stream and read one float back to the host per layer
+                        // per token — 40 full pipeline stalls per token on this
+                        // model, which is what pinned prefill to decode speed.
+                        self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar,
+                                                       ffn_down_shexp.rows)?;
                         self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
                     }
                 }
@@ -8218,6 +8218,31 @@ impl LlamaGpuModel {
                 .arg(&(nv as i32)).arg(&(total as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_gates_batch: {e}")))
+    }
+
+
+    /// `buf *= sigmoid(gate[0])` with the gate left in device memory.
+    ///
+    /// Replaces a sync + 4-byte D2H + host sigmoid that ran once per MoE layer
+    /// per token. Keeping the scalar on device is also what makes the routed-MoE
+    /// forward capturable into a CUDA graph, since a stream sync inside a
+    /// capture region raises CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED.
+    #[cfg(feature = "cuda")]
+    fn gpu_sigmoid_scale_inplace(&self, buf: &mut CudaSlice<f32>,
+                                 gate: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError("qwen35_elementwise not loaded".into()))?;
+        let func = module.load_function("sigmoid_scale_inplace_f32")
+            .map_err(|e| InfernixError::BackendError(format!("sigmoid_scale_inplace_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(buf).arg(gate).arg(&(n as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("sigmoid_scale_inplace: {e}")))
     }
 
     fn gpu_sigmoid_inplace(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {

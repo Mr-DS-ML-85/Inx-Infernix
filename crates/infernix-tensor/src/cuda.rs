@@ -3855,6 +3855,24 @@ extern "C" __global__ void gdn_gates_batch_f32(
     g[idx] = ((x > 20.0f) ? x : log1pf(expf(x))) * ssm_a[h];
 }
 
+// buf[i] *= sigmoid(gate[0]) — the shared-expert scalar gate, entirely on device.
+//
+// This replaces a cuStreamSynchronize + 4-byte device-to-host read + host expf
+// per MoE layer per token. On a 40-layer model that is 40 full pipeline stalls
+// per token: the GPU drains, the CPU reads one float, computes a sigmoid, and
+// the GPU refills. Prefilling 1814 tokens meant ~72,000 of them, and it is why
+// prefill on the routed-MoE 35B ran at decode speed with no amortization.
+//
+// `gate` is the raw logit still in device memory; the sigmoid happens here.
+extern "C" __global__ void sigmoid_scale_inplace_f32(
+    float* __restrict__ buf, const float* __restrict__ gate, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float s = 1.0f / (1.0f + expf(-gate[0]));
+    buf[idx] *= s;
+}
+
 // Element-wise in-place multiply: buf[i] *= other[i]. Used at qwen35moe.cpp:400
 //   gate = softplus(alpha + ssm_dt) * ssm_a   (ssm_a == -exp(A_log), len n_v_heads)
 extern "C" __global__ void mul_inplace_f32(
