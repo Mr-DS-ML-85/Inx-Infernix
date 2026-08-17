@@ -35,6 +35,8 @@ async def conn() -> aioredis.Redis:
         _pool = aioredis.from_url(
             config.STRIKEDB_URL,
             decode_responses=True,
+            protocol=2,  # StrikeDB speaks RESP2; redis-py 8 defaults to RESP3 and
+            # would send an unsupported HELLO handshake that fails every call.
             socket_connect_timeout=5.0,
             socket_timeout=8.0,
         )

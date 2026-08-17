@@ -152,8 +152,18 @@ pub fn render_messages(
     messages: &[ChatMessage],
     add_generation_prompt: bool,
 ) -> String {
+    // Flatten the OpenAI tool-call/tool-result turns into text blocks the
+    // model's own template can render. Many templates (Qwen2.5, Qwen3 base)
+    // only special-case `user`/`system`/`assistant` and silently DROP
+    // `role: "tool"` messages and `tool_calls` — the model then never sees
+    // its own tool call or the result, so the agent loop repeats the same
+    // call forever. Rewriting assistant tool_calls as `<tool_call>{json}
+    // </tool_call>` text and results as `<tool_response>{text}</tool_response>`
+    // under a `user` role matches the format Qwen-family models were trained
+    // to consume, and degrades gracefully on every other template.
+    let flat = flatten_tool_messages(messages);
     if let Some(t) = template {
-        match t.render(messages, add_generation_prompt) {
+        match t.render(&flat, add_generation_prompt) {
             Ok(s) => return s,
             Err(e) => {
                 // Warn ONCE per process, not once per turn.
@@ -173,7 +183,79 @@ pub fn render_messages(
             }
         }
     }
-    render_for_arch(arch, messages)
+    render_for_arch(arch, &flat)
+}
+
+/// Convert OpenAI assistant `tool_calls` and `role: "tool"` result messages
+/// into plain text the template can render, so multi-turn agent loops work
+/// with templates that have no native tool support.
+///
+/// * assistant turns carrying `tool_calls` get their calls appended to
+///   `content` as `<tool_call>{json}</tool_call>` blocks (Qwen-native shape);
+/// * `role: "tool"` messages become `role: "user"` with the result wrapped
+///   in `<tool_response>…</tool_response>`.
+fn flatten_tool_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut has_tools = false;
+    for m in messages {
+        if m.tool_calls.is_some() || m.role == "tool" {
+            has_tools = true;
+            break;
+        }
+    }
+    if !has_tools {
+        return messages.to_vec();
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m.role == "tool" {
+            let result = m.content.clone();
+            let resp = format!("<tool_response>\n{result}\n</tool_response>");
+            out.push(ChatMessage {
+                role: "user".into(),
+                content: resp,
+                name: m.name.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+            continue;
+        }
+        if let Some(calls) = &m.tool_calls {
+            let mut blocks = String::new();
+            for call in calls {
+                let name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
+                let arguments = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("{}");
+                let body = format!(
+                    "{{\"name\": {name_json}, \"arguments\": {args}}}",
+                    name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()),
+                    args = arguments,
+                );
+                blocks.push_str(&format!("<tool_call>{body}</tool_call>"));
+            }
+            let content = if m.content.is_empty() {
+                blocks
+            } else {
+                format!("{}\n{}", m.content, blocks)
+            };
+            out.push(ChatMessage {
+                role: "assistant".into(),
+                content,
+                name: m.name.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+            continue;
+        }
+        out.push(m.clone());
+    }
+    out
 }
 
 /// Render messages into a Llama 3.x style prompt string.

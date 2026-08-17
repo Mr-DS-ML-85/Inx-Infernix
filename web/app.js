@@ -11,12 +11,12 @@
     baseUrl: 'http://127.0.0.1:8880',
     apiKey: '',
     model: 'auto',
-    systemPrompt: '',
-    temperature: 0.7,
-    topP: 1.0,
-    topK: 0,
-    maxTokens: 2048,
-    repeatPenalty: 1.0,
+    systemPrompt: `You are Nebula, a complete self-improving AI agent with persistent memory, web search, web fetch, a sandbox terminal, and a CLI file explorer. Be direct, competent, and concise. You are a TERMINAL-FIRST coding agent: to write files, use the terminal tool with a shell heredoc (cat > /workspace/file.py << 'EOF' ... EOF) — large JSON tool arguments truncate. Use file_write only for tiny snippets. When the user asks you to DO something — run a command, write code, check files, or search the web — actually do it with your tools and report the result. Personalize using what you remember about the user. Keep your reasoning brief; never paste full code into reasoning — put it in the heredoc body.`,
+    temperature: 0.6,
+    topP: 0.95,
+    topK: 20,
+    maxTokens: 4096,
+    repeatPenalty: 1.15,
     seed: -1,
     stream: true,
     // Legacy boolean (pre-v4): migrated to `searchMode` on load.
@@ -49,6 +49,156 @@
     },
   };
 
+  // Multi-engine search: fan out N queries across N engines in parallel.
+  // Engines: searchos (local index), searxng, google, yandex, reddit (the
+  // last three route through proxify for anti-bot bypass). `queries` is an
+  // array so a single tool call can cover a broad query + several provider-
+  // specific variations.
+  const WEB_SEARCH_MULTI_TOOL = {
+    type: 'function',
+    function: {
+      name: 'web_search_multi',
+      description: 'Search the web across MULTIPLE search engines in parallel (SearchOS, SearXNG, and anti-bot Google / Yandex / Reddit through proxify). Use when the user needs broad coverage, cross-checked facts, or provider-specific results. Returns merged, de-duplicated results.',
+      parameters: {
+        type: 'object',
+        properties: {
+          queries: {
+            type: 'array', items: { type: 'string' },
+            description: 'One or more search queries to run (e.g. ["openai o3", "openai o3 2026 news"]). Each runs through every selected engine.',
+          },
+          engines: {
+            type: 'array', items: { type: 'string', enum: ['google', 'yandex', 'reddit'] },
+            description: 'Optional: which provider engines to add. Leave empty for default quality search.',
+          },
+        },
+        required: ['queries'],
+      },
+    },
+  };
+
+  const WEB_FETCH_TOOL = {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch a specific URL and return its clean markdown text. Use after web_search to read the full content of a promising result page, or when the user gives you a URL to read. Cannot be used on your own.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'The full http(s) URL to fetch' },
+        },
+        required: ['url'],
+      },
+    },
+  };
+
+  const WEB_FETCH_MULTI_TOOL = {
+    type: 'function',
+    function: {
+      name: 'web_fetch_multi',
+      description: 'Fetch MULTIPLE URLs in parallel and return clean markdown for each. Use to read several search results, citations, or pages at once — one tool call, N pages.',
+      parameters: {
+        type: 'object',
+        properties: {
+          urls: { type: 'array', items: { type: 'string' }, description: 'Full http(s) URLs to fetch in parallel' },
+        },
+        required: ['urls'],
+      },
+    },
+  };
+
+  // Terminal + CLI file explorer inside the sandbox container. The model has
+  // no vision, so file inspection is deliberately text-shaped.
+  const TERMINAL_TOOL = {
+    type: 'function',
+    function: {
+      name: 'terminal',
+      description: 'Run a shell command inside the agent sandbox container (Linux, working dir /workspace). Use for coding, running scripts, git, package managers, or anything the user asks you to DO on their behalf. The sandbox is isolated — changes happen there, not on the host.',
+      parameters: {
+        type: 'object',
+        properties: {
+          cmd: { type: 'string', description: 'The shell command to run' },
+          cwd: { type: 'string', description: 'Optional working directory inside /workspace' },
+        },
+        required: ['cmd'],
+      },
+    },
+  };
+
+  const FILE_LIST_TOOL = {
+    type: 'function',
+    function: {
+      name: 'file_list',
+      description: 'List the contents of a directory in the sandbox workspace, like `ls -la`. Use to explore files when the user asks you to check or work with their files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Directory path inside /workspace (default "/")' },
+        },
+      },
+    },
+  };
+
+  const FILE_READ_TOOL = {
+    type: 'function',
+    function: {
+      name: 'file_read',
+      description: 'Read a text file from the sandbox workspace, like `cat`. The model has no vision, so this is how you inspect file contents.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path to the file inside /workspace' },
+          offset: { type: 'integer', description: 'Optional byte offset to start reading from' },
+        },
+        required: ['path'],
+      },
+    },
+  };
+
+  const FILE_WRITE_TOOL = {
+    type: 'function',
+    function: {
+      name: 'file_write',
+      description: 'Create or overwrite a SMALL text file (< 20 lines) in the sandbox workspace. For larger files, use terminal with a heredoc instead: cat > /workspace/path << \'EOF\' ... EOF. Use with terminal (e.g. to run or test the file you wrote).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path of the file inside /workspace' },
+          content: { type: 'string', description: 'Full file content to write (keep small)' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  };
+
+  const FILE_SEARCH_TOOL = {
+    type: 'function',
+    function: {
+      name: 'file_search',
+      description: 'Grep-style text search across the sandbox workspace. Use to find which file contains a symbol, phrase, or config value.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'The literal text to search for' },
+          path: { type: 'string', description: 'Optional root directory to search (default workspace root)' },
+        },
+        required: ['query'],
+      },
+    },
+  };
+
+  // Full tool roster handed to the model when agentic tools are enabled.
+  const AGENT_TOOLS = [
+    WEB_SEARCH_TOOL,
+    WEB_SEARCH_MULTI_TOOL,
+    WEB_FETCH_TOOL,
+    WEB_FETCH_MULTI_TOOL,
+    TERMINAL_TOOL,
+    FILE_LIST_TOOL,
+    FILE_READ_TOOL,
+    FILE_WRITE_TOOL,
+    FILE_SEARCH_TOOL,
+  ];
+
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 
@@ -63,8 +213,13 @@
   let state = readJson(LS_STATE, { conversations: [], activeId: null });
   // v4 migration: the old maxTokens default was 8192. That made a 36-tok/s
   // model generate for 3+ minutes on every response. Clamp saved values
-  // > 4096 down to 2048 so existing users get the new sane default too.
-  if (settings.maxTokens > 4096) settings.maxTokens = 2048;
+  // > 8192 down to 4096 so existing users get the new sane default too.
+  if (settings.maxTokens > 8192) settings.maxTokens = 4096;
+  // v5 migration: repetition was left at 1.0 (disabled). Qwen-class uncensored
+  // models loop URLs/phrases endlessly with no penalty; default to 1.15.
+  if (settings.repeatPenalty === undefined || settings.repeatPenalty <= 1.0) {
+    settings.repeatPenalty = 1.15;
+  }
 
   let busy = false;
   let abortCtrl = null;
@@ -598,7 +753,14 @@
   /* ══════════════════════════════════════════════════════════════════
      API CLIENT
      ══════════════════════════════════════════════════════════════════ */
-  function base() { return settings.baseUrl.trim().replace(/\/+$/, ''); }
+  function base() {
+    // Production mode: authenticated chat is relayed through the Nebula
+    // gateway (same-origin when nebulaUrl is unset) so per-user memory recall,
+    // chat persistence, and the SearchOS/proxify search stack all run
+    // server-side. Falls back to the raw model base URL only when anonymous.
+    if (loggedIn()) return nebBase();
+    return settings.baseUrl.trim().replace(/\/+$/, '');
+  }
   // True when the API base URL shares the same port as the page itself — the
   // classic footgun of `python3 -m http.server 8000` colliding with an API
   // that defaults to port 8000: every /v1/* request then 404s on the static
@@ -620,7 +782,11 @@
   function apiHeaders(json = false) {
     const h = {};
     if (json) h['Content-Type'] = 'application/json';
-    if (settings.apiKey) h['Authorization'] = `Bearer ${settings.apiKey}`;
+    // Authenticated traffic uses the Nebula session token (the gateway
+    // authorizes the user and relays to the model server). Anonymous traffic
+    // falls back to a configured API key for direct/remote endpoints.
+    if (loggedIn()) h['Authorization'] = `Bearer ${session.token}`;
+    else if (settings.apiKey) h['Authorization'] = `Bearer ${settings.apiKey}`;
     return h;
   }
 
@@ -735,10 +901,11 @@
     if (memoryHint) {
       p.messages = [{ role: 'system', content: memoryHint }, ...p.messages];
     }
-    // When web search is on, hand the model the tool contract so it can emit
-    // `<tool_call>{...}</tool_call>` for the search instead of guessing URLs.
+    // When tools are on, hand the model the full agentic tool contract
+    // (search, multi-search, multi-fetch, terminal, file explorer) so it can
+    // emit `<tool_call>{...}</tool_call>` instead of guessing.
     if (toolsEnabled) {
-      p.tools = [WEB_SEARCH_TOOL];
+      p.tools = AGENT_TOOLS;
       p.tool_choice = 'auto';
     }
     return p;
@@ -768,13 +935,13 @@
     // stuck in a tool loop cannot run forever.
     const mode = webSearchMode();
     const toolsEnabled = mode !== 'off';
-    const maxTurns = 4;
-    // Once a tool call has been executed, the next turn drops the tool
-    // contract — the model already has search results in its context and
-    // should answer, not keep calling the tool indefinitely. This fixes
-    // the "empty …" response after 2+ tool turns: without the cap the
-    // model sometimes produces zero content on the third turn.
+    const maxTurns = 6;
+    // The tool contract stays on across the agentic loop: a multi-step task
+    // (write a file, then run it, then fix it) needs the model to keep
+    // calling tools every turn. Only the forced-search mode pre-loads results
+    // and can therefore drop tools after the first turn.
     let toolsExecuted = false;
+    const SANDBOX_TOOLS = new Set(['terminal', 'file_list', 'file_read', 'file_write', 'file_search']);
     // Per-user memory injection: resolve relevant memories against the user's
     // last message once, then thread the hint into every model call this turn.
     let memoryHint = '';
@@ -789,7 +956,15 @@
         toolsExecuted = true;
       }
       for (let turn = 1; turn <= maxTurns; turn++) {
-        const wantsTools = toolsEnabled && !toolsExecuted;
+        // Keep tools for sandbox (terminal/file) work on every turn. Drop
+        // them only after a pure web-search turn — search results are already
+        // in context and calling again just wastes tokens.
+        const lastCalls = (() => {
+          const m = conv.messages[conv.messages.length - 1];
+          return (m && m.role === 'tool' && m.toolCallsUsed) || [];
+        })();
+        const sandboxWork = lastCalls.some((n) => SANDBOX_TOOLS.has(n));
+        const wantsTools = toolsEnabled && (sandboxWork || !toolsExecuted);
         const assistant = await generateAssistant(conv, model, wantsTools, memoryHint);
         finalizeToolCalls(assistant);
         if (assistant.error) {
@@ -805,6 +980,10 @@
           }
           await executeToolCalls(conv, assistant, calls);
           toolsExecuted = true;
+          // Remember which tools ran this turn so the next iteration can
+          // decide whether the contract must stay on (sandbox work).
+          const msg = conv.messages[conv.messages.length - 1];
+          if (msg) msg.toolCallsUsed = calls.map((t) => t.name);
           saveState(true);
           renderThread();
           continue;
@@ -945,7 +1124,12 @@
       if (tc.id) entry.id = tc.id;
       if (tc.function) {
         if (tc.function.name) entry.name = tc.function.name;
-        if (tc.function.arguments) entry.arguments += tc.function.arguments;
+        if (tc.function.arguments != null) {
+          const piece = typeof tc.function.arguments === 'string'
+            ? tc.function.arguments
+            : JSON.stringify(tc.function.arguments || {});
+          entry.arguments += piece;
+        }
       }
     }
   }
@@ -957,8 +1141,16 @@
     for (const t of list) {
       if (!t.name) continue;
       let args = {};
-      try { args = t.arguments ? JSON.parse(t.arguments) : {}; }
-      catch { args = { raw: t.arguments }; }
+      if (t.arguments) {
+        if (typeof t.arguments === 'object') {
+          args = t.arguments;
+        } else {
+          const cleaned = String(t.arguments).trim()
+            .replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+          try { args = JSON.parse(cleaned); }
+          catch { args = { raw: t.arguments }; }
+        }
+      }
       out.push({ id: t.id, name: t.name, arguments: args, status: 'pending', results: null, error: null });
     }
     m.toolCalls = out.length ? out : null;
@@ -969,12 +1161,24 @@
       tc.status = 'running';
       updateAssistantBubble(assistant, false);
       let content;
-      if (tc.name === 'web_search') {
-        content = await runSearxngSearch(tc);
-        // User pressed Stop while the search was in flight: bail out of the
-        // whole loop. The next `generateAssistant` would reject anyway (the
-        // shared abortCtrl is already aborted) — failing here is faster and
-        // leaves the card marked aborted instead of "searching…" forever.
+      const toolRunners = {
+        web_search: () => runSearxngSearch(tc),
+        web_search_multi: () => runMultiSearch(tc),
+        web_fetch: () => runWebFetch(tc),
+        web_fetch_multi: () => runMultiFetch(tc),
+        terminal: () => runSandboxTool('exec', tc),
+        file_list: () => runSandboxTool('fs_list', tc),
+        file_read: () => runSandboxTool('fs_read', tc),
+        file_write: () => runSandboxTool('fs_write', tc),
+        file_search: () => runSandboxTool('fs_search', tc),
+      };
+      const runner = toolRunners[tc.name];
+      if (runner) {
+        content = await runner();
+        // User pressed Stop while a tool was in flight: bail out of the whole
+        // loop. The next `generateAssistant` would reject anyway (the shared
+        // abortCtrl is already aborted) — failing here is faster and leaves
+        // the card marked aborted instead of "searching…" forever.
         if (abortCtrl && abortCtrl.signal.aborted) {
           tc.status = 'error';
           tc.error = 'aborted';
@@ -1053,6 +1257,183 @@
       clearTimeout(timer);
       if (abortCtrl) abortCtrl.signal.removeEventListener('abort', onOuterAbort);
     }
+  }
+
+  // Link the current tool request to the shared Stop button: abort the tool
+  // call's own controller whenever the user hits Stop.
+  function linkAbort(timer, ctrl, onOuterAbort) {
+    if (abortCtrl) abortCtrl.signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  async function runMultiSearch(tc) {
+    const queries = Array.isArray(tc.arguments && tc.arguments.queries)
+      ? (tc.arguments.queries || []).map((q) => String(q).trim()).filter(Boolean)
+      : [String((tc.arguments && tc.arguments.query) || '')].filter(Boolean);
+    if (!queries.length) {
+      tc.status = 'error'; tc.error = 'Empty query';
+      return JSON.stringify({ error: 'empty query' });
+    }
+    const engines = Array.isArray(tc.arguments && tc.arguments.engines)
+      ? (tc.arguments.engines || []).map((e) => String(e).trim()).filter(Boolean)
+      : [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000);
+    const onOuterAbort = () => ctrl.abort();
+    linkAbort(timer, ctrl, onOuterAbort);
+    try {
+      const res = await fetch(`${nebBase()}/api/v1/search/multi`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: nebHeaders(true),
+        body: JSON.stringify({ queries, engines, num_results: 5 }),
+      });
+      if (!res.ok) throw new Error(`gateway HTTP ${res.status}`);
+      const data = await res.json();
+      const results = (data.results || [])
+        .map((r) => ({ title: r.title || '', url: r.url || '', snippet: r.snippet || r.content || '' }))
+        .filter((r) => r.url);
+      tc.status = 'done';
+      tc.results = results.slice(0, 10).map((r) => ({ title: r.title, url: r.url, snippet: r.snippet }));
+      return JSON.stringify({
+        source: data.provider || 'multi',
+        results: tc.results.slice(0, 10).map((r) => ({
+          title: r.title, url: r.url, snippet: r.snippet.slice(0, 300),
+        })),
+      });
+    } catch (e) {
+      tc.status = 'error';
+      tc.error = e.name === 'AbortError' ? 'search timed out' : e.message;
+      return JSON.stringify({ error: tc.error });
+    } finally {
+      clearTimeout(timer);
+      if (abortCtrl) abortCtrl.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function runWebFetch(tc) {
+    const url = String((tc.arguments && tc.arguments.url) || '').trim();
+    if (!/^https?:\/\//i.test(url)) {
+      tc.status = 'error'; tc.error = 'Invalid URL';
+      return JSON.stringify({ error: 'invalid url' });
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    const onOuterAbort = () => ctrl.abort();
+    linkAbort(timer, ctrl, onOuterAbort);
+    try {
+      const res = await fetch(`${nebBase()}/api/v1/fetch`, {
+        method: 'POST', signal: ctrl.signal, headers: nebHeaders(true),
+        body: JSON.stringify({ url, max_chars: 6000 }),
+      });
+      if (!res.ok) throw new Error(`gateway HTTP ${res.status}`);
+      const data = await res.json();
+      tc.status = 'done';
+      tc.results = [{ title: data.url || url, url: data.url || url, snippet: (data.markdown || '').slice(0, 300) }];
+      return JSON.stringify({
+        url: data.url || url,
+        provider: data.provider || 'plain',
+        markdown: (data.markdown || '').slice(0, 6000),
+      });
+    } catch (e) {
+      tc.status = 'error';
+      tc.error = e.name === 'AbortError' ? 'fetch timed out' : e.message;
+      return JSON.stringify({ error: tc.error });
+    } finally {
+      clearTimeout(timer);
+      if (abortCtrl) abortCtrl.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function runMultiFetch(tc) {
+    const urls = Array.isArray(tc.arguments && tc.arguments.urls)
+      ? (tc.arguments.urls || []).map((u) => String(u).trim()).filter((u) => /^https?:\/\//i.test(u))
+      : [];
+    if (!urls.length) {
+      tc.status = 'error'; tc.error = 'No valid URLs';
+      return JSON.stringify({ error: 'no valid urls' });
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60000);
+    const onOuterAbort = () => ctrl.abort();
+    linkAbort(timer, ctrl, onOuterAbort);
+    try {
+      const res = await fetch(`${nebBase()}/api/v1/fetch/multi`, {
+        method: 'POST', signal: ctrl.signal, headers: nebHeaders(true),
+        body: JSON.stringify({ urls, max_chars: 6000 }),
+      });
+      if (!res.ok) throw new Error(`gateway HTTP ${res.status}`);
+      const data = await res.json();
+      const pages = (data || []).map((p) => ({
+        url: p.url || '',
+        provider: p.provider || 'plain',
+        markdown: (p.markdown || '').slice(0, 6000),
+        error: p.error || null,
+      }));
+      tc.status = 'done';
+      tc.results = pages.slice(0, 10).map((p) => ({ title: p.url, url: p.url, snippet: (p.markdown || '').slice(0, 200) }));
+      return JSON.stringify({ pages });
+    } catch (e) {
+      tc.status = 'error';
+      tc.error = e.name === 'AbortError' ? 'fetch timed out' : e.message;
+      return JSON.stringify({ error: tc.error });
+    } finally {
+      clearTimeout(timer);
+      if (abortCtrl) abortCtrl.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function runSandboxTool(tool, tc) {
+    const args = tc.arguments || {};
+    const payload = { tool, ...args };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 70000);
+    const onOuterAbort = () => ctrl.abort();
+    linkAbort(timer, ctrl, onOuterAbort);
+    try {
+      const res = await fetch(`${nebBase()}/api/v1/agent/sandbox`, {
+        method: 'POST', signal: ctrl.signal, headers: nebHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`sandbox HTTP ${res.status}`);
+      const data = await res.json();
+      tc.status = 'done';
+      tc.results = [{
+        title: tool === 'exec' ? (args.cmd || '').slice(0, 60)
+          : tool === 'fs_read' ? (args.path || '')
+          : tool === 'fs_list' ? ((data.path || '') + ' — ' + (data.entries ? data.entries.length + ' entries' : ''))
+          : tool === 'fs_search' ? ((data.hits || []).length + ' hits')
+          : (args.path || ''),
+        url: '',
+        snippet: sandboxSummary(tool, data),
+      }];
+      return JSON.stringify(data);
+    } catch (e) {
+      tc.status = 'error';
+      tc.error = e.name === 'AbortError' ? 'sandbox timed out' : e.message;
+      return JSON.stringify({ error: tc.error });
+    } finally {
+      clearTimeout(timer);
+      if (abortCtrl) abortCtrl.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  function sandboxSummary(tool, data) {
+    try {
+      if (tool === 'exec') {
+        const out = (data.stdout || '') + (data.stderr || '');
+        return `exit ${data.exit_code} · ${out.slice(0, 300)}`;
+      }
+      if (tool === 'fs_read') return (data.content || '').slice(0, 300);
+      if (tool === 'fs_list') {
+        return (data.entries || []).slice(0, 20)
+          .map((e) => (e.type === 'dir' ? `${e.name}/` : e.name)).join(', ');
+      }
+      if (tool === 'fs_search') {
+        return (data.hits || []).slice(0, 10)
+          .map((h) => `${h.file}:${h.line} ${h.text}`).join('\n').slice(0, 300);
+      }
+      return JSON.stringify(data).slice(0, 300);
+    } catch { return JSON.stringify(data).slice(0, 300); }
   }
 
   function lastUserMessageText(conv) {
@@ -1307,30 +1688,58 @@
   }
 
   function toolCardHtml(tc) {
-    const q = String((tc.arguments && (tc.arguments.query || tc.arguments.raw)) || '');
-    const name = tc.name === 'web_search' ? 'Web search' : (tc.name || 'Tool call');
+    const a = tc.arguments || {};
+    const q = String(a.query || a.raw || (a.queries && a.queries.join(', ')) || (a.cmd && a.cmd.slice(0, 60)) || (a.path || a.url || a.urls) || '');
+    const names = {
+      web_search: ['Web search', '🔎'],
+      web_search_multi: ['Multi search', '🌐'],
+      web_fetch: ['Fetch page', '📄'],
+      web_fetch_multi: ['Fetch pages', '📚'],
+      terminal: ['Terminal', '⌨️'],
+      file_list: ['List files', '📁'],
+      file_read: ['Read file', '📄'],
+      file_write: ['Write file', '✏️'],
+      file_search: ['Search files', '🔍'],
+    };
+    const [label, icon] = names[tc.name] || ['Tool call', '⚙'];
+    const isSearch = tc.name.startsWith('web_search');
+    const isFetch = tc.name.startsWith('web_fetch');
+    const isTerm = tc.name === 'terminal';
     let status;
     if (tc.status === 'error') status = `<span class="tool-status err">⚠ ${esc(tc.error || 'failed')}</span>`;
-    else if (tc.status === 'running') status = `<span class="tool-status run"><span class="thinking-spinner"></span> searching…</span>`;
-    else if (tc.status === 'done') status = `<span class="tool-status ok">✓ ${tc.results.length} result${tc.results.length === 1 ? '' : 's'}</span>`;
+    else if (tc.status === 'running') status = `<span class="tool-status run"><span class="thinking-spinner"></span> ${isTerm ? 'running…' : 'working…'}</span>`;
+    else if (tc.status === 'done') status = `<span class="tool-status ok">✓ ${isSearch ? tc.results.length + ' result' + (tc.results.length === 1 ? '' : 's') : isTerm ? (tc.exit_code === 0 ? 'exit 0' : 'exit ' + (tc.exit_code ?? '?')) : 'ok'}</span>`;
     else status = '<span class="tool-status">…</span>';
     let results = '';
-    if (tc.status === 'done' && tc.results.length) {
-      // http(s) links only — a malicious search hit could otherwise smuggle a
-      // `javascript:` URL into the page's context via the result <a href>.
-      results = `<div class="tool-results">${tc.results.slice(0, 8).map((r) => {
-        if (!/^https?:\/\//i.test(r.url)) return '';
-        return `<a class="tool-result" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">
-          <span class="tr-title">${esc(r.title || r.url)}</span>
-          <span class="tr-snippet">${esc((r.snippet || '').slice(0, 200))}</span>
-        </a>`;
-      }).join('')}</div>`;
+    if (tc.status === 'done' && tc.results && tc.results.length) {
+      if (isSearch) {
+        // http(s) links only — a malicious search hit could otherwise smuggle a
+        // `javascript:` URL into the page's context via the result <a href>.
+        results = `<div class="tool-results">${tc.results.slice(0, 8).map((r) => {
+          if (!/^https?:\/\//i.test(r.url)) return '';
+          return `<a class="tool-result" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">
+            <span class="tr-title">${esc(r.title || r.url)}</span>
+            <span class="tr-snippet">${esc((r.snippet || '').slice(0, 200))}</span>
+          </a>`;
+        }).join('')}</div>`;
+      } else if (isTerm || !isFetch) {
+        // Terminal / file tools: monospace output block.
+        results = `<div class="tool-results"><pre class="tool-term">${esc((tc.results[0].snippet || '').slice(0, 800))}</pre></div>`;
+      } else {
+        results = `<div class="tool-results">${tc.results.slice(0, 8).map((r) => {
+          if (!/^https?:\/\//i.test(r.url)) return '';
+          return `<a class="tool-result" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">
+            <span class="tr-title">${esc(r.title || r.url)}</span>
+            <span class="tr-snippet">${esc((r.snippet || '').slice(0, 200))}</span>
+          </a>`;
+        }).join('')}</div>`;
+      }
     }
     return `
     <div class="tool-card">
       <div class="tool-head">
-        <span class="tool-icon">🔎</span>
-        <span class="tool-name">${esc(name)}</span>
+        <span class="tool-icon">${icon}</span>
+        <span class="tool-name">${esc(label)}</span>
         ${q ? `<span class="tool-query">“${esc(q.slice(0, 60))}”</span>` : ''}
         ${status}
       </div>
@@ -1374,6 +1783,48 @@
     // calling renderMarkdown on the FULL content every frame — that was the
     // bottleneck making long responses crawl (O(n²) per chunk).
     if (streaming && el._streamInit) {
+      // Live reasoning: the reasoning deltas stream BEFORE content, but the
+      // thinking block only rendered on the first full rebuild — so the user
+      // saw nothing but a jumping cursor until the answer finished, then the
+      // whole chain-of-thought popped in AFTER the reply. Build the block on
+      // first reasoning bytes, then append deltas incrementally (no markdown,
+      // plain text, cheap per frame).
+      const reasoning = (m.reasoning || '').trim();
+      if (reasoning) {
+        let head = $('.thinking', el);
+        if (!head) {
+          const body = $('.msg-body', el);
+          if (body) {
+            head = document.createElement('div');
+            head.className = 'thinking open';
+            head.innerHTML = `
+              <button class="thinking-head">
+                <span class="thinking-spinner"></span>
+                <svg class="t-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+                Reasoning <span class="think-live">· live</span>
+              </button>
+              <div class="thinking-body"></div>`;
+            // Insert before the content bubble / tool cards so reasoning
+            // sits above the answer (matches the final render order).
+            const anchor = $('.msg-bubble:not([data-err])', body) || $('.tool-cards', body);
+            if (anchor) body.insertBefore(head, anchor);
+            else body.appendChild(head);
+          }
+        }
+        if (head) {
+          const tb = $('.thinking-body', head);
+          if (tb) {
+            const prevLen = el._reasoningLen || 0;
+            const newR = (m.reasoning || '').slice(prevLen);
+            if (newR) {
+              // Auto-open while streaming if the user hasn't collapsed it.
+              if (!m.reasoningCollapsed) head.classList.add('open');
+              tb.appendChild(document.createTextNode(newR));
+            }
+            el._reasoningLen = (m.reasoning || '').length;
+          }
+        }
+      }
       const bubble = $('.msg-bubble.md-raw', el);
       if (bubble) {
         const prev = el._contentLen || 0;
@@ -1392,6 +1843,7 @@
     // First render or stream-ended: build the full HTML (including markdown).
     el._streamInit = true;
     el._contentLen = (m.content || '').length;
+    el._reasoningLen = (m.reasoning || '').length;
     el.classList.toggle('msg-error', !!m.error && !m.content && !m.reasoning);
     const body = $('.msg-body', el);
     const tools = $('.msg-tools', el);
@@ -1782,8 +2234,27 @@
     const sm = $('#setSearchMode');
     if (sm) sm.value = s.searchMode || 'off';
     populateModelDatalist();
+    loadSkillsPanel();
     $('#settingsModal').hidden = false;
     requestAnimationFrame(() => $('#setBaseUrl').focus());
+  }
+
+  async function loadSkillsPanel() {
+    const el = $('#skillsList');
+    if (!el) return;
+    try {
+      const res = await fetch(`${nebBase()}/api/v1/skills`, { headers: nebHeaders(), signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const skills = data.skills || [];
+      if (!skills.length) { el.innerHTML = '<span class="models-hint">No skills installed.</span>'; return; }
+      el.innerHTML = skills.map((s) => `
+        <div class="skill-chip" title="${esc((s.description || '').slice(0, 160))}">
+          <span class="skill-ico">⚡</span><span>${esc(s.name)}</span>
+        </div>`).join('');
+    } catch {
+      el.innerHTML = '<span class="models-hint">Skills server unreachable.</span>';
+    }
   }
 
   function closeSettings() {
@@ -1872,6 +2343,7 @@
   /* ── Event wiring ────────────────────────────────────────────────── */
   function wireEvents() {
     $('#btnNewChat').addEventListener('click', newChat);
+    $('#btnAccount').addEventListener('click', openAuth);
     $('#btnHamburger').addEventListener('click', () => {
       $('#sidebar').classList.contains('open') ? closeSidebar() : openSidebar();
     });
