@@ -28,10 +28,11 @@ INFERNIX_URL = env("INFERNIX_URL", "http://127.0.0.1:8880")
 INFERNIX_API_KEY = env("INFERNIX_API_KEY", "")
 
 # ── Search ─────────────────────────────────────────────────────────────────
-SEARCHOS_URL = env("SEARCHOS_URL", "")          # e.g. http://127.0.0.1:8000
+SEARCHOS_URL = env("SEARCHOS_URL", "http://127.0.0.1:8000")
 SEARCHOS_API_KEY = env("SEARCHOS_API_KEY", "")
-PROXIFY_URL = env("PROXIFY_URL", "")            # e.g. http://127.0.0.1:8080 (proxy-orchestrator)
+PROXIFY_URL = env("PROXIFY_URL", "http://127.0.0.1:8080")  # proxify /fetch gateway
 SEARXNG_URL = env("SEARXNG_URL", "http://127.0.0.1:8082")
+SERXBOX_URL = env("SERXBOX_URL", "http://127.0.0.1:8015")  # agent sandbox (terminal + file explorer)
 SEARCH_TIMEOUT = env_int("SEARCH_TIMEOUT", 20)
 FETCH_TIMEOUT = env_int("FETCH_TIMEOUT", 35)
 

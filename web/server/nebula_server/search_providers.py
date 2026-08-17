@@ -2,15 +2,22 @@
 
 Priority chain for live search:
   1. SearchOS  — self-hosted local index + SearXNG fallback (best quality).
-  2. SearXNG   — direct JSON API fallback when SearchOS is unreachable.
+  2. Proxify   — anti-bot engine search (Google SERP / Yandex / Reddit) for
+     bot-walled engines when the model asks for a specific provider.
+  3. SearXNG   — direct JSON API fallback when SearchOS is unreachable.
 
 For full-page markdown fetch we prefer proxify (which bypasses bot walls and
 returns LLM-ready markdown), falling back to a plain HTTP read when neither
 proxify nor SearchOS's /v1/extract is available.
+
+The gateway exposes single-result `/api/v1/search` and `/api/v1/fetch`, plus
+parallel `/api/v1/search/multi` and `/api/v1/fetch/multi` used by the agentic
+tools so the model can fan out N searches and N fetches in one tool call.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -20,6 +27,13 @@ from . import config
 SEARCHOS_HEADERS = {"Accept": "application/json"}
 if config.SEARCHOS_API_KEY:
     SEARCHOS_HEADERS["Authorization"] = f"Bearer {config.SEARCHOS_API_KEY}"
+
+# Engine -> search URL (fetched through proxify for bot-wall bypass).
+PROXIFY_ENGINE_URLS = {
+    "google": "https://www.google.com/search?q={q}&num={n}",
+    "yandex": "https://yandex.com/search/?text={q}&num={n}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+}
 
 
 def _norm_result(r: dict[str, Any]) -> dict[str, Any]:
@@ -55,6 +69,93 @@ async def search(query: str, num_results: int = 8) -> dict[str, Any]:
         "provider": "none",
         "degraded": ["no search provider configured (set SEARCHOS_URL or SEARXNG_URL)"],
     }
+
+
+async def search_multi(
+    queries: list[str], engines: list[str] | None = None, num_results: int = 5
+) -> dict[str, Any]:
+    """Parallel search across engines (SearchOS + optional proxify engines).
+
+    Used by the agentic `web_search` tool so one tool call can cover a broad
+    query and provider-specific queries (google/yandex/reddit) in parallel.
+    """
+    engines = [e for e in (engines or []) if e in PROXIFY_ENGINE_URLS]
+    tasks = [search(q, num_results) for q in queries]
+    for eng in engines:
+        for q in queries:
+            tasks.append(_search_proxify_engine(eng, q, num_results))
+    results: list[dict[str, Any]] = []
+    degraded: list[str] = []
+    for fut in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(fut, BaseException):
+            degraded.append(str(fut))
+            continue
+        results.extend(fut.get("results", []))
+        degraded.extend(fut.get("degraded", []) or [])
+    seen: set[str] = set()
+    uniq = []
+    for r in results:
+        u = r.get("url")
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        uniq.append(r)
+    return {"results": uniq[: num_results * len(queries) * 2], "provider": "multi", "degraded": degraded[:10]}
+
+
+async def search_proxify(engine: str, query: str, num_results: int = 5) -> dict[str, Any]:
+    """Run a single provider search through proxify's anti-bot fetch."""
+    return await _search_proxify_engine(engine, query, num_results)
+
+
+async def _search_proxify_engine(engine: str, query: str, num_results: int) -> dict[str, Any]:
+    if engine not in PROXIFY_ENGINE_URLS:
+        raise ValueError(f"unknown search engine: {engine}")
+    if not config.PROXIFY_URL:
+        return {"results": [], "provider": "proxify", "degraded": [f"{engine}: proxify not configured"]}
+    url = PROXIFY_ENGINE_URLS[engine].format(q=query.replace(" ", "+"), n=num_results)
+    data = await _proxify_fetch(url, max_chars=60_000)
+    markdown = data.get("markdown") or ""
+    results = _parse_serp_markdown(markdown, engine)
+    if not results:
+        # proxify attaches parsed google_results to metadata when its SERP
+        # extractor fired.
+        meta = data.get("metadata") or {}
+        for r in meta.get("google_results") or []:
+            results.append(
+                {
+                    "title": r.get("title") or "",
+                    "url": r.get("url") or r.get("link") or "",
+                    "snippet": r.get("snippet") or r.get("description") or "",
+                    "source": engine,
+                }
+            )
+    return {"results": results[:num_results], "provider": f"proxify:{engine}", "degraded": []}
+
+
+def _parse_serp_markdown(markdown: str, engine: str) -> list[dict[str, Any]]:
+    """Naive SERP link extraction from proxify's cleaned markdown.
+
+    Proxify renders search pages to markdown as `[title](url)` link lines; we
+    peel those out as results. Good enough for grounding; the SearchOS path
+    remains the primary structured source.
+    """
+    import re
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in markdown.splitlines():
+        m = re.match(r"\s*\[([^\]]+)\]\((https?://[^)\s]+)\)\s*", line)
+        if not m:
+            continue
+        title, url = m.group(1), m.group(2)
+        if any(x in url for x in ("google.com/search", "/url?", "yandex.ru/clck", "yandex.com/search")):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        results.append({"title": title, "url": url, "snippet": "", "source": engine})
+    return results
 
 
 async def _search_searchos(query: str, num_results: int) -> dict[str, Any]:
@@ -111,7 +212,19 @@ async def fetch_url(url: str, max_chars: int = 6000) -> dict[str, Any]:
     return await _fetch_plain(url, max_chars)
 
 
-async def _fetch_proxify(url: str, max_chars: int) -> dict[str, Any]:
+async def fetch_multi(urls: list[str], max_chars: int = 6000) -> list[dict[str, Any]]:
+    """Parallel fetch of many URLs — one agentic tool call, N pages."""
+    results = await asyncio.gather(*[fetch_url(u, max_chars) for u in urls], return_exceptions=True)
+    out: list[dict[str, Any]] = []
+    for url, fut in zip(urls, results):
+        if isinstance(fut, BaseException):
+            out.append({"url": url, "markdown": "", "provider": "none", "error": str(fut)})
+        else:
+            out.append(fut)
+    return out
+
+
+async def _proxify_fetch(url: str, max_chars: int = 6000) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=config.FETCH_TIMEOUT, follow_redirects=True) as client:
         resp = await client.post(
             f"{config.PROXIFY_URL.rstrip('/')}/fetch",
@@ -120,11 +233,22 @@ async def _fetch_proxify(url: str, max_chars: int) -> dict[str, Any]:
         resp.raise_for_status()
         data = resp.json()
     if not data.get("success"):
-        raise RuntimeError(f"proxify failed: {data.get('status_code')}")
-    html = data.get("html") or ""
-    markdown = data.get("markdown") or _html_to_text(html)
+        raise RuntimeError(f"proxify failed: {data.get('status_code')} {data.get('error') or ''}")
     return {
-        "url": data.get("final_url") or url,
+        "url": data.get("final_url") or data.get("url") or url,
+        "html": data.get("html") or "",
+        "markdown": data.get("markdown") or "",
+        "metadata": data.get("metadata") or {},
+        "strategy_used": data.get("strategy_used"),
+        "status_code": data.get("status_code"),
+    }
+
+
+async def _fetch_proxify(url: str, max_chars: int) -> dict[str, Any]:
+    data = await _proxify_fetch(url, max_chars)
+    markdown = data.get("markdown") or _html_to_text(data.get("html") or "")
+    return {
+        "url": data.get("url") or url,
         "markdown": markdown[:max_chars],
         "provider": "proxify",
         "strategy": data.get("strategy_used"),

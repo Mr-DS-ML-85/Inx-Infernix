@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import chats, config, db, memory, search_providers, security, users
+from . import chats, config, db, memory, search_providers, security, skills, users
 
 app = FastAPI(title="Nebula Gateway", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -239,6 +239,16 @@ async def _search(
     return result
 
 
+async def _search_multi(req: Request):
+    body = await req.json()
+    queries = [str(q) for q in (body.get("queries") or []) if str(q).strip()]
+    if not queries:
+        raise HTTPException(status_code=400, detail="queries required")
+    engines = [str(e) for e in (body.get("engines") or [])]
+    num_results = int(body.get("num_results") or 5)
+    return await search_providers.search_multi(queries, engines, num_results)
+
+
 async def _fetch(req: Request):
     body = await req.json()
     url = str(body.get("url") or "")
@@ -249,6 +259,66 @@ async def _fetch(req: Request):
         return await search_providers.fetch_url(url, max_chars)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"fetch failed: {exc}")
+
+
+async def _fetch_multi(req: Request):
+    body = await req.json()
+    urls = [str(u) for u in (body.get("urls") or []) if str(u).startswith(("http://", "https://"))]
+    if not urls:
+        raise HTTPException(status_code=400, detail="urls must be http(s)")
+    max_chars = int(body.get("max_chars") or 6000)
+    return await search_providers.fetch_multi(urls, max_chars)
+
+
+async def _sandbox_proxy(req: Request):
+    """Proxy to the agent sandbox container (terminal + CLI file explorer).
+
+    Body: {tool: "exec"|"fs_list"|"fs_read"|"fs_write"|"fs_mkdir"|"fs_rm"|"fs_cp"|"fs_mv"|"fs_search", ...args}
+    The gateway holds the sandbox URL secret so the browser never talks to
+    the container directly.
+    """
+    body = await req.json()
+    tool = str(body.get("tool") or "")
+    if not tool:
+        raise HTTPException(status_code=400, detail="tool required")
+    base = config.SERXBOX_URL.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise HTTPException(status_code=503, detail="sandbox not configured")
+
+    map_tool = {
+        "exec": ("POST", "/exec"),
+        "fs_list": ("GET", "/fs/list"),
+        "fs_read": ("GET", "/fs/read"),
+        "fs_write": ("POST", "/fs/write"),
+        "fs_mkdir": ("POST", "/fs/mkdir"),
+        "fs_rm": ("POST", "/fs/rm"),
+        "fs_cp": ("POST", "/fs/cp"),
+        "fs_mv": ("POST", "/fs/mv"),
+        "fs_search": ("GET", "/fs/search"),
+    }
+    if tool not in map_tool:
+        raise HTTPException(status_code=400, detail=f"unknown tool: {tool}")
+    method, path = map_tool[tool]
+    params = {k: v for k, v in body.items() if k not in ("tool",)}
+    try:
+        timeout = httpx.Timeout(70.0, connect=4.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if method == "POST":
+                resp = await client.post(f"{base}{path}", json=params)
+            else:
+                resp = await client.get(f"{base}{path}", params=params)
+            if resp.status_code >= 400:
+                detail = "sandbox error"
+                try:
+                    detail = resp.json().get("detail") or detail
+                except Exception:
+                    pass
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+            return resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"sandbox unreachable: {exc}")
 
 
 # ── admin ───────────────────────────────────────────────────────────────
@@ -294,7 +364,10 @@ app.add_api_route("/api/v1/chats/{chat_id}", _chat_get, methods=["GET"])
 app.add_api_route("/api/v1/chats/{chat_id}", _chat_put, methods=["PUT"])
 app.add_api_route("/api/v1/chats/{chat_id}", _chat_delete, methods=["DELETE"])
 app.add_api_route("/api/v1/search", _search, methods=["GET"])
+app.add_api_route("/api/v1/search/multi", _search_multi, methods=["POST"])
 app.add_api_route("/api/v1/fetch", _fetch, methods=["POST"])
+app.add_api_route("/api/v1/fetch/multi", _fetch_multi, methods=["POST"])
+app.add_api_route("/api/v1/agent/sandbox", _sandbox_proxy, methods=["POST"])
 app.add_api_route("/api/v1/admin/users", _admin_users, methods=["GET"])
 app.add_api_route("/api/v1/admin/users/{user_id}", _admin_delete_user, methods=["DELETE"])
 
@@ -337,8 +410,18 @@ async def _relay_chat(req: Request, authorization: str | None = Header(None)):
                     )
             except Exception:
                 memory_hint = ""
-        if memory_hint:
-            messages = [{"role": "system", "content": memory_hint}] + messages
+
+    # Agent skills: inject the skill index always, and the full SKILL.md body
+    # of any skill whose triggers match the latest user message (progressive
+    # disclosure).
+    skill_hint = skills.build_skill_hint(_last_user_text(messages))
+    system_blocks = []
+    if memory_hint:
+        system_blocks.append(memory_hint)
+    if skill_hint:
+        system_blocks.append(skill_hint)
+    if system_blocks:
+        messages = [{"role": "system", "content": "\n\n".join(system_blocks)}] + messages
 
     payload = {**body, "messages": messages}
     url = f"{config.INFERNIX_URL.rstrip('/')}/v1/chat/completions"
@@ -401,6 +484,39 @@ async def _relay_chat(req: Request, authorization: str | None = Header(None)):
         return result
 
 
+async def _relay_models():
+    """Passthrough of the upstream /v1/models so the UI model picker works."""
+    url = f"{config.INFERNIX_URL.rstrip('/')}/v1/models"
+    headers = {}
+    if config.INFERNIX_API_KEY:
+        headers["Authorization"] = f"Bearer {config.INFERNIX_API_KEY}"
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        resp = await client.get(url, headers=headers)
+        if not resp.is_success:
+            raise HTTPException(status_code=resp.status_code, detail=f"upstream /v1/models HTTP {resp.status_code}")
+        return resp.json()
+
+
+def _last_user_text(messages: list) -> str:
+    for m in reversed(messages or []):
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                parts = [
+                    p.get("text") or ""
+                    for p in c
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ]
+                return "".join(parts)
+    return ""
+
+
+async def _skills_endpoint() -> dict:
+    return {"skills": skills.list_skills()}
+
+
 def _extract_reply(result: dict[str, Any]) -> tuple[str | None, str | None]:
     choice = (result.get("choices") or [{}])[0]
     content = None
@@ -447,7 +563,7 @@ async def _post_turn(user, body, memory_hint, collected, reply=None) -> None:
         chat.setdefault("title", title)
         await chats.update_chat(user["id"], chat_id, messages=messages)
     else:
-        await chats.create_chat(user["id"], title=title[:1] == "N" and title or title, messages=messages)
+        await chats.create_chat(user["id"], title=title, messages=messages)
     # Record the user's statement into engine-native LTM. No hardcoded fact
     # patterns or "remember that" keywords: the engine handles salience,
     # lineage, and dedup; recall is what it's built for.
@@ -457,6 +573,12 @@ async def _post_turn(user, body, memory_hint, collected, reply=None) -> None:
         except Exception:
             pass
 
+
+# ── OpenAI-compatible relay routes (registered after handlers are defined,
+# and BEFORE the catch-all static mount so they are matched first) ─────────
+app.add_api_route("/v1/chat/completions", _relay_chat, methods=["POST"])
+app.add_api_route("/v1/models", _relay_models, methods=["GET"])
+app.add_api_route("/api/v1/skills", _skills_endpoint, methods=["GET"])
 
 # Static files (index.html, app.js, styles.css) served under their real
 # paths. Mounted LAST so explicit API routes above always win; unknown paths

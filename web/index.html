@@ -85,7 +85,7 @@
           </svg>
         </div>
         <h1>How can I help you today?</h1>
-        <p class="welcome-sub">Connected to your OpenAI-compatible server · <span id="welcomeEndpoint">—</span></p>
+        <p class="welcome-sub">Nebula — your self-improving agent with memory, search, and a sandbox terminal · <span id="welcomeEndpoint">—</span></p>
         <div class="api-warning" id="apiWarning" hidden role="alert"></div>
 
         <div class="suggestions" id="suggestions">
@@ -233,6 +233,15 @@
             <span class="models-hint" id="searxngHint"></span>
           </div>
           <p class="field-hint">Any public or self-hosted SearXNG. Enable JSON in its settings (<code>search.formats: ["html", "json"]</code>) and run it with <code>--enable-json</code>, or start it with <code>SEARXNG_SETTINGS</code> allowing your origin. If the browser blocks the fetch (CORS), a tiny local proxy that prefixes <code>/search?format=json</code> fixes it.</p>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>Nebula skills</h3>
+        <div class="field">
+          <label>Installed agent skills</label>
+          <p class="field-hint">Nebula is a complete agent: skills are injected into context automatically when your message matches them (progressive disclosure).</p>
+          <div id="skillsList" class="skills-list"><span class="models-hint">Loading…</span></div>
         </div>
       </section>
 
