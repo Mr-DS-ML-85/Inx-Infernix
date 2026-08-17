@@ -1,0 +1,12 @@
+use_default_settings: true
+general:
+  instance_name: "Nebula Search"
+  debug: false
+search:
+  formats:
+    - html
+    - json
+server:
+  secret_key: "nebula-searxng-test-secret"
+  limiter: false
+  public_instance: false

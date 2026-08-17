@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nebula — OpenAI-Compatible Chat</title>
+<meta name="description" content="A glossy, night-blue chat interface for any OpenAI-compatible API.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%2307122a'/%3E%3Cpath d='M16 5l2.6 8.4L27 16l-8.4 2.6L16 27l-2.6-8.4L5 16l8.4-2.6z' fill='url(%23g)'/%3E%3C/svg%3E">  <link rel="stylesheet" href="styles.css?v=5">
+</head>
+<body>
+<div class="aurora" aria-hidden="true">
+  <div class="orb orb-1"></div>
+  <div class="orb orb-2"></div>
+  <div class="orb orb-3"></div>
+</div>
+
+<div class="app" id="app">
+
+  <!-- ══════════════ SIDEBAR ══════════════ -->
+  <aside class="sidebar" id="sidebar" aria-label="Conversations">
+    <div class="sidebar-head">
+      <button class="btn-new-chat" id="btnNewChat" title="New chat (Ctrl+N)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>New chat</span>
+      </button>
+    </div>
+
+    <div class="sidebar-search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input type="text" id="chatSearch" placeholder="Search chats…" autocomplete="off" spellcheck="false">
+    </div>
+
+    <nav class="conv-list" id="convList" aria-label="Chat history"></nav>
+
+    <div class="sidebar-foot">
+      <div class="server-status" id="serverStatus" title="Server health">
+        <span class="status-dot"></span>
+        <span class="status-text" id="statusText">Checking server…</span>
+      </div>
+      <button class="btn-icon-wide" id="btnAccount" title="Account &amp; memory">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span id="accountLabel">Sign in</span>
+      </button>
+      <button class="btn-icon-wide" id="btnSettings" title="Settings (Ctrl+Shift+S)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Settings</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="scrim" id="scrim" aria-hidden="true"></div>
+
+  <!-- ══════════════ MAIN ══════════════ -->
+  <main class="main">
+    <header class="topbar">
+      <button class="btn-icon btn-hamburger" id="btnHamburger" title="Menu" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+
+      <div class="model-picker" id="modelPicker">
+        <svg class="model-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+        <select id="modelSelect" aria-label="Model" title="Model"></select>
+        <span class="chevron"></span>
+      </div>
+
+      <div class="topbar-right">
+        <div class="model-badge" id="modelBadge" hidden>
+          <span id="modelBadgeText"></span>
+        </div>
+        <button class="btn-icon" id="btnRegenerate" title="Regenerate last response" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+        </button>
+        <button class="btn-icon" id="btnShare" title="Copy conversation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Chat thread -->
+    <section class="thread" id="thread" aria-live="polite">
+      <div class="welcome" id="welcome">
+        <div class="welcome-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>
+          </svg>
+        </div>
+        <h1>How can I help you today?</h1>
+        <p class="welcome-sub">Connected to your OpenAI-compatible server · <span id="welcomeEndpoint">—</span></p>
+        <div class="api-warning" id="apiWarning" hidden role="alert"></div>
+
+        <div class="suggestions" id="suggestions">
+          <button class="suggestion-chip" data-prompt="Explain the difference between speculative decoding and beam search in plain terms.">
+            <span class="chip-ico">⚡</span><span class="chip-txt">Explain speculative decoding</span>
+          </button>
+          <button class="suggestion-chip" data-prompt="Write a Python script that downloads a GGUF model and runs a tiny inference loop with it.">
+            <span class="chip-ico">🐍</span><span class="chip-txt">Python + GGUF quickstart</span>
+          </button>
+          <button class="suggestion-chip" data-prompt="Summarize the key ideas in the paper 'Attention Is All You Need'.">
+            <span class="chip-ico">📄</span><span class="chip-txt">Summarize a paper</span>
+          </button>
+          <button class="suggestion-chip" data-prompt="Give me a Rust function that efficiently measures DRAM bandwidth, with inline comments.">
+            <span class="chip-ico">🦀</span><span class="chip-txt">Rust bandwidth benchmark</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="messages" class="messages"></div>
+    </section>
+
+    <!-- Composer -->
+    <footer class="composer-wrap">
+      <div class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Message your model…  (Enter to send, Shift+Enter for a new line)" autocomplete="off" spellcheck="false"></textarea>
+        <div class="composer-actions">
+          <div class="composer-meta" id="composerMeta"></div>
+          <button class="btn-icon btn-search-toggle" id="btnSearchToggle" title="Web search off" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"/></svg>
+          </button>
+          <button class="btn-send" id="btnSend" title="Send (Enter)" disabled>
+            <svg class="ico-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4 20-7z"/></svg>
+            <svg class="ico-stop" viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+          </button>
+        </div>
+      </div>
+      <p class="composer-hint">Nebula talks to any OpenAI-compatible API. Responses are generated locally by your server — nothing leaves your machine.</p>
+    </footer>
+  </main>
+</div>
+
+<!-- ══════════════ SETTINGS MODAL ══════════════ -->
+<div class="modal-backdrop" id="settingsModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-head">
+      <h2 id="settingsTitle">Settings</h2>
+      <button class="btn-icon" id="btnCloseSettings" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <section class="settings-section">
+        <h3>Server</h3>
+        <div class="field">
+          <label for="setBaseUrl">Base URL</label>
+          <input type="text" id="setBaseUrl" placeholder="http://127.0.0.1:8000" spellcheck="false">
+          <p class="field-hint">Any OpenAI-compatible endpoint. e.g. <code>http://127.0.0.1:8000</code>, <code>http://localhost:11434/v1</code> (Ollama), <code>https://api.openai.com/v1</code>.</p>
+        </div>
+        <div class="field">
+          <label for="setApiKey">API key <span class="opt">optional</span></label>
+          <div class="secret-row">
+            <input type="password" id="setApiKey" placeholder="sk-…" autocomplete="off" spellcheck="false">
+            <button class="btn-icon" id="btnToggleKey" title="Show / hide" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <p class="field-hint">Sent as <code>Authorization: Bearer …</code>. Leave empty for local servers without auth.</p>
+        </div>
+        <div class="field">
+          <label for="setModel">Model</label>
+          <input type="text" id="setModel" placeholder="auto" list="modelList" spellcheck="false">
+          <datalist id="modelList"></datalist>
+          <p class="field-hint">Leave <code>auto</code> to use the first model reported by <code>/v1/models</code>.</p>
+        </div>
+        <div class="field">
+          <button class="btn-secondary" id="btnRefreshModels">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            Fetch models
+          </button>
+          <span class="models-hint" id="modelsHint"></span>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>System prompt</h3>
+        <div class="field">
+          <textarea id="setSystemPrompt" rows="3" placeholder="You are a helpful assistant." spellcheck="false"></textarea>
+          <p class="field-hint">Prepended to every new conversation in this chat.</p>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>Sampling</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label for="setTemperature">Temperature <span class="val" id="valTemperature">0.7</span></label>
+            <input type="range" id="setTemperature" min="0" max="2" step="0.05" value="0.7">
+          </div>
+          <div class="field">
+            <label for="setMaxTokens">Max tokens <span class="val" id="valMaxTokens">2048</span></label>
+            <input type="range" id="setMaxTokens" min="16" max="8192" step="16" value="2048">
+            <p class="field-hint">Higher values let the model generate longer responses but also increase latency. 2048 is a good balance for most queries.</p>
+          </div>
+          <div class="field">
+            <label for="setTopP">Top-P <span class="val" id="valTopP">1.0</span></label>
+            <input type="range" id="setTopP" min="0" max="1" step="0.01" value="1.0">
+          </div>
+          <div class="field">
+            <label for="setTopK">Top-K <span class="val" id="valTopK">0</span></label>
+            <input type="range" id="setTopK" min="0" max="200" step="1" value="0">
+          </div>
+          <div class="field">
+            <label for="setRepeat">Repeat penalty <span class="val" id="valRepeat">1.0</span></label>
+            <input type="range" id="setRepeat" min="1" max="2" step="0.01" value="1.0">
+          </div>
+          <div class="field">
+            <label for="setSeed">Seed <span class="val" id="valSeed">random</span></label>
+            <input type="range" id="setSeed" min="-1" max="9999" step="1" value="-1">
+          </div>
+        </div>
+        <div class="field toggle-row">
+          <label for="setStream">Stream tokens</label>
+          <label class="switch"><input type="checkbox" id="setStream" checked><span class="slider"></span></label>
+          <p class="field-hint">Streaming delivers tokens as they're generated; disable for a single response object.</p>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>Web search</h3>
+        <div class="field">
+          <label for="setSearchMode">Web search mode</label>
+          <select id="setSearchMode" class="field-select">
+            <option value="off">Off — no web search (default)</option>
+            <option value="auto">Auto — AI decides when to search</option>
+            <option value="on">Always on — pre-searches every message</option>
+          </select>
+          <p class="field-hint">Gives the model a <code>web_search</code> tool backed by your SearXNG instance. <strong>Off</strong> (default) skips web search entirely. <strong>Auto</strong> lets the model decide. <strong>Always on</strong> manually injects search results before every answer. Can be overridden per message from the composer (🌐 button).</p>
+        </div>
+        <div class="field">
+          <label for="setSearxngUrl">SearXNG instance</label>
+          <input type="text" id="setSearxngUrl" placeholder="http://127.0.0.1:8080" spellcheck="false">
+          <div class="field-row">
+            <button class="btn-secondary" id="btnTestSearch" type="button">Test connection</button>
+            <span class="models-hint" id="searxngHint"></span>
+          </div>
+          <p class="field-hint">Any public or self-hosted SearXNG. Enable JSON in its settings (<code>search.formats: ["html", "json"]</code>) and run it with <code>--enable-json</code>, or start it with <code>SEARXNG_SETTINGS</code> allowing your origin. If the browser blocks the fetch (CORS), a tiny local proxy that prefixes <code>/search?format=json</code> fixes it.</p>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>Danger zone</h3>
+        <div class="field">
+          <button class="btn-danger" id="btnWipe">Clear all conversations</button>
+          <span class="models-hint">Deletes every chat stored in this browser.</span>
+        </div>
+      </section>
+    </div>
+
+    <div class="modal-foot">
+      <button class="btn-secondary" id="btnCancelSettings">Cancel</button>
+      <button class="btn-primary" id="btnSaveSettings">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- ══════════════ ACCOUNT / AUTH MODAL ══════════════ -->
+<div class="modal-backdrop" id="authModal" hidden>
+  <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="modal-head">
+      <h2 id="authTitle">Account</h2>
+      <button class="btn-icon" id="btnCloseAuth" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body" id="authBody"></div>
+
+    <div class="modal-foot" id="authFoot"></div>
+  </div>
+</div>
+
+<!-- ══════════════ MEMORY MODAL ══════════════ -->
+<div class="modal-backdrop" id="memoryModal" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="memoryTitle">
+    <div class="modal-head">
+      <h2 id="memoryTitle">My memory</h2>
+      <button class="btn-icon" id="btnCloseMemory" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="field-hint">Personal memories are stored per-account in StrikeDB. Nebula recalls them automatically at the start of each reply so you never have to repeat yourself.</p>
+      <div class="mem-add-row">
+        <input type="text" id="memNewText" placeholder="Add a memory… (e.g. “I prefer concise answers”)" spellcheck="false">
+        <button class="btn-secondary" id="btnMemAdd" type="button">Add</button>
+      </div>
+      <div id="memList" class="mem-list"></div>
+      <p class="field-hint" id="memHint">Loading…</p>
+    </div>
+    <div class="modal-foot">
+      <span class="models-hint" id="memCount"></span>
+      <button class="btn-secondary" id="btnMemRefresh" type="button">Refresh</button>
+      <button class="btn-primary" id="btnMemClose">Done</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js?v=6"></script>
+</body>
+</html>

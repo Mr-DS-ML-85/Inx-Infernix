@@ -25,3 +25,17 @@
 *.qdstrm
 *.sqlite
 .aider*
+
+# Secrets
+.secret_key
+*.secret_key
+.webui_secret_key
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.*
+!.env.example
