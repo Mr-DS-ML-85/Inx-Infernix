@@ -144,12 +144,16 @@ impl Sampler {
         let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         for &t in window { *counts.entry(t).or_insert(0) += 1; }
 
+        // NEW-034 fix: a penalty < 1.0 INCREASES penalized logits (repetition
+        // boosting). llama.cpp and vLLM both clamp to >= 1.0.
+        let rep_penalty = self.repetition_penalty.max(1.0);
+        let no_rep = rep_penalty == 1.0;
         for (&tok, &cnt) in &counts {
             let idx = tok as usize;
             if idx >= logits.len() { continue; }
             if !no_rep {
-                if logits[idx] > 0.0 { logits[idx] /= self.repetition_penalty; }
-                else { logits[idx] *= self.repetition_penalty; }
+                if logits[idx] > 0.0 { logits[idx] /= rep_penalty; }
+                else { logits[idx] *= rep_penalty; }
             }
             if !no_freq {
                 logits[idx] -= self.frequency_penalty * cnt as f32 + self.presence_penalty;

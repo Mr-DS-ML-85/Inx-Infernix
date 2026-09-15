@@ -66,8 +66,18 @@ impl Scheduler {
         }
 
         // 2. Preempt if VRAM tight (swap out the last running sequence)
+        //
+        // NEW-005 fix: preemption used to leave the victim's blocks allocated
+        // while step 4 below handed it a FRESH set on swap-in — a full block-set
+        // leak per preemption that could stall the allocator forever under load.
+        // The victim's KV is lost on swap-out (state is re-prefilled on return,
+        // matching the "swap" contract documented on SequenceState), so the
+        // honest bookkeeping is to free the blocks at swap-out time.
         while allocator.free_blocks() == 0 && !self.running.is_empty() {
-            let victim = self.running.pop_back().unwrap();
+            let mut victim = self.running.pop_back().unwrap();
+            allocator.free(&victim.block_table);
+            victim.block_table.clear();
+            victim.state = SequenceState::Swapped;
             self.swapped.push_front(victim);
         }
 

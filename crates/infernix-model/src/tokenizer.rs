@@ -527,8 +527,14 @@ impl SpmTokenizer {
         token_types: Option<Vec<i32>>,
         unk_id: Option<u32>,
     ) -> Self {
-        assert_eq!(tokens.len(), scores.len(),
-                   "SPM: tokens/scores length mismatch ({}, {})", tokens.len(), scores.len());
+        // NEW-061 fix: a crafted GGUF with mismatched tokens/scores arrays used
+        // to abort the process via assert_eq!. Truncate to the shorter array
+        // instead — extra entries in either are meaningless anyway.
+        let n = tokens.len().min(scores.len());
+        let mut tokens = tokens;
+        let mut scores = scores;
+        tokens.truncate(n);
+        scores.truncate(n);
 
         let mut text_to_id = HashMap::with_capacity(tokens.len());
         for (id, tok) in tokens.iter().enumerate() {
@@ -540,8 +546,11 @@ impl SpmTokenizer {
         let mut byte_to_id: [Option<u32>; 256] = [None; 256];
         if let Some(tt) = &token_types {
             for (id, &ty) in tt.iter().enumerate() {
+                // NEW-061 fix: token_types can be longer/shorter than tokens in a
+                // crafted file; index safely instead of panicking.
+                let Some(tok) = tokens.get(id) else { continue };
                 if ty == 6 {
-                    if let Some(b) = spm_parse_byte_token(&tokens[id]) {
+                    if let Some(b) = spm_parse_byte_token(&tok) {
                         byte_to_id[b as usize] = Some(id as u32);
                     }
                 }

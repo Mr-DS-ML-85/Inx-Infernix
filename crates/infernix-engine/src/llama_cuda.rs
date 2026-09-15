@@ -248,6 +248,7 @@ struct LayerWeights {
 ///   z = [0, d_inner) | xBC = [d_inner, d_inner+conv_dim) | dt = [.., +n_head)
 /// conv output layout (conv_dim = d_inner + 2·n_group·d_state):
 ///   x = [0, d_inner) | B = [d_inner, +n_group·d_state) | C = [.., +n_group·d_state)
+#[cfg(feature = "cuda")]
 struct MambaWeights {
     ssm_in: QWeight,            // [d_in_proj rows × hidden cols]
     ssm_out: QWeight,           // [hidden rows × d_inner cols]
@@ -268,6 +269,7 @@ struct MambaWeights {
 }
 
 /// One quantized 2D weight (raw GGUF bytes on device).
+#[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub(crate) struct QWeight {
     buf: CudaSlice<u8>,
@@ -639,6 +641,7 @@ fn mem_available_bytes() -> Option<u64> {
 /// `MemAvailable` shrinks as each expert tensor is copied in, this naturally
 /// trips before the cumulative ~20 GB load exhausts memory. No-op where
 /// `/proc/meminfo` is unavailable.
+#[cfg(feature = "cuda")]
 fn preflight_owned_alloc(need: usize, name: &str) -> Result<()> {
     const SAFETY_MARGIN: u64 = 1024 * 1024 * 1024; // 1 GiB headroom for OS/GPU/KV
     if let Some(avail) = mem_available_bytes() {
@@ -830,6 +833,7 @@ pub struct MoeGroupScratch {
 
 /// 3D expert-batched weight: n_expert slabs of [rows × cols] laid out
 /// contiguously exactly as stored in the GGUF (slab e at byte e*expert_stride).
+#[cfg(feature = "cuda")]
 pub(crate) struct QWeight3D {
     buf: CudaSlice<u8>,
     rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
@@ -838,6 +842,7 @@ pub(crate) struct QWeight3D {
 
 /// MoE FFN (llama.cpp build_moe_ffn, OLMoE flavor: softmax over all experts →
 /// top-k → weights NOT renormalized).
+#[cfg(feature = "cuda")]
 struct MoeFfn {
     gate_inp: CudaSlice<f32>,   // router [n_expert rows × hidden cols], f32
     n_expert: usize,
@@ -935,6 +940,7 @@ pub(crate) struct HostQWeight2D {
 /// This is what `--cpu-moe-f` produces, and what GGUF files store natively
 /// (`blk.N.ffn_{up,down,gate,gate_up}_exps`). Maps 1:1 to llama.cpp's
 /// `LLM_FFN_EXPS_REGEX` `\\.ffn_(up|down|gate|gate_up)_(ch|)exps`.
+#[cfg(feature = "cuda")]
 struct MoeFfnCpuFused {
     gate_inp: CudaSlice<f32>,   // router stays on GPU (small, hot — no offload win)
     n_expert: usize,
@@ -948,6 +954,7 @@ struct MoeFfnCpuFused {
 /// This is the vLLM CPU-offload shape (`mlp.experts.E.{gate,up,down}_proj`),
 /// produced by `--cpu-moe` when the source format is per-expert (HF safetensors)
 /// OR on demand when the user wants per-expert compute dispatch on a GGUF.
+#[cfg(feature = "cuda")]
 struct MoeFfnCpuPerExpert {
     gate_inp: CudaSlice<f32>,
     n_expert: usize,
@@ -957,6 +964,7 @@ struct MoeFfnCpuPerExpert {
     down: Vec<HostQWeight2D>,
 }
 
+#[cfg(feature = "cuda")]
 struct DenseFfn { gate: QWeight, up: QWeight, down: QWeight }
 
 /// Columns the batched prefill path processes per forward call.
@@ -1181,6 +1189,7 @@ struct PrefillBatch {
     pos: CudaSlice<i32>,
 }
 
+#[cfg(feature = "cuda")]
 enum FfnKind {
     Dense(DenseFfn),
     Moe(MoeFfn),
@@ -13725,6 +13734,13 @@ impl LlamaGpuModel {
         let start = std::time::Instant::now();
         let hidden_dim = self.spec.hidden_size;
         let mut all_tokens = tokens.to_vec();
+
+        // NEW-039 fix: `max_tokens: 0` must return zero completion tokens. The
+        // first token used to be drawn from the prefill logits unconditionally,
+        // so even a 0 budget produced one token (contract violation).
+        if max_new_tokens == 0 {
+            return Ok(all_tokens);
+        }
 
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
             eprintln!("  [GEN] generate: input_tokens={} max_new={}", tokens.len(), max_new_tokens);

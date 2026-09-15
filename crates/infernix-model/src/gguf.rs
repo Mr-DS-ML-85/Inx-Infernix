@@ -756,15 +756,26 @@ fn tensor_byte_size(ggml_type: u32, n_elements: usize) -> Option<usize> {
         GGML_TYPE_Q4_K => (256, 144),
         GGML_TYPE_Q5_K => (256, 176),
         GGML_TYPE_Q6_K => (256, 210),
-        GGML_TYPE_Q8_K => (256, 352),
-        GGML_TYPE_IQ2_XXS => (256, 56),
-        GGML_TYPE_IQ2_XS => (256, 64),
-        GGML_TYPE_IQ3_XXS => (256, 72),
-        GGML_TYPE_IQ1_S => (256, 56),
-        GGML_TYPE_IQ4_NL => (32, 32),
-        GGML_TYPE_IQ3_S => (256, 80),
-        GGML_TYPE_IQ2_S => (256, 64),
-        GGML_TYPE_IQ4_XS => (256, 68),
+        // NEW-027 fix: sizes below now match the real GGML structs
+        // (ggml-common.h static_asserts, QK_K=256), transcribed 2026-09-15.
+        // Q8_K: 4 (f32 d) + 256 (qs i8) + 16*2 (bsums i16) = 292
+        GGML_TYPE_Q8_K => (256, 292),
+        // IQ2_XXS: 2 (f16 d) + 256/8*2 (qs u16) = 2 + 64 = 66
+        GGML_TYPE_IQ2_XXS => (256, 66),
+        // IQ2_XS: 2 + 64 + 8 (scales) = 74
+        GGML_TYPE_IQ2_XS => (256, 74),
+        // IQ3_XXS: 2 + 3*256/8 (qs) = 2 + 96 = 98
+        GGML_TYPE_IQ3_XXS => (256, 98),
+        // IQ1_S: 2 + 256/8 (qs) + 256/32*2 (qh u16) = 2 + 32 + 16 = 50
+        GGML_TYPE_IQ1_S => (256, 50),
+        // IQ4_NL: QK4_NL=32: 2 (f16 d) + 32/2 (qs) = 18
+        GGML_TYPE_IQ4_NL => (32, 18),
+        // IQ3_S: 2 + 64 (qs) + 8 (qh) + 32 (signs) + 4 (scales IQ3S_N_SCALE=QK_K/64) = 110
+        GGML_TYPE_IQ3_S => (256, 110),
+        // IQ2_S: 2 + 64 (qs QK_K/4) + 8 (qh QK_K/32) + 8 (scales QK_K/32) = 82
+        GGML_TYPE_IQ2_S => (256, 82),
+        // IQ4_XS: 2 + 2 (scales_h u16) + 4 (scales_l QK_K/64) + 128 (qs QK_K/2) = 136
+        GGML_TYPE_IQ4_XS => (256, 136),
         _ => return None,
     };
 

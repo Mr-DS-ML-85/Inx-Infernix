@@ -99,9 +99,14 @@ impl NGramSpeculator {
         }
         self.stats.total_accepted += accepted;
 
-        // Add all accepted tokens + the correct target token to history
-        for tok in &target_tokens[..=accepted.min(target_tokens.len() - 1)] {
-            self.history.push(*tok);
+        // Add all accepted tokens + the correct target token to history.
+        // NEW-033 fix: the old `..=accepted.min(target_tokens.len() - 1)`
+        // evaluated `len() - 1` unconditionally — an empty target slice wrapped
+        // to usize::MAX and OOB-panicked.
+        if !target_tokens.is_empty() {
+            for tok in &target_tokens[..=accepted.min(target_tokens.len() - 1)] {
+                self.history.push(*tok);
+            }
         }
 
         accepted

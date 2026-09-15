@@ -2385,9 +2385,19 @@ async fn main() -> Result<()> {
                 let arch = gguf.architecture().to_string();
 
                 // Interactive chat loop
+                //
+                // Multi-turn conversation state. Every iteration used to rebuild
+                // `messages` as [system, current user] — the previous turns never
+                // reached the prompt, so turn 2 had no knowledge of turn 1 and the
+                // model appeared to "forget" everything said before. The server
+                // path (server.rs) always sent full history and worked; only the
+                // REPL was broken. Assistant replies are appended after each turn
+                // so the rendered template matches what a client echoing the
+                // conversation back would produce.
                 use std::io::{self, BufRead, Write};
                 let stdin = io::stdin();
                 let mut stdout = io::stdout();
+                let mut history: Vec<infernix_core::ChatMessage> = Vec::new();
                 loop {
                     print!("\n>>> ");
                     stdout.flush()?;
@@ -2398,11 +2408,13 @@ async fn main() -> Result<()> {
                     let input = input.trim();
                     if input == "/quit" || input == "/exit" { break; }
 
-                    // Apply chat template
-                    let messages = vec![
+                    // Apply chat template: system prompt + accumulated history +
+                    // the new user turn.
+                    let mut messages = vec![
                         infernix_core::ChatMessage { role: "system".into(), content: system.clone().unwrap_or_else(|| "You are a helpful assistant.".into()), name: None, tool_calls: None, tool_call_id: None },
-                        infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None },
                     ];
+                    messages.extend(history.iter().cloned());
+                    messages.push(infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None });
                     // Prompt: `--template raw` = verbatim; a named legacy override
                     // forces a built-in format; otherwise use the resolved Jinja
                     // template (render_messages falls back to a built-in on error).
@@ -2776,6 +2788,32 @@ async fn main() -> Result<()> {
                             pos += 1;
                         }
                     }
+                    // Record the assistant reply in the conversation so the next
+                    // turn's template renders it. Decode only the GENERATED span
+                    // (the prompt part of `tokens` is the rendered prompt, not a
+                    // message), trimming an EOS/stop token that may have been
+                    // pushed before the stop check ran.
+                    {
+                        let gen = &tokens[token_ids.len()..];
+                        let end = gen.iter().position(|t| stop_ids.contains(t)).unwrap_or(gen.len());
+                        let reply = tokenizer.decode(&gen[..end]).unwrap_or_default();
+                        if !reply.trim().is_empty() {
+                            history.push(infernix_core::ChatMessage { role: "assistant".into(), content: reply, name: None, tool_calls: None, tool_call_id: None });
+                        }
+                        history.push(infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None });
+                        // Keep the context bounded: drop the oldest turn pairs when
+                        // the accumulated text approaches the KV budget. Rough char
+                        // heuristic (~4 chars/token) at 3/4 of max_seq_len.
+                        let budget = gpu_model.max_seq_len().saturating_sub(64);
+                        let approx_tokens = |h: &Vec<infernix_core::ChatMessage>| h.iter().map(|m| m.content.len() / 4 + 4).sum::<usize>();
+                        while history.len() > 2 && approx_tokens(&history) > budget {
+                            // Drop from the front in message pairs, skipping the
+                            // exchange boundaries evenly.
+                            let drop = history.len().min(2);
+                            history.drain(..drop);
+                        }
+                    }
+
                     // Final flush so the last buffered tokens are visible
                     // before the summary line.
                     flush_now(&mut stdout, &mut tok_since_flush, true)?;

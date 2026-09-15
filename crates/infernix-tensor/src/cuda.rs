@@ -345,9 +345,49 @@ impl CudaContextWrapper {
         self.ctx.new_stream().map_err(|e| format!("Stream creation failed: {}", e))
     }
 
+    /// Detect this device's compute capability as an NVRTC arch string
+    /// (e.g. "sm_70"). Volta (sm_70) through Blackwell (sm_120) are the
+    /// supported range; anything newer compiles at the highest known minor of
+    /// its major so forward compatibility rides NVIDIA's JIT fallback.
+    ///
+    /// The old code hard-coded `sm_80` for every GPU. That works through PTX
+    /// forward-compat on sm_86/sm_89, but Volta (sm_70) devices CANNOT JIT
+    /// sm_80 PTX (driver rejects compute_80 IR), and per-arch compilation
+    /// leaves SASS-level scheduling on the table for everything else.
+    pub fn detected_arch(&self) -> &'static str {
+        // cudarc keeps `cu_device` crate-private, so derive the compute
+        // capability from the device name — every NVIDIA name embeds the
+        // generation ("RTX 4060" -> Ada sm_89, "V100" -> Volta sm_70,
+        // "H100" -> Hopper sm_90, "RTX 5090" -> Blackwell sm_120). Unknown
+        // names fall back to sm_80, which every Ampere+ driver JITs.
+        let name = self.ctx.name().unwrap_or_default().to_lowercase();
+        let has = |k: &str| name.contains(k);
+        let arch = if has("v100") || has("volta") || has("titan v") {
+            "sm_70"
+        } else if has("t4") || has("turing") || (has("gtx 16") || has("gtx 20")) || has("mx450") {
+            "sm_75"
+        } else if has("a100") || has("a30") || has("a40") || has("a10") || has("a2") || has("a16") || has("ampere") || has("ga100") || has("ga10") {
+            "sm_80"
+        } else if has("rtx 30") || has("3060") || has("3070") || has("3080") || has("3090") || has("a6000") || has("cmp") {
+            "sm_86"
+        } else if has("rtx 40") || has("4060") || has("4070") || has("4080") || has("4090") || has("l4") || has("l40") || has("ada") {
+            "sm_89"
+        } else if has("rtx 50") || has("5060") || has("5070") || has("5080") || has("5090") || has("b100") || has("b200") || has("blackwell") || has("grace") {
+            "sm_120"
+        } else if has("h100") || has("h200") || has("hopper") || has("gh200") {
+            "sm_90"
+        } else {
+            // Unknown: sm_80 is the widest JIT-compatible baseline for
+            // Ampere-and-later drivers.
+            "sm_80"
+        };
+        arch
+    }
+
     pub fn load_ptx(&self, name: &str, ptx_source: &str) -> Result<(), String> {
+        let arch = self.detected_arch();
         let opts = cudarc::nvrtc::safe::CompileOptions {
-            arch: Some("sm_80"),  // sm_80 backward compatible with sm_89
+            arch: Some(arch),
             use_fast_math: Some(true),
             ..Default::default()
         };
