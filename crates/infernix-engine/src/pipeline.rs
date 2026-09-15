@@ -277,17 +277,21 @@ impl InferencePipeline {
         tracing::info!("Input tokens: {} tokens", token_ids.len());
 
         // 2. Forward pass (architecture-specific)
+        //
+        // NEW-009 fix: `forward` returns ONLY the last position's logits
+        // (length == vocab_size), never per-position rows. The old
+        // `vocab_size = logits.len() / token_ids.len()` assumed per-position
+        // output and sliced a wrong sub-range (and OOB once seq_len grew).
         let mut logits = self.forward_pass(&token_ids, weights)?;
-        let vocab_size = logits.len() / token_ids.len();
+        let vocab_size = logits.len();
 
         // 3. Autoregressive generation
         let mut generated_ids = Vec::new();
         let mut current_ids = token_ids.clone();
 
         for _ in 0..max_tokens {
-            // Get logits for last position
-            let seq_len = current_ids.len();
-            let last_logits = &logits[(seq_len - 1) * vocab_size..seq_len * vocab_size];
+            // Logits ARE the last position's distribution.
+            let last_logits = &logits[..vocab_size];
 
             // Sample next token
             let next_token = self.sampler.sample(
@@ -431,9 +435,9 @@ impl<'a> Iterator for GenerationIterator<'a> {
             return None;
         }
 
-        let vocab_size = self.logits.len() / self.token_ids.len();
-        let last_pos = self.token_ids.len() - 1;
-        let last_logits = &self.logits[last_pos * vocab_size..(last_pos + 1) * vocab_size];
+        // NEW-009 fix: forward returns last-position logits only (len == vocab).
+        let vocab_size = self.logits.len();
+        let last_logits = &self.logits[..vocab_size];
 
         let next_token = self.pipeline.sampler.sample(
             &mut last_logits.to_vec(),

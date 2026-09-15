@@ -156,9 +156,10 @@ pub fn encoder_forward(
         let k = linear(&hidden_state, hidden, &layer.self_attn_k_weight, hidden, &layer.self_attn_k_bias);
         let v = linear(&hidden_state, hidden, &layer.self_attn_v_weight, hidden, &layer.self_attn_v_bias);
 
-        // Scaled dot-product attention with GQA
+        // Scaled dot-product attention with GQA. Ref: ops.rs signature —
+        // (batch, num_heads, num_kv_heads, seq_q, seq_k, head_dim). Was swapped.
         let attn_out = scaled_dot_product_attention(
-            &q, &k, &v, batch, seq_len, seq_len, config.num_heads, config.num_heads, hidden / config.num_heads,
+            &q, &k, &v, batch, config.num_heads, config.num_heads, seq_len, seq_len, hidden / config.num_heads,
         ).to_vec();
 
         // Output projection

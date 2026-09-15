@@ -60,7 +60,9 @@ struct ChatCompletionRequest {
     /// llama.cpp `--ignore-eos`.
     #[serde(default = "default_ignore_eos")]
     ignore_eos: bool,
-    #[serde(default)]
+    // NEW-066 fix: OpenAI clients legitimately send `"stop": "\\n"` as a bare
+    // string. Accept string OR array (string is wrapped into a 1-element list).
+    #[serde(default, deserialize_with = "deserialize_stop")]
     stop: Option<Vec<String>>,
     #[serde(default)]
     stream: bool,
@@ -184,6 +186,28 @@ fn default_ignore_eos() -> bool {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
+/// NEW-066: accept `"stop": "text"` (string), `"stop": ["a","b"]` (array), or
+/// null. OpenAI's schema allows all three.
+fn deserialize_stop<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where D: serde::Deserializer<'de> {
+    let v: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(vec![s]),
+        Some(serde_json::Value::Array(arr)) => Some(
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect(),
+        ),
+        Some(other) => {
+            return Err(serde::de::Error::custom(format!(
+                "invalid `stop`: expected string or array of strings, got {}",
+                other
+            )));
+        }
+    })
+}
+
 fn default_n() -> usize { 1 }
 
 #[derive(Serialize)]

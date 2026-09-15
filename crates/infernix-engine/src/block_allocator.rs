@@ -177,10 +177,15 @@ impl BlockAllocator {
 
     /// Free block IDs (decrement ref count, return to free list if zero).
     /// Also removes from prefix cache if ref_count drops to zero.
+    ///
+    /// NEW-007 fix: a block already at ref 0 must not be re-pushed (double free
+    /// entry let `allocate` hand one physical block to two sequences). Ids not
+    /// present in the map are ignored rather than unwrap-panicking.
     pub fn free(&mut self, block_ids: &[usize]) {
         for &id in block_ids {
-            let block = self.blocks.get_mut(&id).unwrap();
-            block.ref_count = block.ref_count.saturating_sub(1);
+            let Some(block) = self.blocks.get_mut(&id) else { continue };
+            if block.ref_count == 0 { continue; }
+            block.ref_count -= 1;
             if block.ref_count == 0 {
                 self.free_list.push_back(id);
                 // Remove from prefix cache
@@ -249,8 +254,13 @@ impl BlockAllocator {
 
     /// Get the block table as a flat i32 array for GPU upload.
     /// Returns: Vec<i32> of physical block IDs for a sequence.
+    ///
+    /// NEW-008 fix: saturating clamp — `id as i32` silently wraps for ids
+    /// beyond i32::MAX and the GPU then indexes negative memory.
     pub fn get_block_table_flat(&self, block_table: &BlockTable) -> Vec<i32> {
-        block_table.blocks.iter().map(|&id| id as i32).collect()
+        block_table.blocks.iter()
+            .map(|&id| (id as i64).min(i32::MAX as i64) as i32)
+            .collect()
     }
 
     /// Fork (copy-on-write): increment ref count for shared prefix blocks.
@@ -260,18 +270,27 @@ impl BlockAllocator {
     }
 
     /// Evict n least-recently-used blocks (ref_count == 1 only).
+    ///
+    /// NEW-006 fix: candidates were `ref_count <= 1`, which included already-free
+    /// blocks (ref 0); re-pushing those duplicated free-list entries. Only
+    /// ref==1 blocks (allocated, unshared, evictable) are candidates now, and
+    /// each eviction returns exactly one list entry.
     pub fn evict_lru(&mut self, n: usize, _now: f64) -> Vec<usize> {
         let mut candidates: Vec<usize> = self.blocks.iter()
-            .filter(|(_, b)| b.ref_count <= 1)
+            .filter(|(_, b)| b.ref_count == 1)
             .map(|(&id, _)| id)
             .collect();
         candidates.sort_by(|&a, &b| {
-            self.blocks[&a].last_used.partial_cmp(&self.blocks[&b].last_used).unwrap()
+            self.blocks[&a].last_used.partial_cmp(&self.blocks[&b].last_used)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         let to_evict: Vec<usize> = candidates.into_iter().take(n).collect();
         for &id in &to_evict {
             self.blocks.get_mut(&id).unwrap().ref_count = 0;
             self.free_list.push_back(id);
+            if let Some(hash) = self.reverse_cache.remove(&id) {
+                self.prefix_cache.remove(&hash);
+            }
         }
         to_evict
     }

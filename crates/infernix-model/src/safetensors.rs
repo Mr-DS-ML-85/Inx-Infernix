@@ -102,7 +102,17 @@ impl SafeTensorsFile {
         let mut reader = &file;
         reader.read_exact(&mut header_size_buf)
             .map_err(|e| InfernixError::IoError(e))?;
+        // NEW-058 fix: header_size is untrusted input. Cap it (512 MB is far
+        // beyond any real header — largest legit ones are a few MB) so a
+        // crafted 8-byte prefix cannot demand a multi-GB allocation.
+        const MAX_HEADER_SIZE: usize = 512 * 1024 * 1024;
         let header_size = u64::from_le_bytes(header_size_buf) as usize;
+        if header_size > MAX_HEADER_SIZE {
+            return Err(InfernixError::ConfigError(format!(
+                "SafeTensors header size {} exceeds sanity cap {} (corrupt or hostile file)",
+                header_size, MAX_HEADER_SIZE
+            )));
+        }
 
         // Read JSON header
         let mut header_json = vec![0u8; header_size];
@@ -164,6 +174,16 @@ impl SafeTensorsFile {
         let start = self.data_offset + info.data_offsets[0];
         let end = self.data_offset + info.data_offsets[1];
 
+        // NEW-059 fix: validate BOTH ends. The old code checked only `end`;
+        // a crafted `start > end` or a `start` past EOF still sliced
+        // `mmap[start..end]` — OOB panic. Also guard `data_offsets[0] <=
+        // data_offsets[1]` before the additions can wrap.
+        let (t0, t1) = (info.data_offsets[0], info.data_offsets[1]);
+        if t0 > t1 || self.data_offset.checked_add(t1).map(|e| e > self.mmap.len()).unwrap_or(true) {
+            return Err(InfernixError::ConfigError(
+                format!("Tensor '{}' has invalid data offsets (corrupt file)", name)
+            ));
+        }
         if end > self.mmap.len() {
             return Err(InfernixError::ConfigError(
                 format!("Tensor '{}' data extends beyond file end", name)
@@ -213,6 +233,25 @@ impl SafeTensorsFile {
 
         let bytes = self.get_tensor_bytes(name)?;
         let numel = info.numel();
+
+        // NEW-060 fix: every reinterpret below used to assume the byte span
+        // holds `numel` elements of the dtype. A shape/byte-span mismatch made
+        // `from_raw_parts` read past the mmap slice (UB). Verify first.
+        let need = numel.checked_mul(info.dtype.size_bytes())
+            .ok_or_else(|| InfernixError::ConfigError("Tensor size overflow".into()))?;
+        if bytes.len() < need {
+            return Err(InfernixError::ConfigError(format!(
+                "Tensor byte span {} < {} elements * {} B (corrupt header)",
+                bytes.len(), numel, info.dtype.size_bytes()
+            )));
+        }
+        // Alignment: transmuting a &[u8] that is not aligned to T is UB.
+        if bytes.as_ptr().align_offset(std::mem::align_of::<f32>()) != 0
+            && matches!(info.dtype, SafeDType::F32 | SafeDType::F64 | SafeDType::I32 | SafeDType::I16 | SafeDType::F16 | SafeDType::BF16) {
+            return Err(InfernixError::ConfigError(
+                "Tensor data is misaligned (corrupt file)".into()
+            ));
+        }
 
         match info.dtype {
             SafeDType::F32 => {

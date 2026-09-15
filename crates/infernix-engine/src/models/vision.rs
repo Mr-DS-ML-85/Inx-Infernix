@@ -335,7 +335,7 @@ pub fn vit_forward(
         let v = qkv[q_len * 2..].to_vec();
 
         // Attention
-        let attn = scaled_dot_product_attention(&q, &k, &v, batch, seq_len, seq_len, config.num_heads, config.num_heads, hidden / config.num_heads).to_vec();
+        let attn = scaled_dot_product_attention(&q, &k, &v, batch, config.num_heads, config.num_heads, seq_len, seq_len, hidden / config.num_heads).to_vec();
         let attn = linear(&attn, hidden, &layer.attn_proj_weight, hidden, &layer.attn_proj_bias);
 
         // Residual
@@ -428,7 +428,7 @@ pub fn clip_vision_forward(
         let q = qkv[..q_len].to_vec();
         let k = qkv[q_len..q_len * 2].to_vec();
         let v = qkv[q_len * 2..].to_vec();
-        let attn = scaled_dot_product_attention(&q, &k, &v, batch, seq_len, seq_len, config.num_heads, config.num_heads, hidden / config.num_heads).to_vec();
+        let attn = scaled_dot_product_attention(&q, &k, &v, batch, config.num_heads, config.num_heads, seq_len, seq_len, hidden / config.num_heads).to_vec();
         let attn = linear(&attn, hidden, &layer.attn_proj_weight, hidden, &layer.attn_proj_bias);
         x = residual_block(&attn, &residual);
         let residual = x.clone();
