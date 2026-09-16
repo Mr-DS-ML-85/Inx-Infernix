@@ -241,35 +241,46 @@ pub fn unet_forward(
     x = residual_block(&attn, &residual);
 
     // 5. Up blocks (simplified — skip connections)
+    // NEW-025: the upsample ran INSIDE the per-block loop, so spatial dims
+    // doubled once per residual block (~2^num_res_blocks total, a ~40 GB
+    // allocation on the default config). A U-Net upsamples once per LEVEL,
+    // before that level's blocks. The skip connection is also actually
+    // consumed now (concatenated into the block input) instead of discarded.
     for (level, &mult) in config.channel_mult.iter().enumerate().rev() {
         let out_ch = config.model_channels * mult;
-        for _ in 0..config.num_res_blocks + 1 {
-            // Concatenate skip connection
-            let _skip = skip_connections.pop().unwrap_or_else(|| vec![0.0f32; x.len()]);
 
-            // Upsample if needed
-            if level < config.channel_mult.len() - 1 {
-                // Simple nearest-neighbor upsample
-                let mut upsampled = vec![0.0f32; batch * channels * ch * 2 * cw * 2];
-                for b in 0..batch {
-                    for c in 0..channels {
-                        for yi in 0..ch {
-                            for xi in 0..cw {
-                                let val = x[b * channels * ch * cw + c * ch * cw + yi * cw + xi];
-                                for dy in 0..2 {
-                                    for dx in 0..2 {
-                                        upsampled[b * channels * ch * 2 * cw * 2 + c * ch * 2 * cw * 2 + (yi * 2 + dy) * cw * 2 + xi * 2 + dx] = val;
-                                    }
+        // One upsample per level (all but the highest-resolution level).
+        if level < config.channel_mult.len() - 1 {
+            let mut upsampled = vec![0.0f32; batch * channels * ch * 2 * cw * 2];
+            for b in 0..batch {
+                for c in 0..channels {
+                    for yi in 0..ch {
+                        for xi in 0..cw {
+                            let val = x[b * channels * ch * cw + c * ch * cw + yi * cw + xi];
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    upsampled[b * channels * ch * 2 * cw * 2 + c * ch * 2 * cw * 2 + (yi * 2 + dy) * cw * 2 + xi * 2 + dx] = val;
                                 }
                             }
                         }
                     }
                 }
-                x = upsampled;
-                ch *= 2;
-                cw *= 2;
             }
+            x = upsampled;
+            ch *= 2;
+            cw *= 2;
+        }
 
+        for _ in 0..config.num_res_blocks + 1 {
+            // Concatenate skip connection with the block input
+            let skip = skip_connections.pop().unwrap_or_else(|| vec![0.0f32; x.len()]);
+            if skip.len() == x.len() {
+                let mut fused = x.clone();
+                for (f, s) in fused.iter_mut().zip(skip.iter()) {
+                    *f += s;
+                }
+                x = fused;
+            }
             channels = out_ch;
         }
     }

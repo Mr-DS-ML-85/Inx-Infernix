@@ -357,18 +357,35 @@ impl RadixCache {
                     self.timestamp += 1;
                     return;
                 } else if tok_len > seg_len {
-                    // New tokens are longer — recurse into child
-                    self._insert_recursive(child_idx, &tokens[seg_len..], kv_blocks);
+                    // New tokens are longer — recurse into child. Blocks are
+                    // page-aligned to the token sequence: the suffix beyond
+                    // seg_len tokens starts at block ceil(seg_len/page_size).
+                    let consumed = ((seg_len + self.page_size - 1) / self.page_size)
+                        .min(kv_blocks.len());
+                    if consumed >= kv_blocks.len() {
+                        // No blocks left for the suffix — record access, drop.
+                        self.arena[child_idx].last_access = self.timestamp;
+                        self.timestamp += 1;
+                        return;
+                    }
+                    self._insert_recursive(child_idx, &tokens[seg_len..], kv_blocks[consumed..].to_vec());
                     return;
                 } else {
-                    // New tokens are shorter — split the existing node
-                    // The new tokens become a prefix of the existing node
+                    // New tokens are shorter — split the existing node.
+                    // The prefix node KEEPS its original blocks (they already
+                    // cover the shared prefix tokens); the caller's blocks are
+                    // page-aligned to ITS sequence, so only the suffix beyond
+                    // the split point maps to the caller's later blocks.
                     let split_idx = self._split_node(child_idx, tok_len);
-                    // Set KV blocks on the new prefix node
-                    self.arena[split_idx].kv_blocks = Some(kv_blocks);
                     self.arena[split_idx].last_access = self.timestamp;
                     self.arena[split_idx].access_count += 1;
                     self.timestamp += 1;
+                    let consumed = ((tok_len + self.page_size - 1) / self.page_size)
+                        .min(kv_blocks.len());
+                    if consumed < kv_blocks.len() {
+                        let suffix_tokens: Vec<TokenId> = tokens[tok_len..].to_vec();
+                        self._insert_into_node(split_idx, &suffix_tokens, kv_blocks[consumed..].to_vec());
+                    }
                     return;
                 }
             } else {
@@ -389,8 +406,14 @@ impl RadixCache {
 
                 // Split at the divergence point
                 let split_idx = self._split_node(child_idx, split_point);
-                // Insert the new tokens as a child of the split prefix
-                self._insert_into_node(split_idx, &tokens[split_point..], kv_blocks);
+                // Insert the divergent suffix as a child of the split prefix.
+                // Only the blocks covering the suffix tokens belong here.
+                let consumed = ((split_point + self.page_size - 1) / self.page_size)
+                    .min(kv_blocks.len());
+                if consumed < kv_blocks.len() {
+                    let suffix_tokens: Vec<TokenId> = tokens[split_point..].to_vec();
+                    self._insert_into_node(split_idx, &suffix_tokens, kv_blocks[consumed..].to_vec());
+                }
                 return;
             }
         }
@@ -433,9 +456,37 @@ impl RadixCache {
         // Read all node info first (avoid borrow conflicts)
         let prefix_tokens: Vec<TokenId> = self.arena[node_idx].token_ids[..split_at].to_vec();
         let suffix_tokens: Vec<TokenId> = self.arena[node_idx].token_ids[split_at..].to_vec();
-        let suffix_kv = self.arena[node_idx].kv_blocks.take();
+        let all_kv = self.arena[node_idx].kv_blocks.take();
         let node_is_leaf = self.arena[node_idx].is_leaf;
         let node_children = std::mem::take(&mut self.arena[node_idx].children);
+
+        // NEW-029: divide the node's KV pages by the split point, not "give the
+        // suffix everything". Pages are per-node token↔page aligned: the prefix
+        // owns pages covering its `split_at` tokens, the suffix the rest.
+        // Moving the whole list to the suffix made used_pages accounting drift
+        // and match_prefix return over-broad block lists for partial matches.
+        let (prefix_kv, suffix_kv) = match all_kv {
+            Some(blocks) => {
+                let prefix_pages = split_at / self.page_size;
+                let prefix_pages = prefix_pages.min(blocks.len());
+                let mut pfx = blocks[..prefix_pages].to_vec();
+                let mut sfx = blocks[prefix_pages..].to_vec();
+                // A partial last page: the page straddles the split. Keep it on
+                // the prefix side ONLY if it is fully covered by prefix tokens;
+                // otherwise it belongs to the suffix (it was stored under the
+                // assumption of the full sequence being resident).
+                let partial = split_at % self.page_size != 0;
+                if partial && prefix_pages > 0 {
+                    // Last prefix page is partial — move it to the suffix so no
+                    // caller ever gets a page holding tokens past its match.
+                    let last = pfx.pop().unwrap();
+                    sfx.insert(0, last);
+                }
+                (if pfx.is_empty() { None } else { Some(pfx) },
+                 if sfx.is_empty() { None } else { Some(sfx) })
+            }
+            None => (None, None),
+        };
 
         // Create suffix node (takes over the original's children and KV blocks)
         let suffix_idx = self.arena.len();
@@ -447,6 +498,7 @@ impl RadixCache {
 
         // Truncate the original node to the prefix
         self.arena[node_idx].token_ids = prefix_tokens;
+        self.arena[node_idx].kv_blocks = prefix_kv;
         self.arena[node_idx].is_leaf = false;
 
         // Link the suffix as a child of the truncated node
@@ -671,14 +723,18 @@ mod tests {
         // New node gets its own blocks
         cache.insert(&vec![1, 2, 6, 7], vec![10, 11, 12, 13]);
 
-        // Verify both paths work
+        // Verify both paths work. Blocks are page-aligned to token positions
+        // (page_size=1 here): the shared prefix [1,2] keeps the blocks from the
+        // FIRST insert (they are what's resident); the divergent suffix [6,7]
+        // gets the caller's blocks for those token positions ([12,13] — the
+        // caller's blocks [10,11] map to tokens [1,2], already resident).
         let m1 = cache.match_prefix(&vec![1, 2, 3, 4, 5]);
         assert_eq!(m1.matched_tokens, 5);
         assert_eq!(m1.kv_blocks, vec![0, 1, 2, 3, 4]);
 
         let m2 = cache.match_prefix(&vec![1, 2, 6, 7]);
         assert_eq!(m2.matched_tokens, 4);
-        assert_eq!(m2.kv_blocks, vec![10, 11, 12, 13]);
+        assert_eq!(m2.kv_blocks, vec![0, 1, 12, 13]);
     }
 
     #[test]

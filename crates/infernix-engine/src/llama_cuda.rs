@@ -6854,6 +6854,16 @@ impl LlamaGpuModel {
     /// Forward pass — simple sequential kernel launches on default stream.
     /// No graph capture, no stream swaps, no inline debug syncs.
     pub fn forward(&mut self, pos: usize) -> Result<()> {
+        // NEW-002: the paged store/attention kernels dispatch on `self.paged_kv`
+        // internally, but the block-allocation bookkeeping (table growth, h2d
+        // upload) was only wired on the qwen35 path. Every generic arch ran with
+        // an all-zero device block table → all positions mapped to physical
+        // block 0, KV aliased into one block. The per-token entry points for the
+        // generic path are `forward` (prefill) and `embed_and_forward*` (decode);
+        // doing it here covers both because they all land in `forward` or set
+        // pos_buf + call `forward_decode` through these same guards.
+        self.paged_prepare(pos)?;
+
         // qwen35moe (Gated DeltaNet hybrid) uses a dedicated forward path that
         // consumes `self.qwen35moe`. L1 (load) is wired; L2-L4 (the actual
         // forward math) are in progress. Until they land, return a clean error
@@ -10970,6 +10980,14 @@ impl LlamaGpuModel {
             return Err(InfernixError::BackendError(
                 "paged_reserve_slots needs INFERNIX_PAGED_KV=1".into()));
         };
+        // NEW-015: any captured decode graph holds raw pointers to the old
+        // `block_table` / `logits_buf` device allocations. Reallocating them
+        // below and replaying the graph would dereference freed memory.
+        // Drop the graph; it re-captures lazily on the next decode.
+        if self.graph_captured {
+            self.decode_graph = None;
+            self.graph_captured = false;
+        }
         let per_seq = pk.num_blocks / n_slots;
         if per_seq == 0 {
             return Err(InfernixError::BackendError(format!(
@@ -10981,6 +10999,18 @@ impl LlamaGpuModel {
         if !pk.table.blocks.is_empty() {
             let b = std::mem::take(&mut pk.table.blocks);
             pk.allocator.free(&b);
+        }
+        // NEW-011: floor division strands `num_blocks % n_slots` blocks outside
+        // the device table (sized n_slots*per_seq). They were unreachable, and a
+        // slot growing past its share could fail at an arbitrary position. Clamp
+        // the pool to the divisible portion and say so — every block left is
+        // one the allocator can hand out and the table can address.
+        let usable = per_seq * n_slots;
+        if usable < pk.num_blocks {
+            eprintln!("[paged-kv] slots: pool clamped {} -> {usable} blocks \
+                       ({} slots x {per_seq}); {} unreachable tail dropped",
+                pk.num_blocks, n_slots, pk.num_blocks - usable);
+            pk.num_blocks = usable;
         }
         pk.max_blocks_per_seq = per_seq;
         pk.slots = (0..n_slots)
@@ -11036,6 +11066,13 @@ impl LlamaGpuModel {
         if !self.kv_f16 {
             return Err(InfernixError::BackendError(
                 "forward_decode_batch currently requires the f16 KV cache".into()));
+        }
+        // NEW-012: with INFERNIX_KV_Q8/Q4 the constructor installs 1-element
+        // stub f16 caches; the batched kernels are f16-only, so a quantized
+        // cache here would read/write the stub — crash or garbage.
+        if self.kv_q8 || self.kv_q4 {
+            return Err(InfernixError::BackendError(
+                "forward_decode_batch is f16-KV only; unset INFERNIX_KV_Q8/Q4".into()));
         }
         match self.paged_kv.as_ref() {
             None => return Err(InfernixError::BackendError(
@@ -12525,6 +12562,16 @@ impl LlamaGpuModel {
             return Err(InfernixError::BackendError(format!(
                 "forward_prefill_chunk: {n} tokens > PREFILL_MAX_N {PREFILL_MAX_N}")));
         }
+        // NEW-013: the qwen35 chunker checks this; the generic chunker did not.
+        // An over-long prompt drove the paged/contiguous stores past the KV
+        // allocation → device OOB write + sticky illegal-address, instead of a
+        // clean error the server can turn into a 400.
+        if pos0 + n > self.max_seq_len {
+            return Err(InfernixError::BackendError(format!(
+                "context length exceeded: prefill chunk [{pos0}, {}) past max_seq_len={} \
+                 (pass `-c N` ≥ {} to extend, or shorten the prompt)",
+                pos0 + n, self.max_seq_len, pos0 + n)));
+        }
         self.ensure_prefill_batch()?;
 
         let hidden_dim = self.spec.hidden_size;
@@ -12945,6 +12992,24 @@ impl LlamaGpuModel {
         // Empty layers vec would ALSO fall through — guard defensively for
         // any future arch that leaves `layers` empty like qwen35moe does.
         if self.layers.is_empty() { return false; }
+        // NEW-010: the n=2 batched path bakes a single attention+RoPE+logits
+        // recipe into its captured sequence. Any model with softcapped
+        // attention, a final-logit softcap, embedding scaling (Gemma family),
+        // sandwich norms, sliding-window attention, or longrope/multi-section
+        // RoPE takes a different math path per layer — silently wrong logits
+        // if we let it through. Fall back to the generic decode for those.
+        let v = &self.arch_variant;
+        if v.attn_softcap != 0.0
+            || v.final_logit_softcap != 0.0
+            || v.embed_scale != 1.0
+            || v.use_post_attn_norm
+            || v.use_post_ffn_norm
+            || v.sliding_window != 0
+            || v.rope_long_factors
+            || v.rope_sections != [0; 4]
+        {
+            return false;
+        }
         for layer in &self.layers {
             // Mamba/hybrid: SSM state has no batched n2 path yet.
             if layer.mamba.is_some() { return false; }

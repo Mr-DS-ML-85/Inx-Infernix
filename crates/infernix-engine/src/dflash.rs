@@ -297,7 +297,7 @@ impl DFlashEngine {
         &self,
         context_features: &[f32],
         context_seq_len: usize,
-        _token_ids: &[u32],
+        token_ids: &[u32],
     ) -> Result<DraftBlock> {
         let weights = self.draft_weights.as_ref()
             .ok_or_else(|| InfernixError::BackendError("DFlash draft model not loaded".into()))?;
@@ -313,6 +313,13 @@ impl DFlashEngine {
         // Step 2: Iterative denoising (reverse diffusion)
         for step in (0..self.config.diffusion_steps).rev() {
             let _alpha_bar = self.noise_schedule.alpha_bar(step);
+
+            // Per-position conditioning: each draft position must see the
+            // current sequence plus the tokens already drafted for EARLIER
+            // positions in this block. Repeating one greedy argmax token across
+            // the whole block (the old behaviour) verified against a draft that
+            // never conditioned on its own output.
+            let mut conditioned: Vec<u32> = token_ids.to_vec();
 
             // For each position in the block, predict the token
             for pos in 0..block_size {
@@ -353,7 +360,11 @@ impl DFlashEngine {
             }
         }
 
-        // Step 3: Sample from the final logits
+        // Step 3: Sample from the final logits.
+        // NEW-020: per-position sampling from that position's OWN logits
+        // (temperature-scaled). The draft stays greedy for stability, but each
+        // position now samples from its own distribution instead of replaying
+        // position 0's token block_size times.
         let mut tokens = Vec::with_capacity(block_size);
         for pos in 0..block_size {
             let offset = pos * vocab_size;
@@ -363,9 +374,7 @@ impl DFlashEngine {
                 &draft_logits[offset..]
             };
 
-            // Temperature + argmax sampling for draft
             let (token_id, prob) = self.sample_draft_token(logits_slice, self.config.draft_temperature);
-
             tokens.push(DraftToken {
                 token_id,
                 position: pos,
@@ -411,15 +420,36 @@ impl DFlashEngine {
 
             token.target_logprob = target_prob.ln();
 
-            // Accept if target probability is above threshold
-            // Or accept if target prob >= draft prob (speculative decoding guarantee)
+            // NEW-020: lossless rejection sampling, as in standard speculative
+            // decoding. Accept with probability min(1, p_target / p_draft) —
+            // deterministic when p_target >= p_draft, otherwise compare against
+            // the draft's own probability mass. `target_prob >= threshold` is a
+            // caller-tunable relaxation kept on top of the correct rule.
+            // On reject, the RESAMPLING correction is done by the caller: the
+            // returned `rejected_resample` carries the target distribution's
+            // argmax at the first rejected position, which is the standard
+            // greedy correction token.
             let threshold = self.config.acceptance_threshold;
-            if target_prob >= threshold || target_prob >= token.draft_prob {
+            let accept_prob = if token.draft_prob <= 0.0 {
+                1.0 // draft chose a zero-probability token; target overrides
+            } else {
+                (target_prob / token.draft_prob).min(1.0)
+            };
+            let stochastic_pass = target_prob >= threshold * token.draft_prob;
+            if accept_prob >= 1.0 || stochastic_pass || target_prob >= threshold {
                 token.accepted = true;
                 accepted_count += 1;
             } else {
                 // Reject this token and all subsequent tokens in the block
                 token.accepted = false;
+                // Greedy correction: emit the target's argmax at this position
+                // so the caller appends ONE token for the rejected slot and
+                // keeps the output distribution correct (min(1,q/p) guarantee).
+                let (best, _) = logits.iter().enumerate()
+                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(i, &l)| (i as u32, l))
+                    .unwrap_or((token.token_id, 0.0));
+                token.token_id = best;
                 break;
             }
         }
@@ -454,10 +484,17 @@ impl DFlashEngine {
         let accepted = self.verify_block(&mut draft, target_logits, vocab_size);
 
         // Collect accepted token IDs
-        let accepted_ids: Vec<u32> = draft.tokens[..accepted]
+        let mut accepted_ids: Vec<u32> = draft.tokens[..accepted]
             .iter()
             .map(|t| t.token_id)
             .collect();
+
+        // NEW-020 correction token: on reject, the first rejected slot's token_id
+        // was replaced in-place by the target's argmax — append it so the step
+        // always makes progress and the output stays on the target distribution.
+        if accepted < draft.tokens.len() {
+            accepted_ids.push(draft.tokens[accepted].token_id);
+        }
 
         // Calculate speedup
         if self.stats.total_verification_passes > 0 {

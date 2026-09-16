@@ -317,7 +317,7 @@ impl InfernixEngine {
     /// 2. Scheduler batches with other requests
     /// 3. Execute batch via backend
     /// 4. Return stream of tokens
-    pub async fn generate_batched(&self, request: RequestContext) -> Result<TokenStream> {
+    pub async fn generate_batched(&mut self, request: RequestContext) -> Result<TokenStream> {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         // Create sequence group for the scheduler
@@ -330,8 +330,26 @@ impl InfernixEngine {
             .map_err(|e| InfernixError::SchedulerError(e))?;
         drop(scheduler);
 
-        // Generate via backend using the scheduled request
-        let result = self.backend.generate(&request).await?;
+        // Generate via backend using the scheduled request. On ANY outcome —
+        // success, backend error, or client abort — the sequence must be marked
+        // finished and one scheduler step must run: `Scheduler::step` is the
+        // only place that frees a finished sequence's blocks, and a sequence
+        // that never releases its blocks holds a running slot forever,
+        // deadlocking future submissions once the pool drains (NEW-028).
+        let result = match self.backend.generate(&request).await {
+            Ok(r) => r,
+            Err(e) => {
+                let mut scheduler = self.scheduler.lock().await;
+                for seq in scheduler.get_running_mut() {
+                    if seq.group_id == group_id {
+                        seq.is_finished = true;
+                        break;
+                    }
+                }
+                drop(scheduler);
+                return Err(e);
+            }
+        };
 
         // Mark sequence as finished in scheduler
         let mut scheduler = self.scheduler.lock().await;
@@ -340,6 +358,14 @@ impl InfernixEngine {
                 seq.is_finished = true;
                 break;
             }
+        }
+        // One step to release the finished sequence's blocks immediately
+        // instead of waiting for an unrelated step that may never come.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        if let Some(ref mut kv) = self.kv_cache {
+            scheduler.step(&mut kv.allocator, now);
         }
         drop(scheduler);
 

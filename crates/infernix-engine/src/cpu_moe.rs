@@ -298,7 +298,13 @@ pub fn vec_dot_q6_k_q8_k_scalar(n: usize, vx: &[u8], vy: &[u8]) -> f32 {
 unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, vx: &[u8], vy: &[u8]) -> f32 { unsafe {
     use std::arch::x86_64::*;
 
-    debug_assert!(n % QK_K == 0);
+    // NEW-022: promote to a real assert. The kernel does raw-pointer-style
+    // slicing past slice bounds on the inner loops; with a non-conforming `n`
+    // in release (debug_assert compiled out) it read out of bounds = UB. The
+    // scalar path already asserts — both paths must fail the same way.
+    assert!(n % QK_K == 0, "q4_k avx2 dot: n={n} not a multiple of QK_K");
+    assert!(vx.len() >= n / QK_K * Q4_K_BYTES && vy.len() >= n / QK_K * Q8_K_BYTES,
+        "q4_k avx2 dot: buffer too small (n={n}, vx={}, vy={})", vx.len(), vy.len());
     let nb = n / QK_K;
 
     const KMASK1: u32 = 0x3f3f3f3f;
@@ -412,7 +418,10 @@ unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, vx: &[u8], vy: &[u8]) -> f32 { unsafe
 unsafe fn vec_dot_q6_k_q8_k_avx2(n: usize, vx: &[u8], vy: &[u8]) -> f32 { unsafe {
     use std::arch::x86_64::*;
 
-    debug_assert!(n % QK_K == 0);
+    // NEW-022: see vec_dot_q4_k_q8_k_avx2 — release-mode bounds guarantee.
+    assert!(n % QK_K == 0, "q6_k avx2 dot: n={n} not a multiple of QK_K");
+    assert!(vx.len() >= n / QK_K * Q6_K_BYTES && vy.len() >= n / QK_K * Q8_K_BYTES,
+        "q6_k avx2 dot: buffer too small (n={n}, vx={}, vy={})", vx.len(), vy.len());
     let nb = n / QK_K;
 
     let m3  = _mm256_set1_epi8(3);
@@ -1084,6 +1093,19 @@ pub fn cpu_gemv_multi_repacked_q4k(
     let groups = rows / 8;
     let group_bytes = nblocks * Q4_KX8_BYTES;
     debug_assert_eq!(out.len(), experts.len() * rows);
+    // NEW-022: release-mode guards for the AVX2 kernel. It indexes the
+    // repacked slabs with unchecked-style arithmetic; a non-conforming `cols`
+    // or short slab would be an OOB read. Fail loudly instead of UB.
+    assert!(cols % QK_K == 0 && rows % 8 == 0,
+        "repacked q4k gemv: cols={cols} rows={rows} must be multiples of QK_K/8");
+    let need = experts.len().saturating_sub(1)
+        .checked_mul(expert_stride).map(|v| v + group_bytes).unwrap_or(0);
+    assert!(data.len() >= need,
+        "repacked q4k gemv: data slab {} < required {need}", data.len());
+    let act_need = if act_stride == 0 { nblocks * Q8_K_BYTES }
+        else { (experts.len() - 1) * act_stride + nblocks * Q8_K_BYTES };
+    assert!(act.len() >= act_need,
+        "repacked q4k gemv: activation {} < required {act_need}", act.len());
     use rayon::prelude::*;
     let total_groups = experts.len() * groups;
     // Coarse static decomposition: ~2 tasks/thread instead of one task per
