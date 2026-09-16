@@ -1281,6 +1281,13 @@ pub struct LlamaGpuModel {
     /// MTP (NextN) speculative drafter — Some when --spec-type draft-mtp and
     /// the GGUF carries blk.*.nextn.* weights (loaded post-construction).
     pub mtp: Option<crate::mtp::MtpProposer>,
+    /// Live MTP drafting in the decode loop. OFF by default: on a verify
+    /// mismatch the corrective target token is emitted while the trunk KV/state
+    /// already committed the rejected draft's forward — GDN hybrid layers have
+    /// no rollback, so the sequence silently diverges (measured: 100% fake
+    /// acceptance + degenerate output). Re-enable only after speculative
+    /// KV/state backup-restore lands; opt in with INFERNIX_MTP_VERIFY=1.
+    pub mtp_verify_enabled: bool,
     /// MTP acceptance counters (accepted / drafted tokens) for diagnostics.
     pub mtp_stats_accepted: u64,
     pub mtp_stats_drafted: u64,
@@ -4152,6 +4159,7 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             mtp: None,
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v == "1").unwrap_or(false),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0,
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
@@ -4788,6 +4796,7 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx,
             mtp: None,
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v == "1").unwrap_or(false),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
@@ -13904,7 +13913,10 @@ impl LlamaGpuModel {
             // through the trunk and its argmax must match the draft (greedy
             // lossless verification, SGLang-style). Mismatch → the corrective
             // target token is already in hand, so nothing is wasted.
-            if self.mtp.is_some() && sampler.map(|s| s.is_greedy()).unwrap_or(true) {
+            if self.mtp.is_some()
+                && self.mtp_verify_enabled
+                && sampler.map(|s| s.is_greedy()).unwrap_or(true)
+            {
                 match self.mtp_speculative_step(&all_tokens, pos, eos_ids) {
                     Ok(Some(accepted_tokens)) if !accepted_tokens.is_empty() => {
                         for t in accepted_tokens {
@@ -13916,7 +13928,7 @@ impl LlamaGpuModel {
                         continue; // loop back: last accepted token already verified
                     }
                     Ok(_) => {}
-                    Err(e) => tracing::debug!("MTP spec step failed: {e}"),
+                    Err(e) => tracing::warn!("MTP spec step failed: {e}"),
                 }
             }
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
@@ -14195,16 +14207,16 @@ impl LlamaGpuModel {
         // Minimal f16 GEMV identical in math to gpu_lm_head's f16 fallback.
         // The Q5_0 fast path lives on the &self method; MTP drafting runs at
         // most once per accepted draft, so the f16 path is plenty.
-        let mut module = None;
-        for name in ["gemv_unified", "gemv"] {
-            if let Some(m) = ctx.get_module(name) { module = Some(m); break; }
-        }
-        let module = module.ok_or_else(|| InfernixError::BackendError(
-            "MTP: no gemv module for lm head".into()))?;
-        let func = module.load_function("gemv_f16_v3")
-            .or_else(|_| module.load_function("gemv_f16"))
+        // Same module/function set the main decode path uses (gpu_lm_head's
+        // f16 fallback): gemv_f16_v2 module + gemv_f16, with shared-memory
+        // staging sized cols*4. Picking the wrong module name silently breaks
+        // every draft (named-symbol-not-found), so mirror the real dispatch.
+        let module = ctx.get_module("gemv_f16_v2")
+            .ok_or_else(|| InfernixError::BackendError("MTP: gemv_f16_v2 not loaded".into()))?;
+        let func = module.load_function("gemv_f16")
             .map_err(|e| InfernixError::BackendError(format!("MTP: gemv_f16 load: {e}")))?;
-        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 7) / 8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let smem = (cols * 4) as u32;
+        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 7) / 8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
         unsafe {
             ctx.stream.launch_builder(&func)
                 .arg(output).arg(input).arg(weight)
@@ -14248,7 +14260,10 @@ impl LlamaGpuModel {
         let table = {
             let data = self.qwen35moe.as_ref().ok_or_else(|| InfernixError::BackendError(
                 "MTP: host embedding table only on qwen35moe path".into()))?;
-            if data.tok_row_bytes == 0 { return Ok(None); }
+            if data.tok_row_bytes == 0 {
+                tracing::warn!("MTP: tok_row_bytes==0 — no host embedding table, drafting disabled");
+                return Ok(None);
+            }
             EmbedTable { host: Vec::new(), fmt: data.tok_fmt, row_bytes: data.tok_row_bytes }
         };
         let _ = table;

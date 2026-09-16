@@ -465,6 +465,12 @@ impl InfernixEngine {
         self.mtp.as_ref().map(|m| m.stats.clone())
     }
 
+    /// Aggregated speculative-decode counters (accepted, drafted, steps)
+    /// from the active backend — surfaced in /health.
+    pub fn spec_decode_stats(&self) -> Option<(u64, u64, u64)> {
+        self.backend.spec_decode_stats()
+    }
+
     /// Get MLA statistics (if enabled).
     pub fn mla_stats(&self) -> Option<crate::mla::MlaStats> {
         match (&self.mla_attention, &self.mla_kv_cache) {

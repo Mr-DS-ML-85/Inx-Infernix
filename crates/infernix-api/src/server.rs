@@ -328,6 +328,21 @@ struct HealthResponse {
     uptime_seconds: f64,
     model_loaded: bool,
     backend: String,
+    /// Speculative decoding (MTP/n-gram/DFlash) acceptance counters.
+    /// Absent when the loaded model has no drafter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_decode: Option<SpecDecodeStats>,
+}
+
+#[derive(serde::Serialize)]
+struct SpecDecodeStats {
+    accepted_tokens: u64,
+    drafted_tokens: u64,
+    steps: u64,
+    /// Fraction of drafted tokens the target accepted (0.0–1.0).
+    acceptance_rate: f64,
+    /// Mean accepted tokens per verify step (the actual speedup lever).
+    mean_accepted_per_step: f64,
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────
@@ -803,11 +818,23 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let spec_decode = state.engine.spec_decode_stats().map(|(acc, draft, steps)| {
+        let rate = if draft > 0 { acc as f64 / draft as f64 } else { 0.0 };
+        let per_step = if steps > 0 { acc as f64 / steps as f64 } else { 0.0 };
+        SpecDecodeStats {
+            accepted_tokens: acc,
+            drafted_tokens: draft,
+            steps,
+            acceptance_rate: (rate * 1000.0).round() / 1000.0,
+            mean_accepted_per_step: (per_step * 1000.0).round() / 1000.0,
+        }
+    });
     Json(HealthResponse {
         status: "ok".into(),
         uptime_seconds: state.engine.uptime().as_secs_f64(),
         model_loaded: state.engine.is_loaded(),
         backend: state.engine.backend_name().to_string(),
+        spec_decode,
     })
 }
 
