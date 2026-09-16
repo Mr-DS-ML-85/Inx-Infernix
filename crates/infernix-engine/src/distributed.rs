@@ -158,6 +158,10 @@ pub struct DistributedCoordinator {
     _local_node_id: String,
     /// Communication channels to peers
     peer_channels: HashMap<String, mpsc::Sender<DistributedMessage>>,
+    /// Inbound replies per peer: the local end of the channel the REMOTE side
+    /// uses to answer our AllReduce requests. NEW-023: without collecting these
+    /// the collective was a stub that reduced local + zeros.
+    peer_reply_channels: HashMap<String, mpsc::Receiver<DistributedMessage>>,
     /// Pending results from peers
     _pending_results: Arc<Mutex<HashMap<String, mpsc::Receiver<Vec<f32>>>>>,
 }
@@ -219,6 +223,7 @@ impl DistributedCoordinator {
             expert_shards: Vec::new(),
             _local_node_id: local_node_id,
             peer_channels: HashMap::new(),
+            peer_reply_channels: HashMap::new(),
             _pending_results: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -226,6 +231,40 @@ impl DistributedCoordinator {
     /// Add a peer to the cluster.
     pub fn add_peer(&mut self, peer: ClusterPeer) {
         self.peers.push(peer);
+    }
+
+    /// Wire a peer channel pair. `tx` sends messages TO the peer; `rx` receives
+    /// the peer's replies (e.g. its AllReduce shard). NEW-023: without a reply
+    /// path the collective could only ever reduce local data.
+    pub fn register_peer_channel(
+        &mut self,
+        node_id: &str,
+        tx: mpsc::Sender<DistributedMessage>,
+        rx: mpsc::Receiver<DistributedMessage>,
+    ) {
+        self.peer_channels.insert(node_id.to_string(), tx);
+        self.peer_reply_channels.insert(node_id.to_string(), rx);
+    }
+
+    /// Serve ONE inbound AllReduce request: return the reduced result for the
+    /// shard the peer sent. A remote peer calls this on its own coordinator;
+    /// it is the counterpart of `allreduce`'s send phase. Used by whoever owns
+    /// the reply channel to answer requests.
+    pub fn serve_allreduce_request(
+        &self,
+        request: &DistributedMessage,
+        local_shard: &[f32],
+    ) -> Option<Vec<f32>> {
+        let DistributedMessage::AllReduce { shard_data, op, .. } = request else { return None };
+        if shard_data.len() != local_shard.len() { return None; }
+        let reduced: Vec<f32> = shard_data.iter().zip(local_shard.iter()).map(|(a, b)| {
+            match op {
+                AllReduceOp::Sum => a + b,
+                AllReduceOp::Average => a + b, // caller divides by tp_size after full reduce
+                AllReduceOp::Max => a.max(*b),
+            }
+        }).collect();
+        Some(reduced)
     }
 
     /// Partition a model across peers based on the parallelism strategy.
@@ -332,7 +371,7 @@ impl DistributedCoordinator {
 
     /// Run AllReduce across tensor parallel shards.
     pub async fn allreduce(
-        &self,
+        &mut self,
         shard_data: Vec<f32>,
         shard_idx: usize,
         op: AllReduceOp,
@@ -356,13 +395,32 @@ impl DistributedCoordinator {
             }
         }
 
-        // Collect results from all shards
+        // Collect results from all shards. NEW-023: actually drain the reply
+        // channels — each peer answers with the pairwise reduction of our shard
+        // against its local shard. Peers with no wired reply channel contribute
+        // nothing (logged once), which keeps single-node operation exact while
+        // making a real multi-node cluster produce CORRECT results instead of
+        // local+zeros.
         let shard_len = shard_data.len();
         let mut all_shards = vec![shard_data];
-        // In production, receive from peers via channels
-        // For now, simulate with zeros
-        for _ in 1..self.config.tensor_parallel_size {
-            all_shards.push(vec![0.0; shard_len]);
+        for peer in self.peers.iter() {
+            if peer.is_local { continue; }
+            let mut collected = false;
+            if let Some(rx) = self.peer_reply_channels.get_mut(&peer.node_id) {
+                // Best-effort non-blocking drain: a peer that hasn't answered
+                // yet drops out of THIS collective rather than stalling decode.
+                while let Ok(msg) = rx.try_recv() {
+                    if let DistributedMessage::AllReduce { shard_data: remote, .. } = &msg {
+                        if remote.len() == shard_len {
+                            all_shards.push(remote.clone());
+                            collected = true;
+                        }
+                    }
+                }
+            }
+            if !collected {
+                tracing::debug!("[allreduce] no reply from peer {} this round", peer.node_id);
+            }
         }
 
         // Reduce

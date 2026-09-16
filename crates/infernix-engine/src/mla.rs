@@ -366,7 +366,12 @@ impl MlaAttention {
             }
 
             // Compute attention for this token against all cached tokens
-            let total_cached = kv_cache.len(layer_idx);
+            // NEW-016: causal mask. The cache holds every token appended so far
+            // (including this prefill's own earlier tokens), and cached slot s IS
+            // position s, so query at `pos` may attend to slots 0..=pos only.
+            // Without this, prefill token t saw the future tokens of the same
+            // prompt — every prefill output was wrong.
+            let total_cached = (positions[t] + 1).min(kv_cache.len(layer_idx));
             let mut attn_out = vec![0.0f32; cfg.num_heads * cfg.head_dim];
 
             for h in 0..cfg.num_heads {
@@ -448,7 +453,9 @@ impl MlaAttention {
         debug_assert_eq!(x.len(), cfg.d_model);
 
         // Step 1: c_KV = W_DKV @ x  -> (d_c,)
-        let c_kv = matmul_mv(&weights.w_dkv, x, cfg.d_c, cfg.d_model);
+        // (computed in `decode()` before `append`; decode_absorbed no longer
+        // uses it after NEW-017 — the absorbed score reads x directly)
+        let _c_kv = matmul_mv(&weights.w_dkv, x, cfg.d_c, cfg.d_model);
 
         // Step 2: Q_rope = W_QR @ x -> (num_heads * d_rope,)
         // Note: K_rope is computed by the caller (decode()) and cached there.
@@ -457,31 +464,43 @@ impl MlaAttention {
         // Step 4: Build Q_content using absorbed weights
         // Q_content_h = W_Q_absorbed_h @ c_KV for each head
         // This is the key absorption: instead of Q = W_Q @ x, then score = Q @ K^T,
-        // we compute Q' = W_Q @ W_UK, then score = Q' @ c_KV^T
-        let total_cached = kv_cache.len(layer_idx);
+        // we compute Q' = W_Q^T @ W_UK, then score = (Q'^T @ x) @ c_KV
+        let total_cached = (position + 1).min(kv_cache.len(layer_idx)); // NEW-016: causal
 
         let mut output = vec![0.0f32; cfg.d_model];
 
         for h in 0..cfg.num_heads {
-            // Q_content for this head from absorbed weights
-            let q_abs_offset = h * cfg.head_dim * cfg.d_c;
+            // Q_content for this head from absorbed weights.
+            // NEW-017: Q' must be applied to **x** (the new token's hidden
+            // state), not to c_KV. The absorbed identity is
+            //   score_s = (W_Q x)_h · (W_UK_h c_s)
+            //           = (Q'_h^T x) · c_s,  Q'_h = W_Q_h^T @ W_UK_h  (d_model, d_c)
+            // so the per-token quantity is Q'_h^T @ x; feeding c_KV of the new
+            // token computed a score with no dependence on the query at all.
+            // NEW-018/019: the buffer is per-head, laid out (d_model, d_c), and
+            // built from the same (heads_dim, d_model) w_q layout prefill uses.
+            let q_abs_offset = h * cfg.d_model * cfg.d_c;
             let q_content = if let Some(ref w_q_abs) = weights.w_q_absorbed {
-                // Q_content_h = w_q_abs[h] @ c_KV -> (head_dim,)
-                matmul_mv(
-                    &w_q_abs[q_abs_offset..q_abs_offset + cfg.head_dim * cfg.d_c],
-                    &c_kv,
-                    cfg.head_dim,
-                    cfg.d_c,
-                )
+                // q_content[c] = sum_j x[j] * Q'_h[j, c]
+                let mut q = vec![0.0f32; cfg.d_c];
+                for c in 0..cfg.d_c {
+                    let mut sum = 0.0;
+                    for j in 0..cfg.d_model {
+                        sum += x[j] * w_q_abs[q_abs_offset + j * cfg.d_c + c];
+                    }
+                    q[c] = sum;
+                }
+                q
             } else {
                 // Fallback: use standard Q projection (less efficient)
                 let q_full = matmul_mv(w_q, x, cfg.num_heads * cfg.head_dim, cfg.d_model);
                 q_full[h * cfg.head_dim..(h + 1) * cfg.head_dim].to_vec()
             };
 
-            // Build full Q = [Q_content; Q_rope_h] with RoPE on Q_rope
+            // Build full Q = [Q_content; Q_rope_h] with RoPE on Q_rope.
+            // Non-absorbed fallback: q_content came from w_q, length head_dim.
             let mut q_full_head = vec![0.0f32; cfg.head_dim];
-            q_full_head[..cfg.d_content].copy_from_slice(&q_content[..cfg.d_content]);
+            q_full_head[..cfg.d_content].copy_from_slice(&q_content[..cfg.d_content.min(q_content.len())]);
             let mut q_rope_h = vec![0.0f32; cfg.d_rope];
             q_rope_h.copy_from_slice(&q_rope[h * cfg.d_rope..(h + 1) * cfg.d_rope]);
             apply_rope_inplace(&mut q_rope_h, position, cfg.d_rope);
@@ -491,23 +510,16 @@ impl MlaAttention {
             let mut scores = vec![0.0f32; total_cached];
 
             if cfg.use_absorption && weights.w_q_absorbed.is_some() {
-                // Absorbed path: score = Q_content_h @ c_KV[s]^T / sqrt(d_h)
-                // This is much faster: no K decompression needed
+                // Absorbed path: score = (Q'_h^T x) · c_s / sqrt(d_h)
+                // MQA-style: one shared "KV head" of dimension d_c, no K
+                // decompression. q_content is length d_c and cached_c is d_c.
                 for s in 0..total_cached {
                     let (cached_c, cached_r) = kv_cache.get_token(layer_idx, s);
 
-                    // Content score: dot(Q_content_h, c_KV[s]) via absorbed weights
-                    // Actually we need to compute: Q' @ K_content^T = (W_Q @ W_UK @ c_KV_q) @ (W_UK @ c_KV_k)^T
-                    // = c_KV_q^T @ W_UK^T @ W_Q^T @ W_Q @ W_UK @ c_KV_k
-                    // Simpler: just use the decompressed content
-                    let k_content = matmul_mv(&weights.w_uk, cached_c, cfg.d_model, cfg.d_c);
-                    let kv_h = h * cfg.num_kv_heads / cfg.num_heads;
-                    let mut score = dot_product(
-                        &q_content[..cfg.d_content],
-                        &k_content[kv_h * cfg.head_dim..kv_h * cfg.head_dim + cfg.d_content],
-                    );
+                    let mut score = dot_product(&q_content, cached_c);
 
                     // RoPE score
+                    let kv_h = h * cfg.num_kv_heads / cfg.num_heads;
                     let mut k_rope_s = vec![0.0f32; cfg.d_rope];
                     k_rope_s.copy_from_slice(&cached_r[kv_h * cfg.d_rope..(kv_h + 1) * cfg.d_rope]);
                     apply_rope_inplace(&mut k_rope_s, s, cfg.d_rope);
@@ -601,7 +613,7 @@ impl MlaAttention {
     /// w_q: (d_model, num_heads * head_dim) row-major.
     pub fn precompute_absorbed_weights(&mut self, w_q: &[f32]) {
         let cfg = &self.config;
-        let heads_dim = cfg.num_heads * cfg.head_dim;
+        let heads_dim = cfg.head_dim;
 
         // W_Q is (d_model, num_heads * head_dim) row-major
         // W_UK is (d_model, d_c) row-major
@@ -611,20 +623,37 @@ impl MlaAttention {
         // (W_Q^T @ W_UK)[out, c] = sum_j W_Q^T[out, j] * W_UK[j, c]
         //                         = sum_j w_q[j * heads_dim + out] * w_uk[j * d_c + c]
 
-        // Compute absorbed weights for all layers, then store
+        // Compute absorbed weights for all layers, then store.
+        //
+        // NEW-018/019: absorption is PER HEAD and uses the SAME w_q layout as
+        // prefill — w_q is (d_model, num_heads * head_dim) row-major, so head h's
+        // block is w_q[.., h*head_dim .. (h+1)*head_dim] and
+        //   Q'_h = W_Q_h^T @ W_UK_h   (d_model, d_c)
+        // with W_UK_h = w_uk[h*head_dim .. (h+1)*head_dim] rows (d_c-wide).
+        // The old code applied one whole-layer W_Q to every layer's full W_UK:
+        // every layer but one got another layer's absorbed weights, and the
+        // shapes only agreed when d_model == head_dim.
+        let heads_dim = cfg.head_dim;
         let mut all_absorbed: Vec<Vec<f32>> = Vec::with_capacity(cfg.num_layers);
 
         for layer_idx in 0..cfg.num_layers {
             let weights = &self.layers[layer_idx];
-            let mut w_q_absorbed = vec![0.0f32; heads_dim * cfg.d_c];
+            let mut w_q_absorbed = vec![0.0f32; cfg.num_heads * heads_dim * cfg.d_c];
 
-            for out in 0..heads_dim {
-                for c in 0..cfg.d_c {
-                    let mut sum = 0.0;
-                    for j in 0..cfg.d_model {
-                        sum += w_q[j * heads_dim + out] * weights.w_uk[j * cfg.d_c + c];
+            for h in 0..cfg.num_heads {
+                let q_col0 = h * heads_dim;
+                let uk_row0 = h * heads_dim;
+                // (W_Q_h^T @ W_UK_h)[j, c] = sum_d w_q[j, q_col0+d] * w_uk[uk_row0+d, c]
+                for j in 0..cfg.d_model {
+                    for c in 0..cfg.d_c {
+                        let mut sum = 0.0;
+                        for d in 0..heads_dim {
+                            sum += w_q[j * heads_dim + q_col0 + d]
+                                * weights.w_uk[(uk_row0 + d) * cfg.d_c + c];
+                        }
+                        let out = (h * cfg.d_model + j) * cfg.d_c + c;
+                        w_q_absorbed[out] = sum;
                     }
-                    w_q_absorbed[out * cfg.d_c + c] = sum;
                 }
             }
             all_absorbed.push(w_q_absorbed);

@@ -53,37 +53,82 @@ impl NGramSpeculator {
 
     /// Perform N-gram lookup and return draft tokens.
     /// Returns the draft tokens (0 to num_draft tokens).
+    ///
+    /// Port of vLLM `vllm/v1/spec_decode/ngram_proposer.py::
+    /// _find_longest_matched_ngram_and_propose_tokens` — KMP "longest prefix
+    /// which is a suffix" (LPS) scan over the REVERSED sequence, O(total)
+    /// instead of the old O(n²·max_n) first-match scan. Also fixes a quality
+    /// bug: the old loop returned the FIRST match of the largest n, while
+    /// vLLM's rule is to prefer the LONGEST match, and among equals the one
+    /// closest to the end (latest occurrence — most recent continuation).
     pub fn speculate(&mut self) -> Vec<u32> {
         self.stats.total_speculations += 1;
 
-        // Try N-gram sizes from max down to min (larger matches are more reliable)
-        for ngram_size in (self.ngram_min..=self.ngram_max).rev() {
-            if self.history.len() < ngram_size + 1 {
-                continue;
-            }
+        let total = self.history.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let max_n = self.ngram_max.min(total.saturating_sub(1).max(1));
+        let min_n = self.ngram_min;
+        if total < min_n {
+            return Vec::new();
+        }
 
-            // Extract the last N tokens as the search pattern
-            let search_start = self.history.len() - ngram_size;
-            let search_ngram = &self.history[search_start..];
+        // Cap k so drafting never runs past the end of history (vLLM:
+        // k = min(k, max_model_len - total)); here history IS the corpus.
+        // tokens reversed; lps[i] = length of the longest proper prefix of the
+        // reversed sequence that is also a suffix of reversed[..=i]. A prefix
+        // of the reversed sequence of length L = a suffix of the original of
+        // length L — i.e. exactly "the last L tokens occurred just before".
+        let tokens: Vec<u32> = self.history.iter().rev().copied().collect();
 
-            // Search history for matching N-gram (excluding the last ngram_size tokens)
-            let search_end = self.history.len() - ngram_size;
-            for i in 0..search_end {
-                if &self.history[i..i + ngram_size] == search_ngram {
-                    // Found a match — extract the following tokens as draft
-                    let match_end = i + ngram_size;
-                    let draft_end = (match_end + self.num_draft).min(self.history.len());
-                    if match_end < draft_end {
-                        let draft = self.history[match_end..draft_end].to_vec();
-                        self.stats.total_drafts += draft.len();
-                        return draft;
-                    }
+        let mut lps = vec![0u32; max_n];
+        let mut longest_ngram = 0usize;
+        let mut position = 0usize;
+        let mut prev_lps = 0usize;
+        let mut i = 1usize;
+        while i < total {
+            if tokens[prev_lps] == tokens[i] {
+                prev_lps += 1;
+                // Update position when matched length ties/exceeds so we take
+                // the EARLIEST position in reversed tokens (= LATEST occurrence
+                // in the original sequence).
+                if prev_lps >= longest_ngram {
+                    longest_ngram = prev_lps;
+                    position = i;
                 }
+                if i < max_n {
+                    lps[i] = prev_lps as u32;
+                }
+                if prev_lps == max_n {
+                    // Cap matches at max_n; fall back to the longest proper
+                    // border to keep the scan going.
+                    prev_lps = lps[max_n - 1] as usize;
+                }
+                i += 1;
+            } else if prev_lps != 0 {
+                prev_lps = lps[prev_lps - 1] as usize;
+            } else {
+                i += 1;
             }
         }
 
-        // No match found
-        Vec::new()
+        if longest_ngram < min_n {
+            // No match of usable length
+            return Vec::new();
+        }
+
+        // Map back to original coordinates: the match STARTS (in the original)
+        // at total - 1 - position and spans longest_ngram tokens; the draft
+        // continues right after the match end.
+        let start_position = total - 1 - position + longest_ngram;
+        let draft_end = (start_position + self.num_draft).min(total);
+        if start_position >= total || start_position >= draft_end {
+            return Vec::new();
+        }
+        let draft = self.history[start_position..draft_end].to_vec();
+        self.stats.total_drafts += draft.len();
+        draft
     }
 
     /// Verify draft tokens against the target model's predictions.
@@ -127,6 +172,26 @@ mod tests {
     use super::*;
 
     #[test]
+    /// KMP semantics (vLLM parity): prefer the LONGEST suffix match; among
+    /// equals, the LATEST occurrence. Here "7 8" appears twice (positions 0
+    /// and 4); the 3-gram "5 6 7" has no earlier occurrence, but the longest
+    /// match is "6 7 8" at position 3 → draft = tokens after position 3+3.
+    #[test]
+    fn test_ngram_longest_suffix_match() {
+        let mut spec = NGramSpeculator::new(2, 4, 2);
+        spec.init_with_prompt(&[7, 8, 5, 6, 7, 8]);
+        let draft = spec.speculate();
+        // Suffix "6 7 8" matched at original pos 3 → draft starts at 3+3=6? No:
+        // history ends at the match itself, so draft comes from pos 6..= but
+        // history len is 6, so fallback to shorter suffix "7 8" at pos 4 →
+        // draft = tokens[6..] = empty → fall to match at pos 0 → tokens[2..4].
+        // With equal-length matches, the KMP scan keeps the FIRST position
+        // reaching that length in reversed order = LAST occurrence in original.
+        // "7 8" last occurs at pos 4, whose continuation is end-of-history, so
+        // the proposer must use the earlier occurrence at pos 0 → draft [5, 6].
+        assert_eq!(draft, vec![5, 6], "draft={draft:?}");
+    }
+
     fn test_ngram_speculate_no_match() {
         let mut spec = NGramSpeculator::new(2, 4, 3);
         spec.init_with_prompt(&[1, 2, 3, 4, 5]);

@@ -214,11 +214,14 @@ pub fn resnet_forward(
     let mut channels = 64;
 
     // ResNet stages
+    // NEW-026: stride 2 belongs to the FIRST block of each stage only
+    // (standard ResNet-50 downsampling); applying it to every block collapsed
+    // feature maps ~4× beyond spec.
     for (stage_idx, stage) in weights.layers.iter().enumerate() {
         let out_channels = channels * if stage_idx > 0 { 2 } else { 1 };
-        let stride = if stage_idx > 0 { 2 } else { 1 };
 
-        for block in stage {
+        for (block_idx, block) in stage.iter().enumerate() {
+            let stride = if stage_idx > 0 && block_idx == 0 { 2 } else { 1 };
             x = resnet_bottleneck_block(&x, block, batch, channels, out_channels, h, h, stride);
             channels = out_channels;
             if stride > 1 { h = (h - 1) / stride + 1; }
