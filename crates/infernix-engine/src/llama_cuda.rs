@@ -1278,6 +1278,12 @@ pub struct LlamaGpuModel {
     hidden_buf: CudaSlice<f32>,
     scratch: CudaSlice<f32>,
     pub logits_buf: CudaSlice<f32>,
+    /// MTP (NextN) speculative drafter — Some when --spec-type draft-mtp and
+    /// the GGUF carries blk.*.nextn.* weights (loaded post-construction).
+    pub mtp: Option<crate::mtp::MtpProposer>,
+    /// MTP acceptance counters (accepted / drafted tokens) for diagnostics.
+    pub mtp_stats_accepted: u64,
+    pub mtp_stats_drafted: u64,
     q_buf: CudaSlice<f32>,
     k_buf: CudaSlice<f32>,
     v_buf: CudaSlice<f32>,
@@ -4145,6 +4151,8 @@ impl LlamaGpuModel {
             cache_snap_prompt: None, cache_prompt_len: 0,
             prefix_cache_disabled: false,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
+            mtp: None,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0,
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
@@ -4779,6 +4787,8 @@ impl LlamaGpuModel {
             cache_snap_prompt: None, cache_prompt_len: 0,
             prefix_cache_disabled: false,
             ctx,
+            mtp: None,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
             norm, layers: Vec::new(),
@@ -13874,7 +13884,9 @@ impl LlamaGpuModel {
         // that did not stop early — measured 8 -> 9, 32 -> 33, 2000 -> 2001 —
         // which breaks strict client-side token accounting and overruns budgets.
         let decode_steps = max_new_tokens.saturating_sub(1);
-        for pos in tokens.len()..tokens.len() + decode_steps {
+        let mut pos = tokens.len();
+        let end_pos = tokens.len() + decode_steps;
+        while pos < end_pos {
             let t0 = std::time::Instant::now();
             let tok = *all_tokens.last().unwrap();
             self.embed_and_forward_graph(tok, pos)?;
@@ -13884,6 +13896,29 @@ impl LlamaGpuModel {
             let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
             all_tokens.push(next_token);
             self.total_tokens += 1;
+            pos += 1;
+            // ── MTP (NextN) speculative step ──
+            // Draft `k` tokens with the NextN module (trunk hidden state from
+            // the step just executed + the accepted token's embedding), then
+            // verify them with real target steps: each draft token is fed
+            // through the trunk and its argmax must match the draft (greedy
+            // lossless verification, SGLang-style). Mismatch → the corrective
+            // target token is already in hand, so nothing is wasted.
+            if self.mtp.is_some() && sampler.map(|s| s.is_greedy()).unwrap_or(true) {
+                match self.mtp_speculative_step(&all_tokens, pos, eos_ids) {
+                    Ok(Some(accepted_tokens)) if !accepted_tokens.is_empty() => {
+                        for t in accepted_tokens {
+                            if all_tokens.len() - 1 >= max_new_tokens + tokens.len() { break; }
+                            all_tokens.push(t);
+                            self.total_tokens += 1;
+                            pos += 1;
+                        }
+                        continue; // loop back: last accepted token already verified
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!("MTP spec step failed: {e}"),
+                }
+            }
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 eprintln!("  [GEN] decode[{}] pos={} tok={} {:.3}ms graph={}", pos - tokens.len(), pos, next_token, t_ms, self.graph_captured);
             }
@@ -13990,5 +14025,287 @@ impl LlamaGpuModel {
         let k = n.min(data.len());
         crate::mitm::dump_at(label, &data[..k], pos);
         crate::mitm::compare_at(label, &data[..k], pos);
+    }
+
+    // ===================== MTP (NextN) speculative drafting =====================
+
+    /// Load DeepSeek-style MTP (NextN) weights from a GGUF carrying
+    /// `blk.{i}.nextn.*` tensors. Dims come from the tensors themselves —
+    /// the NextN block can be a different width than the trunk (e.g. a
+    /// 4096-wide dense head on a 2048-wide MoE trunk).
+    /// Load a [rows, d] weight keeping only the first `rows` of the tensor's
+    /// output rows (drops the gate half of qwen3.5's packed q+gate matrices).
+    fn load_mtp_q_half(gguf: &infernix_model::GgufReader, names: &[String],
+                       rows: usize, d: usize) -> Result<Vec<f32>> {
+        for n in names {
+            if gguf.tensor_exists(n) {
+                let mut v = gguf.load_tensor_f32(n)?;
+                let total_rows = v.len() / d;
+                if total_rows < rows {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: {n} has {total_rows} rows, expected >= {rows}")));
+                }
+                v.truncate(rows * d);
+                return Ok(v);
+            }
+        }
+        Err(InfernixError::BackendError(format!(
+            "MTP: none of {names:?} present")))
+    }
+
+    pub fn load_mtp_from_gguf(&mut self, gguf: &infernix_model::GgufReader) -> Result<()> {
+        let idx = (0..gguf.tensors.len())
+            .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
+            .ok_or_else(|| InfernixError::BackendError(
+                "MTP: no blk.*.nextn.eh_proj.weight in GGUF".to_string()))?;
+        let p = format!("blk.{idx}.nextn");
+
+        let info = |name: &str| -> Result<infernix_model::gguf::TensorInfo> {
+            gguf.tensors.get(name).cloned().ok_or_else(|| {
+                InfernixError::BackendError(format!("MTP: missing tensor {name}"))
+            })
+        };
+        // MTP module width = trunk hidden (enorm length) — the module output
+        // feeds the shared lm_head, so it MUST match the trunk. This converter's
+        // blk.40.attn_q is head-packed (rows = n_heads*head_dim > d), so
+        // deriving d from eh_proj shape would give 4096 vs the trunk's 2048.
+        let d = info(&format!("{p}.enorm.weight"))?.n_elements;
+        let eh = info(&format!("{p}.eh_proj.weight"))?;
+        if eh.n_elements != 2 * d * d {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: eh_proj has {} elements, expected {} (2*{}*{}) — \
+                 converter layout unsupported", eh.n_elements, 2*d*d, d, d)));
+        }
+        let eh_elems = eh.n_elements;
+
+        let load = |name: &str, expect: usize| -> Result<Vec<f32>> {
+            let i = info(name)?;
+            if i.n_elements != expect {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {name} has {} elements, expected {expect}", i.n_elements)));
+            }
+            gguf.load_tensor_f32(name)
+        };
+        // attn/ffn tensors: prefer nextn.* (correct for models whose nextn
+        // block differs from the trunk); fall back to blk.{idx}.* (converters
+        // that inline the nextn block).
+        let tl = |names: &[String], expect: usize| -> Result<Vec<f32>> {
+            for n in names {
+                if gguf.tensor_exists(n) { return load(n, expect); }
+            }
+            Err(InfernixError::BackendError(format!(
+                "MTP: none of {:?} present", names)))
+        };
+        let nx = |s: &str| format!("{p}.{s}");
+        let blk = |s: &str| format!("blk.{idx}.{s}");
+
+        // Attention dims from the block's own tensors (this converter keeps
+        // attn/ffn under blk.{idx}.* and only enorm/hnorm/eh_proj under
+        // nextn.*). FFN: no dense ffn_* exists in the MTP block — reuse the
+        // trunk's shared expert (ffn_*_shexp), which is what the NextN block
+        // computes in this conversion.
+        // NOTE: TensorInfo.shape mirrors GGUF ne = [cols, rows] (column-major
+        // convention), so shape[0] is the INPUT width here — derive the output
+        // rows from n_elements / d instead.
+        // True attention width from attn_output's input side (o: [d, attn_w]);
+        // attn_q packs 2x that (q + gate).
+        let n_attn = gguf.tensors.get(&nx("attn_output.weight"))
+            .or_else(|| gguf.tensors.get(&blk("attn_output.weight")))
+            .map(|t| t.n_elements / d).unwrap_or(d);
+        let n_kv_dim = gguf.tensors.get(&nx("attn_k.weight"))
+            .or_else(|| gguf.tensors.get(&blk("attn_k.weight")))
+            .map(|t| t.n_elements / d).unwrap_or(d);
+        let d_ffn = gguf.tensors.get(&nx("ffn_down.weight"))
+            .or_else(|| gguf.tensors.get(&blk("ffn_down.weight")))
+            .or_else(|| gguf.tensors.get(&blk("ffn_down_shexp.weight")))
+            .map(|t| t.n_elements / d).unwrap_or(4 * d);
+
+        let arch = gguf.architecture().to_string();
+        let num_heads = gguf.get_usize(&format!("{arch}.attention.head_count"))
+            .unwrap_or((n_attn / 64).max(1)).max(1);
+
+        let weights = crate::mtp::MtpWeights {
+            enorm: load(&nx("enorm.weight"), d)?,
+            hnorm: load(&nx("hnorm.weight"), d)?,
+            eh_proj: load(&nx("eh_proj.weight"), eh_elems)?,
+            // qwen3.5 standard-attn packs q+gate into attn_q (rows = 2*n_attn,
+            // second half = sigmoid gate). The MTP drafter uses only the q half;
+            // drafts are verified losslessly by the trunk anyway.
+            w_q: Self::load_mtp_q_half(gguf, &[nx("attn_q.weight"), blk("attn_q.weight")], n_attn, d)?,
+            w_k: tl(&[nx("attn_k.weight"), blk("attn_k.weight")], n_kv_dim * d)?,
+            w_v: tl(&[nx("attn_v.weight"), blk("attn_v.weight")], n_kv_dim * d)?,
+            w_o: tl(&[nx("attn_o.weight"), nx("attn_output.weight"),
+                      blk("attn_o.weight"), blk("attn_output.weight")], d * n_attn)?,
+            w_gate: tl(&[nx("ffn_gate.weight"), blk("ffn_gate.weight"),
+                         blk("ffn_gate_shexp.weight")], d_ffn * d)?,
+            w_up: tl(&[nx("ffn_up.weight"), blk("ffn_up.weight"),
+                       blk("ffn_up_shexp.weight")], d_ffn * d)?,
+            w_down: tl(&[nx("ffn_down.weight"), blk("ffn_down.weight"),
+                         blk("ffn_down_shexp.weight")], d * d_ffn)?,
+            input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
+            post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
+                                      blk("post_attention_norm.weight")], d)?,
+            d_model: d,
+            num_heads,
+            n_kv_dim,
+            n_q_dim: n_attn,
+            d_ffn,
+        };
+
+        let eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-6);
+        let depth = std::env::var("INFERNIX_MTP_DEPTH")
+            .ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1).clamp(1, 4);
+
+        let proposer = crate::mtp::MtpProposer::new(weights, eps, depth)?;
+        tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth}");
+        self.mtp = Some(proposer);
+        Ok(())
+    }
+
+    /// Run the shared LM head over one host hidden vector, return argmax id.
+    fn mtp_lm_head_argmax(&mut self, h: &[f32]) -> Result<u32> {
+        if h.len() != self.spec.hidden_size {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: h' len {} != hidden {}", h.len(), self.spec.hidden_size)));
+        }
+        self.ctx.memcpy_htod_f32(h, &mut self.embed_buf)
+            .map_err(|e| InfernixError::BackendError(format!("MTP: h' H2D: {e}")))?;
+        let vocab = self.lm_head_rows;
+        // Split borrows: input (embed_buf) and output (logits_buf) are distinct
+        // scratch fields — destructure once so the borrow checker can see it.
+        let LlamaGpuModel { ctx, embed_buf, logits_buf, lm_head, lm_head_q50,
+                            lm_head_rows, lm_head_cols, lm_head_blocks, .. } = self;
+        Self::gpu_lm_head_ref(ctx, embed_buf, lm_head, logits_buf, vocab,
+                              *lm_head_cols, *lm_head_blocks, lm_head_q50.as_ref())?;
+        let logits = self.ctx.device_to_host(&self.logits_buf)
+            .map_err(|e| InfernixError::BackendError(format!("MTP: logits D2H: {e}")))?;
+        Ok(logits.iter().take(vocab).enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i as u32).unwrap_or(0))
+    }
+
+    /// Static wrapper so callers that hold split borrows of the head fields
+    /// can dispatch without tripping E0502 (input and output are distinct
+    /// scratch buffers but `&self.gpu_lm_head(...)` borrows all of self).
+    fn gpu_lm_head_ref(ctx: &CudaContextWrapper, input: &CudaSlice<f32>,
+                       weight: &CudaSlice<half::f16>, output: &mut CudaSlice<f32>,
+                       rows: usize, cols: usize, _blocks: usize, _q50: Option<&CudaSlice<u8>>) -> Result<()> {
+        // Minimal f16 GEMV identical in math to gpu_lm_head's f16 fallback.
+        // The Q5_0 fast path lives on the &self method; MTP drafting runs at
+        // most once per accepted draft, so the f16 path is plenty.
+        let mut module = None;
+        for name in ["gemv_unified", "gemv"] {
+            if let Some(m) = ctx.get_module(name) { module = Some(m); break; }
+        }
+        let module = module.ok_or_else(|| InfernixError::BackendError(
+            "MTP: no gemv module for lm head".into()))?;
+        let func = module.load_function("gemv_f16_v3")
+            .or_else(|_| module.load_function("gemv_f16"))
+            .map_err(|e| InfernixError::BackendError(format!("MTP: gemv_f16 load: {e}")))?;
+        let cfg = LaunchConfig { grid_dim: (((rows as u32 + 7) / 8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            ctx.stream.launch_builder(&func)
+                .arg(output).arg(input).arg(weight)
+                .arg(&(rows as i32)).arg(&(cols as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("MTP: gemv launch: {e}")))
+    }
+
+    /// One MTP speculative round: draft k tokens with the NextN module, then
+    /// verify each by running a real trunk step and comparing argmax against
+    /// the draft. Returns the accepted continuation tokens (excluding the
+    /// anchor): accepted drafts in order, then the corrective target token at
+    /// the first mismatch (or the last target token when everything matched).
+    /// Empty result means drafting/verification produced nothing usable.
+    fn mtp_speculative_step(
+        &mut self,
+        all_tokens: &[u32],
+        pos: usize,
+        eos_ids: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        if self.mtp.is_none() { return Ok(None); }
+        let depth = self.mtp.as_ref().unwrap().depth.max(1);
+        let hidden_size = self.spec.hidden_size;
+
+        // ── 1. Trunk hidden state from the step just executed ──
+        let h = self.ctx.device_to_host(&self.hidden_buf)
+            .map_err(|e| InfernixError::BackendError(format!("MTP: hidden D2H: {e}")))?;
+        if h.len() < hidden_size {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: hidden buf {} < hidden {}", h.len(), hidden_size)));
+        }
+        let h = h[..hidden_size].to_vec();
+
+        // ── 2. Host embedding lookup closure (dequant one row) ──
+        // Only the qwen35moe path carries the host-side quantized table; other
+        // arches fall back to no drafting (cheap check up front).
+        // Clone the quantized embedding table metadata (NOT the table) and do
+        // row lookups through a local copy of the accessor so the closure does
+        // not capture `self` (it must coexist with the `&mut self.mtp` borrow).
+        struct EmbedTable { host: Vec<u8>, fmt: FfnFormat, row_bytes: usize }
+        let table = {
+            let data = self.qwen35moe.as_ref().ok_or_else(|| InfernixError::BackendError(
+                "MTP: host embedding table only on qwen35moe path".into()))?;
+            if data.tok_row_bytes == 0 { return Ok(None); }
+            EmbedTable { host: Vec::new(), fmt: data.tok_fmt, row_bytes: data.tok_row_bytes }
+        };
+        let _ = table;
+        // Row lookups need the table bytes; borrow it immutably per call is
+        // impossible next to the module borrow, so take a cheap reference via
+        // raw pointer (the table is load-immutable once from_gguf finishes).
+        let table_ptr: *const Qwen35MoeData = self.qwen35moe.as_deref().unwrap();
+        let embed_fn = |tok: u32| -> Vec<f32> {
+            let data = unsafe { &*table_ptr };
+            let t = tok as usize;
+            let rb = data.tok_row_bytes;
+            let row = t * rb;
+            let mut out = Vec::new();
+            if rb == 0 || (t + 1) * rb > data.tok_host.len() { return vec![0.0; hidden_size]; }
+            Self::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
+            out
+        };
+
+        // ── 3. Draft k tokens (module + shared LM head on GPU) ──
+        let anchor = *all_tokens.last().unwrap();
+        let mut drafted: Vec<u32> = Vec::with_capacity(depth);
+        let mut cur_hidden = h;
+        let mut cur_tok = anchor;
+        for _ in 0..depth {
+            let emb = embed_fn(cur_tok);
+            // Scope the module borrow so the LM-head dispatch (also &mut self)
+            // can run inside the same iteration.
+            let h_prime = {
+                let mtp = self.mtp.as_mut().unwrap();
+                mtp.module_forward_pub(&cur_hidden, &emb)
+            };
+            let tok = self.mtp_lm_head_argmax(&h_prime)?;
+            drafted.push(tok);
+            cur_hidden = h_prime;
+            cur_tok = tok;
+        }
+
+        // ── 4. Verify with real trunk steps ──
+        let mut accepted: Vec<u32> = Vec::new();
+        let mut vpos = pos;
+        for (i, &d_tok) in drafted.iter().enumerate() {
+            // Feed the draft token through the trunk at the next position.
+            self.embed_and_forward_graph(d_tok, vpos)?;
+            vpos += 1;
+            let target = self.gpu_argmax()?;
+            if target == d_tok {
+                accepted.push(d_tok);
+                if eos_ids.contains(&d_tok) { break; }
+            } else {
+                // Corrective target token comes free with the verify step.
+                accepted.push(target);
+                let _ = i;
+                break;
+            }
+        }
+        self.mtp_stats_accepted += accepted.len() as u64;
+        self.mtp_stats_drafted += drafted.len() as u64;
+        Ok(Some(accepted))
     }
 }

@@ -223,7 +223,11 @@ impl InfernixEngine {
         if let Ok(gguf) = infernix_model::GgufReader::open(model_path) {
             let spec_type = std::env::var("INFERNIX_SPEC_TYPE").unwrap_or_default();
             let wants_mtp = spec_type.split(',').any(|s| s.trim() == "draft-mtp");
-            if wants_mtp {
+            // The turbo/CUDA backend loads NextN weights into the model itself
+            // (dims derived from the GGUF tensors, which handles converters
+            // whose MTP head differs from the trunk). Only fall back to this
+            // engine-level loader when the backend did not install one.
+            if wants_mtp && self.mtp.is_none() {
                 match load_mtp_weights(&gguf, &spec) {
                     Ok(weights) => {
                         let eps = gguf.get_f32("deepseek_v3.attention.layer_norm_rms_epsilon")
@@ -647,6 +651,8 @@ fn load_mtp_weights(
         post_attn_layernorm: load1d(&format!("{p}.ffn_norm.weight"), d)?,
         d_model: d,
         num_heads,
+        n_kv_dim: d,
+        n_q_dim: d,
         d_ffn,
     };
     Ok(weights)

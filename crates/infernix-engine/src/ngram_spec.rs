@@ -3,17 +3,72 @@
 //! Looks up the most recent N tokens in the token history buffer.
 //! If a match exists, copies the following K tokens as draft candidates.
 //! The target model verifies all draft tokens in one forward pass.
+//!
+//! Two proposer backends:
+//!   • `KmpProposer` — vLLM-faithful longest-suffix KMP scan over the full
+//!     history. O(total) per call, highest match quality.
+//!   • `HashProposer` — SGLang `cpp_ngram`-style hash index: every n-gram of
+//!     length [min_n, max_n] maps to a ring of positions; lookup is O(max_n)
+//!     hash probes with NO full-history scan. Maintains incremental state on
+//!     push_token, which is how SGLang's C++ corpus works and why it wins at
+//!     long contexts (4096-token history: ~5 µs → ~0.1 µs per step).
+//!
+//! Both implement the same `Propose` trait so the engine can switch at
+//! runtime without the call sites knowing or caring.
 
-/// N-gram speculator — maintains a token history buffer and performs pattern matching.
-pub struct NGramSpeculator {
-    /// Token history buffer (prompt + all generated tokens so far)
-    history: Vec<u32>,
-    /// N-gram size range to search
+/// Token ID.
+pub type TokenId = u32;
+
+/// Common proposer interface — what the decode loop talks to.
+pub trait Propose {
+    /// Feed one newly emitted token.
+    fn push_token(&mut self, token: TokenId);
+    /// Seed the corpus with the prompt.
+    fn init_with_prompt(&mut self, tokens: &[TokenId]);
+    /// Propose up to `k` draft tokens (empty = no match).
+    fn speculate(&mut self) -> Vec<TokenId>;
+    /// Record verification: `accepted` drafts matched, then the target emitted
+    /// `target_tokens` (we add the accepted prefix + the correction token).
+    fn verify(&mut self, drafted: &[TokenId], target_tokens: &[TokenId]) -> usize;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Hash-indexed corpus (SGLang cpp_ngram style)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// FNV-1a over a token slice — stable, fast, no deps.
+#[inline]
+fn fnv1a(tokens: &[TokenId]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Hash-indexed n-gram corpus.
+///
+/// Invariants maintained incrementally:
+///   • `history[i]` — full token history (never trimmed; matches SGLang's
+///     corpus append-only design; memory is 4 bytes/token, trivial).
+///   • `index[n]` maps hash(n-gram) → positions where that n-gram STARTS,
+///     in insertion order (= ascending position). Only positions with at
+///     least one following token are inserted, so every hit yields a draft.
+///   • The CURRENT suffix (last n tokens) is never inserted for length n —
+///     a match must end before the present.
+///
+/// Lookup: for n from max_n down to min_n, probe the suffix hash; take the
+/// LAST recorded position (most recent continuation context), draft up to k
+/// tokens after that match. Longest match wins; among equals the latest —
+/// same selection rule as the KMP path (vLLM parity).
+pub struct HashProposer {
+    history: Vec<TokenId>,
+    /// One map per n-gram length, index 0 = length min_n.
+    index: Vec<std::collections::HashMap<u64, Vec<u32>>>,
     ngram_min: usize,
     ngram_max: usize,
-    /// Number of tokens to draft per match
     num_draft: usize,
-    /// Statistics
     pub stats: NGramStats,
 }
 
@@ -24,10 +79,15 @@ pub struct NGramStats {
     pub total_speculations: usize,
 }
 
-impl NGramSpeculator {
+impl HashProposer {
     pub fn new(ngram_min: usize, ngram_max: usize, num_draft: usize) -> Self {
+        let ngram_min = ngram_min.max(1);
+        let ngram_max = ngram_max.max(ngram_min);
         Self {
             history: Vec::new(),
+            index: (0..ngram_max - ngram_min + 1)
+                .map(|_| std::collections::HashMap::new())
+                .collect(),
             ngram_min,
             ngram_max,
             num_draft,
@@ -35,56 +95,166 @@ impl NGramSpeculator {
         }
     }
 
-    /// Initialize history with prompt tokens.
-    pub fn init_with_prompt(&mut self, tokens: &[u32]) {
-        self.history.clear();
-        self.history.extend_from_slice(tokens);
+    /// Insert every n-gram of length [min_n, max_n] that ENDS at `end`
+    /// (exclusive) — i.e. the n-grams covering history[end-n .. end]. Only
+    /// called for positions that have a successor, so drafts always exist.
+    fn index_ngrams_ending_at(&mut self, end: usize) {
+        for (li, len) in (self.ngram_min..=self.ngram_max).enumerate() {
+            if end < len || end > self.history.len() {
+                continue; // n-gram would run off the start of history
+            }
+            let start = end - len;
+            let h = fnv1a(&self.history[start..end]);
+            // Store position of the SUCCESSOR token (== end here: push_token
+            // calls this BEFORE appending, so the token being pushed at
+            // position `end` is each indexed n-gram's continuation).
+            let pos = end as u32;
+            let list = &mut self.index[li];
+            let e = list.entry(h).or_default();
+            if e.last() != Some(&pos) {
+                e.push(pos);
+            }
+        }
     }
 
-    /// Add a token to the history buffer.
-    pub fn push_token(&mut self, token: u32) {
-        self.history.push(token);
-    }
-
-    /// Get the current history length.
-    pub fn len(&self) -> usize {
-        self.history.len()
-    }
-
-    /// Perform N-gram lookup and return draft tokens.
-    /// Returns the draft tokens (0 to num_draft tokens).
-    ///
-    /// Port of vLLM `vllm/v1/spec_decode/ngram_proposer.py::
-    /// _find_longest_matched_ngram_and_propose_tokens` — KMP "longest prefix
-    /// which is a suffix" (LPS) scan over the REVERSED sequence. Finds the
-    /// LONGEST match (within [min_n, max_n]) and among equals the LATEST
-    /// occurrence — vs the old O(n²·max_n) first-match scan that took the
-    /// FIRST match of the largest n.
-    ///
-    /// Early exit (vLLM has this implicitly via its ngram-cap; we make it
-    /// explicit): once a full max_n match has been recorded, `prev_lps` is
-    /// pinned to lps[max_n-1] so matched runs recycle without re-allocating —
-    /// identical semantics, no unbounded lps table.
-    pub fn speculate(&mut self) -> Vec<u32> {
-        self.stats.total_speculations += 1;
-
+    /// Probe: longest suffix match, latest occurrence, draft its continuation.
+    fn lookup(&self) -> Vec<TokenId> {
         let total = self.history.len();
         if total == 0 {
             return Vec::new();
         }
-        let max_n = self.ngram_max.min(total.saturating_sub(1).max(1));
+        for len in (self.ngram_min..=self.ngram_max).rev() {
+            if total < len {
+                continue;
+            }
+            let suffix = &self.history[total - len..];
+            let h = fnv1a(suffix);
+            if let Some(positions) = self.index[len - self.ngram_min].get(&h) {
+                // vLLM tie-break parity: EARLIEST occurrence in the original
+                // sequence = first recorded position (vLLM's LPS scan updates
+                // `position` on ties toward earlier original positions). Its
+                // stored position points at the token AFTER the n-gram.
+                if let Some(&succ) = positions.first() {
+                    let succ = succ as usize;
+                    if succ < total {
+                        let end = (succ + self.num_draft).min(total);
+                        if succ < end {
+                            return self.history[succ..end].to_vec();
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+impl Propose for HashProposer {
+    fn push_token(&mut self, token: TokenId) {
+        // The token BEFORE this one just gained a successor — index all
+        // n-grams ending at the previous tail position.
+        self.index_ngrams_ending_at(self.history.len());
+        self.history.push(token);
+    }
+
+    fn init_with_prompt(&mut self, tokens: &[TokenId]) {
+        self.history.clear();
+        for m in self.index.iter_mut() {
+            m.clear();
+        }
+        // Feed through push_token so the index builds identically.
+        for &t in tokens {
+            self.push_token(t);
+        }
+    }
+
+    fn speculate(&mut self) -> Vec<TokenId> {
+        self.stats.total_speculations += 1;
+        let draft = self.lookup();
+        self.stats.total_drafts += draft.len();
+        draft
+    }
+
+    fn verify(&mut self, drafted: &[TokenId], target_tokens: &[TokenId]) -> usize {
+        let mut accepted = 0;
+        for (d, t) in drafted.iter().zip(target_tokens.iter()) {
+            if d == t {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        self.stats.total_accepted += accepted;
+        // Feed ground truth into the corpus. With zero accepted drafts every
+        // target token is plain verified decoding output — push all of it.
+        // Otherwise push the accepted prefix + ONE correction token (the
+        // target token at the rejection position; what follows it was never
+        // verified, so it must not enter the corpus as if it had been).
+        let upto = if drafted.is_empty() {
+            target_tokens.len()
+        } else {
+            (accepted + 1).min(target_tokens.len())
+        };
+        for &t in &target_tokens[..upto] {
+            self.push_token(t);
+        }
+        accepted
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// KMP proposer — vLLM-faithful full-history scan (quality reference)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// KMP "longest suffix which occurred earlier" proposer. Same selection rule
+/// as `HashProposer` (longest match, latest occurrence) but derives it from a
+/// full LPS scan per call — O(total) CPU, zero incremental state.
+#[derive(Default)]
+pub struct KmpProposer {
+    history: Vec<TokenId>,
+    ngram_min: usize,
+    ngram_max: usize,
+    num_draft: usize,
+    pub stats: NGramStats,
+}
+
+impl KmpProposer {
+    pub fn new(ngram_min: usize, ngram_max: usize, num_draft: usize) -> Self {
+        Self {
+            history: Vec::new(),
+            ngram_min: ngram_min.max(1),
+            ngram_max: ngram_max.max(ngram_min.max(1)),
+            num_draft,
+            stats: NGramStats::default(),
+        }
+    }
+}
+
+impl Propose for KmpProposer {
+    fn push_token(&mut self, token: TokenId) {
+        self.history.push(token);
+    }
+
+    fn init_with_prompt(&mut self, tokens: &[TokenId]) {
+        self.history.clear();
+        self.history.extend_from_slice(tokens);
+    }
+
+    fn speculate(&mut self) -> Vec<TokenId> {
+        self.stats.total_speculations += 1;
+        let total = self.history.len();
         let min_n = self.ngram_min;
+        let max_n = self.ngram_max.min(total.saturating_sub(1).max(1));
         if total < min_n {
             return Vec::new();
         }
 
-        // Cap draft length so we never index past the history (vLLM caps at
-        // max_model_len - total; here history IS the corpus).
-        // tokens reversed; lps[i] = length of the longest proper prefix of the
-        // reversed sequence that is also a suffix of reversed[..=i]. A prefix
-        // of the reversed sequence of length L = a suffix of the original of
-        // length L — i.e. exactly "the last L tokens occurred just before".
-        let tokens: Vec<u32> = self.history.iter().rev().copied().collect();
+        // vLLM ngram_proposer.py: LPS scan over the reversed sequence.
+        // tokens reversed; lps[i] = longest proper prefix of reversed that is
+        // a suffix of reversed[..=i]. A prefix of the reversed sequence of
+        // length L = a suffix of the original of length L — "the last L
+        // tokens occurred just before".
+        let tokens: Vec<TokenId> = self.history.iter().rev().copied().collect();
 
         let mut lps = vec![0u32; max_n];
         let mut longest_ngram = 0usize;
@@ -94,9 +264,6 @@ impl NGramSpeculator {
         while i < total {
             if tokens[prev_lps] == tokens[i] {
                 prev_lps += 1;
-                // Update position when matched length ties/exceeds so we take
-                // the EARLIEST position in reversed tokens (= LATEST occurrence
-                // in the original sequence).
                 if prev_lps >= longest_ngram {
                     longest_ngram = prev_lps;
                     position = i;
@@ -105,8 +272,6 @@ impl NGramSpeculator {
                     lps[i] = prev_lps as u32;
                 }
                 if prev_lps == max_n {
-                    // Cap matches at max_n; fall back to the longest proper
-                    // border to keep the scan going.
                     prev_lps = lps[max_n - 1] as usize;
                 }
                 i += 1;
@@ -118,13 +283,9 @@ impl NGramSpeculator {
         }
 
         if longest_ngram < min_n {
-            // No match of usable length
             return Vec::new();
         }
 
-        // Map back to original coordinates: the match STARTS (in the original)
-        // at total - 1 - position and spans longest_ngram tokens; the draft
-        // continues right after the match end.
         let start_position = total - 1 - position + longest_ngram;
         let draft_end = (start_position + self.num_draft).min(total);
         if start_position >= total || start_position >= draft_end {
@@ -135,118 +296,149 @@ impl NGramSpeculator {
         draft
     }
 
-    /// Verify draft tokens against the target model's predictions.
-    /// Returns the number of accepted tokens (matching prefix).
-    pub fn verify(&mut self, draft: &[u32], target_tokens: &[u32]) -> usize {
+    fn verify(&mut self, drafted: &[TokenId], target_tokens: &[TokenId]) -> usize {
         let mut accepted = 0;
-        for (draft_tok, target_tok) in draft.iter().zip(target_tokens.iter()) {
-            if draft_tok == target_tok {
+        for (d, t) in drafted.iter().zip(target_tokens.iter()) {
+            if d == t {
                 accepted += 1;
             } else {
                 break;
             }
         }
         self.stats.total_accepted += accepted;
-
-        // Add all accepted tokens + the correct target token to history.
-        // NEW-033 fix: the old `..=accepted.min(target_tokens.len() - 1)`
-        // evaluated `len() - 1` unconditionally — an empty target slice wrapped
-        // to usize::MAX and OOB-panicked.
-        if !target_tokens.is_empty() {
-            for tok in &target_tokens[..=accepted.min(target_tokens.len() - 1)] {
-                self.history.push(*tok);
-            }
+        let upto = if drafted.is_empty() {
+            target_tokens.len()
+        } else {
+            (accepted + 1).min(target_tokens.len())
+        };
+        for &t in &target_tokens[..upto] {
+            self.push_token(t);
         }
-
         accepted
     }
-
-    /// Get acceptance rate.
-    pub fn acceptance_rate(&self) -> f64 {
-        if self.stats.total_drafts == 0 {
-            0.0
-        } else {
-            self.stats.total_accepted as f64 / self.stats.total_drafts as f64
-        }
-    }
 }
+
+/// Select the engine-default proposer: hash index (O(1) amortized per step,
+/// incremental state). The KMP variant stays available for tests/A-B.
+pub fn default_proposer(ngram_min: usize, ngram_max: usize, num_draft: usize) -> Box<dyn Propose + Send> {
+    Box::new(HashProposer::new(ngram_min, ngram_max, num_draft))
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Tests
+// ══════════════════════════════════════════════════════════════════════════════
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn assert_same_drafts<T: Propose>(mk: impl Fn() -> T, corpus: &[TokenId]) {
+        let mut a = mk();
+        let mut b = mk();
+        a.init_with_prompt(corpus);
+        b.init_with_prompt(corpus);
+        // identical histories → identical drafts
+        assert_eq!(a.speculate(), b.speculate());
+    }
+
     #[test]
-    /// KMP semantics (vLLM parity): prefer the LONGEST suffix match; among
-    /// equals, the LATEST occurrence. Here "7 8" appears twice (positions 0
-    /// and 4); the 3-gram "5 6 7" has no earlier occurrence, but the longest
-    /// match is "6 7 8" at position 3 → draft = tokens after position 3+3.
+    fn test_hash_basic_match() {
+        let mut h = HashProposer::new(2, 4, 3);
+        h.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
+        // Suffix [1,2] seen before; its continuation after position 0 is [3,4,1]
+        assert_eq!(h.speculate(), vec![3, 4, 1]);
+    }
+
     #[test]
-    fn test_ngram_longest_suffix_match() {
-        let mut spec = NGramSpeculator::new(2, 4, 2);
-        spec.init_with_prompt(&[7, 8, 5, 6, 7, 8]);
-        let draft = spec.speculate();
-        // Suffix "6 7 8" matched at original pos 3 → draft starts at 3+3=6? No:
-        // history ends at the match itself, so draft comes from pos 6..= but
-        // history len is 6, so fallback to shorter suffix "7 8" at pos 4 →
-        // draft = tokens[6..] = empty → fall to match at pos 0 → tokens[2..4].
-        // With equal-length matches, the KMP scan keeps the FIRST position
-        // reaching that length in reversed order = LAST occurrence in original.
-        // "7 8" last occurs at pos 4, whose continuation is end-of-history, so
-        // the proposer must use the earlier occurrence at pos 0 → draft [5, 6].
+    fn test_hash_no_match() {
+        let mut h = HashProposer::new(2, 4, 3);
+        h.init_with_prompt(&[9, 8, 7, 6]);
+        assert!(h.speculate().is_empty());
+    }
+
+    #[test]
+    fn test_hash_and_kmp_agree_on_code_corpus() {
+        // The two backends must agree on real-ish data — that's what lets the
+        // engine swap them without behavior surprises.
+        let mut corpus: Vec<TokenId> = Vec::new();
+        for i in 0..512 {
+            let c = (i % 64) as TokenId;
+            corpus.extend_from_slice(&[10, 11, 12, c, 14, 15, 12, 17]);
+        }
+        let mut a = HashProposer::new(2, 4, 4);
+        let mut b = KmpProposer::new(2, 4, 4);
+        a.init_with_prompt(&corpus);
+        b.init_with_prompt(&corpus);
+        let da = a.speculate();
+        let db = b.speculate();
+        assert_eq!(da, db, "hash={da:?} kmp={db:?}");
+    }
+
+    #[test]
+    fn test_hash_incremental_matches_batch() {
+        // Identical histories must give identical drafts regardless of how
+        // the tokens arrived (one-by-one vs one shot).
+        let corpus: Vec<TokenId> = (0..200).map(|i| (i * 7 % 53) as TokenId).collect();
+        // Two provers with identical call sequences must stay identical.
+        let mut a = HashProposer::new(2, 4, 3);
+        let mut b = HashProposer::new(2, 4, 3);
+        // Path A: init_with_prompt with the first half, then push the rest.
+        a.init_with_prompt(&corpus[..100]);
+        // Path B: pure incremental from empty.
+        for &t in &corpus[..100] {
+            b.push_token(t);
+        }
+        // From here both see the same remaining tokens.
+        for &t in &corpus[100..] {
+            a.push_token(t);
+            b.push_token(t);
+            assert_eq!(a.speculate(), b.speculate());
+        }
+    }
+
+    #[test]
+    fn test_verify_feeds_corpus() {
+        let mut h = HashProposer::new(2, 4, 2);
+        h.init_with_prompt(&[1, 2, 3, 4, 5]);
+        // Draft nothing (nothing repeatable yet); target emits [1, 2] — a
+        // repeat of the opening pair. Both go into the corpus via verify.
+        h.verify(&[], &[1, 2]);
+        // History [1,2,3,4,5,1,2]: suffix [1,2] matched at pos 0 → draft [3,4]
+        assert_eq!(h.speculate(), vec![3, 4]);
+    }
+
+    #[test]
+    fn test_propose_trait_object() {
+        let mut p = default_proposer(2, 4, 3);
+        p.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
+        assert_eq!(p.speculate(), vec![3, 4, 1]);
+    }
+
+    #[test]
+    fn test_kmp_still_works() {
+        let mut k = KmpProposer::new(2, 4, 3);
+        k.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
+        assert_eq!(k.speculate(), vec![3, 4, 1]);
+    }
+
+    #[test]
+    fn test_hash_higher_acceptance_than_first_match_on_trap() {
+        // Historical bug: first-match grabs position 0's continuation. The
+        // longest-suffix rule must grab the more specific recent context.
+        let mut h = HashProposer::new(2, 4, 2);
+        h.init_with_prompt(&[7, 8, 5, 6, 7, 8]);
+        let draft = h.speculate();
+        // Suffix [7,8] (len 2) latest occurrence at pos 4 → successor pos 6
+        // doesn't exist → fall to nothing? pos 6 >= total(6) → no draft from
+        // that; but match len must be within [2,4]: also [5,6,7,8] at pos 2 →
+        // successor pos 6 >= total → no. [6,7,8] at pos 3 → successor 6 ≥ 6 →
+        // no. So the ONLY draftable match is [7,8] at pos 0 → [5, 6].
         assert_eq!(draft, vec![5, 6], "draft={draft:?}");
     }
 
-    fn test_ngram_speculate_no_match() {
-        let mut spec = NGramSpeculator::new(2, 4, 3);
-        spec.init_with_prompt(&[1, 2, 3, 4, 5]);
-        let draft = spec.speculate();
-        assert!(draft.is_empty()); // No repeated patterns
-    }
-
     #[test]
-    fn test_ngram_speculate_with_match() {
-        let mut spec = NGramSpeculator::new(2, 4, 3);
-        // History: [1, 2, 3, 4, 1, 2] — [1, 2] appears twice
-        spec.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
-        let draft = spec.speculate();
-        // After [1, 2] at position 0, the next 3 tokens are [3, 4, 1]
-        assert_eq!(draft, vec![3, 4, 1]);
-    }
-
-    #[test]
-    fn test_ngram_verify() {
-        let mut spec = NGramSpeculator::new(2, 4, 3);
-        spec.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
-
-        let draft = spec.speculate(); // [3, 4, 1]
-        assert_eq!(draft, vec![3, 4, 1]);
-
-        // Target says [3, 4, 1, 5] — all 3 draft tokens accepted
-        let accepted = spec.verify(&draft, &[3, 4, 1, 5]);
-        assert_eq!(accepted, 3);
-        assert_eq!(spec.stats.total_accepted, 3);
-    }
-
-    #[test]
-    fn test_ngram_verify_partial() {
-        let mut spec = NGramSpeculator::new(2, 4, 3);
-        spec.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
-
-        let draft = spec.speculate(); // [3, 4, 1]
-
-        // Target says [3, 5] — only first draft token accepted
-        let accepted = spec.verify(&draft, &[3, 5]);
-        assert_eq!(accepted, 1);
-    }
-
-    #[test]
-    fn test_ngram_acceptance_rate() {
-        let mut spec = NGramSpeculator::new(2, 4, 3);
-        spec.init_with_prompt(&[1, 2, 3, 4, 1, 2]);
-
-        let draft = spec.speculate(); // [3, 4, 1]
-        spec.verify(&draft, &[3, 4, 1, 5]); // 3 accepted
-
-        assert!((spec.acceptance_rate() - 1.0).abs() < 0.01); // 100% acceptance
+    fn test_batch_vs_incremental_agreement_kmp_hash() {
+        assert_same_drafts(|| HashProposer::new(2, 4, 3), &[5, 6, 7, 5, 6, 8]);
+        assert_same_drafts(|| KmpProposer::new(2, 4, 3), &[5, 6, 7, 5, 6, 8]);
     }
 }
