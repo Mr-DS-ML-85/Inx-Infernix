@@ -106,6 +106,17 @@ impl Backend for TurboBackend {
         self.loaded.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn spec_decode_stats(&self) -> Option<(u64, u64, u64)> {
+        let model = self.model.lock().unwrap();
+        let m = model.as_ref()?;
+        let mtp = m.mtp.as_ref()?;
+        Some((
+            m.mtp_stats_accepted,
+            m.mtp_stats_drafted,
+            mtp.stats.total_steps,
+        ))
+    }
+
     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
         let start = std::time::Instant::now();
 

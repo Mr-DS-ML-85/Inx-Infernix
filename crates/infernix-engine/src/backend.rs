@@ -35,4 +35,10 @@ pub trait Backend: Send + Sync {
     fn memory_usage_mb(&self) -> (usize, usize) {
         (0, 0) // (gpu_mb, ram_mb)
     }
+
+    /// Speculative-decode diagnostics: (accepted, drafted, steps) counters.
+    /// None when the loaded model has no spec-decode drafter.
+    fn spec_decode_stats(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
 }
