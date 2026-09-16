@@ -31,11 +31,16 @@ pub struct MtpWeights {
     pub hnorm: Vec<f32>,
     /// Concat projection: (2*d_model, d_model) row-major.
     pub eh_proj: Vec<f32>,
-    /// Attention Q/K/V/O projections, each (d_model, d_model) row-major.
+    /// Attention projections: Q (d_model, d_model), K/V (d_model, n_kv_dim),
+    /// O (n_head*head_dim, d_model) — row-major, GQA-aware.
     pub w_q: Vec<f32>,
     pub w_k: Vec<f32>,
     pub w_v: Vec<f32>,
     pub w_o: Vec<f32>,
+    /// K/V output width (num_kv_heads * head_dim). Defaults to d_model when 0.
+    pub n_kv_dim: usize,
+    /// Q output width (num_heads * head_dim, head-packed). Defaults to d_model.
+    pub n_q_dim: usize,
     /// SwiGLU FFN: gate/up (d_model, d_ffn), down (d_ffn, d_model) row-major.
     pub w_gate: Vec<f32>,
     pub w_up: Vec<f32>,
@@ -63,18 +68,26 @@ impl MtpWeights {
         check("enorm", self.enorm.len(), d)?;
         check("hnorm", self.hnorm.len(), d)?;
         check("eh_proj", self.eh_proj.len(), 2 * d * d)?;
-        check("w_q", self.w_q.len(), d * d)?;
-        check("w_k", self.w_k.len(), d * d)?;
-        check("w_v", self.w_v.len(), d * d)?;
-        check("w_o", self.w_o.len(), d * d)?;
+        let n_kv = if self.n_kv_dim == 0 { d } else { self.n_kv_dim };
+        let n_q = if self.n_q_dim == 0 { d } else { self.n_q_dim };
+        check("w_q", self.w_q.len(), n_q * d)?;
+        check("w_k", self.w_k.len(), d * n_kv)?;
+        check("w_v", self.w_v.len(), d * n_kv)?;
+        check("w_o", self.w_o.len(), d * n_q)?;
         check("w_gate", self.w_gate.len(), d * self.d_ffn)?;
         check("w_up", self.w_up.len(), d * self.d_ffn)?;
         check("w_down", self.w_down.len(), self.d_ffn * d)?;
         check("input_layernorm", self.input_layernorm.len(), d)?;
         check("post_attn_layernorm", self.post_attn_layernorm.len(), d)?;
-        if self.num_heads == 0 || d % self.num_heads != 0 {
+        if self.num_heads == 0 || n_q % self.num_heads != 0 {
             return Err(InfernixError::BackendError(format!(
-                "MTP: d_model={d} not divisible by num_heads={}",
+                "MTP: n_q_dim={n_q} not divisible by num_heads={}",
+                self.num_heads
+            )));
+        }
+        if n_kv % self.num_heads != 0 {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: n_kv_dim={n_kv} not divisible by num_heads={}",
                 self.num_heads
             )));
         }
@@ -153,6 +166,13 @@ impl MtpProposer {
     /// One MTP module forward: combine trunk hidden state + next-token
     /// embedding through enorm/hnorm + eh_proj + transformer block.
     /// Returns the module output hidden state h' (d_model,).
+    ///
+    /// Public wrapper for the CUDA decode-loop integration (`mtp_step`),
+    /// which drafts on the host and verifies on the GPU.
+    pub fn module_forward_pub(&mut self, hidden: &[f32], next_embed: &[f32]) -> Vec<f32> {
+        self.module_forward(hidden, next_embed)
+    }
+
     fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32]) -> Vec<f32> {
         let w = &self.weights;
         let d = w.d_model;
@@ -166,12 +186,15 @@ impl MtpProposer {
         // Transformer block: RMSNorm → MHA (with own KV cache) → residual →
         // RMSNorm → SwiGLU FFN → residual.
         let normed = rms_norm(&x, &w.input_layernorm, self.eps);
-        let head_dim = d / w.num_heads;
+        let n_q = if w.n_q_dim == 0 { d } else { w.n_q_dim };
+        let head_dim = n_q / w.num_heads;
 
-        // Q/K/V
-        let q = matvec(&w.w_q, &normed, d, d);
-        let k = matvec(&w.w_k, &normed, d, d);
-        let v = matvec(&w.w_v, &normed, d, d);
+        // Q/K/V (GQA: K/V project to n_kv_dim = num_kv_heads * head_dim)
+        let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
+        let num_kv_heads = n_kv_dim / head_dim;
+        let q = matvec(&w.w_q, &normed, n_q, d);
+        let k = matvec(&w.w_k, &normed, n_kv_dim, d);
+        let v = matvec(&w.w_v, &normed, n_kv_dim, d);
 
         // Append K/V to module cache.
         self.kv_k.push(k);
@@ -179,25 +202,28 @@ impl MtpProposer {
         let cache_len = self.kv_k.len();
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        let mut attn_out = vec![0.0f32; d];
+        let mut attn_out = vec![0.0f32; n_q];
         for h in 0..w.num_heads {
             let h0 = h * head_dim;
             let q_h = &q[h0..h0 + head_dim];
+            // GQA: query head h reads KV head (h * num_kv_heads / num_heads).
+            let kv_h = h * num_kv_heads / w.num_heads;
+            let k0 = kv_h * head_dim;
             let mut scores = vec![0.0f32; cache_len];
             for (s, ks) in self.kv_k.iter().enumerate() {
-                let k_h = &ks[h0..h0 + head_dim];
+                let k_h = &ks[k0..k0 + head_dim];
                 scores[s] = q_h.iter().zip(k_h.iter()).map(|(&a, &b)| a * b).sum::<f32>() * scale;
             }
             softmax(&mut scores);
             for (s, &p) in scores.iter().enumerate() {
-                let vs = &self.kv_v[s][h0..h0 + head_dim];
+                let vs = &self.kv_v[s][k0..k0 + head_dim];
                 for (di, &vv) in vs.iter().enumerate() {
                     attn_out[h0 + di] += p * vv;
                 }
             }
         }
 
-        let attn_proj = matvec(&w.w_o, &attn_out, d, d);
+        let attn_proj = matvec(&w.w_o, &attn_out, d, n_q);
         let mut residual = vec![0.0f32; d];
         for i in 0..d {
             residual[i] = x[i] + attn_proj[i];
@@ -344,6 +370,8 @@ mod tests {
             post_attn_layernorm: vec![1.0; d],
             d_model: d,
             num_heads: 4,
+            n_kv_dim: 0,
+            n_q_dim: 0,
             d_ffn: f,
         }
     }
