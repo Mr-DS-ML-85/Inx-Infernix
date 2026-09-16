@@ -56,11 +56,15 @@ impl NGramSpeculator {
     ///
     /// Port of vLLM `vllm/v1/spec_decode/ngram_proposer.py::
     /// _find_longest_matched_ngram_and_propose_tokens` — KMP "longest prefix
-    /// which is a suffix" (LPS) scan over the REVERSED sequence, O(total)
-    /// instead of the old O(n²·max_n) first-match scan. Also fixes a quality
-    /// bug: the old loop returned the FIRST match of the largest n, while
-    /// vLLM's rule is to prefer the LONGEST match, and among equals the one
-    /// closest to the end (latest occurrence — most recent continuation).
+    /// which is a suffix" (LPS) scan over the REVERSED sequence. Finds the
+    /// LONGEST match (within [min_n, max_n]) and among equals the LATEST
+    /// occurrence — vs the old O(n²·max_n) first-match scan that took the
+    /// FIRST match of the largest n.
+    ///
+    /// Early exit (vLLM has this implicitly via its ngram-cap; we make it
+    /// explicit): once a full max_n match has been recorded, `prev_lps` is
+    /// pinned to lps[max_n-1] so matched runs recycle without re-allocating —
+    /// identical semantics, no unbounded lps table.
     pub fn speculate(&mut self) -> Vec<u32> {
         self.stats.total_speculations += 1;
 
@@ -74,8 +78,8 @@ impl NGramSpeculator {
             return Vec::new();
         }
 
-        // Cap k so drafting never runs past the end of history (vLLM:
-        // k = min(k, max_model_len - total)); here history IS the corpus.
+        // Cap draft length so we never index past the history (vLLM caps at
+        // max_model_len - total; here history IS the corpus).
         // tokens reversed; lps[i] = length of the longest proper prefix of the
         // reversed sequence that is also a suffix of reversed[..=i]. A prefix
         // of the reversed sequence of length L = a suffix of the original of
