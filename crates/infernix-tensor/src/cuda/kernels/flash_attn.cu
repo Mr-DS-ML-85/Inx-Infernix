@@ -238,7 +238,11 @@ flash_attn_decode_f32(
     const float* __restrict__ q,      // [B, 1, H, D]
     const float* __restrict__ k,      // [B, S, Hkv, D]
     const float* __restrict__ v,      // [B, S, Hkv, D]
-    const int kv_len,                  // current KV cache length
+    const int kv_len,                  // number of KV rows to attend
+    const int kv_stride,               // rows actually allocated in the K/V slab
+                                       // (== kv_len for full-cache attention;
+                                       //  > kv_len when attending a sliding
+                                       //  window in the tail of a larger cache)
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
@@ -284,7 +288,7 @@ flash_attn_decode_f32(
     for (int i = 0; i < 16; i++) O_reg[i] = 0.0f;
 
     const int kv_seq_stride = num_kv_heads * head_dim;
-    const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
+    const int kv_base = (size_t)batch_idx * kv_stride * kv_seq_stride
                       + (size_t)kv_head_idx * head_dim;
 
     // Reduction workspace in shared memory for cross-warp communication

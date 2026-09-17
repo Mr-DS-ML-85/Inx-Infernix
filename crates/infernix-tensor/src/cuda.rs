@@ -1721,7 +1721,10 @@ extern "C" __global__ void flash_attn_decode_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
-    const int kv_len,
+    const int kv_len,      // number of KV rows to attend (window length)
+    const int kv_stride,   // rows allocated in the K/V slab (== kv_len for
+                           //  full-cache attention; > kv_len when the window
+                           //  sits in the tail of a larger cache — SWA)
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
@@ -1752,7 +1755,7 @@ extern "C" __global__ void flash_attn_decode_f32(
     __syncthreads();
 
     const int kv_seq_stride = num_kv_heads * head_dim;
-    const int kv_base = (size_t)batch_idx * kv_len * kv_seq_stride
+    const int kv_base = (size_t)batch_idx * kv_stride * kv_seq_stride
                       + (size_t)kv_head_idx * head_dim;
 
     float m_w = -1e30f, l_w = 0.0f;
