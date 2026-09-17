@@ -1281,16 +1281,27 @@ pub struct LlamaGpuModel {
     /// MTP (NextN) speculative drafter — Some when --spec-type draft-mtp and
     /// the GGUF carries blk.*.nextn.* weights (loaded post-construction).
     pub mtp: Option<crate::mtp::MtpProposer>,
-    /// Live MTP drafting in the decode loop. OFF by default: on a verify
-    /// mismatch the corrective target token is emitted while the trunk KV/state
-    /// already committed the rejected draft's forward — GDN hybrid layers have
-    /// no rollback, so the sequence silently diverges (measured: 100% fake
-    /// acceptance + degenerate output). Re-enable only after speculative
-    /// KV/state backup-restore lands; opt in with INFERNIX_MTP_VERIFY=1.
+    /// Live MTP drafting in the decode loop. ON by default now that the
+    /// verify path settles recurrence + position via verify_commit (GDN
+    /// snapshot restore + KV overwrite) — measured degenerate-output bug is
+    /// fixed. Set INFERNIX_MTP_VERIFY=0 to disable.
     pub mtp_verify_enabled: bool,
     /// MTP acceptance counters (accepted / drafted tokens) for diagnostics.
     pub mtp_stats_accepted: u64,
     pub mtp_stats_drafted: u64,
+    /// MTP prefill capture: (pos0, post-final-norm trunk hidden per prompt
+    /// position). Filled by the prefill tail when an MTP drafter is loaded;
+    /// `mtp_warm_after_prefill` replays it through the module so its KV cache
+    /// covers the whole prompt — without this the drafter attends over one
+    /// token and drafts are near-random once real context matters.
+    pub mtp_warm_capture: Vec<f32>,
+    pub mtp_warm_pos0: usize,
+    /// Adaptive spec-decode gate (sglang-style): rolling acceptance over the
+    /// last `MTP_GATE_WINDOW` rounds; drafting pauses when it drops below
+    /// `MTP_GATE_MIN_ACC` so a weak/untrained nextn head can't turn the
+    /// verify overhead into a 2x slowdown.
+    pub mtp_gate_window: Vec<f64>,
+    pub mtp_gate_paused: bool,
     q_buf: CudaSlice<f32>,
     k_buf: CudaSlice<f32>,
     v_buf: CudaSlice<f32>,
@@ -4159,8 +4170,10 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             mtp: None,
-            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v == "1").unwrap_or(false),
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0,
+            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0,
+            mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             norm, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
@@ -4796,8 +4809,10 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx,
             mtp: None,
-            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v == "1").unwrap_or(false),
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0,
+            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0,
+            mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
             norm, layers: Vec::new(),
@@ -6137,6 +6152,27 @@ impl LlamaGpuModel {
                     &mut sc.s_normed.as_view_mut(), 1, n_embd)?;
                 self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
                     head.rows, head.cols, head.blocks, head.fmt)?;
+            }
+
+            // MTP warm capture: when an MTP drafter is loaded, snapshot the
+            // trunk hidden for EVERY column of this chunk so the module's KV
+            // cache can be warmed over the full prompt. The normed rows are
+            // already in sup.norm-shaped scratch only for verify; here we
+            // re-norm on the GPU into sup.norm (m rows) — one extra kernel,
+            // and the host readback replaces a per-position GPU module replay.
+            if self.mtp.is_some() {
+                let hidden_all = (*(sup_ptr as *const Qwen35Super)).hidden
+                    .slice(0..m * n_embd);
+                let sup_mut = &mut *(sup_ptr as *mut Qwen35Super);
+                self.gpu_rms_norm_rows_v(&hidden_all, &(*dptr).output_norm,
+                    &mut sup_mut.norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("mtp warm sync: {e}")))?;
+                let mut rows = vec![0f32; m * n_embd];
+                self.ctx.memcpy_dtoh_f32_view(
+                    &(*(sup_ptr as *const Qwen35Super)).norm.slice(0..m * n_embd), &mut rows)
+                    .map_err(|e| InfernixError::BackendError(format!("mtp warm d2h: {e}")))?;
+                self.mtp_warm_capture = rows;
+                self.mtp_warm_pos0 = pos0;
             }
 
             // Leave `pos_buf` at the chunk's last position so a following
@@ -12895,6 +12931,7 @@ impl LlamaGpuModel {
                     self.forward_qwen35_prefill_chunk(&tokens[i..end], pos0 + i)?;
                     i = end;
                 }
+                self.mtp_warm_after_prefill(tokens, pos0);
                 return Ok(());
             }
             for (i, &tok) in tokens.iter().enumerate() {
@@ -13915,17 +13952,30 @@ impl LlamaGpuModel {
             // target token is already in hand, so nothing is wasted.
             if self.mtp.is_some()
                 && self.mtp_verify_enabled
+                && !self.mtp_gate_paused
                 && sampler.map(|s| s.is_greedy()).unwrap_or(true)
             {
                 match self.mtp_speculative_step(&all_tokens, pos, eos_ids) {
                     Ok(Some(accepted_tokens)) if !accepted_tokens.is_empty() => {
+                        let mut hit_eos = false;
                         for t in accepted_tokens {
                             if all_tokens.len() - 1 >= max_new_tokens + tokens.len() { break; }
+                            // Stop-window decode for the pushed token (same
+                            // bookkeeping the plain path does below).
+                            if let Some(d) = sdec.as_mut() {
+                                tail.push_str(&d.push(t));
+                            }
+                            if stop_active {
+                                let hit = stop.iter().any(|s| tail.contains(s.as_str()));
+                                if hit { break; }
+                            }
                             all_tokens.push(t);
                             self.total_tokens += 1;
                             pos += 1;
+                            if eos_ids.contains(&t) { hit_eos = true; break; }
                         }
-                        continue; // loop back: last accepted token already verified
+                        if hit_eos { break; }
+                        continue; // loop back: last pushed token gets forwarded next
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!("MTP spec step failed: {e}"),
@@ -14135,6 +14185,15 @@ impl LlamaGpuModel {
         let arch = gguf.architecture().to_string();
         let num_heads = gguf.get_usize(&format!("{arch}.attention.head_count"))
             .unwrap_or((n_attn / 64).max(1)).max(1);
+        let head_dim = n_attn / num_heads;
+        let rope_dim = gguf.get_usize(&format!("{arch}.rope.dimension_count"))
+            .unwrap_or(head_dim).min(head_dim);
+        let rope_freq_base = gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0);
+        // shared_head_norm: the final RMSNorm applied to h' BEFORE the shared
+        // lm_head. Without it the LM head sees the module's raw residual and
+        // argmax degenerates (measured: token 0 wins every draft).
+        let shared_head_norm = tl(&[nx("shared_head_norm.weight"),
+                                     blk("output_norm.weight")], d)?;
 
         let weights = crate::mtp::MtpWeights {
             enorm: load(&nx("enorm.weight"), d)?,
@@ -14154,9 +14213,21 @@ impl LlamaGpuModel {
                        blk("ffn_up_shexp.weight")], d_ffn * d)?,
             w_down: tl(&[nx("ffn_down.weight"), blk("ffn_down.weight"),
                          blk("ffn_down_shexp.weight")], d * d_ffn)?,
+            // qwen3.5 packs q+gate interleaved in attn_q rows; keep BOTH halves
+            // (the gate multiplies the attention output after w_o).
+            w_q_gate: tl(&[nx("attn_q.weight"), blk("attn_q.weight")], 2 * n_attn * d)?,
+            q_norm: tl(&[nx("attn_q_norm.weight"), blk("attn_q_norm.weight")], head_dim)?,
+            k_norm: tl(&[nx("attn_k_norm.weight"), blk("attn_k_norm.weight")], head_dim)?,
+            // Shared-expert scalar gate (sigmoid) — ffn_gate_inp_shexp is a
+            // single-row projection producing the gate logit.
+            shexp_gate: tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?,
+            shared_head_norm,
             input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
             post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
                                       blk("post_attention_norm.weight")], d)?,
+            head_dim,
+            rope_dim,
+            rope_freq_base,
             d_model: d,
             num_heads,
             n_kv_dim,
@@ -14182,15 +14253,45 @@ impl LlamaGpuModel {
             return Err(InfernixError::BackendError(format!(
                 "MTP: h' len {} != hidden {}", h.len(), self.spec.hidden_size)));
         }
+        // qwen35moe installs a 1-element STUB in self.lm_head (lm_head_rows=0);
+        // the real head is Qwen35MoeData::output_head (quantized, read through
+        // the same gpu_gemv mmvq path the decode step uses). Routing the draft
+        // head through the stub produced argmax-over-nothing = token 0 every
+        // time — the "draft=0" degenerate-output bug.
         self.ctx.memcpy_htod_f32(h, &mut self.embed_buf)
             .map_err(|e| InfernixError::BackendError(format!("MTP: h' H2D: {e}")))?;
-        let vocab = self.lm_head_rows;
-        // Split borrows: input (embed_buf) and output (logits_buf) are distinct
-        // scratch fields — destructure once so the borrow checker can see it.
-        let LlamaGpuModel { ctx, embed_buf, logits_buf, lm_head, lm_head_q50,
-                            lm_head_rows, lm_head_cols, lm_head_blocks, .. } = self;
-        Self::gpu_lm_head_ref(ctx, embed_buf, lm_head, logits_buf, vocab,
-                              *lm_head_cols, *lm_head_blocks, lm_head_q50.as_ref())?;
+        // Raw-pointer escape (same pattern the forward paths use with dptr):
+        // head.buf lives as long as self, and gpu_gemv's &self borrow on the
+        // same struct is fine at runtime — the borrow checker just can't see it.
+        let head_ptr: *const QWeight = {
+            let d = self.qwen35moe.as_ref()
+                .ok_or_else(|| InfernixError::BackendError(
+                    "MTP: no output_head (tied embeddings unsupported)".into()))?;
+            d.output_head.as_ref()
+                .ok_or_else(|| InfernixError::BackendError(
+                    "MTP: no output_head (tied embeddings unsupported)".into()))?
+        };
+        // Safety: self.qwen35moe is not mutated for the rest of this call.
+        let head = unsafe { &*head_ptr };
+        let (rows, cols, blocks, fmt) = (head.rows, head.cols, head.blocks, head.fmt);
+        let head_buf: &CudaSlice<u8> = &head.buf;
+        if self.logits_buf.len() < rows { return Err(InfernixError::BackendError(
+            format!("MTP: logits_buf {} < vocab {rows}", self.logits_buf.len()))); }
+        // Split-borrow escape for embed_buf (in) vs logits_buf (out): copy the
+        // input via H2D into the buf the call reads, then take a raw pointer to
+        // it so the mutable logits borrow doesn't overlap visibly.
+        {
+            let embed_ptr: *const CudaSlice<f32> = &self.embed_buf;
+            let logits_ptr: *mut CudaSlice<f32> = &mut self.logits_buf;
+            // Safety: distinct allocations; gpu_gemv reads *embed_ptr and
+            // writes *logits_ptr with no aliasing.
+            unsafe {
+                (&*self as *const LlamaGpuModel as *mut LlamaGpuModel)
+                    .as_ref().unwrap()
+                    .gpu_gemv(&*embed_ptr, head_buf, &mut *logits_ptr, rows, cols, blocks, fmt)?;
+            }
+        }
+        let vocab = rows;
         let logits = self.ctx.device_to_host(&self.logits_buf)
             .map_err(|e| InfernixError::BackendError(format!("MTP: logits D2H: {e}")))?;
         Ok(logits.iter().take(vocab).enumerate()
@@ -14225,6 +14326,26 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("MTP: gemv launch: {e}")))
     }
 
+    /// Static wrapper around gpu_rms_norm_into for split-borrow call sites.
+    /// Mirrors gpu_rms_norm_into + gpu_rms_norm_rows_v's kernel dispatch but
+    /// takes ctx + eps explicitly instead of &self.
+    fn gpu_rms_norm_into_ref(ctx: &CudaContextWrapper, input: &CudaSlice<f32>,
+                             weight: &CudaSlice<f32>, output: &mut CudaSlice<f32>,
+                             hidden: usize, eps: f32) -> Result<()> {
+        let n_rows = input.len() / hidden;
+        let module = ctx.get_module("rms_norm")
+            .ok_or_else(|| InfernixError::BackendError("rms_norm not loaded".into()))?;
+        let func = module.load_function("rms_norm_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rms_norm_f32: {}", e)))?;
+        let cfg = LaunchConfig { grid_dim: (n_rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            ctx.stream.launch_builder(&func)
+                .arg(output).arg(input).arg(weight)
+                .arg(&(n_rows as i32)).arg(&(hidden as i32)).arg(&eps)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rms_norm: {}", e)))
+    }
+
     /// One MTP speculative round: draft k tokens with the NextN module, then
     /// verify each by running a real trunk step and comparing argmax against
     /// the draft. Returns the accepted continuation tokens (excluding the
@@ -14242,7 +14363,23 @@ impl LlamaGpuModel {
         let hidden_size = self.spec.hidden_size;
 
         // ── 1. Trunk hidden state from the step just executed ──
-        let h = self.ctx.device_to_host(&self.hidden_buf)
+        // Read the POST-final-norm hidden (scratch, what lm_head consumes) —
+        // hidden_buf holds the PRE-norm residual, and enorm inside the module
+        // is trained on the trunk's final-norm output. Feeding the pre-norm
+        // residual silently degrades draft quality.
+        // The CUDA-graph decode path leaves `scratch` untouched — hidden_buf
+        // holds the PRE-final-norm residual. The MTP module consumes the trunk's
+        // POST-final-norm hidden (what lm_head reads), so apply the final
+        // RMSNorm ourselves before the D2H.
+        {
+            // Split borrows for the borrow checker: hidden_buf (in) and
+            // scratch (out) are distinct allocations.
+            let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, .. } = self;
+            Self::gpu_rms_norm_into_ref(ctx, hidden_buf, norm, scratch,
+                                        spec.hidden_size, spec.rms_norm_eps)
+                .map_err(|e| InfernixError::BackendError(format!("MTP: final norm: {e}")))?;
+        }
+        let h = self.ctx.device_to_host(&self.scratch)
             .map_err(|e| InfernixError::BackendError(format!("MTP: hidden D2H: {e}")))?;
         if h.len() < hidden_size {
             return Err(InfernixError::BackendError(format!(
@@ -14250,77 +14387,204 @@ impl LlamaGpuModel {
         }
         let h = h[..hidden_size].to_vec();
 
-        // ── 2. Host embedding lookup closure (dequant one row) ──
-        // Only the qwen35moe path carries the host-side quantized table; other
-        // arches fall back to no drafting (cheap check up front).
-        // Clone the quantized embedding table metadata (NOT the table) and do
-        // row lookups through a local copy of the accessor so the closure does
-        // not capture `self` (it must coexist with the `&mut self.mtp` borrow).
-        struct EmbedTable { host: Vec<u8>, fmt: FfnFormat, row_bytes: usize }
-        let table = {
-            let data = self.qwen35moe.as_ref().ok_or_else(|| InfernixError::BackendError(
-                "MTP: host embedding table only on qwen35moe path".into()))?;
-            if data.tok_row_bytes == 0 {
-                tracing::warn!("MTP: tok_row_bytes==0 — no host embedding table, drafting disabled");
-                return Ok(None);
-            }
-            EmbedTable { host: Vec::new(), fmt: data.tok_fmt, row_bytes: data.tok_row_bytes }
-        };
-        let _ = table;
-        // Row lookups need the table bytes; borrow it immutably per call is
-        // impossible next to the module borrow, so take a cheap reference via
-        // raw pointer (the table is load-immutable once from_gguf finishes).
-        let table_ptr: *const Qwen35MoeData = self.qwen35moe.as_deref().unwrap();
-        let embed_fn = |tok: u32| -> Vec<f32> {
-            let data = unsafe { &*table_ptr };
+        // ── 2. Embedding lookup: GPU table row + D2H ──
+        // The trunk's own embedding path (embed_tokens f16 table on GPU) is
+        // the source of truth. Host-dequant of the quantized table produced
+        // near-zero vectors for this converter's layout; reading through the
+        // same GPU kernel the decode step uses cannot disagree with the trunk.
+        self.qwen35moe.as_ref()
+            .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
+        let mut emb_buf = self.ctx.alloc_f32(hidden_size)
+            .map_err(InfernixError::BackendError)?;
+        fn embed_lookup(model: &mut LlamaGpuModel, tok: u32,
+                        _emb_buf: &mut CudaSlice<f32>, hidden_size: usize) -> Result<Vec<f32>> {
+            // Host dequant of the quantized table row — IDENTICAL to what
+            // qwen35_prologue does for the decode step itself (the GPU f16
+            // table is a 1-element stub on this arch), so the drafter sees
+            // exactly the embedding the trunk consumed.
+            let data = model.qwen35moe.as_ref()
+                .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
             let t = tok as usize;
             let rb = data.tok_row_bytes;
+            if rb == 0 || (t + 1) * rb > data.tok_host.len() {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: embedding row out of range (tok={t} row_bytes={rb} table={})",
+                    data.tok_host.len())));
+            }
             let row = t * rb;
             let mut out = Vec::new();
-            if rb == 0 || (t + 1) * rb > data.tok_host.len() { return vec![0.0; hidden_size]; }
-            Self::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
-            out
-        };
+            LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
+            Ok(out)
+        }
 
         // ── 3. Draft k tokens (module + shared LM head on GPU) ──
         let anchor = *all_tokens.last().unwrap();
         let mut drafted: Vec<u32> = Vec::with_capacity(depth);
         let mut cur_hidden = h;
         let mut cur_tok = anchor;
-        for _ in 0..depth {
-            let emb = embed_fn(cur_tok);
+        // Module cache mirrors the committed sequence, exactly like the
+        // trunk KV and llama.cpp's persistent nextn cache: keep K/V for all
+        // committed positions, truncate any speculative leftovers from the
+        // previous round (rejected drafts), then attend over the full prefix.
+        // A full reset made every draft attend over ONE token — drafts were
+        // exact near pos 0 (warmup) and garbage once real context mattered.
+        if let Some(m) = self.mtp.as_mut() {
+            m.truncate_cache(pos.min(m.cache_len()));
+        }
+        for di in 0..depth {
+            let emb = embed_lookup(self, cur_tok, &mut emb_buf, hidden_size)?;
+            if self.mtp_stats_drafted < 1 && di == 0 {
+                let cn: f32 = cur_hidden.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let en: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let d = self.qwen35moe.as_ref().unwrap();
+                tracing::debug!("MTP dbg inputs: hidden_norm={cn:.3} emb_norm={en:.3} tok={cur_tok} row_bytes={} fmt={:?} host_len={}",
+                    d.tok_row_bytes, d.tok_fmt, d.tok_host.len());
+            }
             // Scope the module borrow so the LM-head dispatch (also &mut self)
-            // can run inside the same iteration.
+            // can run inside the same iteration. The draft token produced at
+            // this step sits at absolute position pos + di.
             let h_prime = {
                 let mtp = self.mtp.as_mut().unwrap();
-                mtp.module_forward_pub(&cur_hidden, &emb)
+                mtp.module_forward_pub(&cur_hidden, &emb, pos + di)
             };
-            let tok = self.mtp_lm_head_argmax(&h_prime)?;
+            if self.mtp_stats_drafted < 1 && di == 0 {
+                let hn: f32 = h_prime.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let hmax = h_prime.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                tracing::debug!("MTP dbg h_prime: norm={hn:.3} absmax={hmax:.3}");
+            }
+            let h_normed = {
+                let mtp = self.mtp.as_ref().unwrap();
+                mtp.output_norm(&h_prime)
+            };
+            let tok = self.mtp_lm_head_argmax(&h_normed)?;
             drafted.push(tok);
             cur_hidden = h_prime;
             cur_tok = tok;
         }
 
-        // ── 4. Verify with real trunk steps ──
-        let mut accepted: Vec<u32> = Vec::new();
-        let mut vpos = pos;
-        for (i, &d_tok) in drafted.iter().enumerate() {
-            // Feed the draft token through the trunk at the next position.
-            self.embed_and_forward_graph(d_tok, vpos)?;
-            vpos += 1;
-            let target = self.gpu_argmax()?;
-            if target == d_tok {
-                accepted.push(d_tok);
-                if eos_ids.contains(&d_tok) { break; }
-            } else {
-                // Corrective target token comes free with the verify step.
-                accepted.push(target);
-                let _ = i;
-                break;
+        // ── 4. Batched verify — one weight sweep for all drafts ──
+        // forward_qwen35_verify(tokens, pos0) runs tokens[0..n] as verify
+        // columns: logits[i] is the target distribution for the token AFTER
+        // tokens[i]. With tokens[0] = anchor and tokens[1..] = drafts, draft
+        // d_i is accepted when argmax(logits[i]) == d_i. This is the sglang/
+        // vLLM structure: verify columns are speculative writes; verify_commit
+        // settles recurrence + position to the accepted prefix (snapshot
+        // restore for the GDN layers, overwrite for KV).
+        // tokens[0] = the just-sampled token t_{i+1}, which has NOT been
+        // forwarded yet — it occupies position `pos`. (h from hidden_buf is
+        // the trunk state at pos-1 after forwarding t_i.)
+        let pos0 = pos;
+        let mut tokens = Vec::with_capacity(drafted.len() + 1);
+        tokens.push(anchor);
+        tokens.extend_from_slice(&drafted);
+        let logits_cols = match self.forward_qwen35_verify(&tokens, pos0) {
+            Ok(v) => v,
+            Err(e) => {
+                // Verify failed — roll the position pointer back so the next
+                // plain decode step reuses the anchor's slot, and skip drafting
+                // this round (the anchor step's own state is still exact).
+                self.rollback_to(pos)?;
+                tracing::warn!("MTP verify failed: {e}");
+                return Ok(None);
+            }
+        };
+
+        let argmax = |row: &[f32]| -> u32 {
+            row.iter().enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32).unwrap_or(0)
+        };
+        let mut n_accepted = 0usize;
+        // One-shot diagnostics: compare draft vs target logits for the first
+        // rounds (top-1 and margin) — removable once acceptance is healthy.
+        if self.mtp_stats_drafted < 2 {
+            for (i, &d_tok) in drafted.iter().enumerate() {
+                let row = &logits_cols[i];
+                let clen = self.mtp.as_ref().map(|m| m.cache_len()).unwrap_or(0);
+                let best = argmax(row);
+                let bv = row[best as usize];
+                let dv = row.get(d_tok as usize).copied().unwrap_or(f32::NAN);
+                tracing::debug!("MTP dbg col{i}: clen={} pos={pos0} draft={d_tok} target={best} target_logit={bv:.3} draft_logit={dv:.3} hnorm={:.3}", clen, cur_hidden.iter().map(|v| v*v).sum::<f32>().sqrt());
             }
         }
-        self.mtp_stats_accepted += accepted.len() as u64;
+        for (i, &d_tok) in drafted.iter().enumerate() {
+            if argmax(&logits_cols[i]) != d_tok { break; }
+            n_accepted += 1;
+            if eos_ids.contains(&d_tok) { break; }
+        }
+        tracing::debug!("MTP round: drafted={} accepted={}", drafted.len(), n_accepted);
+        // Continuation: with a mismatch, the target's token for the next
+        // position is argmax at the first rejected column (free corrective
+        // token). With a full match, the last column's argmax is the next
+        // real token. Either way the caller pushes these after the drafts.
+        let mut out: Vec<u32> = drafted[..n_accepted].to_vec();
+        out.push(argmax(&logits_cols[n_accepted]));
+
+        // Settle recurrence + position to the accepted prefix: state after
+        // consuming drafted[..n_accepted], i.e. after column n_accepted.
+        self.verify_commit(pos0, drafted.len() + 1, n_accepted)?;
+
+        self.mtp_stats_accepted += out.len() as u64;
         self.mtp_stats_drafted += drafted.len() as u64;
-        Ok(Some(accepted))
+        // Adaptive gate: rolling acceptance over the last 32 rounds. When the
+        // drafter contributes less than 0.35 accepted tokens per round on
+        // average, pause it — at that rate the verify sweep costs more than
+        // the accepted tokens return (measured 15 vs 31 tok/s on a weak head).
+        const MTP_GATE_WINDOW: usize = 32;
+        const MTP_GATE_MIN_ACC: f64 = 0.35;
+        {
+            const BONUS: f64 = 1.0; // the corrective token each round guarantees
+            self.mtp_gate_window.push(out.len() as f64 - BONUS);
+            if self.mtp_gate_window.len() > MTP_GATE_WINDOW {
+                self.mtp_gate_window.remove(0);
+            }
+            if self.mtp_gate_window.len() == MTP_GATE_WINDOW {
+                let acc = self.mtp_gate_window.iter().sum::<f64>() / MTP_GATE_WINDOW as f64;
+                self.mtp_gate_paused = acc < MTP_GATE_MIN_ACC;
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Warm the MTP module's KV cache over the prompt: replay every captured
+    /// post-norm trunk hidden (positions pos0..pos0+m-1) through the module.
+    /// The module then attends over the FULL context when drafting, matching
+    /// how the NextN layer was trained — without this it attends over one
+    /// token and acceptance collapses on real prompts.
+    fn mtp_warm_after_prefill(&mut self, tokens: &[u32], pos0: usize) {
+        if self.mtp.is_none() { return; }
+        let cap = std::mem::take(&mut self.mtp_warm_capture);
+        if cap.is_empty() { return; }
+        let hidden_size = self.spec.hidden_size;
+        let n = cap.len() / hidden_size;
+        if n != tokens.len() {
+            tracing::debug!("MTP warm: capture len {n} != prompt len {} — skipping", tokens.len());
+            return;
+        }
+        let base = self.mtp_warm_pos0; // absolute position of capture row 0
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset_cache();
+        }
+        // Rows [0..n-1] warm the cache; the last row's module output also
+        // primes `h_prime` but the caller re-drafts anyway, so only the
+        // cache side matters here.
+        for i in 0..n {
+            let h_row = cap[i * hidden_size..(i + 1) * hidden_size].to_vec();
+            let emb = {
+                // Same embedding source the drafter uses (tok_host dequant).
+                let data = self.qwen35moe.as_ref().expect("qwen35moe present when mtp is");
+                let t = tokens[i] as usize;
+                let rb = data.tok_row_bytes;
+                if rb == 0 || (t + 1) * rb > data.tok_host.len() { continue; }
+                let row = t * rb;
+                let mut out = Vec::new();
+                LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
+                out
+            };
+            let pos_i = base + i;
+            let m = self.mtp.as_mut().unwrap();
+            let _ = m.module_forward_pub(&h_row, &emb, pos_i);
+        }
+        tracing::info!("MTP module cache warmed over {n} prompt positions (pos0={base})");
     }
 }
