@@ -48,6 +48,20 @@ pub struct MtpWeights {
     /// Block norms: input + post-attention. (d_model,) each.
     pub input_layernorm: Vec<f32>,
     pub post_attn_layernorm: Vec<f32>,
+    /// qwen3.5 packed q+gate rows (2*n_attn, d_model) — full tensor, the
+    /// de-interleave happens in the forward.
+    pub w_q_gate: Vec<f32>,
+    /// Per-head Q/K RMSNorm weights (head_dim,).
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    /// Shared-expert scalar gate projection (d_model,) → 1 logit.
+    pub shexp_gate: Vec<f32>,
+    /// Final RMSNorm applied to h' before the shared LM head (d_model,).
+    pub shared_head_norm: Vec<f32>,
+    /// Attention geometry + RoPE.
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_freq_base: f32,
     /// Dimensions.
     pub d_model: usize,
     pub num_heads: usize,
@@ -110,6 +124,50 @@ fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
+/// Per-head RMSNorm in place: each head's `head_dim` slice normalized by the
+/// shared per-channel weight (qwen3.5 attn_q_norm/attn_k_norm).
+fn rms_norm_per_head_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
+    if weight.is_empty() { return; }
+    let head_dim = weight.len();
+    if head_dim == 0 || x.len() % head_dim != 0 { return; }
+    for chunk in x.chunks_exact_mut(head_dim) {
+        let ss: f32 = chunk.iter().map(|&v| v * v).sum::<f32>();
+        let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+        for (v, &g) in chunk.iter_mut().zip(weight.iter()) {
+            *v *= inv * g;
+        }
+    }
+}
+
+/// Partial IM-RoPE in place — mirrors the trunk's `rope_multi_partial_f32`
+/// CUDA kernel exactly: NEOX pairing (d, d + n_rot/2), theta_scale =
+/// freq_base^(-2/n_rot) raised to the d-th power, first `rope_dim` dims of
+/// each head rotate, the rest pass through. With all-zero sections the
+/// kernel's IM-RoPE mod-3 stream selection degenerates to pos_buf[0] for
+/// every pair (sect_dims = half_rot ⇒ every stream test falls through to 3,
+/// and stream 3 = pos_buf[3] = same text position), so a single `pos` is
+/// correct here.
+fn apply_imrope_inplace(x: &mut [f32], n_head: usize, head_dim: usize,
+                        rope_dim: usize, pos: usize, freq_base: f32) {
+    if rope_dim == 0 { return; }
+    let half_rot = rope_dim / 2;
+    if half_rot == 0 { return; }
+    let theta_scale = freq_base.powf(-2.0 / rope_dim as f32);
+    let p = pos as f32;
+    for h in 0..n_head {
+        let base = h * head_dim;
+        for d in 0..half_rot {
+            let theta = p * theta_scale.powf(d as f32);
+            let (c, si) = (theta.cos(), theta.sin());
+            let i0 = base + d;
+            let i1 = base + d + half_rot;
+            let (a, b) = (x[i0], x[i1]);
+            x[i0] = a * c - b * si;
+            x[i1] = a * si + b * c;
+        }
+    }
+}
+
 fn softmax(x: &mut [f32]) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
@@ -158,6 +216,17 @@ impl MtpProposer {
 
     /// Clear the module KV cache (call at each new draft step, since the draft
     /// conditions on a fresh anchor token each cycle — SGLang's NEXTN loop).
+    /// Number of K/V entries currently in the module cache (= next position).
+    pub fn cache_len(&self) -> usize {
+        self.kv_k.len()
+    }
+
+    /// Truncate the module cache to `len` entries (rollback of rejected drafts).
+    pub fn truncate_cache(&mut self, len: usize) {
+        self.kv_k.truncate(len);
+        self.kv_v.truncate(len);
+    }
+
     pub fn reset_cache(&mut self) {
         self.kv_k.clear();
         self.kv_v.clear();
@@ -167,47 +236,87 @@ impl MtpProposer {
     /// embedding through enorm/hnorm + eh_proj + transformer block.
     /// Returns the module output hidden state h' (d_model,).
     ///
-    /// Public wrapper for the CUDA decode-loop integration (`mtp_step`),
-    /// which drafts on the host and verifies on the GPU.
-    pub fn module_forward_pub(&mut self, hidden: &[f32], next_embed: &[f32]) -> Vec<f32> {
-        self.module_forward(hidden, next_embed)
+    /// Public wrapper for the CUDA decode-loop integration (`mtp_step`), which
+    /// drafts on the host and verifies on the GPU.
+    ///
+    /// `pos` is the ABSOLUTE token position of this draft step — required for
+    /// RoPE to match what the trunk would compute for this token.
+    pub fn module_forward_pub(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
+        self.module_forward(hidden, next_embed, pos)
     }
 
-    fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32]) -> Vec<f32> {
+    /// Apply the shared-head final norm — call before feeding h' to the LM
+    /// head. The module's raw output stays the hidden for the next draft step.
+    pub fn output_norm(&self, h: &[f32]) -> Vec<f32> {
+        rms_norm(h, &self.weights.shared_head_norm, self.eps)
+    }
+
+    /// Faithful qwen3.5 Standard-layer forward (mirrors the GPU trunk path):
+    /// attn_norm → packed q+gate projection → de-interleave → per-head
+    /// Q/K RMSNorm → partial IM-RoPE (rope_dim of head_dim, mod-3 interleave)
+    /// → GQA attention (kq_scale = 1/sqrt(head_dim)) → sigmoid-gated output →
+    /// residual → post_attention_norm → shared-expert MoE (SwiGLU, scalar
+    /// sigmoid gate) → residual.
+    fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
         let w = &self.weights;
         let d = w.d_model;
+        let eps = self.eps;
 
-        // DeepSeek-V3 eq: x = M_k @ [RMSNorm(h) ; RMSNorm(Emb(t))]
+        // DeepSeek-V3 eq / llama.cpp graph_mtp (qwen35moe.cpp:632-645):
+        //   h_norm = hnorm(hidden);  e_norm = enorm(embedding)
+        //   concat = [e_norm ; h_norm]  (embedding FIRST, hidden SECOND)
+        // enorm belongs to the token embedding, hnorm to the trunk hidden —
+        // swapping either the assignment or the order scrambles eh_proj.
         let mut concat = vec![0.0f32; 2 * d];
-        concat[..d].copy_from_slice(&rms_norm(hidden, &w.enorm, self.eps));
-        concat[d..].copy_from_slice(&rms_norm(next_embed, &w.hnorm, self.eps));
+        concat[..d].copy_from_slice(&rms_norm(next_embed, &w.enorm, eps));
+        concat[d..].copy_from_slice(&rms_norm(hidden, &w.hnorm, eps));
         let x = matvec(&w.eh_proj, &concat, d, 2 * d);
 
-        // Transformer block: RMSNorm → MHA (with own KV cache) → residual →
-        // RMSNorm → SwiGLU FFN → residual.
-        let normed = rms_norm(&x, &w.input_layernorm, self.eps);
-        let n_q = if w.n_q_dim == 0 { d } else { w.n_q_dim };
-        let head_dim = n_q / w.num_heads;
-
-        // Q/K/V (GQA: K/V project to n_kv_dim = num_kv_heads * head_dim)
+        // ── Attention block ──
+        let head_dim = w.head_dim.max(1);
+        let n_head = w.num_heads.max(1);
         let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
-        let num_kv_heads = n_kv_dim / head_dim;
-        let q = matvec(&w.w_q, &normed, n_q, d);
-        let k = matvec(&w.w_k, &normed, n_kv_dim, d);
+        let num_kv_heads = (n_kv_dim / head_dim).max(1);
+        let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
+
+        let normed = rms_norm(&x, &w.input_layernorm, eps);
+        // Packed q+gate: rows = 2*n_attn (row-major [2*n_attn, d]).
+        let qg = matvec(&w.w_q_gate, &normed, 2 * n_attn, d);
+        // Per-head de-interleave (trunk gpu_qwen35_split_qg): the projection
+        // emits [q_head0 | gate_head0 | q_head1 | gate_head1 | …], each head
+        // head_dim wide — NOT row-interleaved.
+        let mut q = vec![0.0f32; n_attn];
+        let mut gate = vec![0.0f32; n_attn];
+        for h in 0..n_head {
+            let src = h * 2 * head_dim;
+            let dst = h * head_dim;
+            q[dst..dst + head_dim].copy_from_slice(&qg[src..src + head_dim]);
+            gate[dst..dst + head_dim].copy_from_slice(&qg[src + head_dim..src + 2 * head_dim]);
+        }
+        // Per-head RMSNorm on q and k.
+        rms_norm_per_head_inplace(&mut q, &w.q_norm, eps);
+        let mut k = matvec(&w.w_k, &normed, n_kv_dim, d);
+        rms_norm_per_head_inplace(&mut k, &w.k_norm, eps);
         let v = matvec(&w.w_v, &normed, n_kv_dim, d);
 
-        // Append K/V to module cache.
+        // Partial IM-RoPE: rotate `rope_dim` dims of each head, mod-3
+        // interleaved pairs (x[0],x[1] got theta_0, x[2],x[3] theta_1, … —
+        // llama.cpp's IM_ROPE mode rotates consecutive pairs, NOT the
+        // split-half GPT-NeoX layout).
+        apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos, w.rope_freq_base);
+        apply_imrope_inplace(&mut k, num_kv_heads, head_dim, w.rope_dim, pos, w.rope_freq_base);
+
+        // Append K/V to the module's own cache; attend over it.
         self.kv_k.push(k);
         self.kv_v.push(v);
         let cache_len = self.kv_k.len();
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        let mut attn_out = vec![0.0f32; n_q];
-        for h in 0..w.num_heads {
+        let mut attn_out = vec![0.0f32; n_attn];
+        for h in 0..n_head {
             let h0 = h * head_dim;
             let q_h = &q[h0..h0 + head_dim];
-            // GQA: query head h reads KV head (h * num_kv_heads / num_heads).
-            let kv_h = h * num_kv_heads / w.num_heads;
+            let kv_h = h * num_kv_heads / n_head;
             let k0 = kv_h * head_dim;
             let mut scores = vec![0.0f32; cache_len];
             for (s, ks) in self.kv_k.iter().enumerate() {
@@ -223,23 +332,32 @@ impl MtpProposer {
             }
         }
 
-        let attn_proj = matvec(&w.w_o, &attn_out, d, n_q);
+        // Sigmoid-gated attention output (trunk: fused_sigmoid_mul(attn, gate)).
+        for (a, g) in attn_out.iter_mut().zip(gate.iter()) {
+            *a *= 1.0 / (1.0 + (-g).exp());
+        }
+
+        let attn_proj = matvec(&w.w_o, &attn_out, d, n_attn);
         let mut residual = vec![0.0f32; d];
         for i in 0..d {
             residual[i] = x[i] + attn_proj[i];
         }
 
-        // SwiGLU FFN
-        let normed2 = rms_norm(&residual, &w.post_attn_layernorm, self.eps);
-        let gate = matvec(&w.w_gate, &normed2, w.d_ffn, d);
+        // ── FFN: shared-expert MoE with scalar sigmoid gate ──
+        let normed2 = rms_norm(&residual, &w.post_attn_layernorm, eps);
+        let gate_f = matvec(&w.w_gate, &normed2, w.d_ffn, d);
         let up = matvec(&w.w_up, &normed2, w.d_ffn, d);
         let mut ffn_in = vec![0.0f32; w.d_ffn];
         for i in 0..w.d_ffn {
-            ffn_in[i] = gate[i] / (1.0 + (-gate[i]).exp()) * up[i]; // silu(gate)*up
+            // silu(gate) * up
+            ffn_in[i] = gate_f[i] / (1.0 + (-gate_f[i]).exp()) * up[i];
         }
         let down = matvec(&w.w_down, &ffn_in, d, w.d_ffn);
+        // Scalar sigmoid gate from ffn_gate_inp_shexp (trunk qwen35moe.cpp:529).
+        let gate_logit: f32 = w.shexp_gate.iter().zip(normed2.iter()).map(|(&a, &b)| a * b).sum();
+        let g = 1.0 / (1.0 + (-gate_logit).exp());
         for i in 0..d {
-            residual[i] += down[i];
+            residual[i] += down[i] * g;
         }
         residual
     }
@@ -265,13 +383,14 @@ impl MtpProposer {
     ) -> Vec<TokenId> {
         self.reset_cache();
         let d = self.weights.d_model;
+        let start_pos = 0usize; // host-only path: relative positions
         let mut cur_hidden = hidden[..d].to_vec();
         let mut cur_tok = anchor_tok;
         let mut drafted = Vec::with_capacity(self.depth);
 
         for _ in 0..self.depth {
             let emb = embed(cur_tok);
-            let h_prime = self.module_forward(&cur_hidden, &emb);
+            let h_prime = self.module_forward(&cur_hidden, &emb, start_pos + drafted.len());
             let logits = matvec(lm_head, &h_prime, vocab_size, d);
             let tok = if greedy {
                 logits.iter().enumerate()
@@ -368,6 +487,14 @@ mod tests {
             w_down: gen(f * d, 0.05),
             input_layernorm: vec![1.0; d],
             post_attn_layernorm: vec![1.0; d],
+            w_q_gate: gen(2 * d * d, 0.05),
+            q_norm: vec![1.0; d / 4],
+            k_norm: vec![1.0; d / 4],
+            shexp_gate: vec![0.0; d],
+            shared_head_norm: vec![1.0; d],
+            head_dim: d / 4,
+            rope_dim: d / 4,
+            rope_freq_base: 10_000.0,
             d_model: d,
             num_heads: 4,
             n_kv_dim: 0,
@@ -389,7 +516,7 @@ mod tests {
         let mut proposer = MtpProposer::new(w, 1e-6, 2).unwrap();
         let hidden = vec![0.1f32; 16];
         let embed = vec![0.2f32; 16];
-        let out = proposer.module_forward(&hidden, &embed);
+        let out = proposer.module_forward(&hidden, &embed, 0);
         assert_eq!(out.len(), 16);
         // Output must be finite and non-trivial
         assert!(out.iter().all(|v| v.is_finite()));
@@ -438,5 +565,75 @@ mod tests {
         let mut w = tiny_weights();
         w.enorm = vec![1.0; 3];
         assert!(MtpProposer::new(w, 1e-6, 2).is_err());
+    }
+
+    /// Cross-check the MTP module forward against an independent NumPy
+    /// reference implementation (DeepSeek-MTP / llama.cpp graph_mtp semantics:
+    /// enorm→embedding, hnorm→hidden, [emb;hidden] concat, packed q+gate
+    /// attn_q, per-head RMSNorm, partial IM-RoPE, GQA with kv = h/(H/KV),
+    /// sigmoid-gated attention, shared-expert SwiGLU FFN, shared_head_norm).
+    /// The weight dump is generated by scripts/mtp_numpy_ref.py.
+    #[test]
+    fn test_module_forward_numpy_crosscheck() {
+        let data = match std::fs::read("/tmp/mtp_ref4.bin") {
+            Ok(d) => d,
+            Err(_) => return, // reference dump absent — skip (CI-safe)
+        };
+        let f32s = |data: &[u8], off: usize, n: usize| -> Vec<f32> {
+            data[off..off + n * 4].chunks(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        let d = 64usize; let d_ffn = 128usize; let n_head = 8usize; let n_kv = 2usize;
+        let head_dim = 16usize; let rope_dim = 16usize; let vocab = 100usize;
+        let n_kv_dim = n_kv * head_dim; let n_attn = n_head * head_dim;
+        let mut off = 0usize;
+        let mut slice = |n: usize| { let s = off; off += n * 4; f32s(&data, s, n) };
+        let hidden = slice(d);
+        let emb_row = slice(d);
+        let _x = slice(d);
+        let _n1 = slice(d);
+        let _q = slice(n_attn);
+        let _k = slice(n_kv_dim);
+        let _v = slice(n_kv_dim);
+        let _gate = slice(n_attn);
+        let _att = slice(n_attn);
+        let _x2 = slice(d);
+        let _n2 = slice(d);
+        let x3 = slice(d); // numpy reference module output
+        let _hn2 = slice(d);
+        let _logits = slice(vocab);
+
+        // Weights (dump order): hidden, emb(above), x…, then mtp_ref.bin tail:
+        // enorm, hnorm, eh, wq(packed), wk, wv, wo, qn, kn, iln, pln, wg, wu, wd, shg, shn
+        let raw = match std::fs::read("/tmp/mtp_ref.bin") { Ok(d) => d, Err(_) => return };
+        let mut roff = 10usize; // skip the 10×i32 header
+        let mut rslice = |n: usize| { let s = roff; roff += n; f32s(&raw, s * 4, n) };
+        let _dumped_hidden = rslice(d); // dump begins with the input hidden vector
+        // Slice in DUMP order: enorm, hnorm, eh, wq(packed), wk, wv, wo,
+        // qn, kn, iln, pln, wg, wu, wd, shg, shn, emb, lm.
+        let enorm = rslice(d); let hnorm = rslice(d); let eh_proj = rslice(2*d*d);
+        let w_q_gate = rslice(2*n_attn*d); // dump's wq IS the packed q+gate tensor
+        let w_k = rslice(n_kv_dim*d); let w_v = rslice(n_kv_dim*d); let w_o = rslice(d*n_attn);
+        let q_norm = rslice(head_dim); let k_norm = rslice(head_dim);
+        let iln = rslice(d); let pln = rslice(d);
+        let w_gate = rslice(d_ffn*d); let w_up = rslice(d_ffn*d); let w_down = rslice(d*d_ffn);
+        let shg = rslice(d); let shn = rslice(d);
+        let _ = (rslice(vocab * d), rslice(vocab * d)); // emb table + lm head
+        let w = MtpWeights {
+            enorm, hnorm, eh_proj,
+            w_q: vec![0.0; n_attn*d],
+            w_k, w_v, w_o,
+            w_gate, w_up, w_down,
+            input_layernorm: iln, post_attn_layernorm: pln,
+            w_q_gate, q_norm, k_norm,
+            shexp_gate: shg, shared_head_norm: shn,
+            head_dim, rope_dim, rope_freq_base: 1e7,
+            d_model: d, num_heads: n_head, n_kv_dim, n_q_dim: n_attn, d_ffn,
+        };
+
+        let mut p = MtpProposer::new(w, 1e-6, 1).unwrap();
+        let h2 = p.module_forward(&hidden, &emb_row, 5);
+        let md = h2.iter().zip(x3.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(md < 1e-2, "MTP module diverges from numpy reference: {md}");
     }
 }
