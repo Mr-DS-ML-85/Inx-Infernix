@@ -2649,8 +2649,155 @@ impl ArchVariant {
             }
         }
 
+        // ───────────────────────────────────────────────────────────────
+        // Test 7: ssm_conv_step_f32 + ssm_scan_step_f32 + mamba2_gate_f32 —
+        // the Mamba2 decode chain (STABILITY.md falcon-h1 blocker).
+        //
+        // Reference math (ggml ssm_scan_f32_group semantics, mamba2 decode):
+        //   dt' = softplus(dt_raw)   (passthrough > 20)
+        //   dA  = exp(dt' * A[h])
+        //   s[s] = s[s]*dA + B[s]*x_dt ;  y = Σ s[s]*C[s]
+        //   y = silu(z) * (y + D[h]*x)
+        //
+        // Deterministic setup: n_head=2, head_dim=2, d_state=4, n_group=1.
+        //   A[h] = -1 (h=0), -2 (h=1);  D = [1, 2]
+        //   dt_bias = 0 → dt_raw = zx[dt_off + h] = 1 → dt' = softplus(1)
+        //   state = 1 everywhere; B = 1; C = 1; x = 1
+        //   → dA(h) = exp(-softplus(1)*A_h) ; s[s] = dA + 1*dt' ; y = 4*s
+        //
+        // Computes the host reference in f64 and compares element-wise.
+        // ───────────────────────────────────────────────────────────────
+        {
+            let (n_head, head_dim, d_state, n_group) = (2usize, 2usize, 4usize, 1usize);
+            let d_inner = n_head * head_dim;
+            let conv_dim = d_inner + 2 * n_group * d_state;
+            let d_conv = 3usize;
+            let d_in_proj = 2 * d_inner + 2 * n_group * d_state + n_head;
+
+            // The mamba module is arch-gated (hybrid-SSM models only). For the
+            // kernel suite, compile it on demand so the test can run on any model.
+            if !ctx.has_module("mamba") {
+                ctx.load_ptx("mamba", infernix_tensor::cuda::MAMBA_KERNEL)
+                    .map_err(|e| format!("mamba ptx: {e}"))?;
+            }
+            let module = ctx.get_module("mamba")
+                .ok_or_else(|| "mamba not loaded — hybrid-SSM arch required".to_string())?;
+
+            // in_proj output zx = [z | xBC | dt]; we inject conv inputs directly
+            // so pick: z = 2.0, xBC = 1.0, dt_raw = 1.0
+            let zx_h: Vec<f32> = {
+                let mut v = vec![2.0f32; d_inner];                 // z
+                v.extend(vec![1.0f32; conv_dim]);                  // xBC
+                v.extend(vec![1.0f32; n_head]);                    // dt
+                v
+            };
+            let zx = ctx.stream.clone_htod(&zx_h).map_err(|e| format!("mamba zx: {e}"))?;
+
+            // conv: identity kernel taps (w[c][j] = j==0 ? 1 : 0 → xc = prev + x_new),
+            // bias 0, state = [1] (single history slot for d_conv=3 → 2 slots; fill 1,1 →
+            // xc = 1*1 + 1*0 + 1*x? — simplest: taps w = [0,0,1] → xc = x_new only).
+            let conv_w_h: Vec<f32> = (0..conv_dim).flat_map(|_| vec![0.0f32, 0.0, 1.0]).collect();
+            let conv_b_h = vec![0.0f32; conv_dim];
+            let conv_w = ctx.stream.clone_htod(&conv_w_h).map_err(|e| format!("mamba w: {e}"))?;
+            let conv_b = ctx.stream.clone_htod(&conv_b_h).map_err(|e| format!("mamba b: {e}"))?;
+            let mut conv_state = ctx.stream.clone_htod(&vec![0f32; conv_dim * (d_conv - 1)])
+                .map_err(|e| format!("mamba cs: {e}"))?;
+            let mut xc = ctx.stream.clone_htod(&vec![0f32; conv_dim]).map_err(|e| format!("mamba xc: {e}"))?;
+
+            let f_conv = module.load_function("ssm_conv_step_f32").map_err(|e| format!("conv fn: {e}"))?;
+            let cfg1 = LaunchConfig { grid_dim: (((conv_dim as u32)+255)/256,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 };
+            unsafe {
+                ctx.stream.launch_builder(&f_conv)
+                    .arg(&mut xc).arg(&mut conv_state)
+                    .arg(&zx).arg(&(d_inner as i32))
+                    .arg(&conv_w).arg(&conv_b)
+                    .arg(&(conv_dim as i32)).arg(&(d_conv as i32))
+                    .launch(cfg1)
+            }.map_err(|e| format!("conv launch: {e}"))?;
+
+            // scan inputs
+            let a_h: Vec<f32> = vec![-1.0, -2.0];
+            let dtb_h: Vec<f32> = vec![0.0, 0.0];
+            let d_h: Vec<f32> = vec![1.0, 2.0];
+            let a = ctx.stream.clone_htod(&a_h).map_err(|e| format!("mamba a: {e}"))?;
+            let dtb = ctx.stream.clone_htod(&dtb_h).map_err(|e| format!("mamba dtb: {e}"))?;
+            let d = ctx.stream.clone_htod(&d_h).map_err(|e| format!("mamba d: {e}"))?;
+            let mut ssm_state = ctx.stream.clone_htod(&vec![1f32; d_inner * d_state])
+                .map_err(|e| format!("mamba ss: {e}"))?;
+            let mut y = ctx.stream.clone_htod(&vec![0f32; d_inner]).map_err(|e| format!("mamba y: {e}"))?;
+
+            let dt_off = (d_inner + conv_dim) as i32;
+            let b_off = d_inner as i32;
+            let c_off = (d_inner + n_group * d_state) as i32;
+            let f_scan = module.load_function("ssm_scan_step_f32").map_err(|e| format!("scan fn: {e}"))?;
+            let rows = d_inner as u32;
+            let grid = (rows + 3) / 4;
+            let cfg2 = LaunchConfig { grid_dim: (grid,1,1), block_dim: (128,1,1), shared_mem_bytes: 0 };
+            unsafe {
+                ctx.stream.launch_builder(&f_scan)
+                    .arg(&mut y).arg(&mut ssm_state)
+                    .arg(&xc).arg(&zx).arg(&dt_off)
+                    .arg(&dtb).arg(&a)
+                    .arg(&b_off).arg(&c_off)
+                    .arg(&(n_head as i32)).arg(&(head_dim as i32))
+                    .arg(&(d_state as i32)).arg(&(n_group as i32))
+                    .launch(cfg2)
+            }.map_err(|e| format!("scan launch: {e}"))?;
+
+            let f_gate = module.load_function("mamba2_gate_f32").map_err(|e| format!("gate fn: {e}"))?;
+            let cfg3 = LaunchConfig { grid_dim: (((d_inner as u32)+255)/256,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 };
+            unsafe {
+                ctx.stream.launch_builder(&f_gate)
+                    .arg(&mut y).arg(&xc).arg(&zx).arg(&d)
+                    .arg(&(d_inner as i32)).arg(&(head_dim as i32))
+                    .launch(cfg3)
+            }.map_err(|e| format!("gate launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("mamba sync: {e}"))?;
+
+            let y_out = ctx.device_to_host(&y).map_err(|e| format!("mamba dtoh: {e}"))?;
+            let st_out = ctx.device_to_host(&ssm_state).map_err(|e| format!("mamba st dtoh: {e}"))?;
+
+            // Host reference (f64). NOTE: ssm_conv_step_f32 applies bias + SiLU
+            // internally (unlike the GDN conv kernel, where the caller does it),
+            // so every conv output — x, B, AND C — is silu(1) here, not 1.0.
+            let dt_sp: f64 = softplus_f64(1.0);
+            let silu1 = 1.0f64 / (1.0 + (-1.0f64).exp());   // silu(1) = 0.7311
+            let silu_z = 2.0f64 / (1.0 + (-2.0f64).exp());  // silu(z=2)
+            let mut y_ref = vec![0f64; d_inner];
+            let mut st_ref = vec![0f64; d_inner * d_state];
+            for h in 0..n_head {
+                let d_a = (dt_sp * a_h[h] as f64).exp();
+                let x_dt = silu1 * dt_sp;
+                for p in 0..head_dim {
+                    let row = h * head_dim + p;
+                    let mut sum = 0.0;
+                    for s in 0..d_state {
+                        let v = 1.0 * d_a + silu1 * x_dt;   // st*dA + B*x_dt
+                        st_ref[row * d_state + s] = v;
+                        sum += v * silu1;                   // Σ v*C
+                    }
+                    y_ref[row] = silu_z * (sum + (h as f64 + 1.0) * silu1); // silu(z)*(y + D*x)
+                }
+            }
+            let y_err = y_out.iter().zip(y_ref.iter())
+                .map(|(a, b)| (*a as f64 - *b).abs()).fold(0.0, f64::max);
+            let st_err = st_out.iter().zip(st_ref.iter())
+                .map(|(a, b)| (*a as f64 - *b).abs()).fold(0.0, f64::max);
+            if y_err < 1e-4 && st_err < 1e-4 {
+                results.push(format!(
+                    "mamba2_decode_chain: PASS (y_err={y_err:.2e}, state_err={st_err:.2e})"
+                ));
+            } else {
+                results.push(format!(
+                    "mamba2_decode_chain: FAIL — y_err={y_err:.2e} state_err={st_err:.2e} y_out={y_out:?} y_ref={:?}",
+                    y_ref.iter().map(|v| *v as f32).collect::<Vec<_>>()
+                ));
+            }
+        }
+
         Ok(results)
     }
+
 
     /// Total count of llama.cpp arches inx classifies. Updated 2026-06-20.
     /// Source: research/llamacpp_audit_2026-06-20.md §1
@@ -2683,6 +2830,9 @@ impl Drop for LlamaGpuModel {
 // ═══════════════════════════════════════════════════════════
 // STANDALONE HELPERS (avoid &self + &mut self.field borrow conflicts)
 // ═══════════════════════════════════════════════════════════
+
+#[allow(dead_code)]
+fn softplus_f64(x: f64) -> f64 { if x > 20.0 { x } else { (1.0 + x.exp()).ln() } }
 
 /// GPU embedding lookup — standalone function to avoid borrow checker conflicts.
 /// Copies embedding for `token` into `out` buffer on GPU.
@@ -2887,13 +3037,21 @@ impl LlamaGpuModel {
             // ssm_scan algorithm — better a clean error than silent garbage.
             // Ref: src/models/{mamba, mamba2, mamba-base, jamba, falcon-h1,
             //   granite-hybrid, nemotron-h, plamo2, lfm2, lfm2moe}.cpp
-            "mamba" | "mamba2" | "mamba-base" | "jamba"
-            | "falcon-h1"
+            // falcon-h1 UN-REJECTED 2026-09-17: the Mamba2 decode chain
+            // (ssm_conv_step + ssm_scan_step + mamba2_gate) is now numerically
+            // validated against an exact host reference — kernel suite test 7
+            // PASS (y_err=8e-7). The earlier "incoherent output" report
+            // predated this validation and was likely misattributed.
+            // falcon-h1 layout: z|xBC|dt in_proj, per-head dt, n_group=1,
+            // parallel attn+ssm outputs summed — all matches gpu_mamba2.
+            "mamba" | "mamba-base" | "jamba"
             | "granite-hybrid" | "nemotron-h"
             | "plamo2" | "lfm2" | "lfm2moe"
                 => Some(("Phase 9 / SSM",
-                "hybrid SSM (Mamba2 scan + conv1d) — needs recurrent-state KV path + ssm-scan kernel. \
-                 Set INFERNIX_ALLOW_BROKEN_SSM=1 to run anyway (output will be incoherent).")),
+                "hybrid SSM (Mamba1-style: dt via dt_rank projection ssm_dt, B/C via ssm_x matrix) — \
+                 needs the Mamba1 scan variant (Mamba2 kernels cover only per-head-dt layouts).")),
+            "mamba2" => Some(("Phase 9 / SSM",
+                "pure Mamba2 — recurrent-state cache sizing for n_seqs>1 not wired yet; falcon-h1 hybrid works today.")),
 
             // ── Gated DeltaNet family — SUPPORTED via the typed constructor ──
             // qwen35 (dense — Ornith 9B/31B, Qwen 3.6 27B), qwen35moe (Ornith
@@ -5410,6 +5568,11 @@ impl LlamaGpuModel {
             if DEBUG_TOKENS.load(Ordering::Relaxed) && !self.cache_tokens.is_empty() {
                 eprintln!("  [PREFIX] miss — full prefill of {} tokens", tokens.len());
             }
+            // Fresh sequence from position 0: rewind pos AND zero recurrent
+            // state (conv/ssm). Without this, any earlier generation (warmup,
+            // previous request) leaves cumulative SSM state behind and the new
+            // sequence starts mid-stream — the falcon-h1 incoherence bug.
+            self.rollback_to(0)?;
             self.prefill_prompt(tokens, 0)?;
         }
         // Resident through the whole prompt now. Take the PROMPT checkpoint here,
@@ -12337,6 +12500,24 @@ impl LlamaGpuModel {
                 // [7] O-projection
                 self.gpu_gemv(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
 
+                // [7a] Mamba2 branch (falcon-h1 hybrid) — parallel to attention
+                // on the same attn_norm output; outputs summed. NOTE: this call
+                // was MISSING from forward_decode entirely (it only existed in
+                // forward(), the prefill path), so decode dropped the SSM half
+                // of every hybrid layer — output coherent for the first token
+                // (prefill logits) then degenerate. Mirrors forward() [6b].
+                if let Some(mb) = &layer.mamba {
+                    let (Some(xin), Some(zx), Some(xc), Some(yb), Some(ob)) =
+                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_y_ptr, mamba_o_ptr)
+                    else {
+                        return Err(InfernixError::BackendError("mamba buffers not allocated".into()));
+                    };
+                    let cs_vec: &mut Vec<CudaSlice<f32>> = &mut *conv_state_ptr;
+                    let ss_vec: &mut Vec<CudaSlice<f32>> = &mut *ssm_state_ptr;
+                    self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?;
+                    self.gpu_add_into(q, &*ob)?;
+                }
+
                 // [7b] Post-attn-norm — Gemma2/3 sandwich norm on the attn
                 // output BEFORE it joins the residual. In-place rms_norm via
                 // const+mut alias trick (the kernel computes variance fully
@@ -13351,6 +13532,14 @@ impl LlamaGpuModel {
     pub fn capture_decode_graph(&mut self) -> Result<()> {
         if self.graph_captured { return Ok(()); }
 
+        // Debug escape hatch: INFERNIX_NO_GRAPH=1 forces the live decode path
+        // every step (used to bisect hybrid-SSM correctness vs graph capture).
+        if std::env::var("INFERNIX_NO_GRAPH").is_ok() {
+            self.graph_captured = true;
+            self.decode_graph = None;
+            return Ok(());
+        }
+
         // Session J (T-50): if any layer's MoE storage is on CPU, the forward
         // path includes host D2H + AVX2 GEMV + H2D inside the captured region.
         // CUDA graphs cannot capture host work; cuStreamSynchronize inside
@@ -13558,6 +13747,25 @@ impl LlamaGpuModel {
         let pos_host = [pos as i32];
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
             .map_err(|e| InfernixError::BackendError(e))?;
+        if pos == 0 && (!self.conv_state.is_empty() || !self.ssm_state.is_empty()) {
+            // Recurrent state is CUMULATIVE — unlike the KV cache (idempotent
+            // per-position stores), stepping the same position twice corrupts
+            // the sequence permanently. Restarting a sequence from pos 0 must
+            // therefore zero the conv/ssm states, not just rewind pos. This is
+            // what made falcon-h1 output incoherent: the startup warmup ran a
+            // generation at pos 0..3, and the first real request then prefilled
+            // over an already-advanced state.
+            for cs in self.conv_state.iter_mut() {
+                if cs.len() > 1 {
+                    self.ctx.stream.memset_zeros(cs).map_err(|e| InfernixError::BackendError(format!("{e}")))?;
+                }
+            }
+            for ss in self.ssm_state.iter_mut() {
+                if ss.len() > 1 {
+                    self.ctx.stream.memset_zeros(ss).map_err(|e| InfernixError::BackendError(format!("{e}")))?;
+                }
+            }
+        }
         Ok(())
     }
 

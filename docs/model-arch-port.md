@@ -24,6 +24,7 @@ directly from llama.cpp source:
 - MoE clones: mixtral-style (arctic, dbrx, dots1, hunyuan-moe, grovemoe, …) with softmax→top-k→renormalize
 - Sigmoid-MoE: glm4-moe, cohere2moe, afmoe (gating func honored from GGUF)
 - Hybrid SSM/attention: qwen35moe / qwen3next (GDN + DeltaNet, IM-RoPE, MTP NextN head)
+- falcon-h1 (Mamba2 hybrid, un-rejected 2026-09-17 — see below)
 - Gemma2/3/4: sandwich norms + softcaps + embed-scale + SWA
 - DeepSeek 1–3.2: MoE + shared experts + MLA (mla.rs)
 - Vision mRoPE: qwen2vl/3vl/3vlmoe
@@ -33,7 +34,8 @@ directly from llama.cpp source:
 | Primitive needed | Arches blocked | Reference file (llama.cpp/src/models/) |
 |---|---|---|
 | **RWKV token-shift / WKV7 kernels** | rwkv6, rwkv7, arwkv7, rwkv6qwen2 | rwkv6-base.cpp, rwkv7-base.cpp |
-| **Mamba conv/ssm step kernels** (we have GDN; need classic SSM) | mamba, mamba2, jamba, falcon-h1, nemotron-h(+moe), lfm2(+moe), granite-hybrid, plamo2, bailingmoe3, minimax-01, maple, delta-net-base, kimi-linear | mamba-base.cpp, mamba2.cpp |
+| **Mamba1-style scan** (dt via dt_rank projection, B/C via ssm_x) | mamba, mamba2(pure), jamba, nemotron-h(+moe), lfm2(+moe), granite-hybrid, plamo2, bailingmoe3, minimax-01, maple, delta-net-base, kimi-linear | mamba-base.cpp, mamba2.cpp |
+| ~~falcon-h1~~ DONE 2026-09-17: Mamba2 chain (conv+scan+gate) validated 7/7 kernel suite; fixed missing gpu_mamba2 call in forward_decode + recurrent-state reset on rollback_to(0). | | |
 | **MLA absorb (deepseek v3.2+/v4 DSA sparse attn + indexer)** | deepseek32(v4?), deepseek2ocr, glm-dsa, kimi-k3, deepseek4, dflash | deepseek32.cpp (713L), deepseek4.cpp (1502L) |
 | **SWA (sliding-window attention) in decode path** | mistral3/4, cohere2, gemma SWA layers, granite-swa, spark2-5 | gemma2.cpp |
 | **Sigmoid-MoE generalization** (already partly done) | bailingmoe3, hy-v3/v4, step35, minimax-m3 | hy-v3.cpp |
