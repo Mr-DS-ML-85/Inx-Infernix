@@ -1471,6 +1471,15 @@ pub struct ArchVariant {
     /// Sliding-window attention size (>0 enables ISWA: Gemma2 alternates
     /// global/sliding layers; Gemma3 has explicit pattern). 0 = global only.
     pub sliding_window: usize,
+    /// SWA pattern period from `<arch>.attention.sliding_window_pattern`.
+    /// Semantics (llama.cpp set_swa_pattern): layer `il` is sliding-window
+    /// iff `il % pattern < pattern - 1`; the last layer of each group is full
+    /// attention. 0 = no pattern (every layer with a window is SWA).
+    pub swa_pattern: u32,
+    /// RoPE base for the SWA (local) layers — gemma3 dual-rope: global layers
+    /// use `rope.freq_base` (1e6), local layers use `rope.freq_base_swa`
+    /// (default 1e4). Only meaningful when sliding_window > 0.
+    pub rope_freq_base_swa: f32,
     /// Sandwich norms (Gemma2/3): extra RMSNorm after attn block and after FFN block.
     pub use_post_attn_norm: bool,
     pub use_post_ffn_norm: bool,
@@ -1551,6 +1560,8 @@ impl Default for ArchVariant {
             attn_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            swa_pattern: 0,
+            rope_freq_base_swa: 0.0,
             n_ff_exp: 0,
             n_ff_shexp: 0,
             f_attention_scale: 0.0,
@@ -1680,10 +1691,14 @@ impl ArchVariant {
                 v.use_post_ffn_norm = true;
                 v.sliding_window = gguf.get_usize(&format!("{}.attention.sliding_window", arch))
                     .unwrap_or(4096);
+                // gemma2.cpp: pattern defaults to 2 (every 2nd layer full attn)
+                v.swa_pattern = gguf.get_usize(&format!("{}.attention.sliding_window_pattern", arch))
+                    .unwrap_or(2) as u32;
                 v.attn_softcap = gguf.get_f32(&format!("{}.attn_logit_softcapping", arch))
                     .unwrap_or(50.0);
                 v.final_logit_softcap = gguf.get_f32(&format!("{}.final_logit_softcapping", arch))
                     .unwrap_or(30.0);
+                v.qk_norm_per_head = true;  // gemma2.cpp:64-65 — norms are [n_embd_head_k]
                 let hidden = gguf.get_usize(&format!("{}.embedding_length", arch)).unwrap_or(2304);
                 v.embed_scale = (hidden as f32).sqrt();
             }
@@ -1692,6 +1707,10 @@ impl ArchVariant {
                 v.use_post_ffn_norm = true;
                 v.sliding_window = gguf.get_usize(&format!("{}.attention.sliding_window", arch))
                     .unwrap_or(1024);
+                // gemma3.cpp: pattern defaults to 6 (5 SWA + 1 full per group)
+                v.swa_pattern = gguf.get_usize(&format!("{}.attention.sliding_window_pattern", arch))
+                    .unwrap_or(6) as u32;
+                v.qk_norm_per_head = true;  // gemma3.cpp:64-65 — norms are [n_embd_head_k]
                 let hidden = gguf.get_usize(&format!("{}.embedding_length", arch)).unwrap_or(2304);
                 v.embed_scale = (hidden as f32).sqrt();
             }
@@ -1856,6 +1875,19 @@ impl ArchVariant {
         if v.f_attention_scale == 0.0 {
             v.f_attention_scale =
                 gguf.get_f32(&format!("{}.attention.scale", arch)).unwrap_or(0.0);
+        }
+        // Universal SWA-pattern read. Any arch that ships a sliding window
+        // (gemma2/3: pattern 6; cohere2: 4; openai-moe: 2; mistral-family
+        // every-layer) gets windowed decode attention via `swa_per_layer`,
+        // as long as the window itself is present.
+        if v.sliding_window > 0 {
+            if let Some(pat) = gguf.get_usize(&format!("{}.attention.sliding_window_pattern", arch)) {
+                v.swa_pattern = pat as u32;
+            }
+            // gemma3 dual RoPE: local (SWA) layers use a smaller base.
+            // llama.cpp gemma3.cpp:11 — LLM_KV_ROPE_FREQ_BASE_SWA.
+            v.rope_freq_base_swa =
+                gguf.get_f32(&format!("{}.rope.freq_base_swa", arch)).unwrap_or(1e4);
         }
         // Expert gating function — read universally.
         // llama.cpp `LLM_KV_EXPERT_GATING_FUNC` = 0 (softmax) or 1 (sigmoid).
@@ -3129,6 +3161,14 @@ impl LlamaGpuModel {
                 => Some(("Phase 9 / Spec",
                 "Eagle3 speculative-decode draft head — used with a target model via --spec-draft-model")),
 
+            // gemma3 2026-09-17: SWA infra + dual-rope + per-head q/k norm are
+            // wired, but live output on gemma-3-1b is degenerate (op-level
+            // divergence not yet bisected — needs an MTP-style numpy
+            // crosscheck of the gemma3 block). Reject cleanly until then.
+            "gemma3" | "gemma3n" | "gemma4" => Some(("Phase 9 / Validation",
+                "gemma3 forward produces degenerate output — pending op-level \
+                 validation against a reference (SWA/dual-rope infra is in place).")),
+
             // ── Special complex arches we can't yet route to defaults ──────
             // step35 has attn_gate + longrope + MoE + Q/K-norm + SWA + per-layer
             // swiglu clamps — too many divergences from the default forward.
@@ -4254,9 +4294,18 @@ impl LlamaGpuModel {
         // KV cache — pick f32 (default, bit-for-bit baseline) vs f16 (2× shrink).
         // Toggle: `INFERNIX_KV_F16=1`. Both paths use the SAME forward graph
         // capture, just different store/attn kernels (see gpu_*_f16 helpers).
-        let kv_f16 = std::env::var("INFERNIX_KV_F16").ok()
+        let mut kv_f16 = std::env::var("INFERNIX_KV_F16").ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        // Sliding-window arches: windowed attention needs the f32 decode
+        // kernel's host-side kv_len argument. Force the f32 KV cache — the
+        // f16/quant graph kernels would silently attend the full context
+        // (wrong output on every SWA layer past the window edge).
+        if kv_f16 && arch_variant.sliding_window > 0 {
+            kv_f16 = false;
+            eprintln!("[kv] sliding-window arch: KV f16/quant disabled — \
+                windowed attention requires the f32 decode path");
+        }
         let cache_per_layer = max_seq_len * kv_dim;
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut v_cache: Vec<CudaSlice<f32>> = Vec::new();
@@ -4297,6 +4346,25 @@ impl LlamaGpuModel {
             for _ in 0..num_layers {
                 k_cache.push(ctx.alloc_f32(cache_per_layer).map_err(|e| InfernixError::BackendError(e))?);
                 v_cache.push(ctx.alloc_f32(cache_per_layer).map_err(|e| InfernixError::BackendError(e))?);
+            }
+            // f32 cache still needs its fused kernel modules (RoPE+store,
+            // device-side attn) — previously only the f16 branch preloaded
+            // them, so a forced f32 fallback (SWA arches) died on first use.
+            if !ctx.has_module("kv_cache") {
+                ctx.load_ptx("kv_cache", infernix_tensor::cuda::KV_CACHE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("kv_cache: {e}")))?;
+            }
+            if !ctx.has_module("fused_rope_store") {
+                ctx.load_ptx("fused_rope_store", infernix_tensor::cuda::FUSED_ROPE_STORE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("fused_rope_store: {e}")))?;
+            }
+            if !ctx.has_module("graph_cache_f32") {
+                ctx.load_ptx("graph_cache", infernix_tensor::cuda::GRAPH_STORE_CACHE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("graph_cache: {e}")))?;
+            }
+            if !ctx.has_module("graph_attn") {
+                ctx.load_ptx("graph_attn", infernix_tensor::cuda::GRAPH_ATTN_DECODE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("graph_attn: {e}")))?;
             }
         }
 
@@ -4645,13 +4713,22 @@ impl LlamaGpuModel {
         // (fits, ~6.7 GB headroom). Default to f16 (the run flag default), with
         // an f32 escape hatch via `--cache-type-k f32`. q4_0/q8_0 KV is not yet
         // wired for this arch, so a quant request also falls back to f16.
-        let kv_f16 = {
+        let mut kv_f16 = {
             let f16_req = std::env::var("INFERNIX_KV_F16").ok()
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
             let quant_req = std::env::var("INFERNIX_KV_QUANT_K").is_ok()
                 || std::env::var("INFERNIX_KV_QUANT_V").is_ok();
             f16_req || quant_req
         };
+        // SWA models: the windowed attention path needs a host-side kv_len
+        // argument, which only the f32 decode kernel has. Force the f32 KV
+        // cache so sliding-window layers stay CORRECT (the f16/quant graph
+        // kernels would silently attend the full context — wrong output).
+        if kv_f16 && arch_variant.sliding_window > 0 {
+            kv_f16 = false;
+            eprintln!("[kv] sliding-window arch: KV quant/f16 disabled — \
+                windowed attention requires the f32 decode path");
+        }
 
         // ── Auto-fit: clamp the KV cache to what actually fits in VRAM ──
         // The GGUF declares context_length = 262144, but only the standard
@@ -7164,10 +7241,19 @@ impl LlamaGpuModel {
         let head_dim = self.spec.head_dim;
         let num_heads = self.spec.num_heads;
         let num_kv_heads = self.spec.num_kv_heads;
-        let freq_base = self.spec.rope_theta;
+        let mut freq_base = self.spec.rope_theta;
         let hidden_dim = self.spec.hidden_size;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // gemma3 dual RoPE: local (SWA) layers rotate with the smaller
+            // `freq_base_swa`; global (full-attn) layers keep the model base.
+            if self.arch_variant.sliding_window > 0
+                && self.swa_window_len(layer_idx, pos).is_some()
+            {
+                freq_base = self.arch_variant.rope_freq_base_swa;
+            } else {
+                freq_base = self.spec.rope_theta;
+            }
             let layer_start = std::time::Instant::now();
             unsafe {
                 let hidden = &mut *hidden_ptr;
@@ -7275,6 +7361,16 @@ impl LlamaGpuModel {
                 let k_cache_f16 = &mut *k_cache_f16_ptr;
                 let v_cache_f16 = &mut *v_cache_f16_ptr;
                 if kv_f16 {
+                    // SWA on the f16 graph path is not wired (the graph kernel
+                    // computes kv_len on-device and has no window argument).
+                    // Fail loudly — silent full attention on a SWA layer would
+                    // produce wrong output, which is worse than a clean error.
+                    if self.swa_window_len(layer_idx, pos).is_some() {
+                        return Err(InfernixError::BackendError(format!(
+                            "layer {layer_idx}: sliding-window attention (window={}) \
+                             is not supported with KV f16 cache yet — unset INFERNIX_KV_F16",
+                            self.arch_variant.sliding_window)));
+                    }
                     self.gpu_rope_and_store_f16(&mut k_cache_f16[layer_idx], k,
                         num_kv_heads, head_dim, kv_dim, freq_base)?;
                     self.gpu_store_cache_graph_f16(&mut v_cache_f16[layer_idx], v, kv_dim)?;
@@ -7286,7 +7382,16 @@ impl LlamaGpuModel {
                     let offset = pos * kv_dim;
                     self.gpu_store_cache(&mut v_cache[layer_idx], v, offset, kv_dim)?;
                     let kv_len = pos + 1;
-                    self.gpu_attn_decode(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, kv_len)?;
+                    // SWA: attend only the trailing window of the cache. The
+                    // _w variant slices K/V to the window start and reports the
+                    // full slab stride so the kernel indexes absolute rows.
+                    if let Some(w) = self.swa_window_len(layer_idx, pos) {
+                        let k_full = k_cache[layer_idx].slice(0..kv_len * kv_dim);
+                        let v_full = v_cache[layer_idx].slice(0..kv_len * kv_dim);
+                        self.gpu_attn_decode_w(q, &k_full, &v_full, scratch, w, kv_len)?;
+                    } else {
+                        self.gpu_attn_decode(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, kv_len)?;
+                    }
                 }
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_out", layer_idx), pos, self.spec.hidden_size);
 
@@ -9918,8 +10023,35 @@ impl LlamaGpuModel {
     }
 
     /// Decode attention — flash attention for single-token decode.
+    /// Is this layer a sliding-window attention layer, and if so how many KV
+    /// rows does it attend at `pos`? Returns `pos + 1` (full attention) for
+    /// non-SWA layers or when the window has not filled yet. Pattern semantics
+    /// match llama.cpp `set_swa_pattern`: layer `il` is SWA iff
+    /// `il % pattern < pattern - 1` (pattern 0 ⇒ every layer is SWA).
+    fn swa_window_len(&self, layer_idx: usize, pos: usize) -> Option<usize> {
+        let w = self.arch_variant.sliding_window;
+        if w == 0 { return None; }
+        let pat = self.arch_variant.swa_pattern as usize;
+        let is_swa = pat == 0 || (layer_idx % pat) < pat - 1;
+        if !is_swa { return None; }
+        let full = pos + 1;
+        Some(full.min(w))
+    }
+
     fn gpu_attn_decode(&self, q: &CudaSlice<f32>, k: &CudaSlice<f32>, v: &CudaSlice<f32>,
                        output: &mut CudaSlice<f32>, kv_len: usize) -> Result<()> {
+        let kvd = self.kv_dim;
+        let k_view = k.slice(0..kv_len * kvd);
+        let v_view = v.slice(0..kv_len * kvd);
+        self.gpu_attn_decode_w(q, &k_view, &v_view, output, kv_len, kv_len)
+    }
+
+    /// SWA-aware decode attention: `kv_len` rows are attended starting at row
+    /// `kv_stride - kv_len` of the cache slab (i.e. the TAIL of the window).
+    /// Full-cache callers use kv_len == kv_stride. `k`/`v` must be pre-sliced
+    /// to start at the window's first row.
+    fn gpu_attn_decode_w(&self, q: &CudaSlice<f32>, k: &CudaView<'_, f32>, v: &CudaView<'_, f32>,
+                       output: &mut CudaSlice<f32>, kv_len: usize, kv_stride: usize) -> Result<()> {
         let module = self.ctx.get_module("flash_attn")
             .ok_or_else(|| InfernixError::BackendError("flash_attn not loaded".into()))?;
         let func = module.load_function("flash_attn_decode_f32")
@@ -9935,10 +10067,14 @@ impl LlamaGpuModel {
             block_dim: (256, 1, 1),
             shared_mem_bytes: smem,
         };
+        let kvd = self.kv_dim;
+        let k_win = k.slice((kv_stride - kv_len) * kvd..kv_stride * kvd);
+        let v_win = v.slice((kv_stride - kv_len) * kvd..kv_stride * kvd);
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(output).arg(q).arg(k).arg(v)
+                .arg(output).arg(q).arg(&k_win).arg(&v_win)
                 .arg(&(kv_len as i32))
+                .arg(&(kv_stride as i32))
                 .arg(&(self.spec.num_heads as i32))
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
@@ -12323,6 +12459,15 @@ impl LlamaGpuModel {
         infernix_tensor::cuda::mitm_phase("decode-warmup");
         self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut self.hidden_buf)
             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {}", e)))?;
+        // Host copy of the sequence position — only needed by SWA models whose
+        // windowed attention takes kv_len as a host argument (4-byte D2H per
+        // token; graph variants otherwise derive everything on-device).
+        let pos_h = if self.arch_variant.sliding_window > 0 {
+            let mut b = [0i32; 1];
+            self.ctx.memcpy_dtoh_i32(&self.pos_buf, &mut b)
+                .map_err(|e| InfernixError::BackendError(format!("pos D2H: {e}")))?;
+            b[0].max(0) as usize
+        } else { 0 };
         // Gemma family: scale the input embedding by sqrt(n_embd).
         // (llama.cpp src/models/gemma2.cpp embed_scale.) Other arches set
         // embed_scale=1.0 in ArchVariant so this is a no-op.
@@ -12374,9 +12519,18 @@ impl LlamaGpuModel {
         let head_dim = self.spec.head_dim;
         let num_heads = self.spec.num_heads;
         let num_kv_heads = self.spec.num_kv_heads;
-        let freq_base = self.spec.rope_theta;
+        let mut freq_base = self.spec.rope_theta;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // gemma3 dual RoPE: local (SWA) layers rotate with the smaller
+            // `freq_base_swa`; global (full-attn) layers keep the model base.
+            if self.arch_variant.sliding_window > 0
+                && self.swa_window_len(layer_idx, pos_h).is_some()
+            {
+                freq_base = self.arch_variant.rope_freq_base_swa;
+            } else {
+                freq_base = self.spec.rope_theta;
+            }
             unsafe {
                 let hidden = &mut *hidden_ptr;
                 let scratch = &mut *scratch_ptr;
@@ -12491,6 +12645,15 @@ impl LlamaGpuModel {
                         // ggml_scale + ggml_tanh + ggml_scale block inline.
                         self.gpu_attn_decode_graph_softcap(q,
                             &k_cache[layer_idx], &v_cache[layer_idx], scratch, attn_softcap)?;
+                    } else if let Some(w) = self.swa_window_len(layer_idx, pos_h) {
+                        // SWA on the f32 graph path: use the windowed kernel
+                        // (kv_len from a host arg, unlike the graph variants
+                        // which compute it on-device). pos_h is read from
+                        // pos_buf once per token in the prologue (4-byte D2H).
+                        let kv_len = pos_h + 1;
+                        let k_full = k_cache[layer_idx].slice(0..kv_len * kv_dim);
+                        let v_full = v_cache[layer_idx].slice(0..kv_len * kv_dim);
+                        self.gpu_attn_decode_w(q, &k_full, &v_full, scratch, w, kv_len)?;
                     } else {
                         self.gpu_attn_decode_graph(q,
                             &k_cache[layer_idx], &v_cache[layer_idx], scratch)?;
