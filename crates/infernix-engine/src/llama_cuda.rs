@@ -3669,19 +3669,28 @@ impl LlamaGpuModel {
                 arch, arch_gated_loaded, arch_gated_skipped);
         }
 
-        // Optional: run numerical correctness validation on the Gated DeltaNet
-        // kernels we just loaded (Sessions B-E). Catches off-by-one bugs and
-        // wrong scale factors BEFORE we wire them into a real forward pass.
-        // Activate with INFERNIX_QWEN35_VALIDATE_KERNELS=1 (also needs the
-        // kernels loaded, i.e. set INFERNIX_PROBE_QWEN35_GDN_CONV=1 too on
-        // non-qwen3.5 arches).
-        if std::env::var("INFERNIX_QWEN35_VALIDATE_KERNELS").is_ok() {
+        // Optional: run numerical correctness validation on the GPU kernels
+        // we just loaded (tests 1-8: GDN/Qwen3.5 chain, softplus variants,
+        // Mamba2 conv+scan+gate, Mamba1 scan+gate). Catches off-by-one bugs
+        // and wrong scale factors BEFORE we wire them into a real forward
+        // pass. Arch-neutral: activate with INFERNIX_VALIDATE_KERNELS=1
+        // (INFERNIX_QWEN35_VALIDATE_KERNELS kept as a legacy alias — the
+        // suite is NOT qwen35-specific; tests 7-8 are the Mamba kernels).
+        // Also needs the kernels loaded, i.e. set
+        // INFERNIX_PROBE_QWEN35_GDN_CONV=1 on non-qwen3.5 arches.
+        let validate_kernels = std::env::var("INFERNIX_VALIDATE_KERNELS").is_ok()
+            || std::env::var("INFERNIX_QWEN35_VALIDATE_KERNELS").is_ok();
+        if validate_kernels {
             match ArchVariant::validate_qwen35_kernels(&ctx) {
                 Ok(rs) => {
-                    eprintln!("[qwen35-validate] running kernel correctness tests …");
-                    for r in rs { eprintln!("  {r}"); }
+                    eprintln!("[kernel-validate] running kernel correctness tests …");
+                    let failed = rs.iter().filter(|r| r.contains("FAIL")).count();
+                    let total = rs.len();
+                    for r in &rs { eprintln!("  {r}"); }
+                    eprintln!("[kernel-validate] {total_failed}/{total} tests passed",
+                              total_failed = total - failed);
                 }
-                Err(e) => eprintln!("[qwen35-validate] setup error: {e}"),
+                Err(e) => eprintln!("[kernel-validate] setup error: {e}"),
             }
         }
 
