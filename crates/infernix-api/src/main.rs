@@ -1112,6 +1112,15 @@ async fn main() -> Result<()> {
                 let chat_tmpl = resolve_chat_template(&gguf, &template);
                 if chat_tmpl.is_some() {
                     eprintln!("  Chat template: embedded Jinja (pure-Rust renderer)");
+                } else {
+                    // Base / completion model: no chat template in GGUF and no
+                    // CLI/env override. Chat-style prompts (`hi`, `hello`) will
+                    // pass through raw — which is correct for completion, but
+                    // tiny base models often loop garbage on bare greetings.
+                    eprintln!(
+                        "  Chat template: none (base/completion model — prompts pass through raw;\n\
+                         \x20               use completion-style input, e.g. \"The capital of France is\")"
+                    );
                 }
 
                 // Build the sampler from CLI sampling flags. `greedy` short-circuits
