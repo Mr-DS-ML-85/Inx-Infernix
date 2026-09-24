@@ -107,7 +107,6 @@ struct SamplingArgs {
     /// JSON schema for constrained decoding. [llama-server -j/--json-schema, vLLM --guided-json]
     #[arg(short = 'j', long = "json-schema")]
     json_schema: Option<String>,
-
 }
 
 impl SamplingArgs {
@@ -317,7 +316,8 @@ struct ModelLoadArgs {
 
     /// Explicit model file path. [llama-server -m/--model]
     /// (When set, takes precedence over the positional `<MODEL>` argument.)
-    #[arg(short = 'm', long = "model")]
+    /// Long name is `--model-path` so it cannot collide with `serve -m/--model`.
+    #[arg(long = "model-path")]
     model_path: Option<String>,
 
     /// Download model from URL. [llama-server -mu/--model-url]
@@ -594,7 +594,8 @@ struct RuntimeArgs {
     grammar_file: Option<String>,
 
     /// JSON schema for constrained decoding. [vLLM --guided-json]
-    #[arg(long = "guided-json", visible_aliases = ["json-schema"])]
+    /// (`--json-schema` / `-j` lives on SamplingArgs and is the primary spelling.)
+    #[arg(long = "guided-json")]
     guided_json: Option<String>,
 
     /// Regex for constrained decoding. [vLLM --guided-regex]
@@ -1314,12 +1315,14 @@ enum Commands {
         #[arg(short, long)]
         model: Option<String>,
 
-        /// Tokenizer file path (tokenizer.json)
-        #[arg(short, long)]
+        /// Tokenizer file path (tokenizer.json).
+        /// Long-only: `-t` is llama.cpp `--threads` (RuntimeArgs).
+        #[arg(long)]
         tokenizer: Option<String>,
 
-        /// Backend: cpu, nvidia, openvino, distributed
-        #[arg(short, long, default_value = "cpu")]
+        /// Backend: cpu, nvidia, openvino, distributed.
+        /// Long-only: `-b` is llama.cpp `--batch-size` (RuntimeArgs).
+        #[arg(long, default_value = "cpu")]
         backend: String,
 
         /// API key required in `Authorization: Bearer <key>`. [--api-key]
@@ -1665,7 +1668,7 @@ async fn main() -> Result<()> {
         Commands::Serve {
             host, port, model, tokenizer, backend, api_key, served_model_name,
             experimental_dflash, sampling, template, load,
-            runtime: _runtime,
+            runtime,
             speculative, server_extra, multimodal, preset,
         } => {
             // The four new arg-groups (Speculative / ServerExtra /
@@ -1679,6 +1682,8 @@ async fn main() -> Result<()> {
             export_server_extra_env(&server_extra);
             export_multimodal_env(&multimodal);
             export_preset_env(&preset);
+            export_runtime_env(&runtime);
+            print_runtime_acceptance_report(&runtime);
             if experimental_dflash || load.dflash {
                 tracing::warn!("DFlash speculative decoding is EXPERIMENTAL and UNSTABLE");
             }
@@ -1858,32 +1863,10 @@ async fn main() -> Result<()> {
                 // for both `llama-cli` and `vllm chat`.
                 load.export_env();
                 load.print_acceptance_report();
-                // Runtime knobs (llama.cpp main args)
-                if runtime.threads > 0 {
-                    std::env::set_var("INFERNIX_THREADS", runtime.threads.to_string());
-                }
-                if runtime.threads_batch > 0 {
-                    std::env::set_var("INFERNIX_THREADS_BATCH", runtime.threads_batch.to_string());
-                }
-                std::env::set_var("INFERNIX_N_BATCH", runtime.n_batch.to_string());
-                std::env::set_var("INFERNIX_N_UBATCH", runtime.n_ubatch.to_string());
-                if runtime.keep != 0 {
-                    std::env::set_var("INFERNIX_KEEP", runtime.keep.to_string());
-                }
-                if runtime.ignore_eos { std::env::set_var("INFERNIX_IGNORE_EOS", "1"); }
-                if runtime.no_warmup { std::env::set_var("INFERNIX_NO_WARMUP", "1"); }
-                if runtime.no_context_shift { std::env::set_var("INFERNIX_NO_CTX_SHIFT", "1"); }
-                if runtime.escape { std::env::set_var("INFERNIX_ESCAPE", "1"); }
-                if runtime.color { std::env::set_var("INFERNIX_COLOR", "1"); }
-                if let Some(ref g) = runtime.grammar {
-                    std::env::set_var("INFERNIX_GRAMMAR", g);
-                }
-                if let Some(ref gf) = runtime.grammar_file {
-                    std::env::set_var("INFERNIX_GRAMMAR_FILE", gf);
-                }
-                if let Some(ref json) = runtime.guided_json {
-                    std::env::set_var("INFERNIX_GUIDED_JSON", json);
-                }
+                // Runtime knobs (llama.cpp main args) — shared with serve.
+                export_runtime_env(&runtime);
+                print_runtime_acceptance_report(&runtime);
+                export_sampling_env(&sampling);
                 // Interactive knobs (llama-cli mode)
                 if interactive.interactive { std::env::set_var("INFERNIX_INTERACTIVE", "1"); }
                 if !interactive.in_prefix.is_empty() {
@@ -1924,11 +1907,74 @@ async fn main() -> Result<()> {
                 }
 
                 // Build the sampler from CLI sampling flags. `greedy` short-circuits
-                // to fast on-GPU argmax (no full logits download per token).
+                // to fast on-GPU argmax (no full logits download per token) —
+                // but NOT when a grammar is active (masking needs host logits).
                 let sparams = sampling.to_params();
-                let greedy = sparams.temperature <= 0.0 || sparams.top_k == 1;
                 let sampler = infernix_engine::Sampler::from_params(sparams);
                 let max_tokens = sampling.max_tokens();
+
+                // Constrained decoding: resolve one GrammarSpec from the CLI
+                // (precedence matches server.grammar_spec / vLLM):
+                //   guided_grammar > grammar-file > guided-json / -j > regex
+                // GBNF and Regex currently compile to Err — fail loudly rather
+                // than silently generating unconstrained text.
+                let grammar_spec: Option<infernix_core::GrammarSpec> = {
+                    use infernix_core::GrammarSpec as GS;
+                    if let Some(g) = &runtime.grammar {
+                        Some(GS::Gbnf(g.clone()))
+                    } else if let Some(gf) = &runtime.grammar_file {
+                        match std::fs::read_to_string(gf) {
+                            Ok(s) => Some(GS::Gbnf(s)),
+                            Err(e) => {
+                                eprintln!("Error: cannot read --grammar-file {gf}: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    } else if let Some(j) = runtime.guided_json.as_ref().or(sampling.json_schema.as_ref()) {
+                        Some(GS::JsonSchema(j.clone()))
+                    } else if let Some(re) = &runtime.guided_regex {
+                        Some(GS::Regex(re.clone()))
+                    } else {
+                        None
+                    }
+                };
+                let mut grammar_backend: Option<Box<dyn infernix_engine::grammar::GrammarBackend + Send>> =
+                    if let Some(spec) = &grammar_spec {
+                        match infernix_engine::grammar::compile(spec, &tokenizer.vocab_map()) {
+                            Ok(b) => {
+                                eprintln!("  Grammar: constrained decoding active");
+                                Some(b)
+                            }
+                            Err(e) => {
+                                eprintln!("Error: grammar not available: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    } else { None };
+                // Grammar masking must see full logits on the host — never
+                // short-circuit to gpu_argmax.
+                let greedy = (sparams.temperature <= 0.0 || sparams.top_k == 1)
+                    && grammar_backend.is_none();
+
+                // Interactive one-shot inputs (llama-cli -p / -f).
+                let mut one_shot_prompt: Option<String> = if let Some(p) = &interactive.prompt {
+                    Some(p.clone())
+                } else if let Some(f) = &interactive.file {
+                    match std::fs::read_to_string(f) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            eprintln!("Error: cannot read --file {f}: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                } else { None };
+                // After a one-shot -p/-f turn, stay in the REPL only with -i.
+                let stay_interactive = interactive.interactive
+                    || (interactive.prompt.is_none() && interactive.file.is_none());
+                let reverse_prompts: Vec<String> = interactive.reverse_prompt.clone();
+                let in_prefix = interactive.in_prefix.clone();
+                let in_suffix = interactive.in_suffix.clone();
+                let ignore_eos = runtime.ignore_eos;
 
                 // Load model on GPU
                 let mut gpu_model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?;
@@ -1944,19 +1990,34 @@ async fn main() -> Result<()> {
                 // REPL was broken. Assistant replies are appended after each turn
                 // so the rendered template matches what a client echoing the
                 // conversation back would produce.
+                //
+                // One-shot mode: `-p/--prompt` or `-f/--file` runs exactly one
+                // generation then exits (unless `-i` is also set). Without this,
+                // those flags were accepted and silently ignored — the REPL
+                // always waited on stdin.
                 use std::io::{self, BufRead, Write};
                 let stdin = io::stdin();
                 let mut stdout = io::stdout();
                 let mut history: Vec<infernix_core::ChatMessage> = Vec::new();
                 loop {
-                    print!("\n>>> ");
-                    stdout.flush()?;
-                    let mut input = String::new();
-                    if stdin.lock().read_line(&mut input).is_err() || input.trim().is_empty() {
+                    // Drain one-shot input first (if any), then fall through to
+                    // interactive reads only when stay_interactive.
+                    let input = if let Some(p) = one_shot_prompt.take() {
+                        p
+                    } else if stay_interactive {
+                        print!("\n>>> ");
+                        stdout.flush()?;
+                        let mut line = String::new();
+                        if stdin.lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+                            break;
+                        }
+                        let t = line.trim().to_string();
+                        if t == "/quit" || t == "/exit" { break; }
+                        t
+                    } else {
                         break;
-                    }
-                    let input = input.trim();
-                    if input == "/quit" || input == "/exit" { break; }
+                    };
+                    let input = input.as_str();
 
                     // Apply chat template: system prompt + accumulated history +
                     // the new user turn.
@@ -1964,7 +2025,7 @@ async fn main() -> Result<()> {
                         infernix_core::ChatMessage { role: "system".into(), content: system.clone().unwrap_or_else(|| "You are a helpful assistant.".into()), name: None, tool_calls: None, tool_call_id: None },
                     ];
                     messages.extend(history.iter().cloned());
-                    messages.push(infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None });
+                    messages.push(infernix_core::ChatMessage { role: "user".into(), content: format!("{in_prefix}{input}{in_suffix}"), name: None, tool_calls: None, tool_call_id: None });
                     // Prompt: `--template raw` = verbatim; a named legacy override
                     // forces a built-in format; otherwise use the resolved Jinja
                     // template (render_messages falls back to a built-in on error).
@@ -2006,6 +2067,27 @@ async fn main() -> Result<()> {
                         }
                     }
                     if debug { eprintln!("  [DEBUG] stop_ids = {:?}", stop_ids); }
+
+                    // Reverse prompts (llama-cli -r): stop when the decoded
+                    // generation text contains any of these strings. Checked
+                    // against the live text buffer, not token ids.
+                    let hit_reverse = |tokens: &[u32]| -> bool {
+                        if reverse_prompts.is_empty() { return false; }
+                        let gen = &tokens[token_ids.len()..];
+                        if gen.is_empty() { return false; }
+                        let text = tokenizer.decode(gen).unwrap_or_default();
+                        reverse_prompts.iter().any(|r| text.contains(r.as_str()))
+                    };
+                    // EOS-family stop, suppressed by --ignore-eos.
+                    let hit_eos = |tokens: &[u32], id: u32| -> bool {
+                        !ignore_eos && stop_ids.contains(&id) && tokens.len() >= token_ids.len()
+                    };
+
+                    // Fresh grammar state each turn (new conversation).
+                    if let Some(g) = grammar_backend.as_deref_mut() {
+                        g.reset();
+                    }
+
                     let start = std::time::Instant::now();
                     if debug {
                         eprintln!("  [DEBUG] Prefill: {} tokens, eos_id={}", tokens.len(), eos_id);
@@ -2134,9 +2216,10 @@ async fn main() -> Result<()> {
                     };
 
                     // First token after prefill (greedy argmax or sampled draw).
-                    let first = pick_next(&mut gpu_model, &sampler, greedy, &tokens)?;
+                    let first = pick_next(&mut gpu_model, &sampler, greedy, &tokens,
+                        grammar_backend.as_deref_mut())?;
                     if debug { eprintln!("  [TTFT: {:.1}ms] first={}", start.elapsed().as_secs_f64() * 1000.0, first); }
-                    if !stop_ids.contains(&first) {
+                    if !hit_eos(&tokens, first) {
                         tokens.push(first);
                         print!("{}", tokenizer.decode(&[first]).unwrap_or_default());
                         // First token: always flush so the user sees something
@@ -2144,6 +2227,7 @@ async fn main() -> Result<()> {
                         stdout.flush()?;
                         tok_since_flush = 0;
                     }
+                    if hit_reverse(&tokens) { break; }
 
                     // Decode loop.
                     //
@@ -2161,8 +2245,12 @@ async fn main() -> Result<()> {
                     // Mamba/SSM: rejected draft contaminates ssm_state — skip
                     // spec mode for hybrid models (Falcon-H1) until rollback
                     // lands. Guarded below by `arch`.
+                    // Grammar: the n-gram draft / batched-verify paths pick
+                    // tokens with raw argmax and never mask, so stay off
+                    // whenever constrained decoding is active.
                     let use_spec = std::env::var("INFERNIX_SPEC").is_ok()
-                        && gpu_model.spec.architecture != "falcon-h1";
+                        && gpu_model.spec.architecture != "falcon-h1"
+                        && grammar_backend.is_none();
                     // 2-gram cache: (prev_token, current_token) → most-likely-next.
                     // Sharper key than 1-gram → better acceptance.
                     // 1-gram fallback when we don't have 2 history tokens yet.
@@ -2242,7 +2330,7 @@ async fn main() -> Result<()> {
 
                                 let mut hit_stop = false;
                                 for &t in &emitted {
-                                    if stop_ids.contains(&t) { hit_stop = true; break; }
+                                    if hit_eos(&tokens, t) { hit_stop = true; break; }
                                     let p1 = tokens.last().copied();
                                     let p2 = if tokens.len() >= 2 {
                                         Some(tokens[tokens.len() - 2]) } else { None };
@@ -2256,7 +2344,7 @@ async fn main() -> Result<()> {
                                     flush_now(&mut stdout, &mut tok_since_flush, false)?;
                                 }
                                 pos += n_acc + 1;
-                                if hit_stop { break; }
+                                if hit_stop || hit_reverse(&tokens) { break; }
                                 continue;
                             }
                         }
@@ -2278,11 +2366,12 @@ async fn main() -> Result<()> {
                             let (l0, l1) = gpu_model.embed_and_forward_decode_n2_seq(last_tok, draft, pos)?;
                             let real_next = argmax(&l0);
                             if debug { eprintln!("  [SPEC] pos={} real={} draft={}", pos, real_next, draft); }
-                            if stop_ids.contains(&real_next) { break; }
+                            if hit_eos(&tokens, real_next) { break; }
                             tokens.push(real_next);
                             print!("{}", tokenizer.decode(&[real_next]).unwrap_or_default());
                             tok_since_flush += 1;
                             flush_now(&mut stdout, &mut tok_since_flush, false)?;
+                            if hit_reverse(&tokens) { break; }
 
                             // Update n-gram caches with the OBSERVED `real_next`.
                             // 1-gram: last_tok → real_next.
@@ -2297,7 +2386,7 @@ async fn main() -> Result<()> {
                                 // Accept — l1 has logits-at-pos+1 conditioned on draft.
                                 spec_accepts += 1;
                                 let next_next = argmax(&l1);
-                                if stop_ids.contains(&next_next) { pos += 2; break; }
+                                if hit_eos(&tokens, next_next) { pos += 2; break; }
                                 tokens.push(next_next);
                                 print!("{}", tokenizer.decode(&[next_next]).unwrap_or_default());
                                 tok_since_flush += 1;
@@ -2305,6 +2394,7 @@ async fn main() -> Result<()> {
                                 ngram1.insert(real_next, next_next);
                                 ngram2.insert((last_tok, real_next), next_next);
                                 pos += 2;
+                                if hit_reverse(&tokens) { break; }
                             } else {
                                 // Reject: the n2_seq second call wrote KV[pos+1]
                                 // with the rejected draft. Roll back the pos
@@ -2321,13 +2411,15 @@ async fn main() -> Result<()> {
                             // This is the path bench's decode_real measures,
                             // so run now matches its tok/s line.
                             gpu_model.embed_and_forward_graph(last_tok, pos)?;
-                            let next = pick_next(&mut gpu_model, &sampler, greedy, &tokens)?;
+                            let next = pick_next(&mut gpu_model, &sampler, greedy, &tokens,
+                                grammar_backend.as_deref_mut())?;
                             if debug { eprintln!("  [DEBUG] pos={} next={}", pos, next); }
-                            if stop_ids.contains(&next) { break; }
+                            if hit_eos(&tokens, next) { break; }
                             tokens.push(next);
                             print!("{}", tokenizer.decode(&[next]).unwrap_or_default());
                             tok_since_flush += 1;
                             flush_now(&mut stdout, &mut tok_since_flush, false)?;
+                            if hit_reverse(&tokens) { break; }
                             if use_spec {
                                 ngram1.insert(last_tok, next);
                                 if tokens.len() >= 2 {
@@ -2345,12 +2437,16 @@ async fn main() -> Result<()> {
                     // pushed before the stop check ran.
                     {
                         let gen = &tokens[token_ids.len()..];
-                        let end = gen.iter().position(|t| stop_ids.contains(t)).unwrap_or(gen.len());
+                        let end = if ignore_eos {
+                            gen.len()
+                        } else {
+                            gen.iter().position(|t| stop_ids.contains(t)).unwrap_or(gen.len())
+                        };
                         let reply = tokenizer.decode(&gen[..end]).unwrap_or_default();
                         if !reply.trim().is_empty() {
                             history.push(infernix_core::ChatMessage { role: "assistant".into(), content: reply, name: None, tool_calls: None, tool_call_id: None });
                         }
-                        history.push(infernix_core::ChatMessage { role: "user".into(), content: input.to_string(), name: None, tool_calls: None, tool_call_id: None });
+                        history.push(infernix_core::ChatMessage { role: "user".into(), content: format!("{in_prefix}{input}{in_suffix}"), name: None, tool_calls: None, tool_call_id: None });
                         // Keep the context bounded: drop the oldest turn pairs when
                         // the accumulated text approaches the KV budget. Rough char
                         // heuristic (~4 chars/token) at 3/4 of max_seq_len.
@@ -3005,6 +3101,88 @@ fn export_sampling_env(s: &SamplingArgs) {
     std::env::set_var("INFERNIX_FREQUENCY_PENALTY", s.frequency_penalty.to_string());
     std::env::set_var("INFERNIX_MAX_TOKENS", s.max_tokens().to_string());
     if s.seed >= 0 { std::env::set_var("INFERNIX_SEED", s.seed.to_string()); }
+    if let Some(ref js) = s.json_schema {
+        std::env::set_var("INFERNIX_JSON_SCHEMA", js);
+    }
+}
+
+/// Export runtime knobs (llama.cpp main args) to env. Shared by `run` and
+/// `serve` so both paths honor the same flags. Returns flags that are
+/// accepted but not yet wired to a live code path, for the acceptance report.
+fn export_runtime_env(r: &RuntimeArgs) {
+    if r.threads > 0 {
+        std::env::set_var("INFERNIX_THREADS", r.threads.to_string());
+        // Rayon (CPU parallel backend) reads this before its global pool forms.
+        // Set early so `-t` actually sizes the CPU thread pool.
+        std::env::set_var("RAYON_NUM_THREADS", r.threads.to_string());
+    }
+    if r.threads_batch > 0 {
+        std::env::set_var("INFERNIX_THREADS_BATCH", r.threads_batch.to_string());
+    }
+    std::env::set_var("INFERNIX_N_BATCH", r.n_batch.to_string());
+    std::env::set_var("INFERNIX_N_UBATCH", r.n_ubatch.to_string());
+    if r.keep != 0 {
+        std::env::set_var("INFERNIX_KEEP", r.keep.to_string());
+    }
+    if r.ignore_eos { std::env::set_var("INFERNIX_IGNORE_EOS", "1"); }
+    if r.no_warmup { std::env::set_var("INFERNIX_NO_WARMUP", "1"); }
+    if r.no_context_shift { std::env::set_var("INFERNIX_NO_CTX_SHIFT", "1"); }
+    if r.escape { std::env::set_var("INFERNIX_ESCAPE", "1"); }
+    if r.color { std::env::set_var("INFERNIX_COLOR", "1"); }
+    if let Some(ref g) = r.grammar {
+        std::env::set_var("INFERNIX_GRAMMAR", g);
+    }
+    if let Some(ref gf) = r.grammar_file {
+        std::env::set_var("INFERNIX_GRAMMAR_FILE", gf);
+    }
+    if let Some(ref json) = r.guided_json {
+        std::env::set_var("INFERNIX_GUIDED_JSON", json);
+    }
+    if let Some(ref re) = r.guided_regex {
+        std::env::set_var("INFERNIX_GUIDED_REGEX", re);
+    }
+}
+
+/// Honest reporting for RuntimeArgs: what landed on a live path, what is
+/// deferred until a feature ships, and what changes nothing this run.
+fn print_runtime_acceptance_report(r: &RuntimeArgs) {
+    let live = [
+        ("threads (rayon pool size via RAYON_NUM_THREADS)", r.threads > 0),
+        ("ignore_eos (run path stops only on reverse-prompt / max_tokens)", r.ignore_eos),
+        ("guided-json / -j JsonSchema (run path constrained decode)", r.guided_json.is_some()),
+        ("keep (exported; context-shift keep not yet applied on run)", r.keep != 0),
+        ("n_batch / n_ubatch (exported; prefill width still PREFILL_N)", true),
+    ];
+    let deferred = [
+        ("threads_batch (no separate prefill thread pool yet)", r.threads_batch > 0),
+        ("no_warmup (warmup always runs on serve)", r.no_warmup),
+        ("no_context_shift (run loop clamps, does not error)", r.no_context_shift),
+        ("escape (prompt escape processing not wired)", r.escape),
+        ("color (ANSI color output not wired)", r.color),
+    ];
+    // GBNF and Regex still compile to Err — the run path exits 2 rather
+    // than generating unconstrained. Report as rejected, not deferred.
+    let rejected: Vec<String> = {
+        let mut v = Vec::new();
+        if r.grammar.is_some() || r.grammar_file.is_some() {
+            v.push("--grammar / --grammar-file (GBNF stub: compile returns Err; run exits 2)".into());
+        }
+        if r.guided_regex.is_some() {
+            v.push("--guided-regex (Regex stub: compile returns Err; run exits 2)".into());
+        }
+        v
+    };
+    let live_on: Vec<_> = live.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
+    let deferred_on: Vec<_> = deferred.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
+    if !live_on.is_empty() {
+        eprintln!("[flags] runtime live: {}", live_on.join(", "));
+    }
+    if !deferred_on.is_empty() {
+        eprintln!("[flags] runtime accepted, takes effect when shipped: {}", deferred_on.join(", "));
+    }
+    if !rejected.is_empty() {
+        eprintln!("[flags] runtime REJECTED (fails loudly, no silent unconstrained generate): {}", rejected.join(", "));
+    }
 }
 
 /// Push every `--spec-*` flag to `INFERNIX_SPEC_*`. The engine's spec policy
@@ -3400,18 +3578,24 @@ fn measure_effective_dram_bw() -> Result<f64> {
 }
 
 /// Pick the next token: greedy on-GPU argmax, or a sampled draw from CPU logits.
+/// With a grammar active, always take the host path so the mask can be applied.
 #[cfg(feature = "cuda")]
 fn pick_next(
     gpu_model: &mut infernix_engine::llama_cuda::LlamaGpuModel,
     sampler: &infernix_engine::Sampler,
     greedy: bool,
     prev: &[u32],
+    grammar: Option<&mut dyn infernix_engine::grammar::GrammarBackend>,
 ) -> infernix_core::Result<u32> {
-    if greedy {
+    if greedy && grammar.is_none() {
         gpu_model.gpu_argmax()
     } else {
         let mut lg = gpu_model.ctx.device_to_host(&gpu_model.logits_buf).unwrap_or_default();
-        Ok(sampler.sample(&mut lg, prev) as u32)
+        let id = sampler.sample_constrained(&mut lg, prev, grammar) as u32;
+        if let Some(g) = grammar {
+            g.accept_token_id(id);
+        }
+        Ok(id)
     }
 }
 
