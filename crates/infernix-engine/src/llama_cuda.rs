@@ -30,6 +30,7 @@ const ARGMAX_NPARTS: usize = 256;
 
 /// Global MITM debug flag — enable via env var `INFERNIX_DEBUG_MITM=1` or `INFERNIX_DEBUG_TOKENS=1`
 static DEBUG_MITM: AtomicBool = AtomicBool::new(false);
+static DEBUG_MAMBA: AtomicBool = AtomicBool::new(false);
 static DEBUG_TOKENS: AtomicBool = AtomicBool::new(false);
 
 /// Env-gated CPU-MoE profiling accumulators (`INX_PROF=1`). Nanoseconds summed
@@ -51,6 +52,7 @@ fn init_debug_flags() {
     }
     if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() {
         DEBUG_TOKENS.store(true, Ordering::Relaxed);
+        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() { DEBUG_MAMBA.store(true, Ordering::Relaxed); }
     }
 }
 
@@ -239,25 +241,46 @@ struct LayerWeights {
     // same attn_norm output; outputs are summed before the shared residual).
     mamba: Option<MambaWeights>,
 
+    // True on pure-SSM layers (mamba / mamba-base): NO attention or FFN — the
+    // mixer chain is norm → ssm → residual-add → ffn_norm passthrough. The
+    // attention/FFN projections above are 1-byte stubs and MUST NOT execute.
+    ssm_only: bool,
+
     // FFN weights — dense SwiGLU or MoE expert bank
     ffn: FfnKind,
 }
 
-/// Mamba2 mixer weights (llama.cpp build_mamba2_layer / Falcon-H1).
-/// in_proj output layout (d_in_proj = 2·d_inner + 2·n_group·d_state + n_head):
+/// Mamba mixer variant (llama.cpp `build_mamba_layer` vs `build_mamba2_layer`).
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MambaVariant {
+    /// Mamba2/falcon-h1: z|xBC|dt in_proj, per-head dt, A=[n_head].
+    Mamba2,
+    /// Mamba1 (mamba/mamba-base): x|z in_proj, conv over x only, B/C via the
+    /// ssm_x projection, dt via ssm_dt[dt_rank,d_inner], A/D per d_inner channel.
+    Mamba1,
+}
+
+/// Mamba mixer weights (llama.cpp build_mamba_layer / build_mamba2_layer).
+/// Mamba2 in_proj layout (d_in_proj = 2·d_inner + 2·n_group·d_state + n_head):
 ///   z = [0, d_inner) | xBC = [d_inner, d_inner+conv_dim) | dt = [.., +n_head)
-/// conv output layout (conv_dim = d_inner + 2·n_group·d_state):
+/// Mamba2 conv layout (conv_dim = d_inner + 2·n_group·d_state):
 ///   x = [0, d_inner) | B = [d_inner, +n_group·d_state) | C = [.., +n_group·d_state)
+/// Mamba1: in_proj is x|z, conv over x only, B/C/dt via ssm_x/ssm_dt projections.
 #[cfg(feature = "cuda")]
 struct MambaWeights {
-    ssm_in: QWeight,            // [d_in_proj rows × hidden cols]
+    ssm_in: QWeight,            // M2: [d_in_proj rows × hidden]  M1: [2*d_inner rows × hidden]
     ssm_out: QWeight,           // [hidden rows × d_inner cols]
     conv_w: CudaSlice<f32>,     // [conv_dim × d_conv] channel-major
     conv_b: CudaSlice<f32>,     // [conv_dim] (zeros if absent in GGUF)
-    dt_b: CudaSlice<f32>,       // [n_head]
-    a: CudaSlice<f32>,          // [n_head] — already -exp(A_log) from conversion
-    d: CudaSlice<f32>,          // [n_head]
+    dt_b: CudaSlice<f32>,       // M2: [n_head]  M1: [d_inner]
+    a: CudaSlice<f32>,          // M2: [n_head]  M1: [d_inner*d_state] (raw, NOT -exp)
+    d: CudaSlice<f32>,          // M2: [n_head]  M1: [d_inner]
     ssm_norm: Option<CudaSlice<f32>>, // [d_inner] grouped RMSNorm (n_group==1 only)
+    // Mamba1-only tensors (None on Mamba2)
+    ssm_x: Option<QWeight>,     // [d_inner rows × (dt_rank + 2*d_state) cols]
+    ssm_dt: Option<QWeight>,    // [d_inner rows × dt_rank cols]
+    variant: MambaVariant,
     d_conv: usize,
     d_inner: usize,
     d_state: usize,
@@ -1377,6 +1400,7 @@ pub struct LlamaGpuModel {
     mamba_xc_buf: Option<CudaSlice<f32>>,   // [conv_dim] conv output (x|B|C)
     mamba_y_buf: Option<CudaSlice<f32>>,    // [d_inner] scan output
     mamba_o_buf: Option<CudaSlice<f32>>,    // [hidden] ssm_out projection
+    mamba_xdb_buf: Option<CudaSlice<f32>>,  // M1: [dt_rank+2*d_state] ssm_x output
 
     // KV cache: one buffer per layer.
     //
@@ -2827,6 +2851,106 @@ impl ArchVariant {
             }
         }
 
+        // ───────────────────────────────────────────────────────────────
+        // Test 8: mamba1_scan_step_f32 + mamba1_gate_f32 — the Mamba1 decode
+        // chain (mamba / mamba-base arches, 2026-09-20).
+        //
+        // Deterministic setup: d_inner=4, d_state=2, dt_rank=2, d_conv=4.
+        //   dt_w[i][r] = 0.5;  dt_in = [1, 1] → dt_raw[i] = 1 + dt_bias[i]
+        //   dt_bias = [0, 1, 0, 0] → dt' = [softplus(1), softplus(2), ...]
+        //   A[i][s] = -(1 + i)  (per-channel decay);  D = [1, 2, 3, 4]
+        //   state0[i][s] = 1; B = [1, 1]; C = [1, 1]; x = 1 (from xc)
+        //   y = silu(z[i]) * (Σ_s s' * C + D[i] * x)
+        // Host reference in f64.
+        // ───────────────────────────────────────────────────────────────
+        {
+            let (h, s_n, r) = (4usize, 2usize, 2usize);
+            let module = ctx.get_module("mamba")
+                .ok_or_else(|| "mamba not loaded".to_string())?;
+
+            // xdb = [dt_in | B | C] = [1, 1 | 1, 1 | 1, 1]
+            let xdb = ctx.stream.clone_htod(&vec![1.0f32; r + 2 * s_n])
+                .map_err(|e| format!("m1 xdb: {e}"))?;
+            let dt_w_h: Vec<f32> = vec![0.5f32; h * r];
+            let dtb_h: Vec<f32> = vec![0.0, 1.0, 0.0, 0.0];
+            let a_h: Vec<f32> = (0..h).flat_map(|i| vec![-(1.0f32 + i as f32); s_n]).collect();
+            let d_h: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+            let dt_w = ctx.stream.clone_htod(&dt_w_h).map_err(|e| format!("m1 dtw: {e}"))?;
+            let dtb = ctx.stream.clone_htod(&dtb_h).map_err(|e| format!("m1 dtb: {e}"))?;
+            let a = ctx.stream.clone_htod(&a_h).map_err(|e| format!("m1 a: {e}"))?;
+            let d = ctx.stream.clone_htod(&d_h).map_err(|e| format!("m1 d: {e}"))?;
+            let mut ssm_state = ctx.stream.clone_htod(&vec![1.0f32; h * s_n])
+                .map_err(|e| format!("m1 ss: {e}"))?;
+            let xc = ctx.stream.clone_htod(&vec![1.0f32; h]).map_err(|e| format!("m1 xc: {e}"))?;
+            let mut y = ctx.stream.clone_htod(&vec![0.0f32; h]).map_err(|e| format!("m1 y: {e}"))?;
+
+            let f_scan = module.load_function("mamba1_scan_step_f32")
+                .map_err(|e| format!("m1 scan fn: {e}"))?;
+            let grid = (h as u32 + 3) / 4;
+            let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe {
+                ctx.stream.launch_builder(&f_scan)
+                    .arg(&mut y).arg(&mut ssm_state)
+                    .arg(&xc).arg(&xdb)
+                    .arg(&dt_w).arg(&dtb).arg(&a)
+                    .arg(&(h as i32)).arg(&(s_n as i32)).arg(&(r as i32))
+                    .launch(cfg)
+            }.map_err(|e| format!("m1 scan launch: {e}"))?;
+
+            // gate: z = [0.5, 1.0, 2.0, 4.0] placed as zx second half
+            let z_h: Vec<f32> = {
+                let mut v = vec![0.0f32; h];   // x half (unused by gate)
+                v.extend([0.5f32, 1.0, 2.0, 4.0]);
+                v
+            };
+            let zx1 = ctx.stream.clone_htod(&z_h).map_err(|e| format!("m1 zx: {e}"))?;
+            let f_gate = module.load_function("mamba1_gate_f32")
+                .map_err(|e| format!("m1 gate fn: {e}"))?;
+            let cfg3 = LaunchConfig { grid_dim: (((h as u32)+255)/256,1,1), block_dim: (256,1,1), shared_mem_bytes: 0 };
+            unsafe {
+                ctx.stream.launch_builder(&f_gate)
+                    .arg(&mut y).arg(&xc).arg(&zx1).arg(&(h as i32))
+                    .arg(&d).arg(&(h as i32))
+                    .launch(cfg3)
+            }.map_err(|e| format!("m1 gate launch: {e}"))?;
+            ctx.sync().map_err(|e| format!("m1 sync: {e}"))?;
+
+            // f64 host reference
+            let mut y_ref = vec![0.0f64; h];
+            let mut st_ref = vec![0.0f64; h * s_n];
+            for i in 0..h {
+                let dt_raw = 0.5f64 * (1.0 + 1.0) + dtb_h[i] as f64;
+                let dt = if dt_raw <= 20.0 { (dt_raw.exp()).ln_1p() } else { dt_raw };
+                let mut sum = 0.0f64;
+                for s in 0..s_n {
+                    let a = a_h[i * s_n + s] as f64;
+                    let v = 1.0f64 * a.exp().powf(dt) /* exp(dt*A) */ + 1.0 * (1.0 * dt);
+                    // exp(dt*A): A negative → use expf(dt*A) directly
+                    let v2 = (dt * a).exp() + 1.0 * (1.0 * dt);
+                    let _ = v;
+                    st_ref[i * s_n + s] = v2;
+                    sum += v2 * 1.0; // C = 1
+                }
+                let z = [0.5f64, 1.0, 2.0, 4.0][i];
+                let silu = z / (1.0 + (-z).exp());
+                y_ref[i] = silu * (sum + d_h[i] as f64 * 1.0);
+            }
+            let y_out = ctx.device_to_host(&y).map_err(|e| format!("m1 dtoh: {e}"))?;
+            let st_out = ctx.device_to_host(&ssm_state).map_err(|e| format!("m1 st dtoh: {e}"))?;
+            let y_err = y_out.iter().zip(&y_ref).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0f64, f64::max);
+            let st_err = st_out.iter().zip(&st_ref).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0f64, f64::max);
+            if y_err < 1e-5 && st_err < 1e-5 {
+                results.push(format!(
+                    "mamba1_decode_chain: PASS (y_err={y_err:.2e}, state_err={st_err:.2e})"
+                ));
+            } else {
+                results.push(format!(
+                    "mamba1_decode_chain: FAIL — y_err={y_err:.2e} state_err={st_err:.2e} y_out={y_out:?} y_ref={:?}",
+                    y_ref.iter().map(|v| *v as f32).collect::<Vec<_>>()
+                ));
+            }
+        }
+
         Ok(results)
     }
 
@@ -3076,12 +3200,18 @@ impl LlamaGpuModel {
             // predated this validation and was likely misattributed.
             // falcon-h1 layout: z|xBC|dt in_proj, per-head dt, n_group=1,
             // parallel attn+ssm outputs summed — all matches gpu_mamba2.
-            "mamba" | "mamba-base" | "jamba"
-            | "granite-hybrid" | "nemotron-h"
+            // mamba / mamba-base UN-REJECTED 2026-09-20: Mamba1 scan variant
+            // implemented (ssm_x + ssm_dt second projection, per-channel A/D)
+            // and pure-SSM layers load without attention/FFN tensors. granite-
+            // hybrid / nemotron-h use Mamba2 mixers — pending the ssm_only
+            // wiring for their attention+SSM layers (next).
+            "jamba"
             | "plamo2" | "lfm2" | "lfm2moe"
                 => Some(("Phase 9 / SSM",
-                "hybrid SSM (Mamba1-style: dt via dt_rank projection ssm_dt, B/C via ssm_x matrix) — \
-                 needs the Mamba1 scan variant (Mamba2 kernels cover only per-head-dt layouts).")),
+                "hybrid SSM (jamba needs dt/B/C RMS norms; lfm2 uses shortconv+GLU blocks, not SSM) — pending.")),
+            "granite-hybrid" | "nemotron-h"
+                => Some(("Phase 9 / SSM",
+                "hybrid SSM with Mamba2 mixers — ssm_only layers pending full wiring.")),
             "mamba2" => Some(("Phase 9 / SSM",
                 "pure Mamba2 — recurrent-state cache sizing for n_seqs>1 not wired yet; falcon-h1 hybrid works today.")),
 
@@ -3619,7 +3749,16 @@ impl LlamaGpuModel {
         // on wrong shape. The garbage output the user reported traces here.
         let head_dim = gguf.get_usize(&format!("{}.attention.key_length", arch))
             .or_else(|| gguf.get_usize("general.attention.key_length"))
-            .unwrap_or_else(|| hidden_dim / num_heads);
+            .unwrap_or_else(|| if num_heads > 0 { hidden_dim / num_heads } else { 64 });
+        // Pure-SSM arches (mamba / mamba-base) carry NO attention metadata at
+        // all: num_heads/num_kv_heads are 0, which would divide-by-zero here
+        // and zero-size the KV cache. The attention path never executes on
+        // ssm_only layers, so substitute benign unit dims purely for sizing.
+        let (num_heads, num_kv_heads) = if num_heads == 0 || num_kv_heads == 0 {
+            (num_heads.max(1), num_kv_heads.max(1))
+        } else {
+            (num_heads, num_kv_heads)
+        };
 
         let vocab = gguf.vocab_size();
         let kv_dim = num_kv_heads * head_dim;
@@ -3636,6 +3775,9 @@ impl LlamaGpuModel {
         let ssm_d_inner = gguf.get_usize(&format!("{}.ssm.inner_size", arch)).unwrap_or(0);
         let ssm_d_state = gguf.get_usize(&format!("{}.ssm.state_size", arch)).unwrap_or(0);
         let ssm_n_head = gguf.get_usize(&format!("{}.ssm.time_step_rank", arch)).unwrap_or(0);
+        // Mamba1: time_step_rank IS dt_rank (llama.cpp mamba.cpp:7 maps the
+        // same key to hparams.ssm_dt_rank). Mamba2/falcon-h1 uses it as n_head.
+        let ssm_dt_rank = gguf.get_usize(&format!("{}.ssm.time_step_rank", arch)).unwrap_or(0);
         let ssm_n_group = gguf.get_usize(&format!("{}.ssm.group_count", arch)).unwrap_or(1);
 
         let spec = ModelSpec {
@@ -3732,11 +3874,20 @@ impl LlamaGpuModel {
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let p = format!("blk.{}", i);
+            // Pure-SSM layer detection FIRST: mamba / mamba-base layers carry
+            // only attn_norm — no attention projections, no ffn_norm.
+            let ssm_only = gguf.tensors.contains_key(&format!("{}.ssm_in.weight", p))
+                && !gguf.tensors.contains_key(&format!("{}.attn_q.weight", p));
             let attn_norm = {
                 let data = gguf.load_tensor_f32(&format!("{}.attn_norm.weight", p))?;
                 ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
             };
-            let ffn_norm = {
+            let ffn_norm = if ssm_only {
+                // Pure-SSM layers have no ffn_norm tensor; the forward skips it
+                // entirely. Zeros keep the struct total and the integrity
+                // guards below happy.
+                ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?
+            } else {
                 // falcon-h1 stores this tensor WITHOUT the ".weight" suffix
                 let with_w = format!("{}.ffn_norm.weight", p);
                 let name = if gguf.tensors.contains_key(&with_w) { with_w } else { format!("{}.ffn_norm", p) };
@@ -3744,10 +3895,29 @@ impl LlamaGpuModel {
                 ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
             };
 
-            let (q_proj, q_rows, q_cols, q_blocks, q_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_q.weight", p))?;
-            let (k_proj, k_rows, k_cols, k_blocks, k_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_k.weight", p))?;
-            let (v_proj, v_rows, v_cols, v_blocks, v_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_v.weight", p))?;
-            let (o_proj, o_rows, o_cols, o_blocks, o_fmt) = Self::load_quant(gguf, &ctx, &format!("{}.attn_output.weight", p))?;
+            // Pure-SSM layers (mamba / mamba-base) have NO attention tensors —
+            // `ssm_only` was detected above; attention projections become
+            // 1-byte stubs that the forward never executes.
+            let (q_proj, q_rows, q_cols, q_blocks, q_fmt) = if ssm_only {
+                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+            } else {
+                Self::load_quant(gguf, &ctx, &format!("{}.attn_q.weight", p))?
+            };
+            let (k_proj, k_rows, k_cols, k_blocks, k_fmt) = if ssm_only {
+                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+            } else {
+                Self::load_quant(gguf, &ctx, &format!("{}.attn_k.weight", p))?
+            };
+            let (v_proj, v_rows, v_cols, v_blocks, v_fmt) = if ssm_only {
+                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+            } else {
+                Self::load_quant(gguf, &ctx, &format!("{}.attn_v.weight", p))?
+            };
+            let (o_proj, o_rows, o_cols, o_blocks, o_fmt) = if ssm_only {
+                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+            } else {
+                Self::load_quant(gguf, &ctx, &format!("{}.attn_output.weight", p))?
+            };
 
             // Optional QKV biases (Qwen2-style). Loaded as raw f32 vectors.
             let load_bias = |suffix: &str| -> Result<Option<CudaSlice<f32>>> {
@@ -3772,8 +3942,103 @@ impl LlamaGpuModel {
             let post_ffn_norm = load_bias("post_ffw_norm.weight")
                 .or_else(|_| load_bias("ffn_post_norm.weight"))?;
 
-            // Mamba2 mixer (falcon-h1 hybrid): present when ssm_in exists.
-            let mamba = if gguf.tensors.contains_key(&format!("{}.ssm_in.weight", p)) {
+            // Mamba mixer. Mamba1 (classic mamba: ssm_x + ssm_dt present) vs
+            // Mamba2 (falcon-h1: no ssm_x, xBC/dt packed into in_proj).
+            // Ref: llama.cpp src/models/mamba-base.cpp:9 (build_mamba_layer).
+            let is_mamba1 = gguf.tensors.contains_key(&format!("{}.ssm_x.weight", p))
+                && gguf.tensors.contains_key(&format!("{}.ssm_dt.weight", p));
+            let mamba: Option<MambaWeights> = if is_mamba1 {
+                // ── Mamba1 layout ────────────────────────────────────────
+                // ssm_in [2*d_inner, hidden] (x | z) · conv over x only
+                // (conv_dim = d_inner) · ssm_x [d_inner, dt_rank + 2*d_state]
+                // · ssm_dt [d_inner, dt_rank] · dt_bias/A/D per d_inner channel.
+                let conv_dim = ssm_d_inner;
+                let d_in_proj = 2 * ssm_d_inner;
+                let xdb_rows = ssm_dt_rank + 2 * ssm_d_state;
+                let (b, rows, cols, blocks, fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ssm_in.weight", p))?;
+                if rows != d_in_proj {
+                    return Err(InfernixError::ModelLoadError(format!(
+                        "{}.ssm_in rows {} != 2*d_inner {} (Mamba1 layout)", p, rows, d_in_proj)));
+                }
+                let ssm_in = QWeight { buf: b, rows, cols, blocks, fmt };
+                let (b, rows, cols, blocks, fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ssm_out.weight", p))?;
+                let ssm_out = QWeight { buf: b, rows, cols, blocks, fmt };
+                let (b, rows, cols, blocks, fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ssm_x.weight", p))?;
+                if rows != xdb_rows {
+                    return Err(InfernixError::ModelLoadError(format!(
+                        "{}.ssm_x rows {} != dt_rank + 2*d_state = {}", p, rows, xdb_rows)));
+                }
+                let ssm_x = QWeight { buf: b, rows, cols, blocks, fmt };
+                let (b, rows, cols, blocks, fmt) = Self::load_quant(gguf, &ctx, &format!("{}.ssm_dt.weight", p))?;
+                if rows != ssm_d_inner || cols != ssm_dt_rank {
+                    return Err(InfernixError::ModelLoadError(format!(
+                        "{}.ssm_dt shape {}x{} != d_inner×dt_rank {}×{}", p, rows, cols, ssm_d_inner, ssm_dt_rank)));
+                }
+                let ssm_dt = QWeight { buf: b, rows, cols, blocks, fmt };
+                let conv_w = {
+                    let data = gguf.load_tensor_f32(&format!("{}.ssm_conv1d.weight", p))?;
+                    if data.len() != conv_dim * ssm_d_conv {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{}.ssm_conv1d.weight {} elems != d_inner*d_conv {}", p, data.len(), conv_dim * ssm_d_conv)));
+                    }
+                    ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                };
+                let conv_b = {
+                    let name = format!("{}.ssm_conv1d.bias", p);
+                    let data = if gguf.tensors.contains_key(&name) {
+                        gguf.load_tensor_f32(&name)?
+                    } else {
+                        vec![0.0f32; conv_dim]
+                    };
+                    ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                };
+                let dt_b = {
+                    let data = gguf.load_tensor_f32(&format!("{}.ssm_dt.bias", p))?;
+                    if data.len() != ssm_d_inner {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{}.ssm_dt.bias {} != d_inner {}", p, data.len(), ssm_d_inner)));
+                    }
+                    ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                };
+                // A: [d_state, d_inner] raw (per-channel decay). D: [d_inner].
+                let a = {
+                    let data = gguf.load_tensor_f32(&format!("{}.ssm_a", p))?;
+                    if data.len() != ssm_d_inner * ssm_d_state {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{}.ssm_a {} != d_inner*d_state {}", p, data.len(), ssm_d_inner * ssm_d_state)));
+                    }
+                    ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                };
+                let d = {
+                    let data = gguf.load_tensor_f32(&format!("{}.ssm_d", p))?;
+                    if data.len() != ssm_d_inner {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{}.ssm_d {} != d_inner {}", p, data.len(), ssm_d_inner)));
+                    }
+                    ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?
+                };
+                // jamba/falconmamba apply RMS norms to dt/B/C — not supported yet.
+                for extra in ["ssm_dt_norm", "ssm_b_norm", "ssm_c_norm"] {
+                    let name = format!("{p}.{extra}.weight");
+                    if gguf.tensors.contains_key(&name) {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{p}: {extra} present — Mamba1 dt/B/C RMS norms (jamba/falconmamba) not supported yet")));
+                    }
+                }
+                Some(MambaWeights {
+                    ssm_in, ssm_out, conv_w, conv_b, dt_b, a, d, ssm_norm: None,
+                    ssm_x: Some(ssm_x), ssm_dt: Some(ssm_dt),
+                    variant: MambaVariant::Mamba1,
+                    d_conv: ssm_d_conv,
+                    d_inner: ssm_d_inner,
+                    d_state: ssm_d_state,
+                    n_head: ssm_d_inner,   // one "head" per channel; state sizing d_inner*d_state
+                    head_dim: 1,
+                    n_group: 1,
+                    conv_dim,
+                    d_in_proj,
+                })
+            } else if gguf.tensors.contains_key(&format!("{}.ssm_in.weight", p)) {
                 if ssm_d_conv == 0 || ssm_d_inner == 0 || ssm_d_state == 0 || ssm_n_head == 0 {
                     return Err(InfernixError::ModelLoadError(format!(
                         "{arch}: ssm tensors present but ssm.* metadata incomplete \
@@ -3832,6 +4097,8 @@ impl LlamaGpuModel {
                 };
                 Some(MambaWeights {
                     ssm_in, ssm_out, conv_w, conv_b, dt_b, a, d, ssm_norm,
+                    ssm_x: None, ssm_dt: None,
+                    variant: MambaVariant::Mamba2,
                     d_conv: ssm_d_conv,
                     d_inner: ssm_d_inner,
                     d_state: ssm_d_state,
@@ -3846,7 +4113,13 @@ impl LlamaGpuModel {
             };
 
             let moe_gate_name = format!("{}.ffn_gate_exps.weight", p);
-            let ffn = if gguf.tensors.contains_key(&moe_gate_name) {
+            let ffn: FfnKind = if ssm_only {
+                FfnKind::Dense(DenseFfn {
+                    gate: QWeight { buf: ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, rows: 0, cols: 0, blocks: 0, fmt: FfnFormat::F32 },
+                    up:   QWeight { buf: ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, rows: 0, cols: 0, blocks: 0, fmt: FfnFormat::F32 },
+                    down: QWeight { buf: ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, rows: 0, cols: 0, blocks: 0, fmt: FfnFormat::F32 },
+                })
+            } else if gguf.tensors.contains_key(&moe_gate_name) {
                 if n_expert == 0 || n_expert_used == 0 {
                     return Err(InfernixError::ModelLoadError(format!(
                         "MoE tensors present but {arch}.expert_count/expert_used_count missing"
@@ -3978,6 +4251,7 @@ impl LlamaGpuModel {
                 q_norm, k_norm,
                 post_attn_norm, post_ffn_norm,
                 mamba,
+                ssm_only,
                 ffn,
             });
         }
@@ -4259,12 +4533,12 @@ impl LlamaGpuModel {
         let mut conv_state = Vec::new();
         let mut ssm_state = Vec::new();
         let any_mamba = layers.iter().any(|l| l.mamba.is_some());
-        let (mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf) = if any_mamba {
+        let (mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf, mamba_xdb_buf) = if any_mamba {
             if !ctx.has_module("mamba") {
                 ctx.load_ptx("mamba", infernix_tensor::cuda::MAMBA_KERNEL)
                     .map_err(|e| InfernixError::BackendError(format!("mamba kernels: {e}")))?;
             }
-            let (mut max_zx, mut max_xc, mut max_y) = (0usize, 0usize, 0usize);
+            let (mut max_zx, mut max_xc, mut max_y, mut max_xdb) = (0usize, 0usize, 0usize, 0usize);
             for l in &layers {
                 if let Some(mb) = &l.mamba {
                     conv_state.push(ctx.alloc_f32(mb.conv_dim * (mb.d_conv - 1))
@@ -4274,6 +4548,7 @@ impl LlamaGpuModel {
                     max_zx = max_zx.max(mb.d_in_proj);
                     max_xc = max_xc.max(mb.conv_dim);
                     max_y = max_y.max(mb.d_inner);
+                    max_xdb = max_xdb.max(mb.ssm_x.as_ref().map(|w| w.rows).unwrap_or(0));
                 } else {
                     // keep per-layer indexing aligned
                     conv_state.push(ctx.alloc_f32(1).map_err(|e| InfernixError::BackendError(e))?);
@@ -4286,9 +4561,10 @@ impl LlamaGpuModel {
                 Some(ctx.alloc_f32(max_xc).map_err(|e| InfernixError::BackendError(e))?),
                 Some(ctx.alloc_f32(max_y).map_err(|e| InfernixError::BackendError(e))?),
                 Some(ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?),
+                Some(ctx.alloc_f32(max_xdb.max(1)).map_err(|e| InfernixError::BackendError(e))?),
             )
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         };
 
         // KV cache — pick f32 (default, bit-for-bit baseline) vs f16 (2× shrink).
@@ -4413,7 +4689,7 @@ impl LlamaGpuModel {
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
             conv_state, ssm_state,
-            mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf,
+            mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf, mamba_xdb_buf,
             k_cache, v_cache, k_cache_f16, v_cache_f16, kv_f16, kv_dim, max_seq_len,
             spec, total_tokens: 0, total_time_ms: 0.0,
             flags: EngineFlags::default(), debug: false,
@@ -5063,7 +5339,7 @@ impl LlamaGpuModel {
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
             conv_state, ssm_state,
             mamba_xin_buf: None, mamba_zx_buf: None, mamba_xc_buf: None,
-            mamba_y_buf: None, mamba_o_buf: None,
+            mamba_y_buf: None, mamba_o_buf: None, mamba_xdb_buf: None,
             k_cache, v_cache,
             k_cache_f16, v_cache_f16,
             kv_f16, kv_dim: dims.kv_dim, max_seq_len,
@@ -6867,11 +7143,43 @@ impl LlamaGpuModel {
 
     /// Load a quantized weight tensor with format detection and re-quantization if needed.
     fn load_quant(gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        use infernix_core::DType;
+        let raw_dtype = gguf.tensors.get(name).map(|t| t.dtype);
         let fmt = detect_ffn_format(gguf, name);
         let bytes = gguf.tensor_bytes(name)?.to_vec();
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         let (rows, cols) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, bytes.len()) };
         let n_elements = rows * cols;
+
+        // F16 / BF16 tensors: `detect_ffn_format` maps them to F32 (the `_ =>`
+        // arm), which would upload RAW half-precision bytes and make every f32
+        // kernel read misaligned garbage — ssm_dt (F16 in mamba-130m GGUF)
+        // produced exactly this: a 147456-byte buffer indexed as 73728 f32s,
+        // OOB past element 36864 → y[1118] = -16246 → NaN by layer 16.
+        // Convert to F32 at load (correctness > the 2x footprint).
+        if matches!(raw_dtype, Some(DType::F16) | Some(DType::Bf16)) {
+            let f32_data: Vec<f32> = if raw_dtype == Some(DType::F16) {
+                bytes.chunks_exact(2)
+                    .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                    .collect()
+            } else {
+                bytes.chunks_exact(2)
+                    .map(|c| {
+                        let bits = u16::from_le_bytes([c[0], c[1]]);
+                        // BF16 → F32: shift mantissa into place (sign/ext bits align at top).
+                        f32::from_bits((bits as u32) << 16)
+                    })
+                    .collect()
+            };
+            if f32_data.len() != n_elements {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{name}: {:?} has {} elems, shape implies {n_elements}", raw_dtype, f32_data.len())));
+            }
+            let raw: Vec<u8> = f32_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
+            tracing::debug!("{name}: {:?} →F32 dequantized ({} MB)", raw_dtype, raw.len() / (1024 * 1024));
+            return Ok((dev, rows, cols, 1, FfnFormat::F32));
+        }
 
         // DEBUG: force a tensor to full-f32 (no Q8 activation quant) to isolate
         // precision vs structural bugs. INFERNIX_F32_DOWN affects ffn_down.
@@ -7236,6 +7544,7 @@ impl LlamaGpuModel {
         let mamba_xc_ptr = self.mamba_xc_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let mamba_y_ptr = self.mamba_y_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let mamba_o_ptr = self.mamba_o_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
+        let mamba_xdb_ptr = self.mamba_xdb_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
 
         let kv_dim = self.kv_dim;
         let head_dim = self.spec.head_dim;
@@ -7276,6 +7585,35 @@ impl LlamaGpuModel {
                         self.ctx.stream.memcpy_dtod(&*scratch, &mut *xin)
                             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {e}")))?;
                     }
+                }
+
+                // [1c] Pure-SSM layer (mamba / mamba-base): the mixer replaces
+                // attention AND the FFN. Chain: norm → ssm → residual-add.
+                // Reference: llama.cpp src/models/mamba-base.cpp — one norm per
+                // block, no second norm, no MLP.
+                if layer.ssm_only {
+                    let mb = layer.mamba.as_ref().ok_or_else(|| InfernixError::BackendError(
+                        "ssm_only layer without mamba weights (loader bug)".into()))?;
+                    let (Some(xin), Some(zx), Some(xc), Some(xdb), Some(yb), Some(ob)) =
+                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_xdb_ptr, mamba_y_ptr, mamba_o_ptr)
+                    else {
+                        return Err(InfernixError::BackendError("mamba buffers not allocated".into()));
+                    };
+                    let cs_vec: &mut Vec<CudaSlice<f32>> = &mut *conv_state_ptr;
+                    let ss_vec: &mut Vec<CudaSlice<f32>> = &mut *ssm_state_ptr;
+                    match mb.variant {
+                        MambaVariant::Mamba2 => self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                        MambaVariant::Mamba1 => self.gpu_mamba1(mb, &*xin, &mut *zx, &mut *xc, &mut *xdb, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                    };
+                    // hidden += ssm_out — the residual. No FFN, no post norms.
+                    self.gpu_add_into(hidden, &*ob)?;
+                    if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+                        if let Ok(dbg_h) = self.ctx.device_to_host(hidden) {
+                            eprintln!("[MDBG fwd] layer={layer_idx} pos={pos} hidden[:8]={:?} norm={:.4}", &dbg_h[..8], dbg_h.iter().map(|x|x*x).sum::<f32>().sqrt());
+                        }
+                    }
+                    mitm_check!(ctx_ptr, hidden, &format!("layer{}.ssm_residual", layer_idx), pos);
+                    continue;
                 }
 
                 // [2 + 2b] QKV projections + biases — fused on the Q5_0 path
@@ -7402,14 +7740,17 @@ impl LlamaGpuModel {
                 // [6b] Mamba2 branch (falcon-h1): parallel to attention on the
                 // same attn_norm output; outputs summed (attn_out += ssm_out).
                 if let Some(mb) = &layer.mamba {
-                    let (Some(xin), Some(zx), Some(xc), Some(yb), Some(ob)) =
-                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_y_ptr, mamba_o_ptr)
+                    let (Some(xin), Some(zx), Some(xc), Some(xdb), Some(yb), Some(ob)) =
+                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_xdb_ptr, mamba_y_ptr, mamba_o_ptr)
                     else {
                         return Err(InfernixError::BackendError("mamba buffers not allocated".into()));
                     };
                     let cs_vec: &mut Vec<CudaSlice<f32>> = &mut *conv_state_ptr;
                     let ss_vec: &mut Vec<CudaSlice<f32>> = &mut *ssm_state_ptr;
-                    self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?;
+                    match mb.variant {
+                        MambaVariant::Mamba2 => self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                        MambaVariant::Mamba1 => self.gpu_mamba1(mb, &*xin, &mut *zx, &mut *xc, &mut *xdb, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                    };
                     self.gpu_add_into(q, &*ob)?;
                     mitm_check!(ctx_ptr, q, &format!("layer{}.attn_plus_ssm", layer_idx), pos);
                 }
@@ -9338,6 +9679,162 @@ impl LlamaGpuModel {
 
         // [6] out_proj: out = ssm_out · y
         self.gpu_gemv(y, &mb.ssm_out.buf, out, mb.ssm_out.rows, mb.ssm_out.cols, mb.ssm_out.blocks, mb.ssm_out.fmt)?;
+        Ok(())
+    }
+
+    /// Mamba1 selective-SSM step (mamba / mamba-base arches).
+    ///
+    /// Differs from Mamba2 (see gpu_mamba2): in_proj emits x|z (z second half),
+    /// conv runs over x only (xbc_off=0), B/C come from the ssm_x projection of
+    /// the conv output, dt needs a SECOND projection (ssm_dt[dt_rank,d_inner]
+    /// + bias, softplus), and A/D are per d_inner channel. Reference:
+    /// llama.cpp/src/models/mamba.cpp:64-79 (shapes) and
+    /// ggml/src/ggml-cpu/ops.cpp ssm_scan (is_mamba2=false branch).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_mamba1(
+        &self,
+        mb: &MambaWeights,
+        xin: &CudaSlice<f32>,
+        zx: &mut CudaSlice<f32>,
+        xc: &mut CudaSlice<f32>,
+        xdb: &mut CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        conv_state: &mut CudaSlice<f32>,
+        ssm_state: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let ssm_x = mb.ssm_x.as_ref()
+            .ok_or_else(|| InfernixError::BackendError("Mamba1: missing ssm_x weights".into()))?;
+        let ssm_dt = mb.ssm_dt.as_ref()
+            .ok_or_else(|| InfernixError::BackendError("Mamba1: missing ssm_dt weights".into()))?;
+        // The scan kernel reads dt weights as raw f32 — a quantized ssm_dt
+        // would be silently misread, so refuse instead (correctness > speed).
+        if ssm_dt.fmt != FfnFormat::F32 {
+            return Err(InfernixError::BackendError(format!(
+                "Mamba1: ssm_dt is {:?}, scan kernel requires F32", ssm_dt.fmt)));
+        }
+        // Dump the INCOMING recurrent state (before any kernel touches it)
+        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+            {
+                let f32_of = |bytes: &[u8]| -> Vec<f32> {
+                    bytes.chunks_exact(4).take(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect()
+                };
+                let dtb = self.ctx.device_to_host_u8(&ssm_dt.buf).unwrap_or_default();
+                eprintln!("[M1DBG] ssm_dt.buf[:4 as f32]={:?} bytes={}", f32_of(&dtb), dtb.len());
+            }
+            if let Ok(v) = self.ctx.device_to_host(&*conv_state) {
+                eprintln!("[M1DBG] conv_state-in[:12]={:?} len={}", &v[..12.min(v.len())], v.len());
+            }
+            if let Ok(v) = self.ctx.device_to_host(&*ssm_state) {
+                eprintln!("[M1DBG] ssm_state-in[:12]={:?} len={}", &v[..12.min(v.len())], v.len());
+            }
+        }
+
+        // [1] in_proj: zx = ssm_in · x   → [x (d_inner) | z (d_inner)]
+        self.gpu_gemv(xin, &mb.ssm_in.buf, zx, mb.ssm_in.rows, mb.ssm_in.cols, mb.ssm_in.blocks, mb.ssm_in.fmt)?;
+
+        let module = self.ctx.get_module("mamba")
+            .ok_or_else(|| InfernixError::BackendError("mamba module not loaded".into()))?;
+
+        // [2] depthwise causal conv + SiLU over the x slice (xbc_off=0)
+        {
+            let func = module.load_function("ssm_conv_step_f32")
+                .map_err(|e| InfernixError::BackendError(format!("ssm_conv_step_f32: {e}")))?;
+            let cfg = LaunchConfig {
+                grid_dim: (((mb.d_inner as u32) + 255) / 256, 1, 1),
+                block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(&mut *xc).arg(conv_state)
+                    .arg(&*zx).arg(&0i32)   // Mamba1: x is the FIRST half (x|z)
+                    .arg(&mb.conv_w).arg(&mb.conv_b)
+                    .arg(&(mb.d_inner as i32)).arg(&(mb.d_conv as i32))
+                    .launch(cfg)
+            }.map_err(|e| InfernixError::BackendError(format!("ssm_conv_step_f32: {e}")))?;
+        }
+
+        // [3] xdb = ssm_x · xc  → [dt (dt_rank) | B (d_state) | C (d_state)]
+        self.gpu_gemv(xc, &ssm_x.buf, xdb, ssm_x.rows, ssm_x.cols, ssm_x.blocks, ssm_x.fmt)?;
+
+        // [4] selective scan step: dt = ssm_dt·dt_in + bias (softplus in kernel);
+        //     state = state·exp(dt·A) + B·x·dt;  y = Σ state·C   (per channel)
+        {
+            let func = module.load_function("mamba1_scan_step_f32")
+                .map_err(|e| InfernixError::BackendError(format!("mamba1_scan_step_f32: {e}")))?;
+            let rows = mb.d_inner as u32;
+            let warps_per_block = 4u32; // 128 threads — one warp per channel
+            let grid = (rows + warps_per_block - 1) / warps_per_block;
+            let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(&mut *y).arg(ssm_state)
+                    .arg(&*xc).arg(&*xdb)
+                    .arg(&ssm_dt.buf).arg(&mb.dt_b).arg(&mb.a)
+                    .arg(&(mb.d_inner as i32)).arg(&(mb.d_state as i32))
+                    .arg(&(ssm_dt.cols as i32))
+                    .launch(cfg)
+            }.map_err(|e| InfernixError::BackendError(format!("mamba1_scan_step_f32: {e}")))?;
+        }
+
+        // [5] y = silu(z)·(y + D·x) — z lives in the SECOND half of zx
+        {
+            let func = module.load_function("mamba1_gate_f32")
+                .map_err(|e| InfernixError::BackendError(format!("mamba1_gate_f32: {e}")))?;
+            let cfg = LaunchConfig {
+                grid_dim: (((mb.d_inner as u32) + 255) / 256, 1, 1),
+                block_dim: (256, 1, 1), shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(&mut *y).arg(&*xc).arg(&*zx).arg(&(mb.d_inner as i32))
+                    .arg(&mb.d).arg(&(mb.d_inner as i32))
+                    .launch(cfg)
+            }.map_err(|e| InfernixError::BackendError(format!("mamba1_gate_f32: {e}")))?;
+        }
+
+        // [6] out_proj: out = ssm_out · y
+        self.gpu_gemv(y, &mb.ssm_out.buf, out, mb.ssm_out.rows, mb.ssm_out.cols, mb.ssm_out.blocks, mb.ssm_out.fmt)?;
+        // Mamba1 op-by-op debug (temporary — numpy crosscheck)
+        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+            let dmp = |nm: &str, b: &CudaSlice<f32>| {
+                if let Ok(v) = self.ctx.device_to_host(b) {
+                    let n: f32 = v.iter().take(16).map(|x| x * x).sum();
+                    let full: f32 = v.iter().map(|x| x * x).sum();
+                    let amax: f32 = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+                    let cnt = v.len();
+                    eprintln!("[M1DBG] {nm}[:16]={:?} norm16={:.4} full_norm={:.4} absmax={:.4} len={}", &v[..16.min(v.len())], n.sqrt(), full.sqrt(), amax, cnt);
+                }
+            };
+            eprintln!("[M1DBG] ssm_out rows={} cols={} blocks={} fmt={:?}",
+                      mb.ssm_out.rows, mb.ssm_out.cols, mb.ssm_out.blocks, mb.ssm_out.fmt);
+            eprintln!("[M1DBG] d_inner={} d_state={} d_conv={} dt_rank={}",
+                      mb.d_inner, mb.d_state, mb.d_conv, ssm_dt.cols);
+            {
+                let stat = |nm: &str, b: &CudaSlice<f32>| {
+                    if let Ok(v) = self.ctx.device_to_host(b) {
+                        let (mut ai, mut av) = (0usize, 0f32);
+                        for (i, x) in v.iter().enumerate() { if x.abs() > av { av = x.abs(); ai = i; } }
+                        eprintln!("[M1DBG] {nm} len={} argmax={} absmax={:.5} val={:.5}", v.len(), ai, av, v[ai]);
+                    }
+                };
+                stat("zx", zx); stat("xc", xc); stat("xdb", xdb); stat("y_pre_out", y);
+                stat("D", &mb.d); stat("dt_b", &mb.dt_b); stat("A", &mb.a);
+            }
+            if let Ok(v) = self.ctx.device_to_host(&*xdb) {
+                eprintln!("[M1DBG] xdb_full={:?}", &v[..80.min(v.len())]);
+            }
+            if let Ok(v) = self.ctx.device_to_host(&*zx) {
+                let zoff = 1536usize;
+                eprintln!("[M1DBG] z_full[:16]={:?} z[0..4]={:?}", &v[zoff..zoff+16.min(v.len()-zoff)], &v[zoff..zoff+4]);
+            }
+            if let Ok(v) = self.ctx.device_to_host(&*xc) {
+                eprintln!("[M1DBG] xc_full[:16]={:?}", &v[..16.min(v.len())]);
+            }
+            dmp("y", y); dmp("out", out);
+
+        }
         Ok(())
     }
 
@@ -12514,6 +13011,7 @@ impl LlamaGpuModel {
         let mamba_xc_ptr = self.mamba_xc_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let mamba_y_ptr = self.mamba_y_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let mamba_o_ptr = self.mamba_o_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
+        let mamba_xdb_ptr = self.mamba_xdb_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
 
         let kv_dim = self.kv_dim;
         let head_dim = self.spec.head_dim;
@@ -12552,6 +13050,31 @@ impl LlamaGpuModel {
                         self.ctx.stream.memcpy_dtod(&*scratch, &mut *xin)
                             .map_err(|e| InfernixError::BackendError(format!("memcpy_dtod: {e}")))?;
                     }
+                }
+
+                // [1c] Pure-SSM layer (mamba / mamba-base): mixer replaces
+                // attention AND the FFN. Chain: norm → ssm → residual-add.
+                if layer.ssm_only {
+                    let mb = layer.mamba.as_ref().ok_or_else(|| InfernixError::BackendError(
+                        "ssm_only layer without mamba weights (loader bug)".into()))?;
+                    let (Some(xin), Some(zx), Some(xc), Some(xdb), Some(yb), Some(ob)) =
+                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_xdb_ptr, mamba_y_ptr, mamba_o_ptr)
+                    else {
+                        return Err(InfernixError::BackendError("mamba buffers not allocated".into()));
+                    };
+                    let cs_vec: &mut Vec<CudaSlice<f32>> = &mut *conv_state_ptr;
+                    let ss_vec: &mut Vec<CudaSlice<f32>> = &mut *ssm_state_ptr;
+                    match mb.variant {
+                        MambaVariant::Mamba2 => self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                        MambaVariant::Mamba1 => self.gpu_mamba1(mb, &*xin, &mut *zx, &mut *xc, &mut *xdb, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                    };
+                    self.gpu_add_into(hidden, &*ob)?;
+                    if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+                        if let Ok(dbg_h) = self.ctx.device_to_host(hidden) {
+                            eprintln!("[MDBG fdec] layer={layer_idx} hidden[:8]={:?} norm={:.4}", &dbg_h[..8], dbg_h.iter().map(|x|x*x).sum::<f32>().sqrt());
+                        }
+                    }
+                    continue;
                 }
 
                 // [2 + 2b] QKV projections + biases — single launch on the
@@ -12670,14 +13193,17 @@ impl LlamaGpuModel {
                 // of every hybrid layer — output coherent for the first token
                 // (prefill logits) then degenerate. Mirrors forward() [6b].
                 if let Some(mb) = &layer.mamba {
-                    let (Some(xin), Some(zx), Some(xc), Some(yb), Some(ob)) =
-                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_y_ptr, mamba_o_ptr)
+                    let (Some(xin), Some(zx), Some(xc), Some(xdb), Some(yb), Some(ob)) =
+                        (mamba_xin_ptr, mamba_zx_ptr, mamba_xc_ptr, mamba_xdb_ptr, mamba_y_ptr, mamba_o_ptr)
                     else {
                         return Err(InfernixError::BackendError("mamba buffers not allocated".into()));
                     };
                     let cs_vec: &mut Vec<CudaSlice<f32>> = &mut *conv_state_ptr;
                     let ss_vec: &mut Vec<CudaSlice<f32>> = &mut *ssm_state_ptr;
-                    self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?;
+                    match mb.variant {
+                        MambaVariant::Mamba2 => self.gpu_mamba2(mb, &*xin, &mut *zx, &mut *xc, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                        MambaVariant::Mamba1 => self.gpu_mamba1(mb, &*xin, &mut *zx, &mut *xc, &mut *xdb, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
+                    };
                     self.gpu_add_into(q, &*ob)?;
                 }
 
@@ -14150,7 +14676,20 @@ impl LlamaGpuModel {
     ) -> Result<u32> {
         let needs_host = grammar.is_some() || sampler.is_some_and(|s| !s.is_greedy());
         if !needs_host {
-            return self.gpu_argmax();
+            let id = self.gpu_argmax()?;
+            if DEBUG_TOKENS.load(Ordering::Relaxed) {
+                // Context for a wrong argmax: is the logit vector garbage, or
+                // is the winner just the wrong id on sane logits?
+                if let Ok(l) = self.ctx.device_to_host(&self.logits_buf) {
+                    let mut top: Vec<(usize, f32)> = l.iter().take(self.spec.vocab_size)
+                        .enumerate().map(|(i, v)| (i, *v)).collect();
+                    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    eprintln!("  [SAMPLE] gpu argmax={} top5={:?} norm={:.4}",
+                        id, &top[..5.min(top.len())],
+                        (l.iter().take(self.spec.vocab_size).map(|v| v * v).sum::<f32>()).sqrt());
+                }
+            }
+            return Ok(id);
         }
 
         let mut logits = self.ctx.device_to_host(&self.logits_buf)
@@ -14158,6 +14697,12 @@ impl LlamaGpuModel {
         // logits_buf can be padded past vocab_size; sampling must never be
         // able to return an id the tokenizer cannot decode.
         logits.truncate(self.spec.vocab_size);
+        if DEBUG_TOKENS.load(Ordering::Relaxed) {
+            let mut top: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, v)| (i, *v)).collect();
+            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            eprintln!("  [SAMPLE] host top5={:?} norm={:.4}", &top[..5.min(top.len())],
+                (logits.iter().map(|v| v * v).sum::<f32>()).sqrt());
+        }
 
         // A grammar with no sampler still needs a sampler to carry the mask
         // into an argmax, so fall back to an explicit greedy one.
@@ -14235,7 +14780,7 @@ impl LlamaGpuModel {
         }
 
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
-            eprintln!("  [GEN] generate: input_tokens={} max_new={}", tokens.len(), max_new_tokens);
+            eprintln!("  [GEN] generate: input_tokens={} max_new={} ids={:?}", tokens.len(), max_new_tokens, tokens);
         }
 
         // Prefill: process all input tokens.

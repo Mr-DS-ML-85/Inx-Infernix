@@ -4821,6 +4821,77 @@ extern "C" __global__ void ssm_scan_step_f32(
     if (lane == 0) y[row] = sum;
 }
 
+// ── Mamba1 single-step scan (llama.cpp build_mamba_layer / ggml SSM_SCAN
+//    Mamba-1 branch, ggml-cpu/ops.cpp:9944-9965) ─────────────────────────────
+// One warp per d_inner channel. Layouts (d_inner=H, d_state=S, dt_rank=R):
+//   xdb (ssm_x·x output): dt=[0,R) | B=[R,R+S) | C=[R+S,R+2S)
+//   x   = xc[i]                       (conv+SiLU output, [H])
+//   A   = a[i*S + s]                  (per-channel decay, [H][S])
+//   D   = d[i]                        (per-channel skip, [H])
+//   dt  = ssm_dt·dt_in + dt_bias[i]   (per-channel! NOT per-head like Mamba2)
+//   state[i][s] = state[i][s]·exp(softplus(dt)·A[i][s]) + B[s]·x·softplus(dt)
+//   y[i] = Σ_s state[i][s]·C[s]
+// The Mamba2 gate kernel then applies y = silu(z)·(y + D·x) with head_dim=1.
+// Mamba1 gate: y[i] = silu(z[i]) * (y[i] + D[i] * x[i]), z at zx[z_off..]
+// (Mamba1 in_proj is x|z — z sits in the SECOND half, unlike Mamba2).
+extern "C" __global__ void mamba1_gate_f32(
+    float* __restrict__ y,
+    const float* __restrict__ xc,
+    const float* __restrict__ zx, int z_off,
+    const float* __restrict__ D,
+    int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = y[i] + D[i] * xc[i];
+    const float z = zx[z_off + i];
+    y[i] = (z / (1.0f + expf(-z))) * v;
+}
+
+extern "C" __global__ void mamba1_scan_step_f32(
+    float* __restrict__ y,
+    float* __restrict__ state,          // [H][S] row-major per channel
+    const float* __restrict__ xc,       // x, [H]
+    const float* __restrict__ xdb,      // dt|B|C, [R+2S]
+    const float* __restrict__ dt_w,     // ssm_dt weight [H][R] row-major
+    const float* __restrict__ dt_bias,  // [H]
+    const float* __restrict__ A,        // [H][S]
+    int H, int S, int R
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_block = blockDim.x >> 5;
+    const int i = blockIdx.x * warps_per_block + warp;   // channel
+    if (i >= H) return;
+
+    // dt = ssm_dt·dt_in + bias — warp-reduce the R-length dot product
+    float dtp = 0.0f;
+    const float* dtrow = dt_w + (long long)i * R;
+    for (int r = lane; r < R; r += 32) dtp += dtrow[r] * xdb[r];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dtp += __shfl_down_sync(0xffffffff, dtp, o);
+    dtp = __shfl_sync(0xffffffff, dtp, 0);
+    const float dt_raw = dtp + dt_bias[i];
+    const float dt_sp = (dt_raw <= 20.0f) ? log1pf(expf(dt_raw)) : dt_raw;
+
+    const float x = xc[i];
+    const float x_dt = x * dt_sp;
+    const float* Ai = A + (long long)i * S;
+    float* st = state + (long long)i * S;
+    const float* Bg = xdb + R;
+    const float* Cg = xdb + R + S;
+
+    float sum = 0.0f;
+    for (int s = lane; s < S; s += 32) {
+        const float v = st[s] * expf(dt_sp * Ai[s]) + Bg[s] * x_dt;
+        st[s] = v;
+        sum += v * Cg[s];
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
+    if (lane == 0) y[i] = sum;
+}
+
 // y[i] = silu(z[i]) * (y[i] + D[i/head_dim] * x[i])   over n = n_head*head_dim
 extern "C" __global__ void mamba2_gate_f32(
     float* __restrict__ y,
