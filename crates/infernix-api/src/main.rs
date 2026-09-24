@@ -1118,6 +1118,8 @@ async fn main() -> Result<()> {
                 // to fast on-GPU argmax (no full logits download per token) —
                 // but NOT when a grammar is active (masking needs host logits).
                 let sparams = sampling.to_params();
+                let greedy_params =
+                    sparams.temperature <= 0.0 || sparams.top_k == 1;
                 let sampler = infernix_engine::Sampler::from_params(sparams);
                 let max_tokens = sampling.max_tokens();
 
@@ -1168,8 +1170,7 @@ async fn main() -> Result<()> {
                 };
                 // Grammar masking must see full logits on the host — never
                 // short-circuit to gpu_argmax.
-                let greedy =
-                    (sparams.temperature <= 0.0 || sparams.top_k == 1) && grammar_backend.is_none();
+                let greedy = greedy_params && grammar_backend.is_none();
 
                 // Interactive one-shot inputs (llama-cli -p / -f).
                 let mut one_shot_prompt: Option<String> = if let Some(p) = &interactive.prompt {
@@ -1259,8 +1260,12 @@ async fn main() -> Result<()> {
                         tool_call_id: None,
                     });
                     // Prompt: `--template raw` = verbatim; a named legacy override
-                    // forces a built-in format; otherwise use the resolved Jinja
-                    // template (render_messages falls back to a built-in on error).
+                    // forces a built-in format; with a resolved Jinja template use
+                    // it. When NOTHING is resolved (base model, no GGUF
+                    // chat_template, no CLI flags), pass the input verbatim —
+                    // falling back to ChatML for e.g. mamba/base turns a 5-token
+                    // completion into a 49-token chat scaffold the model never
+                    // trained on, which is what produced garbage output.
                     let prompt = match template.template.as_deref() {
                         Some("raw") => input.to_string(),
                         Some("chatml") => infernix_model::chat_template::render_chatml(&messages),
@@ -1269,12 +1274,14 @@ async fn main() -> Result<()> {
                         }
                         Some("gemma") => infernix_model::chat_template::render_gemma(&messages),
                         Some("mistral") => infernix_model::chat_template::render_mistral(&messages),
-                        _ => infernix_model::chat_template::render_messages(
+                        _ if chat_tmpl.is_some() => infernix_model::chat_template::render_messages(
                             chat_tmpl.as_ref(),
                             &arch,
                             &messages,
                             true,
                         ),
+                        // No template at all: completion/base-model path.
+                        _ => input.to_string(),
                     };
                     let token_ids = tokenizer.encode(&prompt, false)?;
                     if token_ids.is_empty() {
@@ -1538,7 +1545,9 @@ async fn main() -> Result<()> {
                         &sampler,
                         greedy,
                         &tokens,
-                        grammar_backend.as_deref_mut(),
+                        grammar_backend
+                            .as_deref_mut()
+                            .map(|g| g as &mut dyn infernix_engine::grammar::GrammarBackend),
                     )?;
                     if debug {
                         eprintln!(
@@ -1790,7 +1799,9 @@ async fn main() -> Result<()> {
                                 &sampler,
                                 greedy,
                                 &tokens,
-                                grammar_backend.as_deref_mut(),
+                                grammar_backend
+                                    .as_deref_mut()
+                                    .map(|g| g as &mut dyn infernix_engine::grammar::GrammarBackend),
                             )?;
                             if debug {
                                 eprintln!("  [DEBUG] pos={} next={}", pos, next);
@@ -3148,11 +3159,14 @@ fn pick_next(
             .ctx
             .device_to_host(&gpu_model.logits_buf)
             .unwrap_or_default();
-        let id = sampler.sample_constrained(&mut lg, prev, grammar) as u32;
-        if let Some(g) = grammar {
-            g.accept_token_id(id);
+        match grammar {
+            Some(g) => {
+                let id = sampler.sample_constrained(&mut lg, prev, Some(&mut *g)) as u32;
+                g.accept_token_id(id);
+                Ok(id)
+            }
+            None => Ok(sampler.sample_constrained(&mut lg, prev, None) as u32),
         }
-        Ok(id)
     }
 }
 
