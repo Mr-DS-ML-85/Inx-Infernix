@@ -29,6 +29,16 @@ directly from llama.cpp source:
 - DeepSeek 1–3.2: MoE + shared experts + MLA (mla.rs)
 - Vision mRoPE: qwen2vl/3vl/3vlmoe
 
+## Prefill-vs-decode divergence audit (2026-09-17)
+
+Audited the generic path after the falcon-h1 fix: `forward()` (prefill)
+and `forward_decode()` now run the **identical per-layer op sequence**
+(rms-norm → qkv → rope → kv-store → attention → o-proj → mamba2 →
+post-norm → ffn), including the Mamba2 mixer at both sites. The only
+remaining divergence is *which kernel* computes kv_len (host arg in
+prefill, pos_buf on-device in decode) — both derive pos+1. Bug class
+closed structurally; the qwen35moe path was e2e-verified separately.
+
 ## Port backlog (T1 — by missing primitive)
 
 | Primitive needed | Arches blocked | Reference file (llama.cpp/src/models/) |
