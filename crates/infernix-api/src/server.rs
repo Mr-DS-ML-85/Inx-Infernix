@@ -127,25 +127,50 @@ impl ChatCompletionRequest {
             return Some(GrammarSpec::JsonSchema(schema));
         }
 
-        let rf = self.response_format.as_ref()?;
-        match rf.get("type").and_then(|t| t.as_str()) {
-            Some("json_object") => Some(GrammarSpec::JsonObject),
-            Some("json_schema") => {
-                // OpenAI nests the schema at response_format.json_schema.schema,
-                // but several clients flatten it by a level. Accept both, and
-                // degrade to unconstrained JSON rather than rejecting the
-                // request outright.
-                let schema = rf
-                    .get("json_schema")
-                    .and_then(|js| js.get("schema").or(Some(js)))
-                    .or_else(|| rf.get("schema"));
-                match schema {
-                    Some(s) => Some(GrammarSpec::JsonSchema(s.to_string())),
-                    None => Some(GrammarSpec::JsonObject),
+        if let Some(rf) = self.response_format.as_ref() {
+            match rf.get("type").and_then(|t| t.as_str()) {
+                Some("json_object") => return Some(GrammarSpec::JsonObject),
+                Some("json_schema") => {
+                    // OpenAI nests the schema at response_format.json_schema.schema,
+                    // but several clients flatten it by a level. Accept both, and
+                    // degrade to unconstrained JSON rather than rejecting the
+                    // request outright.
+                    let schema = rf
+                        .get("json_schema")
+                        .and_then(|js| js.get("schema").or(Some(js)))
+                        .or_else(|| rf.get("schema"));
+                    return match schema {
+                        Some(s) => Some(GrammarSpec::JsonSchema(s.to_string())),
+                        None => Some(GrammarSpec::JsonObject),
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // CLI/server-time defaults (exported by `inx serve` via export_runtime_env /
+        // export_sampling_env) when the request itself carries no grammar.
+        // Same precedence as the explicit fields above.
+        if let Ok(g) = std::env::var("INFERNIX_GRAMMAR") {
+            if !g.is_empty() { return Some(GrammarSpec::Gbnf(g)); }
+        }
+        if let Ok(gf) = std::env::var("INFERNIX_GRAMMAR_FILE") {
+            if !gf.is_empty() {
+                if let Ok(s) = std::fs::read_to_string(&gf) {
+                    return Some(GrammarSpec::Gbnf(s));
                 }
             }
-            _ => None,
         }
+        if let Ok(gj) = std::env::var("INFERNIX_GUIDED_JSON") {
+            if !gj.is_empty() { return Some(GrammarSpec::JsonSchema(gj)); }
+        }
+        if let Ok(js) = std::env::var("INFERNIX_JSON_SCHEMA") {
+            if !js.is_empty() { return Some(GrammarSpec::JsonSchema(js)); }
+        }
+        if let Ok(gr) = std::env::var("INFERNIX_GUIDED_REGEX") {
+            if !gr.is_empty() { return Some(GrammarSpec::Regex(gr)); }
+        }
+        None
     }
 }
 
