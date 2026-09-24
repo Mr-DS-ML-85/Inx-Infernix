@@ -104,107 +104,10 @@ struct SamplingArgs {
     n_predict: i32,
 
     // ── Sampler ordering (llama-server) ─────────────────────────────────
-    /// Sampler pipeline; semicolon-separated. [llama-server --samplers]
-    /// Default mirrors llama-server:
-    ///   penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature
-    #[arg(long = "samplers",
-          default_value = "penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature")]
-    samplers: String,
-
-    /// Simplified sampler sequence. [llama-server --sampler-seq/--sampling-seq]
-    #[arg(long = "sampler-seq", visible_aliases = ["sampling-seq"], default_value = "edskypmxt")]
-    sampler_seq: String,
-
-    // ── top-n-sigma / xtc (llama.cpp) ──────────────────────────────────
-    /// top-n-sigma sampling (-1 = disabled). [llama-server --top-nsigma/--top-n-sigma]
-    #[arg(long = "top-nsigma", visible_aliases = ["top-n-sigma"], default_value_t = -1.0)]
-    top_n_sigma: f32,
-
-    /// XTC probability (0.0 = disabled). [llama-server --xtc-probability]
-    #[arg(long = "xtc-probability", default_value_t = 0.0)]
-    xtc_probability: f32,
-
-    /// XTC threshold (1.0 = disabled). [llama-server --xtc-threshold]
-    #[arg(long = "xtc-threshold", default_value_t = 0.1)]
-    xtc_threshold: f32,
-
-    // ── DRY sampler (llama.cpp) ─────────────────────────────────────────
-    /// DRY sampling multiplier (0.0 = disabled). [llama-server --dry-multiplier]
-    #[arg(long = "dry-multiplier", default_value_t = 0.0)]
-    dry_multiplier: f32,
-
-    /// DRY sampling base value. [llama-server --dry-base]
-    #[arg(long = "dry-base", default_value_t = 1.75)]
-    dry_base: f32,
-
-    /// DRY allowed length. [llama-server --dry-allowed-length]
-    #[arg(long = "dry-allowed-length", default_value_t = 2)]
-    dry_allowed_length: i32,
-
-    /// DRY penalty last-n tokens (-1 = ctx_size, 0 = disable). [llama-server --dry-penalty-last-n]
-    #[arg(long = "dry-penalty-last-n", default_value_t = -1)]
-    dry_penalty_last_n: i32,
-
-    // Audit fix 2026-06-20: per llama.cpp arg.cpp:1776-1800, --dry-sequence-breaker
-    // is **NOT** comma-split. It is repeatable; each pass appends ONE breaker; the
-    // first pass clears the defaults `["\n", ":", "\"", "*"]`; passing `"none"`
-    // clears all. We were CSV-splitting which mishandles e.g. `","` as a literal
-    // breaker. Switched to plain Vec<String> (clap's `Vec` appends on each `--flag`
-    // occurrence). Engine-side handling (first-call-clears + "none" semantics)
-    // is a separate work-item — see audit doc Section 6.C item 5.
-    /// DRY sequence breakers. Repeatable; each `--dry-sequence-breaker X` appends one.
-    /// First user-supplied call clears defaults `["\n", ":", "\"", "*"]`. Special value
-    /// `"none"` clears all. [llama-server --dry-sequence-breaker]
-    #[arg(long = "dry-sequence-breaker")]
-    dry_sequence_breakers: Vec<String>,
-
-    // ── Adaptive-P sampler (llama.cpp PR #17927) ────────────────────────
-    /// adaptive-p target probability (-1 = disabled). [llama-server --adaptive-target]
-    #[arg(long = "adaptive-target", default_value_t = -1.0)]
-    adaptive_target: f32,
-
-    /// adaptive-p decay rate (0.0..=0.99). [llama-server --adaptive-decay]
-    #[arg(long = "adaptive-decay", default_value_t = 0.90)]
-    adaptive_decay: f32,
-
-    // ── Dynamic temperature ────────────────────────────────────────────
-    /// Dynamic temperature range (0.0 = disabled). [llama-server --dynatemp-range]
-    #[arg(long = "dynatemp-range", default_value_t = 0.0)]
-    dynatemp_range: f32,
-
-    /// Dynamic temperature exponent. [llama-server --dynatemp-exp]
-    #[arg(long = "dynatemp-exp", default_value_t = 1.0)]
-    dynatemp_exp: f32,
-
-    // ── Mirostat ───────────────────────────────────────────────────────
-    /// Mirostat sampling (0 = off, 1 = v1, 2 = v2). [llama-server --mirostat]
-    #[arg(long = "mirostat", default_value_t = 0)]
-    mirostat: i32,
-
-    /// Mirostat learning rate (η). [llama-server --mirostat-lr]
-    #[arg(long = "mirostat-lr", default_value_t = 0.1)]
-    mirostat_lr: f32,
-
-    /// Mirostat target entropy (τ). [llama-server --mirostat-ent]
-    #[arg(long = "mirostat-ent", default_value_t = 5.0)]
-    mirostat_ent: f32,
-
-    // ── Logit bias + JSON schema (server-side constrained decoding) ────
-    /// Per-token bias: `TOKEN_ID(+|-)BIAS`. May repeat. [llama-server -l/--logit-bias]
-    #[arg(short = 'l', long = "logit-bias")]
-    logit_bias: Vec<String>,
-
     /// JSON schema for constrained decoding. [llama-server -j/--json-schema, vLLM --guided-json]
     #[arg(short = 'j', long = "json-schema")]
     json_schema: Option<String>,
 
-    /// JSON schema file. [llama-server -jf/--json-schema-file]
-    #[arg(long = "json-schema-file", short = 'J')]
-    json_schema_file: Option<String>,
-
-    /// Offload sampling to backend (experimental). [llama-server -bs/--backend-sampling]
-    #[arg(long = "backend-sampling", visible_aliases = ["bs"])]
-    backend_sampling: bool,
 }
 
 impl SamplingArgs {
@@ -315,10 +218,6 @@ struct ModelLoadArgs {
     /// Comma-separated devices to use for offloading. [llama-server -dev/--device]
     #[arg(long = "device", visible_aliases = ["dev"])]
     device: Option<String>,
-
-    /// Print list of available devices and exit. [llama-server --list-devices]
-    #[arg(long = "list-devices")]
-    list_devices: bool,
 
     /// Multi-GPU split mode: none|layer|row|tensor. [llama-server -sm/--split-mode]
     #[arg(long = "split-mode", visible_aliases = ["sm"], default_value = "layer")]
@@ -638,100 +537,9 @@ struct RuntimeArgs {
     threads_batch: usize,
 
     // ── CPU affinity + scheduling (llama-server) ──────────────────────
-    /// CPU affinity mask (hex). [llama-server -C/--cpu-mask]
-    #[arg(long = "cpu-mask", short = 'C')]
-    cpu_mask: Option<String>,
-
-    /// CPU range for affinity, `lo-hi`. [llama-server -Cr/--cpu-range]
-    #[arg(long = "cpu-range")]
-    cpu_range: Option<String>,
-
-    /// Strict CPU placement <0|1>. [llama-server --cpu-strict]
-    #[arg(long = "cpu-strict", default_value_t = 0)]
-    cpu_strict: u8,
-
-    /// Polling level 0..100 to wait for work. [llama-server --poll]
-    #[arg(long = "poll", default_value_t = 50)]
-    poll: u8,
-
-    /// CPU affinity mask for batch processing. [llama-server -Cb/--cpu-mask-batch]
-    #[arg(long = "cpu-mask-batch")]
-    cpu_mask_batch: Option<String>,
-
-    /// CPU range for batch processing. [llama-server -Crb/--cpu-range-batch]
-    #[arg(long = "cpu-range-batch")]
-    cpu_range_batch: Option<String>,
-
-    /// Strict CPU placement for batch <0|1>. [llama-server --cpu-strict-batch]
-    #[arg(long = "cpu-strict-batch", default_value_t = 0)]
-    cpu_strict_batch: u8,
-
-    /// Process priority for batch (0-3). [llama-server --prio-batch]
-    #[arg(long = "prio-batch", default_value_t = 0)]
-    prio_batch: u8,
-
-    /// Polling for batch <0|1>. [llama-server --poll-batch]
-    #[arg(long = "poll-batch", default_value_t = 0)]
-    poll_batch: u8,
-
-    // ── Performance / debug knobs ─────────────────────────────────────
-    /// Enable internal performance timings. [llama-server --perf/--no-perf]
-    #[arg(long = "perf")]
-    perf: bool,
-
-    /// Disable internal performance timings. [llama-server --no-perf]
-    #[arg(long = "no-perf")]
-    no_perf: bool,
-
-    /// Output special tokens explicitly. [llama-server -sp/--special]
-    #[arg(long = "special", visible_aliases = ["sp"])]
-    special: bool,
-
-    /// Use SPM (suffix/prefix/middle) infill pattern. [llama-server --spm-infill]
-    #[arg(long = "spm-infill")]
-    spm_infill: bool,
-
-    /// Pooling type for embeddings: none|mean|cls|last|rank. [llama-server --pooling]
-    #[arg(long = "pooling", default_value = "none")]
-    pooling: String,
-
-    /// Embedding normalisation: -1=none, 0=max-abs-i16, 1=taxicab, 2=euclidean, >2=p-norm.
-    /// [llama-server --embd-normalize]
-    #[arg(long = "embd-normalize", default_value_t = 2)]
-    embd_normalize: i32,
-
-    // ── Logging extras (llama-server) ─────────────────────────────────
-    /// Log file path. [llama-server --log-file]
-    #[arg(long = "log-file")]
-    log_file: Option<String>,
-
-    /// Colored logging: on|off|auto. [llama-server --log-colors]
-    #[arg(long = "log-colors", default_value = "auto")]
-    log_colors: String,
-
-    /// Offline mode: prevent network access. [llama-server --offline]
-    #[arg(long = "offline")]
-    offline: bool,
-
     /// Verbosity threshold 0..5. [llama-server -lv/--verbosity/--log-verbosity]
     #[arg(long = "verbosity", visible_aliases = ["log-verbosity"], default_value_t = 3)]
     verbosity: u8,
-
-    /// Show log prefixes. [llama-server --log-prefix/--no-log-prefix]
-    #[arg(long = "log-prefix")]
-    log_prefix: bool,
-
-    /// Disable log prefixes. [llama-server --no-log-prefix]
-    #[arg(long = "no-log-prefix")]
-    no_log_prefix: bool,
-
-    /// Show log timestamps. [llama-server --log-timestamps]
-    #[arg(long = "log-timestamps")]
-    log_timestamps: bool,
-
-    /// Disable log timestamps. [llama-server --no-log-timestamps]
-    #[arg(long = "no-log-timestamps")]
-    no_log_timestamps: bool,
 
     /// Logical batch size — n_batch. [llama.cpp -b/--batch-size, vLLM --max-num-batched-tokens (alias)]
     #[arg(short = 'b', long = "batch-size", default_value_t = 2048)]
@@ -777,14 +585,6 @@ struct RuntimeArgs {
     #[arg(long = "color")]
     color: bool,
 
-    /// Process priority: 0|1|2|3 (idle|normal|medium|high). [llama.cpp --prio]
-    #[arg(long = "prio", default_value_t = 1)]
-    prio: u8,
-
-    /// Defrag KV cache when fragmentation > thold. [llama.cpp --defrag-thold]
-    #[arg(long = "defrag-thold", default_value_t = -1.0)]
-    defrag_thold: f32,
-
     /// GBNF grammar string. [llama.cpp --grammar / vLLM --guided-grammar]
     #[arg(long = "grammar", visible_aliases = ["guided-grammar"])]
     grammar: Option<String>,
@@ -801,70 +601,6 @@ struct RuntimeArgs {
     #[arg(long = "guided-regex")]
     guided_regex: Option<String>,
 
-    /// Whitelist of allowed strings. [vLLM --guided-choice]
-    #[arg(long = "guided-choice", value_delimiter = ',')]
-    guided_choice: Vec<String>,
-
-    /// Backend for guided decoding: outlines|xgrammar|gbnf. [vLLM --guided-decoding-backend]
-    #[arg(long = "guided-decoding-backend", default_value = "gbnf")]
-    guided_decoding_backend: String,
-
-    // ─── Args added 2026-06-20: VERIFIED against llama.cpp common/arg.cpp ───
-    // Bugs in earlier draft were reverted per research/llamacpp_audit_2026-06-20.md
-    // §6.A. Notes inline reference verified scope/default from source.
-
-    // NOTE: --warmup paired-toggle. Kept the existing `no_warmup: bool` (RuntimeArgs)
-    // as the *single source of truth* for `params.warmup`. inx's clap layout doesn't
-    // support paired toggles cleanly without restructuring; documentation aligned.
-
-    // --attention: REMOVED from RuntimeArgs. Per arg.cpp:1939 it's LLAMA_EXAMPLE_EMBEDDING
-    // only and has NO default (uses model's choice). Will re-add to a future `inx embed`
-    // subcommand or EmbeddingArgs struct.
-
-    // --pos: REMOVED. Per arg.cpp:2703 it's LLAMA_EXAMPLE_PASSKEY-only.
-
-    /// Group-attention factor for Self-Extend context expansion (env: LLAMA_ARG_GRP_ATTN_N).
-    /// Scope: llama.cpp COMPLETION + PASSKEY only.
-    #[arg(long = "grp-attn-n", visible_aliases = ["gan"], default_value_t = 1)]
-    grp_attn_n: i32,
-
-    /// Group-attention window for Self-Extend (env: LLAMA_ARG_GRP_ATTN_W).
-    /// Scope: llama.cpp COMPLETION only.
-    #[arg(long = "grp-attn-w", visible_aliases = ["gaw"], default_value_t = 512)]
-    grp_attn_w: i32,
-
-    // --models-dir: MOVED to ServerExtraArgs. Per arg.cpp:3126 it's LLAMA_EXAMPLE_SERVER only.
-    // --tensor-filter: MOVED to a debug-args struct (TODO). Per arg.cpp:3968 it's DBG-only
-    // AND repeatable Vec<String> (push_back), not Option<String>.
-
-    /// Comma-separated RPC server endpoints for distributed inference (env: LLAMA_ARG_RPC).
-    /// Per arg.cpp:2255 conditionally registered when `llama_supports_rpc()`.
-    #[arg(long = "rpc")]
-    rpc: Option<String>,
-
-    /// Disable direct-IO model load. Per arg.cpp:2280 paired-toggle with `--direct-io` (`-dio`).
-    /// Default `use_direct_io = false`. Keep as one-shot bool for back-compat.
-    #[arg(long = "no-direct-io")]
-    no_direct_io: bool,
-
-    // --show-timings / --no-show-timings: per arg.cpp:1422 paired toggle on
-    // `params.show_timings` (default true), CLI-only scope. inx tracks both forms
-    // for argv compat; engine resolves by precedence (no-show wins).
-    /// Print bench-style timings at the end. Default true; scope CLI.
-    #[arg(long = "show-timings", default_value_t = true)]
-    show_timings: bool,
-
-    /// Suppress timing printout (paired with --show-timings).
-    #[arg(long = "no-show-timings")]
-    no_show_timings: bool,
-
-    // --show-statistics: REMOVED. Per arg.cpp:2763 it's LLAMA_EXAMPLE_IMATRIX only.
-
-    // --jinja: handled by ServerExtraArgs.jinja_on (which already exists with
-    // default_value_t = true). `--jinja` is added as a visible_alias on jinja_on
-    // below — see line ~1290. Audit note: in COMP/MTMD examples llama.cpp sets
-    // use_jinja=false, in SERVER it's true; inx currently defaults true
-    // everywhere for back-compat.
 }
 
 /// Interactive-mode knobs (llama.cpp `main` interactive flags).
@@ -894,87 +630,6 @@ struct InteractiveArgs {
     #[arg(short = 'r', long = "reverse-prompt")]
     reverse_prompt: Vec<String>,
 
-    /// Multi-line input mode in interactive REPL. [llama.cpp --multiline-input]
-    #[arg(long = "multiline-input")]
-    multiline_input: bool,
-
-    /// Simple I/O — no fancy terminal handling. [llama.cpp --simple-io]
-    #[arg(long = "simple-io")]
-    simple_io: bool,
-
-    /// Prompt-cache file path. [llama.cpp --prompt-cache]
-    #[arg(long = "prompt-cache")]
-    prompt_cache: Option<String>,
-
-    /// Cache the full conversation, not just prompt. [llama.cpp --prompt-cache-all]
-    #[arg(long = "prompt-cache-all")]
-    prompt_cache_all: bool,
-
-    /// Open the prompt-cache file read-only. [llama.cpp --prompt-cache-ro]
-    #[arg(long = "prompt-cache-ro")]
-    prompt_cache_ro: bool,
-
-    /// Run in conversation mode (chat-template applied; turn separation). [llama.cpp -cnv/--conversation]
-    #[arg(long = "conversation", visible_aliases = ["cnv"])]
-    conversation: bool,
-
-    /// Disable conversation mode (force completion). [llama.cpp --no-conversation]
-    #[arg(long = "no-conversation")]
-    no_conversation: bool,
-
-    /// One round-trip then exit. [llama.cpp -st/--single-turn]
-    #[arg(long = "single-turn", visible_aliases = ["st"])]
-    single_turn: bool,
-
-    /// Wait for input immediately on start. [llama.cpp -if/--interactive-first]
-    #[arg(long = "interactive-first", visible_aliases = ["if"])]
-    interactive_first: bool,
-
-    /// Static system prompt (prepended once). [llama.cpp -sys/--system-prompt]
-    #[arg(long = "system-prompt", visible_aliases = ["sys"])]
-    system_prompt: Option<String>,
-
-    /// Read system prompt from file. [llama.cpp -sysf/--system-prompt-file]
-    #[arg(long = "system-prompt-file", visible_aliases = ["sysf"])]
-    system_prompt_file: Option<String>,
-
-    /// Echo the prompt back to stdout before generating. [llama.cpp --display-prompt]
-    #[arg(long = "display-prompt", default_value_t = true)]
-    display_prompt: bool,
-
-    /// Suppress echo of the input prompt. [llama.cpp --no-display-prompt]
-    #[arg(long = "no-display-prompt")]
-    no_display_prompt: bool,
-
-    /// Print processed/generated token count every N tokens (env: none).
-    /// Per llama.cpp arg.cpp:1489 short alias `-ptc`, default **-1** (disabled),
-    /// scope LLAMA_EXAMPLE_COMPLETION only.
-    #[arg(short = 'P', long = "print-token-count", visible_aliases = ["ptc"], default_value_t = -1)]
-    print_token_count: i32,
-
-    // --parse-special: REMOVED. Per arg.cpp:2770 it's LLAMA_EXAMPLE_IMATRIX only
-    // (parses <special> tokens during imatrix tokenization).
-
-    /// Treat escape sequences literally instead of processing them.
-    /// Per arg.cpp:1481 paired-toggle with `--escape`, `params.escape` default **true**.
-    /// Setter is `params.escape = !value` (i.e. `--no-escape` sets escape=false).
-    /// Existing `--escape` flag (line 689) already exists; this is the negation.
-    #[arg(long = "no-escape")]
-    no_escape: bool,
-
-    /// Prepend BOS to the in-prefix.
-    /// Per arg.cpp:1572 ALSO sets `enable_chat_template = false` as a side-effect.
-    #[arg(long = "in-prefix-bos")]
-    in_prefix_bos: bool,
-
-    // --in-file: REMOVED from InteractiveArgs. Per arg.cpp:1452 it's LLAMA_EXAMPLE_IMATRIX
-    // only (not for run/serve) AND parses CSV-inside-one-arg via parse_csv_row, not
-    // clap's repeatable Vec. Will re-add to an ImatrixArgs struct if/when we ship imatrix.
-
-    /// Print the formatted prompt before generation.
-    /// Per arg.cpp:1122 scope is COMP+CLI+EMB+RETR, default `verbose_prompt = false`.
-    #[arg(long = "verbose-prompt")]
-    verbose_prompt: bool,
 }
 
 /// Speculative-decode knobs (llama-server `--spec-*` family).
@@ -1022,73 +677,6 @@ struct SpeculativeArgs {
           visible_aliases = ["tbd", "threads-batch-draft"], default_value_t = 0)]
     spec_draft_threads_batch: usize,
 
-    /// Draft CPU mask. [llama-server -Cd/--spec-draft-cpu-mask]
-    #[arg(long = "spec-draft-cpu-mask",
-          visible_aliases = ["cpu-mask-draft"])]
-    spec_draft_cpu_mask: Option<String>,
-
-    /// Draft CPU range. [llama-server -Crd/--spec-draft-cpu-range]
-    #[arg(long = "spec-draft-cpu-range",
-          visible_aliases = ["cpu-range-draft"])]
-    spec_draft_cpu_range: Option<String>,
-
-    /// Draft CPU strict <0|1>. [llama-server --spec-draft-cpu-strict]
-    #[arg(long = "spec-draft-cpu-strict",
-          visible_aliases = ["cpu-strict-draft"], default_value_t = 0)]
-    spec_draft_cpu_strict: u8,
-
-    /// Draft process priority. [llama-server --spec-draft-prio/--prio-draft]
-    #[arg(long = "spec-draft-prio",
-          visible_aliases = ["prio-draft"], default_value_t = 0)]
-    spec_draft_prio: u8,
-
-    /// Draft polling <0|1>. [llama-server --spec-draft-poll/--poll-draft]
-    #[arg(long = "spec-draft-poll",
-          visible_aliases = ["poll-draft"], default_value_t = 0)]
-    spec_draft_poll: u8,
-
-    /// Draft batch CPU mask. [llama-server -Cbd/--spec-draft-cpu-mask-batch]
-    #[arg(long = "spec-draft-cpu-mask-batch",
-          visible_aliases = ["cpu-mask-batch-draft"])]
-    spec_draft_cpu_mask_batch: Option<String>,
-
-    /// Draft batch CPU strict. [llama-server --spec-draft-cpu-strict-batch]
-    #[arg(long = "spec-draft-cpu-strict-batch",
-          visible_aliases = ["cpu-strict-batch-draft"], default_value_t = 0)]
-    spec_draft_cpu_strict_batch: u8,
-
-    /// Draft batch process priority. [llama-server --spec-draft-prio-batch/--prio-batch-draft]
-    #[arg(long = "spec-draft-prio-batch",
-          visible_aliases = ["prio-batch-draft"], default_value_t = 0)]
-    spec_draft_prio_batch: u8,
-
-    /// Draft batch polling. [llama-server --spec-draft-poll-batch/--poll-batch-draft]
-    #[arg(long = "spec-draft-poll-batch",
-          visible_aliases = ["poll-batch-draft"], default_value_t = 0)]
-    spec_draft_poll_batch: u8,
-
-    /// Draft tensor override. [llama-server -otd/--spec-draft-override-tensor]
-    #[arg(long = "spec-draft-override-tensor",
-          visible_aliases = ["otd", "override-tensor-draft"])]
-    spec_draft_override_tensor: Option<String>,
-
-    /// All draft MoE on CPU. [llama-server -cmoed/--spec-draft-cpu-moe]
-    #[arg(long = "spec-draft-cpu-moe",
-          visible_aliases = ["cmoed", "cpu-moe-draft"])]
-    spec_draft_cpu_moe: bool,
-
-    /// First N draft MoE layers on CPU. [llama-server -ncmoed/--spec-draft-n-cpu-moe]
-    #[arg(long = "spec-draft-n-cpu-moe",
-          visible_aliases = ["ncmoed", "spec-draft-ncmoe", "n-cpu-moe-draft"],
-          default_value_t = 0)]
-    spec_draft_n_cpu_moe: usize,
-
-    /// Draft devices. [llama-server -devd/--spec-draft-device]
-    #[arg(long = "spec-draft-device",
-          visible_aliases = ["devd", "device-draft"])]
-    spec_draft_device: Option<String>,
-
-    // ── Speculation policy knobs ───────────────────────────────────────
     /// Max draft tokens per round. [llama-server --spec-draft-n-max, default 3]
     #[arg(long = "spec-draft-n-max", default_value_t = 3)]
     spec_draft_n_max: usize,
@@ -1106,10 +694,6 @@ struct SpeculativeArgs {
     #[arg(long = "spec-draft-p-min", visible_aliases = ["draft-p-min"],
           default_value_t = 0.0)]
     spec_draft_p_min: f32,
-
-    /// Offload draft sampling to backend. [llama-server --spec-draft-backend-sampling, default on]
-    #[arg(long = "spec-draft-backend-sampling", default_value_t = true)]
-    spec_draft_backend_sampling: bool,
 
     /// Disable draft backend sampling. [llama-server --no-spec-draft-backend-sampling]
     #[arg(long = "no-spec-draft-backend-sampling")]
@@ -1175,11 +759,6 @@ struct SpeculativeArgs {
     // We previously added these as live; they are now dropped. Users wanting the legacy
     // forms get a clean clap error pointing at the new flags.
 
-    /// Draft CPU range (batch). Valid current llama.cpp flag.
-    /// Per arg.cpp:3500 scope is SPEC; we expose it for argv compat.
-    #[arg(long = "spec-draft-cpu-range-batch",
-          visible_aliases = ["cpu-range-batch-draft", "Crbd"])]
-    spec_draft_cpu_range_batch: Option<String>,
 }
 
 /// Server-specific extras (llama-server `----- example-specific params -----`).
@@ -1209,9 +788,6 @@ struct ServerExtraArgs {
     /// Disable unified KV. [llama-server -no-kvu/--no-kv-unified]
     #[arg(long = "no-kv-unified")]
     no_kv_unified: bool,
-    /// Cache idle slots. [llama-server --cache-idle-slots, default on]
-    #[arg(long = "cache-idle-slots", default_value_t = true)]
-    cache_idle_slots: bool,
     /// Disable caching idle slots. [llama-server --no-cache-idle-slots]
     #[arg(long = "no-cache-idle-slots")]
     no_cache_idle_slots: bool,
@@ -1271,9 +847,6 @@ struct ServerExtraArgs {
     threads_http: i32,
 
     // ── Prompt + KV reuse ──────────────────────────────────────────────
-    /// Enable prompt caching. [llama-server --cache-prompt, default on]
-    #[arg(long = "cache-prompt", default_value_t = true)]
-    cache_prompt: bool,
     /// Disable prompt caching. [llama-server --no-cache-prompt]
     #[arg(long = "no-cache-prompt")]
     no_cache_prompt: bool,
@@ -1295,9 +868,6 @@ struct ServerExtraArgs {
     /// POST /props endpoint. [llama-server --props]
     #[arg(long = "props")]
     props: bool,
-    /// Slots monitoring endpoint. [llama-server --slots, default on]
-    #[arg(long = "slots", default_value_t = true)]
-    slots: bool,
     /// Disable slots endpoint. [llama-server --no-slots]
     #[arg(long = "no-slots")]
     no_slots: bool,
@@ -1309,9 +879,6 @@ struct ServerExtraArgs {
     rerank: bool,
 
     // ── Web UI ─────────────────────────────────────────────────────────
-    /// Enable Web UI. [llama-server --ui/--webui, default on]
-    #[arg(long = "ui", visible_aliases = ["webui"], default_value_t = true)]
-    ui: bool,
     /// Disable Web UI. [llama-server --no-ui/--no-webui]
     #[arg(long = "no-ui", visible_aliases = ["no-webui"])]
     no_ui: bool,
@@ -1329,11 +896,6 @@ struct ServerExtraArgs {
     /// Enable built-in tools (comma-separated or `all`). [llama-server --tools]
     #[arg(long = "tools", value_delimiter = ',')]
     tools: Vec<String>,
-    /// Use Jinja chat template. Default on.
-    /// Per llama.cpp arg.cpp:3155 paired-toggle with `--no-jinja`.
-    /// [llama-server --jinja / -j alias removed; long forms only]
-    #[arg(long = "jinja-on", visible_aliases = ["jinja", "jinja-template"], default_value_t = true)]
-    jinja_on: bool,
     /// Disable Jinja. [llama-server --no-jinja]
     #[arg(long = "no-jinja")]
     no_jinja: bool,
@@ -1363,9 +925,6 @@ struct ServerExtraArgs {
     /// Skip chat parser. [llama-server --skip-chat-parsing]
     #[arg(long = "skip-chat-parsing")]
     skip_chat_parsing: bool,
-    /// Prefill assistant on trailing assistant message. [llama-server --prefill-assistant, default on]
-    #[arg(long = "prefill-assistant", default_value_t = true)]
-    prefill_assistant: bool,
     /// Disable prefill-assistant. [llama-server --no-prefill-assistant]
     #[arg(long = "no-prefill-assistant")]
     no_prefill_assistant: bool,
@@ -1391,9 +950,6 @@ struct ServerExtraArgs {
     /// Max models loaded simultaneously. [llama-server --models-max]
     #[arg(long = "models-max", default_value_t = 4)]
     models_max: usize,
-    /// Automatically load models. [llama-server --models-autoload, default on]
-    #[arg(long = "models-autoload", default_value_t = true)]
-    models_autoload: bool,
     /// Disable models autoload. [llama-server --no-models-autoload]
     #[arg(long = "no-models-autoload")]
     no_models_autoload: bool,
@@ -1425,15 +981,9 @@ struct MultimodalArgs {
     /// Multimodal projector URL. [llama-server -mmu/--mmproj-url]
     #[arg(long = "mmproj-url", visible_aliases = ["mmu"])]
     mmproj_url: Option<String>,
-    /// Use multimodal projector if available (default on). [llama-server --mmproj-auto]
-    #[arg(long = "mmproj-auto", default_value_t = true)]
-    mmproj_auto: bool,
     /// Disable multimodal projector. [llama-server --no-mmproj/--no-mmproj-auto]
     #[arg(long = "no-mmproj", visible_aliases = ["no-mmproj-auto"])]
     no_mmproj: bool,
-    /// GPU offload for multimodal projector (default on). [llama-server --mmproj-offload]
-    #[arg(long = "mmproj-offload", default_value_t = true)]
-    mmproj_offload: bool,
     /// Disable multimodal projector GPU offload. [llama-server --no-mmproj-offload]
     #[arg(long = "no-mmproj-offload")]
     no_mmproj_offload: bool,
