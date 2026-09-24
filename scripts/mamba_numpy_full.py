@@ -122,7 +122,7 @@ conv_state = [np.zeros((d_inner, d_conv - 1), np.float32) for _ in range(n_layer
 ssm_state = [np.zeros((d_inner, d_state), np.float32) for _ in range(n_layer)]
 
 
-def forward(tok, dump=True):
+def forward(tok, dump=True, pos=None):
     x = emb[tok].astype(np.float32)
     for li, L in enumerate(layers):
         n = rms(x, L.attn_norm)
@@ -151,14 +151,20 @@ def forward(tok, dump=True):
         x = x + L.ssm_out @ out
         if dump:
             print(f"  layer={li} norm={np.sqrt((x*x).sum()):.4f} x[:4]={x[:4]}")
+        if pos is not None:
+            NORMS.append((pos, li, float(np.sqrt((x*x).sum()))))
     return x
 
 
+NORMS = []
 print("=== prefill ===")
 for _ci, t in enumerate(ids):
     if _ci == 0:
         print("=== layer norms for first prompt token", t, "===")
-    h = forward(t, dump=(_ci == 0))
+    h = forward(t, dump=(_ci == 0), pos=_ci)
+import json as _json
+_json.dump(NORMS, open('/tmp/numpy_norms.json', 'w'))
+print("wrote", len(NORMS), "norms to /tmp/numpy_norms.json")
 print(f"final hidden norm={np.sqrt((h*h).sum()):.4f} x[:8]={h[:8]}")
 h = rms(h, out_norm)
 logits = emb @ h
