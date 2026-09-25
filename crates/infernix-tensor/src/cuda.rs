@@ -307,7 +307,46 @@ pub struct CudaContextWrapper {
     pub stream_k_event: Option<cudarc::driver::safe::CudaEvent>,
     pub stream_v_event: Option<cudarc::driver::safe::CudaEvent>,
     modules: std::sync::RwLock<std::collections::HashMap<String, Arc<cudarc::driver::safe::CudaModule>>>,
+    /// Optional artifacts already found stale (or unreadable) this session, so
+    /// `ensure_optional_module` does not re-read and re-warn on every lookup.
+    optional_denied: std::sync::RwLock<std::collections::HashSet<String>>,
 }
+
+/// Directory holding the checked-in `.ptx` artifacts and the `.cu` sources
+/// they were compiled from. One definition: the two kernel loaders used to
+/// each carry their own `concat!`.
+#[cfg(feature = "cuda")]
+pub const KERNEL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
+
+/// Modules that ship a checked-in `.ptx` but have **no** always-load site —
+/// nothing asked for them at startup, so they were dead bytes in the tree.
+/// They are now bound lazily: the first `has_module` / `get_module` of one of
+/// these names loads the artifact instead of returning `None`, and it goes
+/// through [`CudaContextWrapper::load_ptx_file_checked`] so a file that has
+/// drifted from its `.cu` is refused rather than trusted.
+///
+/// `(module name, artifact file, manifest the artifact must still have)`.
+/// The manifest is the reviewable form of that module's ABI — one `name:argc`
+/// per entry. `cargo test -p infernix-tensor --features cuda` asserts it
+/// against both the `.ptx` on disk and its sibling `.cu`, so editing either
+/// source without updating this line fails the test.
+#[cfg(feature = "cuda")]
+pub const OPTIONAL_PTX_ARTIFACTS: &[(&str, &str, &str)] = &[
+    ("dequant_q4_k", "dequant_q4_k.ptx", "dequant_q4_k_f32:3"),
+    ("softmax", "softmax.ptx", "softmax_f32:4"),
+    ("gemv_f32", "gemv_f32.ptx", "gemv_f32:5"),
+    (
+        "fused_ops",
+        "fused_ops.ptx",
+        "fused_residual_add:3 fused_residual_norm_rope:15 fused_silu_mul:4 rms_norm_f32:6",
+    ),
+    ("fused_ffn", "fused_ffn.ptx", "fused_swiglu_ffn:9 tiled_gemm_f32:6"),
+    (
+        "persistent_ffn",
+        "persistent_ffn.ptx",
+        "batched_persistent_ffn:9 persistent_ffn_swiglu:9 persistent_gemv_k8:4",
+    ),
+];
 
 #[cfg(feature = "cuda")]
 impl CudaContextWrapper {
@@ -337,6 +376,7 @@ impl CudaContextWrapper {
             stream_k_event: None,
             stream_v_event: None,
             modules: std::sync::RwLock::new(std::collections::HashMap::new()),
+            optional_denied: std::sync::RwLock::new(std::collections::HashSet::new()),
         })
     }
 
@@ -453,8 +493,74 @@ impl CudaContextWrapper {
         Ok(true)
     }
 
+    /// Load `name`, preferring the checked-in `{name}.ptx` when one exists and
+    /// still matches `source`; otherwise NVRTC-compile `source`.
+    ///
+    /// Drop-in for the `if !has_module(name) { load_ptx(name, source) }` pattern
+    /// that both kernel loaders spelled by hand: one place now decides whether
+    /// a precompiled artifact is used, and a drifted one is never loaded.
+    /// Idempotent — returns immediately if the module is already in memory.
+    pub fn load_kernel(&self, name: &str, source: &str) -> Result<(), String> {
+        if self.modules.read().unwrap().contains_key(name) {
+            return Ok(());
+        }
+        let path = format!("{KERNEL_DIR}/{name}.ptx");
+        if std::path::Path::new(&path).exists() {
+            match self.load_ptx_file_checked(name, &path, source) {
+                Ok(true) => return Ok(()),
+                // Stale relative to `source` — NVRTC the current one instead.
+                Ok(false) => {}
+                Err(e) => tracing::warn!("precompiled {name} unusable ({e}) — compiling instead"),
+            }
+        }
+        self.load_ptx(name, source)
+    }
+
+    /// Bind one of the [`OPTIONAL_PTX_ARTIFACTS`] on first request for its
+    /// module name. No-op for any other name, for modules already in memory,
+    /// and for files already refused this session (so the warning fires once).
+    fn ensure_optional_module(&self, name: &str) {
+        let Some((_, file, want)) = OPTIONAL_PTX_ARTIFACTS.iter().find(|e| e.0 == name) else {
+            return;
+        };
+        if self.modules.read().unwrap().contains_key(name)
+            || self.optional_denied.read().unwrap().contains(name)
+        {
+            return;
+        }
+        let path = format!("{KERNEL_DIR}/{file}");
+        let loaded = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Read PTX file {path}: {e}"))
+            .and_then(|src| {
+                let got = kernel_manifest(&src);
+                if got != *want {
+                    return Err(format!("stale: entries [{got}] != expected [{want}]"));
+                }
+                let t0 = std::time::Instant::now();
+                let module = self
+                    .ctx
+                    .load_module(cudarc::nvrtc::safe::Ptx::from_src(&src))
+                    .map_err(|e| format!("Load PTX module {path}: {e}"))?;
+                mitm_record_compile(name, t0.elapsed(), false);
+                Ok(module)
+            });
+        match loaded {
+            Ok(module) => {
+                self.modules.write().unwrap().insert(name.to_string(), module);
+            }
+            Err(e) => {
+                tracing::warn!("optional kernel module {name} unavailable: {e}");
+                self.optional_denied.write().unwrap().insert(name.to_string());
+            }
+        }
+    }
+
     /// Check if a module is loaded.
     pub fn has_module(&self, name: &str) -> bool {
+        if self.modules.read().unwrap().contains_key(name) {
+            return true;
+        }
+        self.ensure_optional_module(name);
         self.modules.read().unwrap().contains_key(name)
     }
 
@@ -462,6 +568,11 @@ impl CudaContextWrapper {
     /// `.load_function(k)` every call site already performs is recorded by the
     /// MITM tracer. `Deref` exposes the underlying `CudaModule` unchanged.
     pub fn get_module(&self, name: &str) -> Option<TracedModule> {
+        if let Some(inner) = self.modules.read().unwrap().get(name).cloned() {
+            return Some(TracedModule { inner, name: name.to_string() });
+        }
+        // Miss path only: bind a lazily-loaded optional artifact, then retry.
+        self.ensure_optional_module(name);
         self.modules.read().unwrap().get(name).cloned()
             .map(|inner| TracedModule { inner, name: name.to_string() })
     }
@@ -470,6 +581,10 @@ impl CudaContextWrapper {
     /// which resolves a function only to test that it exists — counting that
     /// as a launch would inflate every traced kernel by its probe count.
     pub fn get_module_raw(&self, name: &str) -> Option<Arc<cudarc::driver::safe::CudaModule>> {
+        if let Some(m) = self.modules.read().unwrap().get(name).cloned() {
+            return Some(m);
+        }
+        self.ensure_optional_module(name);
         self.modules.read().unwrap().get(name).cloned()
     }
 
@@ -6660,38 +6775,26 @@ pub fn load_standard_kernels_for_formats(
     let kv_f16 = !load_all && std::env::var("INFERNIX_KV_F16").ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
     // ── Model-agnostic kernels (always loaded — only what the forward pass actually calls) ──
-    // Each entry carries its inline source: the checked-in `.ptx` is only a
-    // precompiled copy of that source, so it is loaded through
-    // `load_ptx_file_checked` and skipped if it has drifted. Without that check
-    // a stale artifact shadows the NVRTC fallback below and the launch sites
-    // end up pushing an ABI the loaded entry does not have (see
-    // `load_ptx_file_checked` for the flash_attn case).
+    // Each entry carries its inline source. `load_kernel` is the one place
+    // that decides where the module comes from: it prefers the checked-in
+    // `{name}.ptx` when that file still has the same kernel manifest as the
+    // source, and NVRTC-compiles `source` otherwise. That check is what stops
+    // a stale artifact from shadowing the source — the flash_attn.ptx that
+    // declared a 9-param `flash_attn_decode_f32` against a 10-param launch
+    // site produced silent all-zero attention (GPT-2). See
+    // `load_ptx_file_checked`.
     let ptx_files = [
-        ("rms_norm", "rms_norm.ptx", RMS_NORM_KERNEL),
-        ("rope", "rope.ptx", ROPE_KERNEL),
-        ("elementwise", "elementwise.ptx", ELEMENTWISE_KERNEL),
-        ("flash_attn", "flash_attn.ptx", FLASH_ATTN_KERNEL),
+        ("rms_norm", RMS_NORM_KERNEL),
+        ("rope", ROPE_KERNEL),
+        ("elementwise", ELEMENTWISE_KERNEL),
+        ("flash_attn", FLASH_ATTN_KERNEL),
     ];
 
-    for (name, filename, source) in &ptx_files {
-        let path = format!("{}/{}", kernel_dir, filename);
-        if std::path::Path::new(&path).exists() {
-            match ctx.load_ptx_file_checked(name, &path, source) {
-                Ok(true) => tracing::debug!("Loaded PTX: {}", name),
-                Ok(false) => {} // stale: the inline fallback below compiles it
-                Err(e) => tracing::debug!("Failed to load PTX {}: {}", name, e),
-            }
-        }
+    for (name, source) in &ptx_files {
+        ctx.load_kernel(name, source)?;
     }
-
-    // Fill missing with NVRTC inline sources (only for actually-used modules)
-    if !ctx.has_module("rms_norm") { ctx.load_ptx("rms_norm", RMS_NORM_KERNEL)?; }
-    if !ctx.has_module("rope") { ctx.load_ptx("rope", ROPE_KERNEL)?; }
-    if !ctx.has_module("elementwise") { ctx.load_ptx("elementwise", ELEMENTWISE_KERNEL)?; }
-    if !ctx.has_module("flash_attn") { ctx.load_ptx("flash_attn", FLASH_ATTN_KERNEL)?; }
 
     // F32 GEMV + Argmax — always needed (embedding, lm_head, fallback)
     if !ctx.has_module("gemv_f32_base") {
@@ -6794,7 +6897,9 @@ pub fn load_standard_kernels_for_formats(
     // Confirmed by the MITM module gating audit: compiled, never launched.
     if need_k_quant && (load_all || !has_unified_formats) && !ctx.has_module("gemv_q4k") {
         tracing::debug!("Loading Q4_K GEMV kernel (NVRTC)");
-        ctx.load_ptx("gemv_q4k", GEMV_Q4K_KERNEL)?;
+        // Disk-first: `gemv_q4k.ptx` is checked in, so this skips NVRTC when
+        // the artifact's manifest still matches `GEMV_Q4K_KERNEL`.
+        ctx.load_kernel("gemv_q4k", GEMV_Q4K_KERNEL)?;
         // Standalone fused gate+up variant — only as a fallback when unified is absent.
         if (load_all || !has_unified_formats) && !ctx.has_module("gemv_fused_gate_up_q4k") {
             ctx.load_ptx("gemv_fused_gate_up_q4k", GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
@@ -6852,7 +6957,8 @@ pub fn load_standard_kernels_for_formats(
     if need_gemv_quant_fallback && !ctx.has_module("gemv_quant")
     {
         tracing::debug!("Loading gemv_quant module (NVRTC, full)");
-        ctx.load_ptx("gemv_quant", GEMV_QUANT_KERNEL)?;
+        // Disk-first — `gemv_quant.ptx` is 123 KB of NVRTC time saved per run.
+        ctx.load_kernel("gemv_quant", GEMV_QUANT_KERNEL)?;
     }
 
     // Visible, single-line auto-detect summary — shows which kernels the format
@@ -7009,5 +7115,166 @@ mod tests {
                  --features cuda --test ptx_regen -- --ignored`"
             );
         }
+    }
+
+    /// Three-way agreement for the lazily-bound artifacts: the `.ptx` on disk,
+    /// the `.cu` that is supposed to have produced it, and the manifest pinned
+    /// in [`OPTIONAL_PTX_ARTIFACTS`]. The pin is what lets
+    /// `ensure_optional_module` load an artifact without a sibling source
+    /// handy, so if it drifts from either file the first `get_module` of that
+    /// name would bind a kernel shape no launch site pushes. Editing a `.cu`
+    /// without regenerating its artifact fails HERE, at `cargo test`, instead
+    /// of at launch.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn optional_artifact_manifests_match_sources() {
+        for (name, file, want) in OPTIONAL_PTX_ARTIFACTS {
+            let ptx_path = format!("{KERNEL_DIR}/{file}");
+            let ptx = std::fs::read_to_string(&ptx_path)
+                .unwrap_or_else(|e| panic!("read {ptx_path}: {e}"));
+            assert_eq!(
+                kernel_manifest(&ptx),
+                *want,
+                "{file} no longer matches the manifest pinned in \
+                 OPTIONAL_PTX_ARTIFACTS — regenerate the artifact or update the table"
+            );
+            let cu_path = ptx_path.replace(".ptx", ".cu");
+            let cu = std::fs::read_to_string(&cu_path)
+                .unwrap_or_else(|e| panic!("read {cu_path}: {e}"));
+            assert_eq!(
+                kernel_manifest(&cu),
+                *want,
+                "{name}: {file} and {cu_path} have diverged from the pinned \
+                 manifest — regenerate the artifact with \
+                 `cargo test -p infernix-tensor --features cuda --test ptx_regen -- --ignored`"
+            );
+        }
+    }
+
+    /// The acceptance test for the whole artifact pipeline: every `.ptx` in
+    /// the tree must load on a real device AND resolve every entry it
+    /// declares. This is the check that would have caught the broken
+    /// `flash_attn.ptx` (9-param entry against a 10-param launch site) and any
+    /// artifact compiled for an arch the driver rejects — both failures are
+    /// invisible to a plain `cargo test` and only ever showed up as wrong
+    /// numbers. Skips (rather than fails) on a machine without a device.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn every_ptx_artifact_loads_on_device() {
+        if !is_cuda_available() {
+            println!("skipped: no CUDA device visible");
+            return;
+        }
+        let wrapper = match CudaContextWrapper::new(0) {
+            Ok(w) => w,
+            Err(e) => {
+                println!("skipped: no usable CUDA context ({e})");
+                return;
+            }
+        };
+        let mut loaded = 0usize;
+        let mut resolved = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        // Sorted so the report is deterministic (read_dir order is inode
+        // order) and one bad artifact does not hide the rest.
+        let mut files: Vec<_> = std::fs::read_dir(KERNEL_DIR)
+            .unwrap_or_else(|e| panic!("read {KERNEL_DIR}: {e}"))
+            .map(|e| e.expect("dir entry").path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ptx"))
+            .collect();
+        files.sort();
+        for path in &files {
+            let file = path.display().to_string();
+            let src = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("read {file}: {e}"));
+            // Checked by hand because the driver reports this only as a bare
+            // CUDA_ERROR_INVALID_PTX: ptxas aborts on the first byte > 0x7f,
+            // and a UTF-8 em dash in a provenance comment did exactly that to
+            // four regenerated artifacts.
+            if let Some(idx) = src.bytes().position(|b| b > 127) {
+                failures.push(format!(
+                    "{file}: non-ASCII byte 0x{:02x} at line {} — the driver's ptxas rejects UTF-8 in PTX",
+                    src.as_bytes()[idx],
+                    src[..idx].matches('\n').count() + 1
+                ));
+                continue;
+            }
+            let manifest = kernel_manifest(&src);
+            assert!(
+                !manifest.is_empty(),
+                "{file}: manifest is empty — no .entry was parsed"
+            );
+            let module = match wrapper.ctx.load_module(cudarc::nvrtc::safe::Ptx::from_src(&src)) {
+                Ok(m) => m,
+                Err(e) => {
+                    failures.push(format!("{file}: module load failed: {e}"));
+                    continue;
+                }
+            };
+            let mut bad = None;
+            for spec in manifest.split_whitespace() {
+                let fn_name = spec.split(':').next().unwrap_or(spec);
+                if let Err(e) = module.load_function(fn_name) {
+                    bad = Some(format!("entry `{fn_name}` does not resolve: {e}"));
+                    break;
+                }
+                resolved += 1;
+            }
+            match bad {
+                Some(e) => failures.push(format!("{file}: {e}")),
+                None => loaded += 1,
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} artifacts unusable:\n  {}",
+            failures.len(),
+            files.len(),
+            failures.join("\n  ")
+        );
+        assert!(loaded > 0, "no .ptx artifacts found under {KERNEL_DIR}");
+        println!("loaded {loaded} artifacts, resolved {resolved} entries");
+    }
+
+    /// The lazy-binding path itself: the first `has_module` / `get_module` of
+    /// an optional name reads the artifact, checks its manifest against the
+    /// pin, and only then puts a module in the map. This is what turns the
+    /// checked-in `.ptx` files with no always-load site (softmax, gemv_f32,
+    /// fused_ops, …) into bound kernels instead of dead bytes, and it is the
+    /// only test that exercises `ensure_optional_module`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn optional_modules_bind_on_first_request() {
+        if !is_cuda_available() {
+            println!("skipped: no CUDA device visible");
+            return;
+        }
+        let wrapper = match CudaContextWrapper::new(0) {
+            Ok(w) => w,
+            Err(e) => {
+                println!("skipped: no usable CUDA context ({e})");
+                return;
+            }
+        };
+        for (name, file, want) in OPTIONAL_PTX_ARTIFACTS {
+            assert!(
+                wrapper.has_module(name),
+                "{name} did not bind on first has_module() — see the warn \
+                 above for the artifact's reason"
+            );
+            let module = wrapper
+                .get_module(name)
+                .unwrap_or_else(|| panic!("{name}: get_module returned None"));
+            for spec in want.split_whitespace() {
+                let fn_name = spec.split(':').next().unwrap_or(spec);
+                module.load_function(fn_name).unwrap_or_else(|e| {
+                    panic!("{file}: entry `{fn_name}` does not resolve: {e}")
+                });
+            }
+        }
+        // An unknown name is not an artifact and must not panic or bind.
+        assert!(!wrapper.has_module("no_such_kernel"));
+        // Repeat queries are cache hits, not re-reads.
+        assert!(wrapper.get_module(OPTIONAL_PTX_ARTIFACTS[0].0).is_some());
     }
 }
