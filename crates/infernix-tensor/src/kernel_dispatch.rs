@@ -204,40 +204,25 @@ impl KernelDispatch {
     /// Scans the registry and loads only the PTX/NVRTC modules that are
     /// actually referenced by the model's tensor formats.
     pub fn load_for_formats(&self, formats: &HashSet<QuantFormat>) -> Result<(), String> {
-        let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
         let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
 
         // ── Always-load kernels (model-agnostic) ──
-        // The inline source travels with each entry: a checked-in `.ptx` is
-        // only a precompiled copy of it, so it is rejected when the two have
-        // drifted and the NVRTC fallback below compiles the current source.
+        // The inline source travels with each entry. `load_kernel` is the one
+        // place that decides where a module comes from: the checked-in
+        // `{name}.ptx` when its kernel manifest still matches the source,
+        // NVRTC otherwise. Both loaders go through it, so the staleness rule
+        // (the stale `flash_attn.ptx` that silently zeroed GPT-2 attention)
+        // cannot be spelled differently in two places.
         let always_modules = [
-            ("rms_norm", "rms_norm.ptx", super::cuda::RMS_NORM_KERNEL),
-            ("rope", "rope.ptx", super::cuda::ROPE_KERNEL),
-            ("elementwise", "elementwise.ptx", super::cuda::ELEMENTWISE_KERNEL),
-            ("flash_attn", "flash_attn.ptx", super::cuda::FLASH_ATTN_KERNEL),
+            ("rms_norm", super::cuda::RMS_NORM_KERNEL),
+            ("rope", super::cuda::ROPE_KERNEL),
+            ("elementwise", super::cuda::ELEMENTWISE_KERNEL),
+            ("flash_attn", super::cuda::FLASH_ATTN_KERNEL),
         ];
 
-        for (name, filename, source) in &always_modules {
-            let path = format!("{}/{}", kernel_dir, filename);
-            if std::path::Path::new(&path).exists() {
-                match self.ctx.load_ptx_file_checked(name, &path, source) {
-                    Ok(false) => {
-                        if !quiet {
-                            eprintln!("[kernel] stale PTX {name} skipped — recompiling inline");
-                        }
-                    }
-                    Err(e) => eprintln!("[kernel] PTX load failed for {}: {}", name, e),
-                    Ok(true) => {}
-                }
-            }
+        for (name, source) in &always_modules {
+            self.ctx.load_kernel(name, source)?;
         }
-
-        // NVRTC fallbacks for always-load kernels
-        if !self.ctx.has_module("rms_norm") { self.ctx.load_ptx("rms_norm", super::cuda::RMS_NORM_KERNEL)?; }
-        if !self.ctx.has_module("rope") { self.ctx.load_ptx("rope", super::cuda::ROPE_KERNEL)?; }
-        if !self.ctx.has_module("elementwise") { self.ctx.load_ptx("elementwise", super::cuda::ELEMENTWISE_KERNEL)?; }
-        if !self.ctx.has_module("flash_attn") { self.ctx.load_ptx("flash_attn", super::cuda::FLASH_ATTN_KERNEL)?; }
 
         // F32 GEMV + Argmax — always needed
         if !self.ctx.has_module("gemv_f32_base") {
@@ -295,7 +280,9 @@ impl KernelDispatch {
 
         if need_k_quant {
             if !self.ctx.has_module("gemv_q4k") {
-                self.ctx.load_ptx("gemv_q4k", super::cuda::GEMV_Q4K_KERNEL)?;
+                // Disk-first: `gemv_q4k.ptx` is checked in, so this skips
+                // NVRTC while the artifact's manifest still matches.
+                self.ctx.load_kernel("gemv_q4k", super::cuda::GEMV_Q4K_KERNEL)?;
             }
             if !self.ctx.has_module("gemv_fused_gate_up_q4k") {
                 self.ctx.load_ptx("gemv_fused_gate_up_q4k", super::cuda::GEMV_FUSED_GATE_UP_Q4K_KERNEL)?;
@@ -348,7 +335,8 @@ impl KernelDispatch {
             || formats.contains(&QuantFormat::Q5_1);
         if need_gemv_quant {
             if !self.ctx.has_module("gemv_quant") {
-                self.ctx.load_ptx("gemv_quant", super::cuda::GEMV_QUANT_KERNEL)?;
+                // Disk-first — `gemv_quant.ptx` is 123 KB of NVRTC saved.
+                self.ctx.load_kernel("gemv_quant", super::cuda::GEMV_QUANT_KERNEL)?;
             }
         } else { skipped.push("gemv_quant"); }
 
