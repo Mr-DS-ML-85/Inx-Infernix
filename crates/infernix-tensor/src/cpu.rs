@@ -530,25 +530,77 @@ impl CpuStorage {
         out
     }
 
-    /// Dequantize IQ4 (4-bit importance quantization).
-    pub fn from_iq4(data: &[u8], num_elements: usize) -> Self {
-        let block_bytes = 32;
-        let num_blocks = (num_elements + 31) / 32;
+    /// Dequantize IQ4_NL: `block_iq4_nl { f16 d; u8 qs[16] }` = 18 bytes / 32
+    /// weights. Port of llama.cpp `dequantize_row_iq4_nl` (ggml-quants.c:2725).
+    ///
+    /// Two earlier mistakes here silently produced NaN garbage for GPT-2:
+    ///   * block stride was 32 bytes, not 18 — the reader ran off the end of
+    ///     the file half-way through and left every remaining element at 0
+    ///     (V = 0, K half-zero, tail of the embedding table zeroed).
+    ///   * weights used `q - 8` (the Q4_NL grid) with interleaved nibbles.
+    ///     IQ4_NL packs TWO weights per byte — low nibble -> y[0..16], high
+    ///     nibble -> y[16..32] — and indexes the non-uniform KVALUES_IQ4NL.
+    pub fn from_iq4_nl(data: &[u8], num_elements: usize) -> Self {
+        const QK4_NL: usize = 32;
+        let block_bytes = 18;
+        let num_blocks = num_elements.div_ceil(QK4_NL);
         let mut out = Self::zeros(num_elements);
         for b in 0..num_blocks {
             let off = b * block_bytes;
             if off + block_bytes > data.len() { break; }
-            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off+1]])).to_f32();
-            for i in 0..32 {
-                let base = b * 32 + i;
-                if base >= num_elements { break; }
-                let q = (data[off + 2 + i/2] >> ((i%2)*4)) & 0x0F;
-                out.set(base, d * (q as i8 - 8) as f32);
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off + 1]])).to_f32();
+            for j in 0..QK4_NL / 2 {
+                let qs = data[off + 2 + j];
+                let lo = (qs & 0x0F) as usize;
+                let hi = (qs >> 4) as usize;
+                let i0 = b * QK4_NL + j;
+                let i1 = i0 + QK4_NL / 2;
+                if i0 < num_elements { out.set(i0, d * KVALUES_IQ4NL[lo] as f32); }
+                if i1 < num_elements { out.set(i1, d * KVALUES_IQ4NL[hi] as f32); }
+            }
+        }
+        out
+    }
+
+    /// Dequantize IQ4_XS: `block_iq4_xs { f16 d; u16 scales_h; u8 scales_l[4];
+    /// u8 qs[128] }` = 136 bytes / 256 weights. Port of llama.cpp
+    /// `dequantize_row_iq4_xs` (ggml-quants.c:2744). Shares the KVALUES_IQ4NL
+    /// grid with IQ4_NL but adds a 6-bit per-32 scale (32 + `ls`).
+    pub fn from_iq4_xs(data: &[u8], num_elements: usize) -> Self {
+        const QK_K: usize = 256;
+        const BLOCK_BYTES: usize = 136;
+        let num_blocks = num_elements.div_ceil(QK_K);
+        let mut out = Self::zeros(num_elements);
+        for b in 0..num_blocks {
+            let off = b * BLOCK_BYTES;
+            if off + BLOCK_BYTES > data.len() { break; }
+            let d = half::f16::from_bits(u16::from_le_bytes([data[off], data[off + 1]])).to_f32();
+            let scales_h = u16::from_le_bytes([data[off + 2], data[off + 3]]);
+            let scales_l = &data[off + 4..off + 8];
+            let qs = &data[off + 8..off + BLOCK_BYTES];
+            for ib in 0..QK_K / 32 {
+                let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as u16)
+                    | ((((scales_h >> (2 * ib)) & 0x3) as u16) << 4);
+                let dl = d * (ls as f32 - 32.0);
+                for j in 0..16 {
+                    let q = qs[ib * 16 + j];
+                    let i0 = b * QK_K + ib * 32 + j;
+                    let i1 = i0 + 16;
+                    if i0 < num_elements { out.set(i0, dl * KVALUES_IQ4NL[(q & 0x0F) as usize] as f32); }
+                    if i1 < num_elements { out.set(i1, dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32); }
+                }
             }
         }
         out
     }
 }
+
+/// `kvalues_iq4nl` — llama.cpp ggml-common.h:1120 (TODO comment there says the
+/// name should be `kvalues_iq4_nl`). The IQ4 grid is deliberately NON-uniform,
+/// so `q as f32 - 8.0` is not an acceptable substitute.
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// get_scale_min_k4 from llama.cpp — extracts 6-bit scale and min from packed scales.
 fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
@@ -614,5 +666,70 @@ mod dequant_tests {
         assert_eq!(out.as_slice()[16] as i32, 0, "q5_0 5th-bit out[16]");
         // a position WITHOUT the 5th bit set stays -16
         assert_eq!(out.as_slice()[1] as i32, -16, "q5_0 out[1]");
+    }
+
+    /// IQ4_NL: one 18-byte block. The two nibbles of a qs byte land in
+    /// DIFFERENT halves of the output, not at adjacent indices.
+    #[test]
+    fn iq4_nl_block_layout() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&f16_le(2.0));
+        b.push(0x10); // lo=0 -> -127, hi=1 -> -104
+        for _ in 1..16 { b.push(0x88); } // lo=hi=8 -> 1
+        let out = CpuStorage::from_iq4_nl(&b, 32);
+        let s = out.as_slice();
+        assert_eq!(s[0], -254.0, "y[0] = d * kvalues[0]");
+        assert_eq!(s[16], -208.0, "y[16] = d * kvalues[1]");
+        assert_eq!(s[1], 2.0, "y[1] = d * kvalues[8]");
+        assert_eq!(s[17], 2.0, "y[17] = d * kvalues[8]");
+        assert_eq!(s[31], 2.0, "last element");
+    }
+
+    /// Two blocks = 36 bytes for 64 weights. Every element must be produced;
+    /// the old stride-32 reader consumed 64 bytes here and stopped early.
+    #[test]
+    fn iq4_nl_multiblock_no_tail_zero() {
+        let mut b = Vec::new();
+        for _ in 0..2 {
+            b.extend_from_slice(&f16_le(1.0));
+            for _ in 0..16 { b.push(0xFF); } // lo=hi=15 -> 113
+        }
+        let out = CpuStorage::from_iq4_nl(&b, 64);
+        assert!(out.as_slice().iter().all(|&v| v == 113.0), "64 weights, 36 bytes");
+    }
+
+    /// Regression for GPT-2 garbage output: 12288 weights are 6912 bytes of
+    /// IQ4_NL. The stride-32 bug bailed at element 6912, zeroing the V slice
+    /// (elems 8192..12287) and the tail of the token embedding table.
+    #[test]
+    fn iq4_nl_gpt2_sized_tensor_fully_filled() {
+        let n = 12288usize;
+        let blocks = n / 32;
+        let mut b = Vec::with_capacity(blocks * 18);
+        for _ in 0..blocks {
+            b.extend_from_slice(&f16_le(1.0));
+            for _ in 0..16 { b.push(0xFF); }
+        }
+        let out = CpuStorage::from_iq4_nl(&b, n);
+        let s = out.as_slice();
+        for idx in [0, 4095, 4096, 6911, 6912, 8191, 8192, 12287] {
+            assert_eq!(s[idx], 113.0, "elem {idx} must be filled (was 0 before)");
+        }
+    }
+
+    /// IQ4_XS: 136-byte block / 256 weights, 6-bit per-group scale.
+    /// scales_l=scales_h=0 -> ls=0 -> dl = d * (0 - 32).
+    #[test]
+    fn iq4_xs_group_scale() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&f16_le(1.0)); // d
+        b.extend_from_slice(&0u16.to_le_bytes()); // scales_h
+        for _ in 0..4 { b.push(0x00); } // scales_l
+        for _ in 0..128 { b.push(0x00); } // qs -> lo=hi=0 -> -127
+        let out = CpuStorage::from_iq4_xs(&b, 256);
+        let s = out.as_slice();
+        assert_eq!(s[0], -32.0 * -127.0, "group0 lo");
+        assert_eq!(s[16], -32.0 * -127.0, "group0 hi");
+        assert_eq!(s[255], -32.0 * -127.0, "last weight");
     }
 }

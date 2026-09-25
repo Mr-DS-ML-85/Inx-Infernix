@@ -414,6 +414,45 @@ impl CudaContextWrapper {
         Ok(())
     }
 
+    /// Load a checked-in PTX file **only if it is still the compiled form of
+    /// `inline_source`**.
+    ///
+    /// The `.ptx` files under `src/cuda/kernels/` are precompiled artifacts of
+    /// the inline NVRTC sources in this module; they exist purely to skip an
+    /// NVRTC pass at startup. Every launch site pushes its arguments according
+    /// to the *inline* signature, so a checked-in PTX that has drifted — a
+    /// kernel renamed or removed, or a parameter added (e.g.
+    /// `flash_attn_decode_f32` gaining `kv_stride`) — would still resolve under
+    /// `load_function` and then read its arguments misaligned. That failure is
+    /// silent and numerical, not a load error: the stale `flash_attn.ptx` here
+    /// turned GPT-2's attention output into exact zeros.
+    ///
+    /// Returns `Ok(false)` when the file was skipped as stale, which leaves the
+    /// caller's `if !has_module(..) { load_ptx(inline) }` fallback to compile
+    /// the up-to-date source instead.
+    pub fn load_ptx_file_checked(
+        &self, name: &str, path: &str, inline_source: &str,
+    ) -> Result<bool, String> {
+        let ptx_src = std::fs::read_to_string(path)
+            .map_err(|e| format!("Read PTX file {}: {}", path, e))?;
+        let disk = kernel_manifest(&ptx_src);
+        let want = kernel_manifest(inline_source);
+        if disk != want {
+            tracing::warn!(
+                "stale PTX {name} at {path}: entries [{disk}] != source [{want}] \
+                 — skipping it, recompiling the inline source"
+            );
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let ptx = cudarc::nvrtc::safe::Ptx::from_src(&ptx_src);
+        let module = self.ctx.load_module(ptx)
+            .map_err(|e| format!("Load PTX module {}: {}", path, e))?;
+        mitm_record_compile(name, t0.elapsed(), false);
+        self.modules.write().unwrap().insert(name.to_string(), module);
+        Ok(true)
+    }
+
     /// Check if a module is loaded.
     pub fn has_module(&self, name: &str) -> bool {
         self.modules.read().unwrap().contains_key(name)
@@ -1822,6 +1861,156 @@ extern "C" __global__ void flash_attn_decode_f32(
     }
 }
 "#;
+
+/// Sorted `entry(param_count)` fingerprint of a CUDA-C or PTX translation unit.
+///
+/// This is the cheap staleness test behind [`CudaContextWrapper::load_ptx_file_checked`]:
+/// both a checked-in `.ptx` and the inline NVRTC source it was compiled from
+/// yield the same list, so a checked-in artifact that has drifted from the
+/// source the launch sites were written against is rejected instead of silently
+/// shadowing it. Comments are stripped first — CUDA-C parameter lists and PTX
+/// both carry `//` comments whose brackets contain commas.
+///
+/// Accepts either dialect (they are told apart by `__global__`), so one call
+/// fingerprints both sides of the comparison.
+pub fn kernel_manifest(src: &str) -> String {
+    let stripped = strip_cuda_comments(src);
+    let mut entries: Vec<(String, usize)> = if stripped.contains("__global__") {
+        parse_cuda_entries(&stripped)
+    } else {
+        parse_ptx_entries(&stripped)
+    };
+    entries.sort();
+    entries.into_iter()
+        .map(|(name, argc)| format!("{name}:{argc}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Blank out `//`-to-EOL and `/* ... */` comments, preserving byte offsets of
+/// everything else (newlines are kept so line-based PTX parsing still works).
+fn strip_cuda_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    let mut in_line = false;
+    let mut in_block = false;
+    while i < b.len() {
+        if in_line {
+            if b[i] == b'\n' {
+                in_line = false;
+                out.push(b'\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            if b[i] == b'\n' {
+                out.push(b'\n');
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `extern "C" __global__ void name(params)` → `(name, param_count)`.
+fn parse_cuda_entries(src: &str) -> Vec<(String, usize)> {
+    let mut entries = Vec::new();
+    let mut rest = src;
+    while let Some(p) = rest.find("__global__") {
+        let after = &rest[p + "__global__".len()..];
+        let sig = after.trim_start();
+        let sig = sig.strip_prefix("void").map(str::trim_start).unwrap_or(sig);
+        let name: String = sig.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        // Offset of `sig` inside `rest`, so the scan can resume after the ')'.
+        let base = p + "__global__".len() + (after.len() - sig.len());
+        let mut resume = None;
+        if !name.is_empty() {
+            if let Some(op) = sig[name.len()..].find('(') {
+                let start = name.len() + op + 1;
+                let b = sig.as_bytes();
+                let mut depth = 1usize;
+                let mut commas = 0usize;
+                let mut j = start;
+                while j < b.len() {
+                    match b[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b',' if depth == 1 => commas += 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let inner = sig[start..j].trim();
+                    let argc = if inner.is_empty() { 0 } else { commas + 1 };
+                    entries.push((name, argc));
+                    resume = Some(base + j + 1);
+                }
+            }
+        }
+        match resume {
+            Some(n) => rest = &rest[n..],
+            None => rest = &rest[base..],
+        }
+    }
+    entries
+}
+
+/// `.visible .entry name(` + one `.param` line per argument → `(name, argc)`.
+fn parse_ptx_entries(src: &str) -> Vec<(String, usize)> {
+    let mut entries = Vec::new();
+    let mut cur: Option<(String, usize)> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(idx) = t.find(".entry ") {
+            let after = &t[idx + ".entry ".len()..];
+            let name: String = after.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                cur = Some((name, 0));
+            }
+        }
+        if t.starts_with(".param") {
+            if let Some(c) = cur.as_mut() {
+                c.1 += 1;
+            }
+        }
+        // Multi-line signature closes with a bare `)`; a single-line one has
+        // both delimiters on the `.entry` line and is handled here too.
+        if t == ")" || (t.ends_with(')') && t.starts_with(".entry")) {
+            if let Some(c) = cur.take() {
+                entries.push(c);
+            }
+        }
+    }
+    entries
+}
 
 /// Compute shared memory bytes for flash_attn_f32 kernel launch.
 /// Layout: Q[BR*D] + KV[BC*D] (reused for K then V) + P[BR*BC] + m[BR] + l[BR] + O[BR*D]
@@ -3401,12 +3590,23 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         : ((size_t)kv_head_idx * head_dim);
 
     float m_w = -1e30f, l_w = 0.0f;
-    // Runtime-bounded init: same local-memory-consistency reasoning as v1.
-    float o_w[8];
-    {
-        const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
-        for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
-    }
+    // Slots this lane actually writes. The scalar paths below advance `slot`
+    // by 1 per element -> ceil(head_dim/32). The uint fast paths advance it by
+    // 2 per uint (2 halves), and a lane walks d2 = lane + 32*s, so it touches
+    // 2*ceil(head_dim/64) slots. Those differ exactly when head_dim/32 is odd
+    // (16, 32, 96, 160, 224): at head_dim=16 the old ceil(h/32)=1 bound left
+    // o_w[1] un-initialised and skipped the alpha rescale, so o_w[1]
+    // accumulated raw p_j on top of garbage and the write-back shipped it to
+    // every odd output component — silent garbage attention for any head_dim
+    // that is not a multiple of 64. 2*ceil(h/64) >= ceil(h/32) for all h, so
+    // this bound covers both layouts. Runtime-bounded (not #pragma unroll):
+    // same local-memory-consistency reasoning as v1. Sized 16 so the bound
+    // stays in range up to head_dim=512 (it is forced into local memory by the
+    // variable-slot indexing, so the extra elements cost 32 B of stack, not
+    // registers).
+    float o_w[16];
+    const int n_slots = 2 * ((head_dim + 63) / 64);
+    for (int s = 0; s < n_slots; s++) o_w[s] = 0.0f;
 
     // Warp-strided position map: warp w, lane l, iter it handles
     //   j = w + num_warps*(32*it + l)
@@ -3466,10 +3666,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
             psum += __shfl_xor_sync(0xffffffff, psum, off);
         const float alpha = expf(m_w - m_new);
         l_w = alpha * l_w + psum;
-        {
-            const int n_slots = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
-            for (int s = 0; s < n_slots; s++) o_w[s] *= alpha;
-        }
+        for (int s = 0; s < n_slots; s++) o_w[s] *= alpha;
         m_w = m_new;
 
         // V accumulate: broadcast each lane's p_j, read V[j][d] with lanes
@@ -6466,18 +6663,25 @@ pub fn load_standard_kernels_for_formats(
     let kernel_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
 
     // ── Model-agnostic kernels (always loaded — only what the forward pass actually calls) ──
+    // Each entry carries its inline source: the checked-in `.ptx` is only a
+    // precompiled copy of that source, so it is loaded through
+    // `load_ptx_file_checked` and skipped if it has drifted. Without that check
+    // a stale artifact shadows the NVRTC fallback below and the launch sites
+    // end up pushing an ABI the loaded entry does not have (see
+    // `load_ptx_file_checked` for the flash_attn case).
     let ptx_files = [
-        ("rms_norm", "rms_norm.ptx"),
-        ("rope", "rope.ptx"),
-        ("elementwise", "elementwise.ptx"),
-        ("flash_attn", "flash_attn.ptx"),
+        ("rms_norm", "rms_norm.ptx", RMS_NORM_KERNEL),
+        ("rope", "rope.ptx", ROPE_KERNEL),
+        ("elementwise", "elementwise.ptx", ELEMENTWISE_KERNEL),
+        ("flash_attn", "flash_attn.ptx", FLASH_ATTN_KERNEL),
     ];
 
-    for (name, filename) in &ptx_files {
+    for (name, filename, source) in &ptx_files {
         let path = format!("{}/{}", kernel_dir, filename);
         if std::path::Path::new(&path).exists() {
-            match ctx.load_ptx_file(name, &path) {
-                Ok(_) => tracing::debug!("Loaded PTX: {}", name),
+            match ctx.load_ptx_file_checked(name, &path, source) {
+                Ok(true) => tracing::debug!("Loaded PTX: {}", name),
+                Ok(false) => {} // stale: the inline fallback below compiles it
                 Err(e) => tracing::debug!("Failed to load PTX {}: {}", name, e),
             }
         }
@@ -6736,5 +6940,74 @@ mod tests {
         let available = is_cuda_available();
         let info = gpu_info();
         println!("CUDA: {}, info: {}", available, info);
+    }
+
+    #[test]
+    fn manifest_ignores_comment_commas() {
+        // Parameter lists carry `// [B, S, H, D]`-style comments whose commas
+        // are not argument separators.
+        let cu = r#"
+            extern "C" __global__ void k(
+                float* out,      // [B, S, H, D]
+                const float* q,  // [B, 1, H, D]
+                const int kv_len // rows to attend
+            ) { }
+        "#;
+        assert_eq!(kernel_manifest(cu), "k:3");
+    }
+
+    #[test]
+    fn manifest_is_dialect_independent() {
+        // The same kernel described as CUDA-C and as compiled PTX must
+        // fingerprint identically — that is what makes the two sides of the
+        // staleness comparison comparable at all.
+        let cu = "extern \"C\" __global__ void f(float* o, const float* q, const int n) {}";
+        let ptx = ".visible .entry f(\n\
+                   \t.param .u64 f_param_0,\n\
+                   \t.param .u64 f_param_1,\n\
+                   \t.param .u32 f_param_2\n\
+                   )\n{\n}";
+        assert_eq!(kernel_manifest(cu), "f:3");
+        assert_eq!(kernel_manifest(cu), kernel_manifest(ptx));
+    }
+
+    #[test]
+    fn manifest_sees_removed_and_added_entries() {
+        let two = "extern \"C\" __global__ void a(float* x) {}\n\
+                   extern \"C\" __global__ void b(float* x, int y) {}";
+        let one = "extern \"C\" __global__ void a(float* x) {}";
+        assert_ne!(kernel_manifest(two), kernel_manifest(one));
+        // Parameter count changes count too: this is the exact shape of the
+        // flash_attn_decode_f32 kv_stride addition.
+        let before = "extern \"C\" __global__ void d(float* o, int a, float s) {}";
+        let after = "extern \"C\" __global__ void d(float* o, int a, int kv_stride, float s) {}";
+        assert_ne!(kernel_manifest(before), kernel_manifest(after));
+    }
+
+    /// The checked-in `.ptx` files are precompiled copies of the inline
+    /// sources; a drift between them used to be invisible until it turned into
+    /// numerically-wrong output. Regenerate with
+    /// `cargo test -p infernix-tensor --features cuda --test ptx_regen -- --ignored`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn checked_in_ptx_matches_inline_sources() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kernels");
+        let modules = [
+            ("rms_norm", RMS_NORM_KERNEL),
+            ("rope", ROPE_KERNEL),
+            ("elementwise", ELEMENTWISE_KERNEL),
+            ("flash_attn", FLASH_ATTN_KERNEL),
+        ];
+        for (name, source) in modules {
+            let path = format!("{dir}/{name}.ptx");
+            let ptx = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {path}: {e}"));
+            assert_eq!(
+                kernel_manifest(&ptx),
+                kernel_manifest(source),
+                "{name}.ptx is stale — rerun `cargo test -p infernix-tensor \
+                 --features cuda --test ptx_regen -- --ignored`"
+            );
+        }
     }
 }

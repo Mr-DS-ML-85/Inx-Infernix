@@ -237,6 +237,19 @@ struct LayerWeights {
     post_attn_norm: Option<CudaSlice<f32>>,
     post_ffn_norm: Option<CudaSlice<f32>>,
 
+    // GPT-2-family affine LayerNorm biases (`*.norm.bias`). None on every
+    // RMSNorm arch — the forward only reads them when
+    // `ArchVariant::use_layer_norm` is set, so a stray tensor elsewhere can
+    // never change existing behaviour.
+    attn_norm_bias: Option<CudaSlice<f32>>,
+    ffn_norm_bias: Option<CudaSlice<f32>>,
+
+    // GPT-2 Linear biases. `q_bias`/`k_bias`/`v_bias` above already cover the
+    // fused `attn_qkv.bias` (split at load); these are the rest of the block.
+    o_proj_bias: Option<CudaSlice<f32>>,
+    ffn_up_bias: Option<CudaSlice<f32>>,
+    ffn_down_bias: Option<CudaSlice<f32>>,
+
     // Optional Mamba2 SSM mixer (Falcon-H1: runs PARALLEL to attention on the
     // same attn_norm output; outputs are summed before the shared residual).
     mamba: Option<MambaWeights>,
@@ -1292,6 +1305,14 @@ pub struct LlamaGpuModel {
     lm_head_cols: usize,
     lm_head_blocks: usize,
     norm: CudaSlice<f32>,
+    /// GPT-2 `output_norm.bias` — pairs with `norm` above. `Some` only when
+    /// `ArchVariant::use_layer_norm`; the loader errors if the flag is set and
+    /// the tensor is absent, so this can never silently degrade.
+    output_norm_bias: Option<CudaSlice<f32>>,
+    /// Absolute learned position embeddings (`position_embd`, HF `wpe`),
+    /// `[max_seq_len x hidden]`, added to the hidden state right after the
+    /// token embedding. `Some` only when `ArchVariant::use_abs_pos_embd`.
+    pos_embd: Option<CudaSlice<f32>>,
 
     // Per-layer weights
     layers: Vec<LayerWeights>,
@@ -1509,6 +1530,36 @@ pub struct ArchVariant {
     pub use_post_ffn_norm: bool,
 
     // ═══════════════════════════════════════════════════════════════════
+    // GPT-2-family normalization / activation / positional encoding
+    //
+    // The block shape is Llama's; only these four behaviors differ. Each flag
+    // is arch-agnostic — any arch that sets it reaches the matching kernel in
+    // `infernix_tensor::cuda_gpt2` / `crate::gpt2_gpu`. GPT-2 is simply the
+    // first arch that needs all of them.
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// false = RMSNorm (Llama baseline: no mean subtraction, no bias).
+    /// true = GPT-2 LayerNorm: `(x - mean) / sqrt(var + eps) * w + b`, with
+    /// the affine bias coming from `*.norm.bias`. Dispatch:
+    /// `gpt2_gpu::layernorm` instead of `gpu_rms_norm_into`.
+    pub use_layer_norm: bool,
+    /// FFN activation + shape. false = gated SwiGLU `silu(ffn_gate) * ffn_up`.
+    /// true = GPT-2 `gelu(ffn_up)` — there is no `ffn_gate` tensor, so
+    /// `DenseFfn::up` carries `ffn_up` and `DenseFfn::gate` is an unused stub.
+    pub ffn_gelu: bool,
+    /// Absolute learned position embeddings (`position_embd`, a.k.a. wpe),
+    /// added to the hidden state immediately after the token embedding.
+    pub use_abs_pos_embd: bool,
+    /// Apply RoPE to Q/K. false = the arch positions with absolute embeddings
+    /// instead, so both `gpu_rope` call sites must be skipped. true = baseline.
+    pub use_rope: bool,
+    /// Dequantize every 2D weight to F32 at load. Set for arches whose GGUF
+    /// ships formats with no native GPU GEMV (IQ4_NL and friends) — those fall
+    /// through `detect_ffn_format`'s `_ => F32` arm today and would upload raw
+    /// quant bytes labelled F32. Correctness over footprint.
+    pub force_f32_weights: bool,
+
+    // ═══════════════════════════════════════════════════════════════════
     // Qwen 3.5 / 3.5-MoE / 3-Next / Kimi-Linear **Gated DeltaNet** hybrid
     // attention (Phase 9). Populated when arch is in {qwen35, qwen35moe,
     // qwen3next, kimi-linear, delta-net-base}.
@@ -1599,6 +1650,11 @@ impl Default for ArchVariant {
             is_recr_per_layer: Vec::new(),
             use_post_attn_norm: false,
             use_post_ffn_norm: false,
+            use_layer_norm: false,
+            ffn_gelu: false,
+            use_abs_pos_embd: false,
+            use_rope: true,
+            force_f32_weights: false,
         }
     }
 }
@@ -1747,6 +1803,21 @@ impl ArchVariant {
                     .unwrap_or(1.0);
             }
 
+            // ── GPT-2 ────────────────────────────────────────────────────
+            // Llama-shaped block graph, but: LayerNorm (mean/var + bias),
+            // non-gated tanh-GELU FFN, learned absolute position embeddings,
+            // no RoPE. The four forward flags below plus `force_f32_weights`
+            // (this model's IQ4_NL/Q3_K weights have no native GEMV) are the
+            // whole delta — the shared loader and forward handle the rest.
+            // Ref: llama.cpp src/models/gpt2.cpp.
+            "gpt2" => {
+                v.use_layer_norm = true;
+                v.ffn_gelu = true;
+                v.use_abs_pos_embd = true;
+                v.use_rope = false;
+                v.force_f32_weights = true;
+            }
+
             // ═══════════════════════════════════════════════════════════
             // DENSE LLAMA-CLONES (~50 arches) — work today via defaults
             // ═══════════════════════════════════════════════════════════
@@ -1777,7 +1848,7 @@ impl ArchVariant {
             | "internlm2" | "internlm3"
             // granite moved to its own arm below for `rope_long_factors`
             | "baichuan" | "bloom"
-            | "gpt2" | "gptneox" | "codeshell" | "deci"
+            | "gptneox" | "codeshell" | "deci"
             | "refact" | "xverse" | "mpt"
             | "exaone" | "exaone4"
             | "jais" | "jais2"
@@ -3503,6 +3574,11 @@ impl LlamaGpuModel {
         // Build per-arch behavior flags — mirrors llama.cpp's per-arch hparams +
         // build_arch_graph dispatch. One forward() handles all arches via this.
         let arch_variant = ArchVariant::from_arch(&arch, gguf);
+        // One idempotent NVRTC pass, and ONLY for arches that actually need
+        // these kernels — every other model pays nothing for their existence.
+        if arch_variant.use_layer_norm || arch_variant.ffn_gelu || arch_variant.use_abs_pos_embd {
+            crate::gpt2_gpu::ensure_loaded(&ctx)?;
+        }
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
             eprintln!("[arch] {} → variant: moe_norm_w={} qk_norm_per_head={} qk_norm_post_rope={} \
                        embed_scale={:.2} sliding_window={} sandwich_norm=[{},{}] softcap=[{:.1},{:.1}]",
@@ -3744,9 +3820,19 @@ impl LlamaGpuModel {
         let num_heads = gguf.get_usize(&format!("{}.attention.head_count", arch))
             .or_else(|| gguf.get_usize("general.attention.head_count"))
             .unwrap_or(14);
+        // `attention.head_count_kv` is OPTIONAL: llama.cpp defaults it to
+        // `n_head` (llama-model.cpp:1308 "n_head_kv is optional, default to
+        // n_head"), so an arch that declares no GQA/MQA keeps one KV head per
+        // Q head. Defaulting to a literal 2 instead silently built kv_dim for
+        // 2 heads on GPT-2 (which writes no key at all): the KV cache was
+        // sized `2 * head_dim` while q/k/v were `num_heads * head_dim` wide,
+        // so every store wrote only the first `2*head_dim` floats of a K row
+        // and the flash-decode kernel routed 16 Q heads onto 2 KV heads —
+        // garbage logits, on a cache that was too small to ever hold a full
+        // layer's K. Default to the Q head count.
         let num_kv_heads = gguf.get_usize(&format!("{}.attention.head_count_kv", arch))
             .or_else(|| gguf.get_usize("general.attention.head_count_kv"))
-            .unwrap_or(2);
+            .unwrap_or(num_heads);
         // PORT (llama.cpp llama-model.cpp:hparams.n_embd_head_k loader):
         // `attention.key_length` is the AUTHORITATIVE head_dim source. Several
         // architectures — Falcon-H1, DeepSeek-V2/3 (MLA), Mistral with
@@ -3879,10 +3965,24 @@ impl LlamaGpuModel {
             }
         };
 
+        // GPT-2 affine output norm — `output_norm.bias` rides with the weight.
+        // Refusing to load beats emitting silently-wrong logits: without the
+        // bias every logit is shifted by a constant the model was trained to
+        // compensate for.
+        let output_norm_bias = if arch_variant.use_layer_norm {
+            let data = gguf.load_tensor_f32("output_norm.bias").map_err(|e| InfernixError::BackendError(
+                format!("{arch}: declares LayerNorm but `output_norm.bias` is missing: {e}")))?;
+            Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?)
+        } else { None };
+
         // ── Load per-layer weights ──
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let p = format!("blk.{}", i);
+            // Dequant every 2D weight to device F32 for arches whose GGUF ships
+            // formats with no native GEMV (GPT-2's IQ4_NL). Read once here so
+            // the q/k/v/o/ffn loads below all route through the same switch.
+            let f32w = arch_variant.force_f32_weights;
             // Pure-SSM layer detection FIRST: mamba / mamba-base layers carry
             // only attn_norm — no attention projections, no ffn_norm.
             let ssm_only = gguf.tensors.contains_key(&format!("{}.ssm_in.weight", p))
@@ -3907,25 +4007,45 @@ impl LlamaGpuModel {
             // Pure-SSM layers (mamba / mamba-base) have NO attention tensors —
             // `ssm_only` was detected above; attention projections become
             // 1-byte stubs that the forward never executes.
-            let (q_proj, q_rows, q_cols, q_blocks, q_fmt) = if ssm_only {
-                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
-            } else {
-                Self::load_quant(gguf, &ctx, &format!("{}.attn_q.weight", p))?
+            // ── Fused QKV (GPT-2): one `attn_qkv` tensor = [q; k; v] by row ──
+            // Dequantized on the HOST and sliced into three ordinary
+            // `[hidden x hidden]` F32 weights, so every downstream fast path
+            // (Q5_0 fuse, shared-act quant, mmvq) sees a normal split q/k/v
+            // and needs no change at all. Row-major layout makes each output
+            // row self-contained, so a row slice is exactly a separate tensor.
+            let fused_qkv_name = format!("{}.attn_qkv.weight", p);
+            let fused_qkv: Option<[(CudaSlice<u8>, usize, usize, usize, FfnFormat); 3]> =
+                if !ssm_only && gguf.tensors.contains_key(&fused_qkv_name) {
+                    let rows = gguf.tensors[&fused_qkv_name].shape[1];
+                    if rows % 3 != 0 {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{fused_qkv_name}: {rows} rows, expected a [q; k; v] equal split")));
+                    }
+                    let third = rows / 3;
+                    Some([
+                        Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, 0, third)?,
+                        Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, third, third)?,
+                        Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, 2 * third, third)?,
+                    ])
+                } else { None };
+            let stub = || -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+                Ok((ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32))
             };
-            let (k_proj, k_rows, k_cols, k_blocks, k_fmt) = if ssm_only {
-                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+            let ((q_proj, q_rows, q_cols, q_blocks, q_fmt),
+                 (k_proj, k_rows, k_cols, k_blocks, k_fmt),
+                 (v_proj, v_rows, v_cols, v_blocks, v_fmt)) = if ssm_only {
+                (stub()?, stub()?, stub()?)
+            } else if let Some([q, k, v]) = fused_qkv {
+                (q, k, v)
             } else {
-                Self::load_quant(gguf, &ctx, &format!("{}.attn_k.weight", p))?
-            };
-            let (v_proj, v_rows, v_cols, v_blocks, v_fmt) = if ssm_only {
-                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
-            } else {
-                Self::load_quant(gguf, &ctx, &format!("{}.attn_v.weight", p))?
+                (Self::load_weight(gguf, &ctx, &format!("{}.attn_q.weight", p), f32w)?,
+                 Self::load_weight(gguf, &ctx, &format!("{}.attn_k.weight", p), f32w)?,
+                 Self::load_weight(gguf, &ctx, &format!("{}.attn_v.weight", p), f32w)?)
             };
             let (o_proj, o_rows, o_cols, o_blocks, o_fmt) = if ssm_only {
-                (ctx.alloc_u8(1).map_err(InfernixError::BackendError)?, 0usize, 0usize, 0usize, FfnFormat::F32)
+                stub()?
             } else {
-                Self::load_quant(gguf, &ctx, &format!("{}.attn_output.weight", p))?
+                Self::load_weight(gguf, &ctx, &format!("{}.attn_output.weight", p), f32w)?
             };
 
             // Optional QKV biases (Qwen2-style). Loaded as raw f32 vectors.
@@ -3938,9 +4058,28 @@ impl LlamaGpuModel {
                     Ok(None)
                 }
             };
-            let q_bias = load_bias("attn_q.bias")?;
-            let k_bias = load_bias("attn_k.bias")?;
-            let v_bias = load_bias("attn_v.bias")?;
+            // GPT-2 ships ONE `attn_qkv.bias`; split it into the three the
+            // forward already knows how to add. Only entered when the tensor
+            // exists, so no other arch reaches this code.
+            let fused_qkv_bias_name = format!("{}.attn_qkv.bias", p);
+            let qkv_bias: Option<[CudaSlice<f32>; 3]> = if gguf.tensors.contains_key(&fused_qkv_bias_name) {
+                let total = gguf.load_tensor_f32(&fused_qkv_bias_name)?.len();
+                if total % 3 != 0 {
+                    return Err(InfernixError::ModelLoadError(format!(
+                        "{fused_qkv_bias_name}: {total} elems, expected a [q; k; v] split")));
+                }
+                let third = total / 3;
+                Some([
+                    Self::load_f32_slice(gguf, &ctx, &fused_qkv_bias_name, 0, third)?,
+                    Self::load_f32_slice(gguf, &ctx, &fused_qkv_bias_name, third, third)?,
+                    Self::load_f32_slice(gguf, &ctx, &fused_qkv_bias_name, 2 * third, third)?,
+                ])
+            } else { None };
+            let (q_bias, k_bias, v_bias) = if let Some([q, k, v]) = qkv_bias {
+                (Some(q), Some(k), Some(v))
+            } else {
+                (load_bias("attn_q.bias")?, load_bias("attn_k.bias")?, load_bias("attn_v.bias")?)
+            };
             let q_norm = load_bias("attn_q_norm.weight")?;
             let k_norm = load_bias("attn_k_norm.weight")?;
             // Gemma2/3 sandwich norms — try both tensor-name conventions.
@@ -3950,6 +4089,26 @@ impl LlamaGpuModel {
                 .or_else(|_| load_bias("attn_post_norm.weight"))?;
             let post_ffn_norm = load_bias("post_ffw_norm.weight")
                 .or_else(|_| load_bias("ffn_post_norm.weight"))?;
+
+            // GPT-2 affine LayerNorm + Linear biases. Loaded only when the arch
+            // declares LayerNorm, so no existing arch picks one up and changes
+            // behaviour; and when it DOES declare them, a missing tensor is a
+            // hard load error rather than a silently shifted logit.
+            let affine = arch_variant.use_layer_norm || arch_variant.ffn_gelu;
+            let attn_norm_bias = if affine { load_bias("attn_norm.bias")? } else { None };
+            let ffn_norm_bias = if affine { load_bias("ffn_norm.bias")? } else { None };
+            let o_proj_bias = if affine { load_bias("attn_output.bias")? } else { None };
+            let ffn_up_bias = if affine { load_bias("ffn_up.bias")? } else { None };
+            let ffn_down_bias = if affine { load_bias("ffn_down.bias")? } else { None };
+            if arch_variant.use_layer_norm {
+                for (what, have) in [("attn_norm.bias", attn_norm_bias.is_some()),
+                                     ("ffn_norm.bias", ffn_norm_bias.is_some())] {
+                    if !have {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{p}: {what} missing - an affine LayerNorm without its bias                              is silently wrong, refusing to load")));
+                    }
+                }
+            }
 
             // Mamba mixer. Mamba1 (classic mamba: ssm_x + ssm_dt present) vs
             // Mamba2 (falcon-h1: no ssm_x, xBC/dt packed into in_proj).
@@ -4197,6 +4356,28 @@ impl LlamaGpuModel {
                     }
                     FfnKind::Moe(MoeFfn { gate_inp, n_expert, n_expert_used, gate, up, down })
                 }
+            } else if arch_variant.ffn_gelu {
+                // GPT-2 non-gated MLP: out = ffn_down . gelu(ffn_up . x).
+                // There is NO `ffn_gate` tensor, so this arm must come BEFORE
+                // the GLM-4 arm below, which would otherwise mistake the
+                // absent gate for a fused [gate; up] `ffn_up` and split a
+                // 64-row tensor into two 32-row halves.
+                //
+                // `gate` is a 1-byte rows=0 stub on purpose: cloning `ffn_up`
+                // into it would let a SwiGLU path silently compute
+                // silu(x)*x on this arch, which is the silent-garbage class
+                // this loader refuses to create. Empty means any missed path
+                // fails loudly instead.
+                let (up_proj, up_rows, up_cols, up_blocks, up_fmt) =
+                    Self::load_weight(gguf, &ctx, &format!("{}.ffn_up.weight", p), f32w)?;
+                let (down_proj, down_rows, down_cols, down_blocks, down_fmt) =
+                    Self::load_weight(gguf, &ctx, &format!("{}.ffn_down.weight", p), f32w)?;
+                FfnKind::Dense(DenseFfn {
+                    gate: QWeight { buf: ctx.alloc_u8(1).map_err(InfernixError::BackendError)?,
+                                    rows: 0, cols: 0, blocks: 0, fmt: FfnFormat::F32 },
+                    up:   QWeight { buf: up_proj,   rows: up_rows,   cols: up_cols,   blocks: up_blocks,   fmt: up_fmt },
+                    down: QWeight { buf: down_proj, rows: down_rows, cols: down_cols, blocks: down_blocks, fmt: down_fmt },
+                })
             } else if !gguf.tensors.contains_key(&format!("{}.ffn_gate.weight", p))
                 && gguf.tensors.contains_key(&format!("{}.ffn_up.weight", p))
             {
@@ -4259,6 +4440,8 @@ impl LlamaGpuModel {
                 q_bias, k_bias, v_bias,
                 q_norm, k_norm,
                 post_attn_norm, post_ffn_norm,
+                attn_norm_bias, ffn_norm_bias,
+                o_proj_bias, ffn_up_bias, ffn_down_bias,
                 mamba,
                 ssm_only,
                 ffn,
@@ -4325,14 +4508,71 @@ impl LlamaGpuModel {
         // fit a typical system prompt + a generation.
         let mut max_seq_len = env_ctx.unwrap_or(gguf_ctx).max(512);
 
-        // KV element size — must match the cache the alloc below actually picks
-        // (INFERNIX_KV_F16 → 2 bytes, else f32 → 4). Read it here so auto-fit
-        // sizes the cache against the right byte budget.
-        let kv_f16_planned = std::env::var("INFERNIX_KV_F16").ok()
+        // KV element size — must match the cache the alloc below actually picks.
+        // Read ALL THREE flags here, before auto-fit, so the byte budget and the
+        // buffers can never disagree (the original code planned against f16 bytes
+        // then silently allocated int8, or in the dense case never read the
+        // int8/int4 flags at all and always allocated f32).
+        let env_on = |k: &str| std::env::var(k).ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let mut kv_q8 = env_on("INFERNIX_KV_Q8");
+        let mut kv_q4 = env_on("INFERNIX_KV_Q4");
+        let mut kv_f16_planned = env_on("INFERNIX_KV_F16");
+        if kv_q8 || kv_q4 { kv_f16_planned = false; }
+        // The q8/q4 store + decode kernels read position from the device, but
+        // have NO window and NO softcap argument — an SWA or Gemma2 model on
+        // the quant path would attend the full context and silently emit wrong
+        // tokens. Reject to f32 here, before we commit to a byte budget, so the
+        // auto-fit line and the `[kv]` line both report what we actually build.
+        if kv_q8 || kv_q4 {
+            if kv_dim % 2 != 0 {
+                kv_q8 = false; kv_q4 = false;
+                eprintln!("[kv] int8/int4 KV needs an even kv_dim to pack int4 \
+                    (got {kv_dim}) — falling back to the f32 cache");
+            } else if arch_variant.sliding_window > 0 {
+                kv_q8 = false; kv_q4 = false;
+                eprintln!("[kv] sliding-window arch: int8/int4 KV disabled — \
+                    windowed attention requires the f32 decode path");
+            } else if arch_variant.attn_softcap > 0.0 {
+                kv_q8 = false; kv_q4 = false;
+                eprintln!("[kv] softcap arch (Gemma2): int8/int4 KV disabled — \
+                    softcapped attention requires the f32 decode path");
+            }
+        }
+        // Sliding-window arches: windowed attention needs the f32 decode
+        // kernel's host-side kv_len argument. Force the f32 KV cache — the
+        // f16 graph kernel computes kv_len on-device and has no window
+        // argument, so it would silently attend the full context (wrong
+        // output on every SWA layer past the window edge). Demoted here, not
+        // at the alloc site, so `kv_name`/auto-fit report what we really build.
+        if kv_f16_planned && arch_variant.sliding_window > 0 {
+            kv_f16_planned = false;
+            eprintln!("[kv] sliding-window arch: KV f16 disabled — \
+                windowed attention requires the f32 decode path");
+        }
+        // Absolute-position arches (GPT-2): K is never rotated, so the fused
+        // rope+store kernel can't be used. The plain f32 store can, so demote
+        // rather than break — and say so instead of silently re-routing.
+        if kv_f16_planned && !arch_variant.use_rope {
+            kv_f16_planned = false;
+            eprintln!("[kv] no-RoPE arch: KV f16 disabled — the f16 K store \
+                fuses RoPE and this arch does not rotate K");
+        }
+        let kv_name = if kv_q4 { "int4" } else if kv_q8 { "int8" }
+                      else if kv_f16_planned { "f16" } else { "f32" };
         let kv_byte = if kv_f16_planned { 2usize } else { 4usize };
-        let bytes_per_pos = num_layers * kv_dim * 2 * kv_byte; // K+V per layer
+        // Bytes per position across all layers, K+V. Quant adds one f16 scale
+        // per kv_head per side (2 B × 2 sides = 4 B × n_head_kv) on top of the
+        // packed quants — the same formula the qwen35moe budget uses, so both
+        // loaders auto-fit against what the kernel really consumes.
+        let bytes_per_pos = if kv_q4 {
+            num_layers * (kv_dim + 4 * num_kv_heads)
+        } else if kv_q8 {
+            num_layers * (2 * kv_dim + 4 * num_kv_heads)
+        } else {
+            num_layers * kv_dim * 2 * kv_byte // K+V per layer
+        };
 
         // ── Auto-fit: clamp the KV cache to what actually fits in VRAM ──
         // Models declare huge trained contexts (GLM-OCR: 131072) whose full KV
@@ -4363,7 +4603,7 @@ impl LlamaGpuModel {
                          — clamping to ctx={} ({:.2} GB KV). Pass `-c N` to override.",
                         max_seq_len,
                         (max_seq_len * bytes_per_pos) as f64 / 1e9,
-                        if kv_f16_planned { "f16" } else { "f32" },
+                        kv_name,
                         free as f64 / 1e9, total as f64 / 1e9,
                         max_fit_pos,
                         (max_fit_pos * bytes_per_pos) as f64 / 1e9,
@@ -4376,8 +4616,7 @@ impl LlamaGpuModel {
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
             let kv_mb = max_seq_len * bytes_per_pos / (1024*1024);
             eprintln!("[kv] max_seq_len = {} (gguf={}, env={:?}) — KV cache {} MB across {} layers ({})",
-                max_seq_len, gguf_ctx, env_ctx, kv_mb, num_layers,
-                if kv_f16_planned { "f16" } else { "f32" });
+                max_seq_len, gguf_ctx, env_ctx, kv_mb, num_layers, kv_name);
             // Surface the suggestion whenever KV cache crosses ~250 MB on default
             // settings. The 1 GB OLMoE case sat under the old `gguf_ctx>4096`
             // guard and never got hinted at — fix that by hinting on raw KV size.
@@ -4388,6 +4627,21 @@ impl LlamaGpuModel {
                     suggested, kv_mb, new_mb);
             }
         }
+
+        // GPT-2 absolute learned position embeddings (HF `wpe`), added to the
+        // hidden state immediately after the token embedding. The kernel
+        // indexes `pos * hidden`, so a context longer than the table would be
+        // an out-of-bounds read — fail here with the fix, not with garbage.
+        let pos_embd = if arch_variant.use_abs_pos_embd {
+            let data = gguf.load_tensor_f32("position_embd.weight")?;
+            if data.len() < hidden_dim * max_seq_len {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{arch}: position_embd.weight covers {} positions but context is \
+                     {max_seq_len} — pass `-c {}` or smaller",
+                    data.len() / hidden_dim, data.len() / hidden_dim)));
+            }
+            Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?)
+        } else { None };
 
         let embed_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
         let hidden_buf = ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?;
@@ -4576,27 +4830,88 @@ impl LlamaGpuModel {
             (None, None, None, None, None, None)
         };
 
-        // KV cache — pick f32 (default, bit-for-bit baseline) vs f16 (2× shrink).
-        // Toggle: `INFERNIX_KV_F16=1`. Both paths use the SAME forward graph
-        // capture, just different store/attn kernels (see gpu_*_f16 helpers).
-        let mut kv_f16 = std::env::var("INFERNIX_KV_F16").ok()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        // Sliding-window arches: windowed attention needs the f32 decode
-        // kernel's host-side kv_len argument. Force the f32 KV cache — the
-        // f16/quant graph kernels would silently attend the full context
-        // (wrong output on every SWA layer past the window edge).
-        if kv_f16 && arch_variant.sliding_window > 0 {
-            kv_f16 = false;
-            eprintln!("[kv] sliding-window arch: KV f16/quant disabled — \
-                windowed attention requires the f32 decode path");
-        }
+        // KV cache — f32 (default, bit-for-bit baseline), f16 (2×), int8 (4×)
+        // or int4 (8×). All three flags were resolved (and SWA/softcap-guarded)
+        // before auto-fit so the byte budget and these buffers agree; quant
+        // takes precedence over f16, which is why the earlier block forces
+        // `kv_f16_planned = false` whenever Q8/Q4 is set.
+        let kv_f16 = kv_f16_planned;
         let cache_per_layer = max_seq_len * kv_dim;
+        let scales_per_layer = max_seq_len * num_kv_heads;
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut v_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut k_cache_f16: Vec<CudaSlice<half::f16>> = Vec::new();
         let mut v_cache_f16: Vec<CudaSlice<half::f16>> = Vec::new();
-        if kv_f16 {
+        let mut k_cache_q8: Vec<CudaSlice<i8>> = Vec::new();
+        let mut v_cache_q8: Vec<CudaSlice<i8>> = Vec::new();
+        let mut k_cache_q4: Vec<CudaSlice<u8>> = Vec::new();
+        let mut v_cache_q4: Vec<CudaSlice<u8>> = Vec::new();
+        let mut k_scale_q8: Vec<CudaSlice<half::f16>> = Vec::new();
+        let mut v_scale_q8: Vec<CudaSlice<half::f16>> = Vec::new();
+        if kv_q8 || kv_q4 {
+            // int4 shares its module with int8 — both live in KV_Q8_KERNEL.
+            // Loaded upfront so the dispatch sites don't pay the load cost
+            // mid-decode (and so CUDA graph capture never sees a load).
+            if !ctx.has_module("kv_q8") {
+                ctx.load_ptx("kv_q8", infernix_tensor::cuda::KV_Q8_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("kv_q8: {e}")))?;
+            }
+            // The quant path stores RoPE'd K via a separate `gpu_rope` launch
+            // (the f32/f16 stores fuse rope+store), so it needs the plain rope
+            // module too.
+            if !ctx.has_module("rope") {
+                ctx.load_ptx("rope", infernix_tensor::cuda::ROPE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("rope: {e}")))?;
+            }
+            k_cache_q8.reserve(num_layers);
+            v_cache_q8.reserve(num_layers);
+            k_cache_q4.reserve(num_layers);
+            v_cache_q4.reserve(num_layers);
+            k_scale_q8.reserve(num_layers);
+            v_scale_q8.reserve(num_layers);
+            for _ in 0..num_layers {
+                // The four quant vecs are all pushed every iteration so
+                // per-layer indexing stays aligned; only the ACTIVE pair gets
+                // a real allocation, the other pair gets 1-element stubs.
+                // Allocating real buffers for both would silently double the
+                // KV footprint — the exact thing this mode exists to shrink.
+                if kv_q8 {
+                    k_cache_q8.push(ctx.alloc_i8(cache_per_layer)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q8 alloc: {e}")))?);
+                    v_cache_q8.push(ctx.alloc_i8(cache_per_layer)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q8 alloc: {e}")))?);
+                    k_cache_q4.push(ctx.alloc_u8(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q4 stub: {e}")))?);
+                    v_cache_q4.push(ctx.alloc_u8(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q4 stub: {e}")))?);
+                } else {
+                    if cache_per_layer % 2 != 0 { return Err(InfernixError::BackendError(
+                        format!("int4 KV: kv_dim*max_seq_len must be even to pack (got {cache_per_layer})"))); }
+                    k_cache_q4.push(ctx.alloc_u8(cache_per_layer / 2)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q4 alloc: {e}")))?);
+                    v_cache_q4.push(ctx.alloc_u8(cache_per_layer / 2)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q4 alloc: {e}")))?);
+                    k_cache_q8.push(ctx.alloc_i8(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q8 stub: {e}")))?);
+                    v_cache_q8.push(ctx.alloc_i8(1)
+                        .map_err(|e| InfernixError::BackendError(format!("kv_q8 stub: {e}")))?);
+                }
+                // One f16 scale per kv_head per position, per side — the
+                // store kernel writes `(pos*n_kv + head)` and the attn kernel
+                // reads it back to dequantize.
+                k_scale_q8.push(ctx.alloc_f16(scales_per_layer)
+                    .map_err(|e| InfernixError::BackendError(format!("kv scale alloc: {e}")))?);
+                v_scale_q8.push(ctx.alloc_f16(scales_per_layer)
+                    .map_err(|e| InfernixError::BackendError(format!("kv scale alloc: {e}")))?);
+            }
+            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+                eprintln!("[kv] {} KV cache enabled — {} MB across {} layers ({}× smaller than f32)",
+                    kv_name,
+                    max_seq_len * bytes_per_pos / (1024*1024),
+                    num_layers,
+                    if kv_q4 { "8" } else { "4" });
+            }
+        } else if kv_f16 {
             // Load the f16 kernel modules upfront so the dispatch sites don't
             // pay the load cost mid-decode.
             if !ctx.has_module("graph_cache_f16") {
@@ -4654,7 +4969,10 @@ impl LlamaGpuModel {
         }
 
         // ── MITM: Total VRAM Budget ──
-        let kv_vram = 2 * num_layers * cache_per_layer * 4; // 2 caches * layers * elements * f32
+        // bytes_per_pos already covers K+V across all layers in the dtype we
+        // actually allocated (f32/f16/int8/int4 + quant scales), so the budget
+        // line and the [kv] line can no longer disagree.
+        let kv_vram = max_seq_len * bytes_per_pos;
         let scratch_vram = (hidden_dim + hidden_dim + hidden_dim.max(max_inter) + vocab + hidden_dim + kv_dim + kv_dim + max_inter + max_inter + 1 + 1) * 4;
         let layer_norms_vram = num_layers * hidden_dim * 4 * 2; // attn_norm + ffn_norm per layer
 
@@ -4662,7 +4980,7 @@ impl LlamaGpuModel {
         tracing::debug!("[VRAM] EMBEDDINGS (f16):    {:.1} MB", embed_vram as f64 / 1e6);
         tracing::debug!("[VRAM] LM HEAD (f16):       {:.1} MB{}", lm_head_vram as f64 / 1e6, if is_tied { " (tied)" } else { "" });
         tracing::debug!("[VRAM] Layer norms:         {:.1} MB", layer_norms_vram as f64 / 1e6);
-        tracing::debug!("[VRAM] KV cache (f32):      {:.1} MB", kv_vram as f64 / 1e6);
+        tracing::debug!("[VRAM] KV cache ({}):   {:.1} MB", kv_name, kv_vram as f64 / 1e6);
         tracing::debug!("[VRAM] Scratch bufs:        {:.1} MB", scratch_vram as f64 / 1e6);
         tracing::debug!("[VRAM] ────────────────────────────────────");
         tracing::debug!("[VRAM] TOTAL (no weights):  {:.1} MB", (embed_vram + lm_head_vram + layer_norms_vram + kv_vram + scratch_vram) as f64 / 1e6);
@@ -4685,15 +5003,14 @@ impl LlamaGpuModel {
             mtp_stats_accepted: 0, mtp_stats_drafted: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
-            norm, layers,
+            norm, output_norm_bias, pos_embd, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
-            kv_q8: false,
-            kv_q4: false, k_cache_q4: Vec::new(), v_cache_q4: Vec::new(),
-            k_cache_q8: Vec::new(), v_cache_q8: Vec::new(),
-            k_scale_q8: Vec::new(), v_scale_q8: Vec::new(),
+            kv_q8, kv_q4, k_cache_q4, v_cache_q4,
+            k_cache_q8, v_cache_q8,
+            k_scale_q8, v_scale_q8,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
@@ -5335,7 +5652,7 @@ impl LlamaGpuModel {
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
-            norm, layers: Vec::new(),
+            norm, output_norm_bias: None, pos_embd: None, layers: Vec::new(),
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
@@ -7150,6 +7467,93 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    /// 2D weight as device F32, dequantizing whatever GGUF dtype it ships.
+    ///
+    /// Distinct from [`Self::load_quant`], which maps an unrecognized dtype to
+    /// `FfnFormat::F32` through `detect_ffn_format`'s `_ =>` arm and then
+    /// treats F32 as "already compatible" — uploading raw quant bytes while
+    /// labelling them floats. GPT-2's IQ4_NL weights hit exactly that hole,
+    /// so this arch dequantizes on the host (3M params ≈ 12 MB) instead of
+    /// touching the shared loader every other model depends on.
+    fn load_f32_weight(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
+        if shape.len() < 2 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: expected a 2D tensor, got {shape:?}")));
+        }
+        let (cols, rows) = (shape[0], shape[1]);
+        let data = gguf.load_tensor_f32(name)?;
+        if data.len() != rows * cols {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: {} elems, shape {rows}x{cols} implies {}",
+                data.len(), rows * cols)));
+        }
+        let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
+        Ok((dev, rows, cols, 1, FfnFormat::F32))
+    }
+
+    /// [`Self::load_f32_weight`] keeping only `row_start .. row_start+row_count`.
+    ///
+    /// Splits a fused GGUF tensor (GPT-2's `attn_qkv` = `[q; k; v]` stacked by
+    /// output row) on the HOST after dequant, so the device only ever sees
+    /// three ordinary `[hidden x hidden]` F32 weights and every attention fast
+    /// path continues to believe the model has split q/k/v. A row-major output
+    /// row is self-contained, so a row slice is numerically identical to a
+    /// separate tensor — no kernel, no transpose, no new launch site.
+    fn load_f32_rows(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
+        row_start: usize, row_count: usize,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
+        if shape.len() < 2 {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: expected a 2D tensor, got {shape:?}")));
+        }
+        let (cols, rows) = (shape[0], shape[1]);
+        if row_start.checked_add(row_count).map_or(true, |end| end > rows) {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: rows {row_start}..{} out of range for {rows}",
+                row_start + row_count)));
+        }
+        let data = gguf.load_tensor_f32(name)?;
+        let lo = row_start * cols;
+        let hi = lo + row_count * cols;
+        let raw: Vec<u8> = data[lo..hi].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
+        Ok((dev, row_count, cols, 1, FfnFormat::F32))
+    }
+
+    /// Element slice of a 1D f32 tensor (GPT-2's fused `attn_qkv.bias`).
+    fn load_f32_slice(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
+        start: usize, len: usize,
+    ) -> Result<CudaSlice<f32>> {
+        let data = gguf.load_tensor_f32(name)?;
+        if start.checked_add(len).map_or(true, |end| end > data.len()) {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: slice {start}..{} out of range for {}",
+                start + len, data.len())));
+        }
+        let sliced = data[start..start + len].to_vec();
+        ctx.host_to_device(&sliced).map_err(|e| InfernixError::BackendError(e))
+    }
+
+    /// Route a 2D weight through [`Self::load_f32_weight`] or [`Self::load_quant`].
+    ///
+    /// Single switch so every 2D load in the layer loop reads the same way and
+    /// `force_f32_weights` can never be forgotten at one call site and applied
+    /// at another (which would mix F32-labelled and quant-labelled tensors in
+    /// one GEMV).
+    fn load_weight(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str, force_f32: bool,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        if force_f32 { Self::load_f32_weight(gguf, ctx, name) }
+        else { Self::load_quant(gguf, ctx, name) }
+    }
+
     /// Load a quantized weight tensor with format detection and re-quantization if needed.
     fn load_quant(gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
         use infernix_core::DType;
@@ -7520,6 +7924,13 @@ impl LlamaGpuModel {
 
         let ctx_ptr = &self.ctx as *const CudaContextWrapper;
         let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        // GPT-2 absolute position embeddings: `hidden = tok_embd + wpe[pos]`.
+        // This arch is `RopeKind::None`, so positions enter here and nowhere
+        // else — without it the block sees a positionless token stream and
+        // every downstream logit is wrong from token 0.
+        if self.arch_variant.use_abs_pos_embd {
+            unsafe { self.gpt2_add_pos(&mut *hidden_ptr, pos)?; }
+        }
         let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
         let q_ptr = &mut self.q_buf as *mut CudaSlice<f32>;
         let k_ptr = &mut self.k_buf as *mut CudaSlice<f32>;
@@ -7536,6 +7947,12 @@ impl LlamaGpuModel {
         let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let v_cache_f16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let k_cache_q8_ptr = &mut self.k_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let v_cache_q8_ptr = &mut self.v_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let k_cache_q4_ptr = &mut self.k_cache_q4 as *mut Vec<CudaSlice<u8>>;
+        let v_cache_q4_ptr = &mut self.v_cache_q4 as *mut Vec<CudaSlice<u8>>;
+        let k_scale_q8_ptr = &mut self.k_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
+        let v_scale_q8_ptr = &mut self.v_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
         let moe_logits_ptr = self.moe_logits_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_ids_ptr = self.moe_ids_buf.as_mut().map(|b| b as *mut CudaSlice<i32>);
         let moe_w_ptr = self.moe_w_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
@@ -7583,8 +8000,13 @@ impl LlamaGpuModel {
 
                 // ── ATTENTION BLOCK ──
 
-                // [1] Pre-norm
-                self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+                // [1] Pre-norm — affine LayerNorm for the GPT-2 family,
+                // RMSNorm for everything else (byte-identical to before).
+                if self.arch_variant.use_layer_norm {
+                    self.gpt2_ln(hidden, &layer.attn_norm, layer.attn_norm_bias.as_ref(), scratch)?;
+                } else {
+                    self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+                }
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.attn_norm", layer_idx), pos, self.spec.hidden_size);
 
                 // [1b] Hybrid (falcon-h1): stash the norm output for the SSM
@@ -7693,9 +8115,13 @@ impl LlamaGpuModel {
                     mitm_check!(ctx_ptr, k, &format!("layer{}.k_norm", layer_idx), pos);
                 }
 
-                // [3] RoPE on Q (in-place)
-                self.gpu_rope(q, num_heads, head_dim, freq_base)?;
-                mitm_check!(ctx_ptr, q, &format!("layer{}.rope_q", layer_idx), pos);
+                // [3] RoPE on Q (in-place). Skipped on arches that learn
+                // absolute positions instead — rotating here would rewrite the
+                // projection into something the model was never trained on.
+                if self.arch_variant.use_rope {
+                    self.gpu_rope(q, num_heads, head_dim, freq_base)?;
+                    mitm_check!(ctx_ptr, q, &format!("layer{}.rope_q", layer_idx), pos);
+                }
 
                 // [4-5] KV store + [6] attention.
                 //
@@ -7707,7 +8133,49 @@ impl LlamaGpuModel {
                 let v_cache = &mut *v_cache_ptr;
                 let k_cache_f16 = &mut *k_cache_f16_ptr;
                 let v_cache_f16 = &mut *v_cache_f16_ptr;
-                if kv_f16 {
+                if kv_q4 || kv_q8 {
+                    // INT8/INT4 KV. Unlike the f32/f16 stores the quant stores
+                    // do NOT fuse RoPE, so K must be rotated first — and V must
+                    // not be. `gpu_rope` and both store/attn helpers read `pos`
+                    // from `pos_buf` on-device (set at the top of forward()),
+                    // so nothing here bakes in a fixed position. Sliding window
+                    // and softcap were rejected to f32 at load time: the quant
+                    // kernels carry neither argument, so reaching this branch
+                    // with them set would silently do full, un-capped attention.
+                    if self.arch_variant.use_rope {
+                        self.gpu_rope(k, num_kv_heads, head_dim, freq_base)?;
+                    }
+                    let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
+                    if kv_q4 {
+                        let kq = &mut (&mut (*k_cache_q4_ptr))[layer_idx];
+                        let vq = &mut (&mut (*v_cache_q4_ptr))[layer_idx];
+                        let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
+                        let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
+                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv)?;
+                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_attn_decode_q4(&q.as_view(), kq, ks, vq, vs,
+                            &mut scratch.as_view_mut(), &pv)?;
+                    } else {
+                        let kq = &mut (&mut (*k_cache_q8_ptr))[layer_idx];
+                        let vq = &mut (&mut (*v_cache_q8_ptr))[layer_idx];
+                        let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
+                        let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
+                        self.gpu_store_cache_q8(kq, ks, &k.as_view(), &pv)?;
+                        self.gpu_store_cache_q8(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_attn_decode_q8(&q.as_view(), kq, ks, vq, vs,
+                            &mut scratch.as_view_mut(), &pv)?;
+                    }
+                } else if !self.arch_variant.use_rope {
+                    // No-RoPE arch (GPT-2): K is stored unrotated. The plain
+                    // f32 store fuses RoPE in one launch, so the two have to
+                    // be split here — and because absolute-position arches had
+                    // KV f16 demoted at load, this branch is the one they take.
+                    let offset = pos * kv_dim;
+                    self.gpu_store_cache(&mut k_cache[layer_idx], k, offset, kv_dim)?;
+                    self.gpu_store_cache(&mut v_cache[layer_idx], v, offset, kv_dim)?;
+                    let kv_len = pos + 1;
+                    self.gpu_attn_decode(q, &k_cache[layer_idx], &v_cache[layer_idx], scratch, kv_len)?;
+                } else if kv_f16 {
                     // SWA on the f16 graph path is not wired (the graph kernel
                     // computes kv_len on-device and has no window argument).
                     // Fail loudly — silent full attention on a SWA layer would
@@ -7745,6 +8213,9 @@ impl LlamaGpuModel {
                 // [6] O-projection
                 self.gpu_gemv(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
                 mitm_check!(ctx_ptr, q, &format!("layer{}.o_proj", layer_idx), pos);
+                // [6a] Linear bias on the attention output (GPT-2). `q` is the
+                // residual here, so the bias must land BEFORE the add at [7].
+                if let Some(ref ob) = layer.o_proj_bias { self.gpu_add_into(q, ob)?; }
 
                 // [6b] Mamba2 branch (falcon-h1): parallel to attention on the
                 // same attn_norm output; outputs summed (attn_out += ssm_out).
@@ -7773,13 +8244,45 @@ impl LlamaGpuModel {
                     mitm_check!(ctx_ptr, q, &format!("layer{}.post_attn_norm", layer_idx), pos);
                 }
 
-                // [7] Fused residual + FFN norm
-                self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
+                // [7] Fused residual + FFN norm — affine LayerNorm for the
+                // GPT-2 family, RMSNorm for everything else.
+                if self.arch_variant.use_layer_norm {
+                    self.gpt2_residual_ln(hidden, q, &layer.ffn_norm, layer.ffn_norm_bias.as_ref(), scratch)?;
+                } else {
+                    self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
+                }
                 mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_residual", layer_idx), pos);
                 mitm_check!(ctx_ptr, scratch, &format!("layer{}.ffn_norm", layer_idx), pos, self.spec.hidden_size);
 
                 // [8] FFN: dense fused Gate+Up+SiLU*mul + Down, or MoE expert routing
                 match &layer.ffn {
+                    FfnKind::Dense(d) if self.arch_variant.ffn_gelu => {
+                        // GPT-2 non-gated MLP: out = ffn_down . gelu(ffn_up.x).
+                        // No `ffn_gate`, no SiLU, no elementwise product — those
+                        // belong to SwiGLU, which this arch was never trained
+                        // with. `gate` holds the activation because the down
+                        // GEMV reads it as its input.
+                        self.gpu_gemv(scratch, &d.up.buf, gate, d.up.rows, d.up.cols, d.up.blocks, d.up.fmt)?;
+                        mitm_check!(ctx_ptr, gate, &format!("layer{}.up_proj", layer_idx), pos);
+                        if let Some(ref b) = layer.ffn_up_bias { self.gpu_add_into(gate, b)?; }
+                        self.gpt2_gelu(gate, d.up.rows)?;
+                        mitm_check!(ctx_ptr, gate, &format!("layer{}.gelu", layer_idx), pos);
+                        // [9] Down projection. The fused residual-add kernel
+                        // writes `hidden` directly, but GPT-2 has a bias on
+                        // `ffn_down` that must land between the GEMV and the
+                        // add — so take the fast path only when there is none.
+                        let fused_down = layer.ffn_down_bias.is_none()
+                            && layer.post_ffn_norm.is_none()
+                            && self.gpu_gemv_residual_add(gate, &d.down.buf, hidden,
+                                    d.down.rows, d.down.cols, d.down.fmt)?;
+                        if !fused_down {
+                            self.gpu_gemv(gate, &d.down.buf, scratch, d.down.rows, d.down.cols, d.down.blocks, d.down.fmt)?;
+                            mitm_check!(ctx_ptr, scratch, &format!("layer{}.down_proj", layer_idx), pos, self.spec.hidden_size);
+                            if let Some(ref b) = layer.ffn_down_bias { self.gpu_add_into(scratch, b)?; }
+                            self.gpu_add_into(hidden, scratch)?;
+                        }
+                        mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
+                    }
                     FfnKind::Dense(d) => {
                         let fused_result = self.gpu_fused_gate_up(
                             scratch, &d.gate.buf, &d.up.buf, gate,
@@ -7904,7 +8407,11 @@ impl LlamaGpuModel {
             let scratch = &mut *scratch_ptr;
             let logits = &mut *logits_ptr;
             let lm_head = &*lm_head_ptr;
-            self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            if self.arch_variant.use_layer_norm {
+                self.gpt2_ln(hidden, &self.norm, self.output_norm_bias.as_ref(), scratch)?;
+            } else {
+                self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            }
             mitm_check!(ctx_ptr, scratch, "final_norm", pos, self.spec.hidden_size);
             let lm_start = std::time::Instant::now();
             self.gpu_lm_head(scratch, lm_head, logits, self.spec.vocab_size, self.spec.hidden_size)?;
@@ -7925,6 +8432,65 @@ impl LlamaGpuModel {
         }
 
         Ok(())
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // GPT-2-FAMILY PRIMITIVES (LayerNorm + bias, GELU, absolute positions)
+    // ═══════════════════════════════════════════════════════════
+    //
+    // Thin wrappers over `gpt2_gpu` so every forward branch below is a single
+    // line. Each one is reachable only through an `ArchVariant` flag, and the
+    // same flags decided whether the kernels were compiled at model-load time
+    // — so an arch that never sets them can never pay for or hit this code.
+
+    /// HF `LayerNorm`: `(x - mean)/sqrt(var + eps) * weight + bias`.
+    ///
+    /// Deliberately not `gpu_rms_norm_into`, which subtracts no mean and
+    /// applies no bias. Numerically a different op, so a different kernel.
+    fn gpt2_ln(
+        &self, input: &CudaSlice<f32>, weight: &CudaSlice<f32>,
+        bias: Option<&CudaSlice<f32>>, out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        crate::gpt2_gpu::layernorm(
+            &self.ctx, input, weight, bias, out, 1,
+            self.spec.hidden_size, self.spec.rms_norm_eps)
+    }
+
+    /// `hidden += residual; out = LayerNorm(hidden)` — one launch.
+    ///
+    /// Carries the same in-place contract as `gpu_fused_residual_rmsnorm`, so
+    /// the two are interchangeable at the FFN boundary.
+    fn gpt2_residual_ln(
+        &self, hidden: &mut CudaSlice<f32>, residual: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>, bias: Option<&CudaSlice<f32>>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        crate::gpt2_gpu::residual_layernorm(
+            &self.ctx, hidden, residual, weight, bias, out,
+            self.spec.hidden_size, self.spec.rms_norm_eps)
+    }
+
+    /// In-place tanh-GELU (`GGML_FFN_GELU`), the activation of a non-gated
+    /// GPT-2 MLP. Not `gpu_silu_mul` — that also folds in the elementwise
+    /// product with the up-projection, which this arch does not have.
+    fn gpt2_gelu(&self, buf: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+        crate::gpt2_gpu::gelu_inplace(&self.ctx, buf, n)
+    }
+
+    /// `hidden += wpe[pos]` — prefill, where `pos` is a Rust `usize`.
+    /// No-op when the arch has no absolute position table.
+    fn gpt2_add_pos(&self, hidden: &mut CudaSlice<f32>, pos: usize) -> Result<()> {
+        let Some(wpe) = self.pos_embd.as_ref() else { return Ok(()); };
+        crate::gpt2_gpu::pos_embd_add(
+            &self.ctx, hidden, wpe, pos, self.spec.hidden_size)
+    }
+
+    /// Same add, with `pos` read from `pos_buf` so the launch stays legal
+    /// inside a CUDA-graph capture (the decode path).
+    fn gpt2_add_pos_graph(&self, hidden: &mut CudaSlice<f32>) -> Result<()> {
+        let Some(wpe) = self.pos_embd.as_ref() else { return Ok(()); };
+        crate::gpt2_gpu::pos_embd_add_device(
+            &self.ctx, hidden, wpe, &self.pos_buf, self.spec.hidden_size)
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -11748,9 +12314,15 @@ impl LlamaGpuModel {
     /// block size.
     #[cfg(feature = "cuda")]
     pub fn enable_paged_kv(&mut self, block_size: usize) -> Result<()> {
-        if !self.kv_f16 {
+        // The f32 stores (`gpu_rope_and_store`, `gpu_store_cache_graph`) take
+        // no block table, so contiguous-f32 + paged would map every sequence's
+        // KV onto the same rows. The f16 graph stores and both quant
+        // store/attn pairs all thread `pk.block_table` through, so those three
+        // are the cache types paged KV can honestly back.
+        if !self.kv_f16 && !self.kv_q8 && !self.kv_q4 {
             return Err(InfernixError::BackendError(
-                "paged KV currently requires the f16 KV cache (INFERNIX_KV_F16=1)".into()));
+                "paged KV requires the f16 or int8/int4 KV cache \
+                 (set INFERNIX_KV_F16=1, or pass --kv-type int8/int4)".into()));
         }
         if block_size == 0 || !block_size.is_power_of_two() {
             return Err(InfernixError::BackendError(format!(
@@ -12986,6 +13558,13 @@ impl LlamaGpuModel {
         }
 
         let hidden_ptr = &mut self.hidden_buf as *mut CudaSlice<f32>;
+        // Absolute position embeddings on the decode path. `pos` lives in
+        // `pos_buf` (uploaded by the caller outside any capture), so this
+        // launch is graph-replayable — unlike the host-`pos` variant in
+        // `forward()`.
+        if self.arch_variant.use_abs_pos_embd {
+            unsafe { self.gpt2_add_pos_graph(&mut *hidden_ptr)?; }
+        }
         let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
         let q_ptr = &mut self.q_buf as *mut CudaSlice<f32>;
         let k_ptr = &mut self.k_buf as *mut CudaSlice<f32>;
@@ -13003,6 +13582,12 @@ impl LlamaGpuModel {
         let v_cache_ptr = &mut self.v_cache as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
         let v_cache_f16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let k_cache_q8_ptr = &mut self.k_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let v_cache_q8_ptr = &mut self.v_cache_q8 as *mut Vec<CudaSlice<i8>>;
+        let k_cache_q4_ptr = &mut self.k_cache_q4 as *mut Vec<CudaSlice<u8>>;
+        let v_cache_q4_ptr = &mut self.v_cache_q4 as *mut Vec<CudaSlice<u8>>;
+        let k_scale_q8_ptr = &mut self.k_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
+        let v_scale_q8_ptr = &mut self.v_scale_q8 as *mut Vec<CudaSlice<half::f16>>;
         let moe_logits_ptr = self.moe_logits_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
         let moe_ids_ptr = self.moe_ids_buf.as_mut().map(|b| b as *mut CudaSlice<i32>);
         let moe_w_ptr = self.moe_w_buf.as_mut().map(|b| b as *mut CudaSlice<f32>);
@@ -13050,8 +13635,13 @@ impl LlamaGpuModel {
                 let k_cache_f16 = &mut *k_cache_f16_ptr;
                 let v_cache_f16 = &mut *v_cache_f16_ptr;
 
-                // [1] Pre-norm
-                self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+                // [1] Pre-norm — affine LayerNorm for the GPT-2 family,
+                // RMSNorm for everything else (byte-identical to before).
+                if self.arch_variant.use_layer_norm {
+                    self.gpt2_ln(hidden, &layer.attn_norm, layer.attn_norm_bias.as_ref(), scratch)?;
+                } else {
+                    self.gpu_rms_norm_into(hidden, &layer.attn_norm, scratch)?;
+                }
 
                 // [1b] Hybrid (falcon-h1): stash norm output for the SSM branch
                 if layer.mamba.is_some() {
@@ -13151,14 +13741,56 @@ impl LlamaGpuModel {
                     }
                 }
 
-                // [3] RoPE on Q
-                self.gpu_rope(q, num_heads, head_dim, freq_base)?;
+                // [3] RoPE on Q — skipped where positions are absolute
+                // instead of relative (see forward()).
+                if self.arch_variant.use_rope {
+                    self.gpu_rope(q, num_heads, head_dim, freq_base)?;
+                }
 
                 // [4-6] KV store + attention — f16 or f32 path depending on
                 // `kv_f16`. F16 path halves K and V DRAM bytes inside attn;
                 // numerics use cvt.rn.f16.f32 on store, cvt.f32.f16 on read.
                 let attn_softcap = self.arch_variant.attn_softcap;
-                if kv_f16 {
+                if kv_q4 || kv_q8 {
+                    // INT8/INT4 KV — same contract as the forward() branch:
+                    // rotate K ourselves (the quant store does not fuse it),
+                    // leave V alone, read `pos` from pos_buf on-device so the
+                    // body stays CUDA-graph replayable. Sliding window and
+                    // softcap cannot reach here: both demote the cache to f32
+                    // at load time, so `kv_q8`/`kv_q4` are false for them.
+                    if self.arch_variant.use_rope {
+                        self.gpu_rope(k, num_kv_heads, head_dim, freq_base)?;
+                    }
+                    let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
+                    if kv_q4 {
+                        let kq = &mut (&mut (*k_cache_q4_ptr))[layer_idx];
+                        let vq = &mut (&mut (*v_cache_q4_ptr))[layer_idx];
+                        let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
+                        let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
+                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv)?;
+                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_attn_decode_q4(&q.as_view(), kq, ks, vq, vs,
+                            &mut scratch.as_view_mut(), &pv)?;
+                    } else {
+                        let kq = &mut (&mut (*k_cache_q8_ptr))[layer_idx];
+                        let vq = &mut (&mut (*v_cache_q8_ptr))[layer_idx];
+                        let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
+                        let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
+                        self.gpu_store_cache_q8(kq, ks, &k.as_view(), &pv)?;
+                        self.gpu_store_cache_q8(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_attn_decode_q8(&q.as_view(), kq, ks, vq, vs,
+                            &mut scratch.as_view_mut(), &pv)?;
+                    }
+                } else if !self.arch_variant.use_rope {
+                    // No-RoPE arch (GPT-2): K goes in unrotated. Every store
+                    // and the attention kernel here read the position from
+                    // `pos_buf` on-device, so the whole branch stays inside the
+                    // CUDA-graph capture.
+                    self.gpu_store_cache_graph(&mut k_cache[layer_idx], k, kv_dim)?;
+                    self.gpu_store_cache_graph(&mut v_cache[layer_idx], v, kv_dim)?;
+                    self.gpu_attn_decode_graph(q,
+                        &k_cache[layer_idx], &v_cache[layer_idx], scratch)?;
+                } else if kv_f16 {
                     self.gpu_rope_and_store_f16(&mut k_cache_f16[layer_idx], k,
                         num_kv_heads, head_dim, kv_dim, freq_base)?;
                     self.gpu_store_cache_graph_f16(&mut v_cache_f16[layer_idx], v, kv_dim)?;
@@ -13194,6 +13826,9 @@ impl LlamaGpuModel {
 
                 // [7] O-projection
                 self.gpu_gemv(scratch, &layer.o_proj, q, layer.o_rows, layer.o_cols, layer.o_blocks, layer.o_fmt)?;
+                // [7b] Linear bias on the attention output (GPT-2) — before
+                // it joins the residual at [8].
+                if let Some(ref ob) = layer.o_proj_bias { self.gpu_add_into(q, ob)?; }
 
                 // [7a] Mamba2 branch (falcon-h1 hybrid) — parallel to attention
                 // on the same attn_norm output; outputs summed. NOTE: this call
@@ -13224,11 +13859,33 @@ impl LlamaGpuModel {
                     self.gpu_rms_norm_into(&*(q_ptr as *const CudaSlice<f32>), pan, q)?;
                 }
 
-                // [8] Fused residual + FFN norm
-                self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
+                // [8] Fused residual + FFN norm — affine LayerNorm for the
+                // GPT-2 family, RMSNorm for everything else.
+                if self.arch_variant.use_layer_norm {
+                    self.gpt2_residual_ln(hidden, q, &layer.ffn_norm, layer.ffn_norm_bias.as_ref(), scratch)?;
+                } else {
+                    self.gpu_fused_residual_rmsnorm(hidden, q, &layer.ffn_norm, scratch)?;
+                }
 
                 // [9] FFN: dense fused Gate+Up+SiLU*mul + Down, or MoE expert routing
                 match &layer.ffn {
+                    FfnKind::Dense(d) if self.arch_variant.ffn_gelu => {
+                        // GPT-2 non-gated MLP (see forward()): up GEMV → bias
+                        // → GELU → down GEMV → bias → residual add. `gate`
+                        // carries the activation between the two GEMVs.
+                        self.gpu_gemv(scratch, &d.up.buf, gate, d.up.rows, d.up.cols, d.up.blocks, d.up.fmt)?;
+                        if let Some(ref b) = layer.ffn_up_bias { self.gpu_add_into(gate, b)?; }
+                        self.gpt2_gelu(gate, d.up.rows)?;
+
+                        // [10] Down projection + bias + residual. Mirrors the
+                        // existing dense arm rather than the fused residual
+                        // add, because `ffn_down.bias` has to land between the
+                        // GEMV and the accumulate.
+                        let scratch2 = &mut *scratch_ptr;
+                        self.gpu_gemv(gate, &d.down.buf, scratch2, d.down.rows, d.down.cols, d.down.blocks, d.down.fmt)?;
+                        if let Some(ref b) = layer.ffn_down_bias { self.gpu_add_into(scratch2, b)?; }
+                        self.gpu_add_into(hidden, scratch2)?;
+                    }
                     FfnKind::Dense(d) => {
                         let fused_result = self.gpu_fused_gate_up(
                             scratch, &d.gate.buf, &d.up.buf, gate,
@@ -13292,7 +13949,11 @@ impl LlamaGpuModel {
         unsafe {
             let hidden = &mut *hidden_ptr;
             let scratch = &mut *scratch_ptr;
-            self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            if self.arch_variant.use_layer_norm {
+                self.gpt2_ln(hidden, &self.norm, self.output_norm_bias.as_ref(), scratch)?;
+            } else {
+                self.gpu_rms_norm_into(hidden, &self.norm, scratch)?;
+            }
             self.gpu_lm_head(scratch, &*lm_head_ptr, &mut *logits_ptr, self.spec.vocab_size, self.spec.hidden_size)?;
             if self.arch_variant.final_logit_softcap > 0.0 {
                 self.gpu_softcap_inplace(&mut *logits_ptr, self.arch_variant.final_logit_softcap)?;
@@ -13309,7 +13970,10 @@ impl LlamaGpuModel {
     /// Widest FFN intermediate across all dense layers (0 if none).
     fn max_dense_inter(&self) -> usize {
         self.layers.iter().filter_map(|l| match &l.ffn {
-            FfnKind::Dense(d) => Some(d.gate.rows),
+            // `.max(d.up.rows)` — the GPT-2 arm has no gate tensor, so its
+            // `gate` is a 0-row stub and reading `gate.rows` alone would
+            // under-report the buffer the FFN actually needs.
+            FfnKind::Dense(d) => Some(d.gate.rows.max(d.up.rows)),
             _ => None,
         }).max().unwrap_or(0)
     }
@@ -13346,6 +14010,25 @@ impl LlamaGpuModel {
         // would otherwise fall through the loop below and report eligible.
         if self.qwen35moe.is_some() { return Some("qwen35moe owns its own forward".into()); }
         if self.layers.is_empty() { return Some("no generic layers".into()); }
+        // GPT-2 family: affine LayerNorm + tanh-GELU + absolute positions.
+        // The batched chunker re-implements the layer graph in column-major
+        // form and hardcodes RMSNorm/SwiGLU/RoPE — running it here would be
+        // silently wrong, so reject to the per-token `forward()`, which is
+        // the path that actually branches on these flags.
+        if self.arch_variant.use_layer_norm || self.arch_variant.ffn_gelu
+            || !self.arch_variant.use_rope
+        {
+            return Some("GPT-2-style block (LayerNorm/GELU/absolute positions)".into());
+        }
+        // INT8/INT4 KV: `gpu_attn_decode_q8/q4` take a single 1-element `pos`
+        // and have no per-column variant (the batched chunker rops/stores one
+        // column at a time and would need a `_v` store/attn pair that the
+        // quant kernels don't ship). Reject to the per-token `forward()`,
+        // which IS wired for quant — rather than silently indexing the empty
+        // f32 cache vecs this branch would otherwise reach.
+        if self.kv_q8 || self.kv_q4 {
+            return Some("int8/int4 KV — batched prefill not wired for quant cache".into());
+        }
         // Recurrent state present => hybrid model, not handled here.
         if !self.conv_state.is_empty() || !self.ssm_state.is_empty() {
             return Some("recurrent (conv/ssm) state present".into());
@@ -13506,6 +14189,16 @@ impl LlamaGpuModel {
                  (pass `-c N` ≥ {} to extend, or shorten the prompt)",
                 pos0 + n, self.max_seq_len, pos0 + n)));
         }
+        // INT8/INT4 KV: this chunker only stores into the f32/f16 cache vecs —
+        // with quant KV those are 1-element stubs, so reaching the store below
+        // would read past the allocation instead of failing. The eligibility
+        // gate is `prefill_batch_reject_reason`; this is the backstop for any
+        // caller that skips it.
+        if self.kv_q8 || self.kv_q4 {
+            return Err(InfernixError::BackendError(
+                "batched prefill is not wired for int8/int4 KV cache — \
+                 caller must check prefill_batch_reject_reason() first".into()));
+        }
         self.ensure_prefill_batch()?;
 
         let hidden_dim = self.spec.hidden_size;
@@ -13530,8 +14223,6 @@ impl LlamaGpuModel {
         let kv_dim = self.kv_dim;
         let freq_base = self.spec.rope_theta;
         let kv_f16 = self.kv_f16;
-        let kv_q8 = self.kv_q8;
-        let kv_q4 = self.kv_q4;
         let q_rows = num_heads * head_dim;
         let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
 
@@ -13927,6 +14618,21 @@ impl LlamaGpuModel {
         // Empty layers vec would ALSO fall through — guard defensively for
         // any future arch that leaves `layers` empty like qwen35moe does.
         if self.layers.is_empty() { return false; }
+        // GPT-2 family: affine LayerNorm + tanh-GELU + absolute positions.
+        // The n2 recipe captures one SwiGLU/RMSNorm/RoPE sequence for every
+        // layer; this arch computes all three differently, so it must run
+        // two independent `forward_decode` calls instead.
+        if self.arch_variant.use_layer_norm || self.arch_variant.ffn_gelu
+            || !self.arch_variant.use_rope
+        {
+            return false;
+        }
+        // INT8/INT4 KV: the n2 attention uses `gpu_attn_decode_graph`, which
+        // reads the f32 cache. Quant caches have no graph/n2 attn variant, so
+        // letting this through would index the empty f32 Vec and panic (or
+        // worse, read a 1-element stub). Fall back to two generic
+        // `forward_decode` calls, which are wired for quant.
+        if self.kv_q8 || self.kv_q4 { return false; }
         // NEW-010: the n=2 batched path bakes a single attention+RoPE+logits
         // recipe into its captured sequence. Any model with softcapped
         // attention, a final-logit softcap, embedding scaling (Gemma family),
@@ -13990,6 +14696,15 @@ impl LlamaGpuModel {
         debug_assert!(self.n2_batched_eligible(),
             "forward_decode_n2_batched called on ineligible model — caller must check n2_batched_eligible()");
 
+        // INT8/INT4 KV backstop — same class as forward_prefill_chunk's. The
+        // attention here goes through gpu_attn_decode_graph, which reads the
+        // f32 cache; with quant KV those Vecs are 1-element stubs.
+        if self.kv_q8 || self.kv_q4 {
+            return Err(InfernixError::BackendError(
+                "n=2 batched decode is not wired for int8/int4 KV cache — \
+                 caller must check n2_batched_eligible() first".into()));
+        }
+
         // WP-05 bounds check — both pos and pos+1 must fit in the KV cache.
         if pos + 1 >= self.max_seq_len {
             return Err(InfernixError::BackendError(format!(
@@ -14018,8 +14733,6 @@ impl LlamaGpuModel {
         let logits_ptr     = &mut self.logits_buf       as *mut CudaSlice<f32>;
         let lm_head_ptr    = &self.lm_head              as *const CudaSlice<half::f16>;
         let kv_f16 = self.kv_f16;
-        let kv_q8 = self.kv_q8;
-        let kv_q4 = self.kv_q4;
         let k_cache_ptr     = &mut self.k_cache          as *mut Vec<CudaSlice<f32>>;
         let v_cache_ptr     = &mut self.v_cache          as *mut Vec<CudaSlice<f32>>;
         let k_cache_f16_ptr = &mut self.k_cache_f16      as *mut Vec<CudaSlice<half::f16>>;
@@ -14364,7 +15077,14 @@ impl LlamaGpuModel {
         }
         let pos_host = [pos as i32];
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
-            .map_err(|e| InfernixError::BackendError(e))?;
+            .map_err(|e| InfernixError::BackendError(format!("pos htod: {e}")))?;
+        // Grow the paged block table for this position BEFORE the forward.
+        // `forward()` covers prefill (it calls paged_prepare itself); this is
+        // the decode entry, and without it a decode token that crosses a block
+        // boundary reads a table entry the allocator never handed out. Host-side
+        // bookkeeping + one h2d copy — cheap, and it must NOT live inside
+        // `forward_decode`, which is captured into a CUDA graph.
+        self.paged_prepare(pos)?;
         run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
         self.forward_decode()
     }
@@ -14503,6 +15223,13 @@ impl LlamaGpuModel {
         let pos_host = [pos as i32];
         self.ctx.memcpy_htod_i32(&pos_host, &mut self.pos_buf)
             .map_err(|e| InfernixError::BackendError(e))?;
+
+        // Step 2b: paged-KV block table. Must be OUTSIDE the capture region —
+        // it is host bookkeeping plus one h2d copy — and must run before every
+        // replay, because the replayed kernels index `block_table[pos/bs]` and
+        // a decode token that crosses a block boundary needs a block the
+        // allocator has not handed out yet.
+        self.paged_prepare(pos)?;
 
         // Step 3: Forward — use graph if captured, otherwise warmup + capture
         if self.graph_captured {

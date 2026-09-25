@@ -23,6 +23,7 @@ pub mod models;
 pub mod pipeline;
 pub mod llama;
 pub mod llama_cuda;
+pub mod gpt2_gpu;
 pub mod arch_registry;
 pub mod mitm;
 pub mod llama_safetensors;
