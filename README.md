@@ -89,8 +89,15 @@ useful.
 | **Falcon-H1-0.5B** | Mamba2 Hybrid | **552.8** | ~776 | **71%** |
 | **Qwen2.5-0.5B** | Dense | **297.1** | ~1200 | 25% |
 | **OLMoE-1B-7B** | Sparse MoE (8/64) | **191.7** | ~480 | 40% |
+| **Ornith-1.5-35B** | Sparse MoE (8/256) hybrid | **60.3** | ~133 | 45% |
 
 All numbers measured on a stock RTX 4060 (272 GB/s BW, 24 SMs, sm_89). Bit-identical greedy output to the reference (`infernix run … --temp 0` matches `llama-cli --temp 0` token-for-token where validated).
+
+**Ornith-1.5-35B (Q4_K_M, 21.7 GB)** runs on the VRAM hot-expert cache —
+`INX_GPUEXPERT=1 INX_PROF=1 ./inx bench <model> -p 64 -n 4 -c 8192`:
+pp64 prefill **64.0 tok/s**, decode **60.3 tok/s** (16.6 ms/tok graph, 75.4%
+cache hit, 4294 MB expert pool) vs **33.5 tok/s** without the cache — a
+**1.8× decode speedup**, measured at 45% of the 133 tok/s DRAM ceiling.
 
 ## 🎯 Goals
 
@@ -148,6 +155,7 @@ infernix-py        ←  optional Python bindings (feature-gated)
 
 [![Llama](https://img.shields.io/badge/Llama_1%2F2%2F3%2F3.x-✓-success)](#)
 [![Qwen](https://img.shields.io/badge/Qwen2%2F2.5%2F3-✓-success)](#)
+[![Qwen3-5 MoE](https://img.shields.io/badge/Qwen3--5_MoE_Ornith-✓-success)](#)
 [![Mistral](https://img.shields.io/badge/Mistral%2FTinyLlama%2FVicuna-✓-success)](#)
 [![OLMoE](https://img.shields.io/badge/OLMoE_MoE-✓-success)](#)
 [![Falcon-H1](https://img.shields.io/badge/Falcon--H1_Mamba2_hybrid-✓-success)](#)
@@ -263,6 +271,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] **P2.2 Batched forward path** — multi-token Q/K/V/O/FFN in one launch
 - [ ] **P2.3 N-gram speculative decode** — break BW ceiling toward 800+ tok/s
 - [ ] **P2.4 Batched prefill** (T-PrefBatch) — real `pp{N}` parity with llama-bench
+- [x] **VRAM hot-expert cache** (`INX_GPUEXPERT=1`) — top-k routed experts in VRAM, LRU slots; Ornith-1.5-35B decode **33.5 → 60.3 tok/s** (1.8×, arch-agnostic)
 
 ### Phase 3 — KV + attention (PENDING)
 - [ ] KV cache `q8_0` / `q4_0` quantization (`-ctk q8_0 -ctv q8_0`)
