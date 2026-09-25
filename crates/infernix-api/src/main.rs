@@ -739,6 +739,12 @@ enum Commands {
         // ctx_size is provided by ModelLoadArgs (-c / --ctx-size).
         #[command(flatten)]
         load: ModelLoadArgs,
+
+        /// Speculative decoding — `draft-mtp` adds a decode pass that drafts
+        /// with the model's NextN head and verifies the batch, so the report
+        /// shows what MTP actually earns against plain decode.
+        #[command(flatten)]
+        speculative: SpeculativeArgs,
     },
 
     /// Write default config file
@@ -1278,6 +1284,27 @@ async fn main() -> Result<()> {
                     infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?;
                 let arch = gguf.architecture().to_string();
 
+                // MTP (NextN) speculative drafter — `--spec-type draft-mtp`.
+                // `serve` gets this from the turbo backend's load_model; the
+                // REPL builds LlamaGpuModel itself, so it has to ask for the
+                // weights here or the flag silently does nothing.
+                let want_mtp = std::env::var("INFERNIX_SPEC_TYPE")
+                    .map(|s| s.split(',').any(|t| t.trim() == "draft-mtp"))
+                    .unwrap_or(false);
+                if want_mtp {
+                    match gpu_model.load_mtp_from_gguf(&gguf) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[MTP] NextN drafter loaded (depth={}) — --spec-type draft-mtp",
+                                gpu_model.mtp.as_ref().map(|m| m.depth).unwrap_or(0)
+                            );
+                        }
+                        Err(e) => eprintln!(
+                            "[MTP] --spec-type draft-mtp unavailable: {e} — plain decode"
+                        ),
+                    }
+                }
+
                 // Interactive chat loop
                 //
                 // Multi-turn conversation state. Every iteration used to rebuild
@@ -1669,6 +1696,17 @@ async fn main() -> Result<()> {
                     let use_spec = std::env::var("INFERNIX_SPEC").is_ok()
                         && gpu_model.spec.architecture != "falcon-h1"
                         && grammar_backend.is_none();
+                    // MTP (NextN) drafting is a DIFFERENT mechanism from the
+                    // n-gram cache above: the model drafts with its own NextN
+                    // head and verifies the draft batch in one weight sweep.
+                    // It is on whenever the drafter loaded, and it runs after
+                    // every plain step below. Greedy only — verification is
+                    // argmax-compare, which is lossless for greedy and would
+                    // silently change a sampling distribution; and off under
+                    // grammar constraints, exactly like the n-gram path.
+                    let use_mtp = gpu_model.mtp_loaded() && greedy && grammar_backend.is_none();
+                    // eos_ids for the MTP step: same set `hit_eos` checks.
+                    let eos_ids: Vec<u32> = stop_ids.iter().copied().collect();
                     // 2-gram cache: (prev_token, current_token) → most-likely-next.
                     // Sharper key than 1-gram → better acceptance.
                     // 1-gram fallback when we don't have 2 history tokens yet.
@@ -1903,6 +1941,63 @@ async fn main() -> Result<()> {
                                 }
                             }
                             pos += 1;
+                            // ── MTP (NextN) speculative step ──
+                            // `pos` now indexes the slot the token just pushed
+                            // will occupy, and that token has NOT been
+                            // forwarded yet — precisely the state
+                            // `generate_sampled_stop` (serve) leaves behind
+                            // before it calls the drafter, so the same step
+                            // runs here with the same bookkeeping: push every
+                            // accepted draft plus the corrective token, then
+                            // advance `pos` by that many and let the loop top
+                            // forward the last one.
+                            if use_mtp {
+                                match gpu_model.mtp_step(&tokens, pos, &eos_ids) {
+                                    Ok(Some(out)) if !out.is_empty() => {
+                                        let mut stop_here = false;
+                                        let mut took = 0usize;
+                                        for t in out {
+                                            // Context budget: never push past
+                                            // the loop's own `target_end`.
+                                            if pos + 1 + took >= target_end {
+                                                stop_here = true;
+                                                break;
+                                            }
+                                            if hit_eos(&tokens, t) {
+                                                stop_here = true;
+                                                break;
+                                            }
+                                            let prev_tok = *tokens.last().unwrap();
+                                            let pp = if tokens.len() >= 2 {
+                                                Some(tokens[tokens.len() - 2])
+                                            } else {
+                                                None
+                                            };
+                                            tokens.push(t);
+                                            took += 1;
+                                            if use_spec {
+                                                ngram1.insert(prev_tok, t);
+                                                if let Some(pp) = pp {
+                                                    ngram2.insert((pp, prev_tok), t);
+                                                }
+                                            }
+                                            print!("{}", tokenizer.decode(&[t]).unwrap_or_default());
+                                            tok_since_flush += 1;
+                                            flush_now(&mut stdout, &mut tok_since_flush, false)?;
+                                            if hit_reverse(&tokens) {
+                                                stop_here = true;
+                                                break;
+                                            }
+                                        }
+                                        pos += took;
+                                        if stop_here {
+                                            break;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => eprintln!("[MTP] step failed: {e}"),
+                                }
+                            }
                         }
                     }
                     // Record the assistant reply in the conversation so the next
@@ -1970,6 +2065,28 @@ async fn main() -> Result<()> {
                             (spec_accepts as f64 / denom as f64) * 100.0,
                             (spec_accepts + spec_attempts) as f64 / spec_attempts as f64);
                     }
+                    // MTP report — printed whenever a drafter was resident,
+                    // even if the adaptive gate paused it mid-run (0 rounds
+                    // would otherwise look like a silent no-op).
+                    if let Some((drafted, accepted, steps)) = gpu_model.mtp_counters() {
+                        let per_round = if steps > 0 {
+                            accepted as f64 / steps as f64
+                        } else {
+                            0.0
+                        };
+                        eprintln!(
+                            "  [MTP] rounds={} drafted={} accepted={} accepted/round={:.2}{}",
+                            steps,
+                            drafted,
+                            accepted,
+                            per_round,
+                            if gpu_model.mtp_gate_paused {
+                                " (gate PAUSED — drafter earning <0.35 tokens/round)"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                     let elapsed = start.elapsed().as_secs_f64();
                     let generated = tokens.len() - token_ids.len();
                     if generated > 0 {
@@ -2032,8 +2149,13 @@ async fn main() -> Result<()> {
             repetitions: _,
             output: _,
             load,
+            speculative,
         } => {
             let ctx_size = load.ctx_size;
+            // Speculative knobs (`--spec-type draft-mtp`) reach bench_gpu
+            // through INFERNIX_SPEC_TYPE — same channel `serve` uses, so the
+            // bench measures the flag the server would run.
+            export_speculative_env(&speculative);
             // Full env propagation — pulls in every llama.cpp / vLLM-compat
             // knob the bench can see (ctx_size, kv-cache type, gpu_mem_util,
             // tensor split, etc.). Replaces the old single-flag setter.
@@ -2356,6 +2478,8 @@ async fn main() -> Result<()> {
                         // step; and there is no device memory to report.
                         first_decode_ms: ttft,
                         vram_mb: 0,
+                        mtp_decode: None,
+                        mtp_counters: None,
                     }
                 };
 
@@ -2394,6 +2518,14 @@ async fn main() -> Result<()> {
                     "  FA-3 / WMMA     : NOT wired  (tensor-core attn pending — task #2 T-FA)"
                 );
                 println!("  Spec decode (n2): wired (INFERNIX_SPEC=1; n-gram draft, batched FFN when Q4_K-uniform)");
+                println!(
+                    "  MTP (NextN)     : {}",
+                    if result.mtp_decode.is_some() {
+                        "measured  (--spec-type draft-mtp)"
+                    } else {
+                        "off  (pass --spec-type draft-mtp to measure)"
+                    }
+                );
                 println!("  CUDA Graphs     : wired (always-on for decode forward)");
                 println!();
 
@@ -2465,9 +2597,47 @@ async fn main() -> Result<()> {
                         pct(rr.tps())
                     );
                 }
+                // Row 4 only exists when a drafter loaded. Tok/s here is
+                // tokens/wall (a round emits several), so it is directly
+                // comparable with decode_raw even though mean_ms is amortized.
+                if let Some(mt) = &result.mtp_decode {
+                    println!(
+                        "  {:<28} {:>9.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9}",
+                        format!("tg{seq_len} mtp_decode  (draft)"),
+                        mt.tps(),
+                        mt.mean_ms,
+                        mt.stddev_ms,
+                        mt.p95_ms,
+                        mt.p99_ms,
+                        pct(mt.tps())
+                    );
+                }
+                if let Some((drafted, accepted, rounds)) = result.mtp_counters {
+                    let acc = if drafted > 0 {
+                        100.0 * accepted as f64 / drafted as f64
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "    └ NextN: {} rounds, {} drafted, {} accepted ({:.1}% accept, {:.2} tok/round)",
+                        rounds,
+                        drafted,
+                        accepted,
+                        acc,
+                        if rounds > 0 {
+                            accepted as f64 / rounds as f64
+                        } else {
+                            0.0
+                        }
+                    );
+                }
                 println!();
                 if ceiling_tps > 0.0 {
-                    let best = result.graph_raw.tps().max(result.decode_raw.tps());
+                    let best = result
+                        .graph_raw
+                        .tps()
+                        .max(result.decode_raw.tps())
+                        .max(result.mtp_decode.as_ref().map(|s| s.tps()).unwrap_or(0.0));
                     let gap = ceiling_tps - best;
                     println!("  Gap to memory-bound ceiling: {:.0} tok/s left on the table  ({:.0}% of ceiling)",
                         gap, 100.0 * best / ceiling_tps);
@@ -3327,6 +3497,13 @@ struct BenchResult {
     /// function. Sampling it in the caller read the idle desktop baseline,
     /// because `model` is dropped when `bench_gpu` returns.
     vram_mb: u64,
+    /// MTP (NextN) decode pass — `Some` only when `--spec-type draft-mtp`
+    /// loaded a drafter. Left `None` for every ordinary bench so the
+    /// three-pass report is byte-for-byte what it always was.
+    mtp_decode: Option<LatencyStats>,
+    /// `(drafted, accepted, rounds)` from that pass — the acceptance numbers
+    /// that say whether the speedup (or slowdown) is real.
+    mtp_counters: Option<(u64, u64, u64)>,
 }
 
 /// Device memory currently in use, in MB. `None` if the query is unavailable.
@@ -3352,6 +3529,26 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     let mut model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(gguf, 0)?;
     model.debug = false;
     let _ = model.spec.hidden_size;
+
+    // ── MTP (NextN) drafter — `--spec-type draft-mtp`. Loaded through the
+    //    same channel and the same call the turbo backend uses for `serve`,
+    //    so PASS 4 below measures the flag a server operator would actually
+    //    pass. A GGUF without nextn.* tensors falls back to plain decode with
+    //    a line — never an error, exactly like serve. ──
+    let want_mtp = std::env::var("INFERNIX_SPEC_TYPE")
+        .map(|s| s.split(',').any(|t| t.trim() == "draft-mtp"))
+        .unwrap_or(false);
+    if want_mtp {
+        match model.load_mtp_from_gguf(gguf) {
+            Ok(()) => eprintln!(
+                "  mtp: NextN drafter loaded (depth={})",
+                model.mtp.as_ref().map(|m| m.depth).unwrap_or(0)
+            ),
+            Err(e) => {
+                eprintln!("  mtp: --spec-type draft-mtp unavailable: {e} — MTP pass skipped");
+            }
+        }
+    }
 
     // ── PREFILL (pp) — feed n_prompt tokens through the real prefill path and
     //    time it. llama-bench's pp{N} is wall-clock over the whole prompt, so
@@ -3520,6 +3717,95 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
         decode_real.n
     );
 
+    // ── PASS 4: mtp_decode — the loop `serve`/`run` actually run when
+    //    `--spec-type draft-mtp` is on: prefill, then plain step → NextN
+    //    draft → batched verify → push accepted. Prefill comes FIRST because
+    //    it is what WARMS the NextN module's KV over the prompt; without the
+    //    warm the drafter attends over a single token and every acceptance
+    //    number below would be fiction.
+    //
+    //    A round emits 1..depth+1 tokens, so latency is recorded per EMITTED
+    //    token (round time / tokens that round produced) — the same
+    //    amortization the pp chunk sampler uses. The pass (and its two
+    //    report fields) stays `None` when no drafter loaded, so a model
+    //    without nextn.* tensors keeps the original three-pass report. ──
+    let mut mtp_decode: Option<LatencyStats> = None;
+    let mut mtp_counters: Option<(u64, u64, u64)> = None;
+    if model.mtp_loaded() {
+        let drafted0 = model.mtp_stats_drafted;
+        let accepted0 = model.mtp_stats_accepted;
+        let prompt: Vec<u32> = (0..n_prompt.max(1)).map(|i| (i % 256) as u32 + 1).collect();
+        model.prefill_prompt(&prompt, 0)?;
+        model.sync_gpu()?;
+        let mut seq = prompt;
+        let mut pos = seq.len();
+        // First generated token comes from the prefill logits, exactly as in
+        // `generate_sampled_stop` — `pos` stays at the slot it will occupy.
+        seq.push(model.gpu_argmax()?);
+        let mut rounds = 0u64;
+        let mut emitted = 1usize;
+        let mut samples: Vec<f64> = Vec::with_capacity(n);
+        while emitted < n {
+            let t0 = std::time::Instant::now();
+            model.embed_and_forward_graph(*seq.last().unwrap(), pos)?;
+            model.sync_gpu()?;
+            let next = model.gpu_argmax()?;
+            seq.push(next);
+            pos += 1;
+            let mut step_emitted = 1usize;
+            match model.mtp_step(&seq, pos, &[]) {
+                Ok(Some(out)) if !out.is_empty() => {
+                    rounds += 1;
+                    for t in out {
+                        seq.push(t);
+                        pos += 1;
+                        step_emitted += 1;
+                        if emitted + step_emitted >= n {
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // Drafting state may be half-settled after a verify
+                    // error — stop rather than report a pass that mixed
+                    // MTP and plain steps.
+                    eprintln!("  mtp: step failed, ending pass early: {e}");
+                    break;
+                }
+            }
+            model.sync_gpu()?;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let per_tok = dt_ms / step_emitted as f64;
+            for _ in 0..step_emitted {
+                samples.push(per_tok);
+            }
+            emitted += step_emitted;
+        }
+        if samples.len() >= 4 {
+            mtp_decode = Some(LatencyStats::from_samples(samples));
+            mtp_counters = Some((
+                model.mtp_stats_drafted - drafted0,
+                model.mtp_stats_accepted - accepted0,
+                rounds,
+            ));
+            if let (Some(s), Some((d, a, r))) = (mtp_decode.as_ref(), mtp_counters) {
+                eprintln!(
+                    "  mtp_decode: {:.2} ms/tok, {:.1} tok/s  (p50={:.2} p95={:.2} p99={:.2} ms, rounds={} drafted={} accepted={} acc/round={:.2})",
+                    s.mean_ms,
+                    s.tps(),
+                    s.p50_ms,
+                    s.p95_ms,
+                    s.p99_ms,
+                    r,
+                    d,
+                    a,
+                    if r > 0 { a as f64 / r as f64 } else { 0.0 }
+                );
+            }
+        }
+    }
+
     // Sampled here, with `model` still resident. `model` is a local and is
     // dropped when this function returns, so the caller's identical query used
     // to read the idle desktop baseline (630 MB) instead of this process.
@@ -3534,6 +3820,8 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
         ttft_ms,
         first_decode_ms,
         vram_mb,
+        mtp_decode,
+        mtp_counters,
     })
 }
 
