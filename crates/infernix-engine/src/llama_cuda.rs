@@ -9813,34 +9813,67 @@ impl LlamaGpuModel {
             if prof {
                 PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-        } else if use_pool {
-            crate::cpu_moe::cpu_gemv_multi_pool(
-                fmt_gate, &routed.gate.data, gate_stride, &experts,
-                &x_q8k, 0, cols, inter, &mut gate_all);
-            crate::cpu_moe::cpu_gemv_multi_pool(
-                fmt_up, &routed.up.data, up_stride, &experts,
-                &x_q8k, 0, cols, inter, &mut up_all);
-            crate::cpu_moe::swiglu_quantize_all_pool(
-                &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
-            crate::cpu_moe::cpu_gemv_multi_pool(
-                fmt_down, &routed.down.data, down_stride, &experts,
-                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
         } else {
-            crate::cpu_moe::cpu_gemv_multi(
-                fmt_gate, &routed.gate.data, gate_stride, &experts,
-                &x_q8k, 0, cols, inter, &mut gate_all);
-            crate::cpu_moe::cpu_gemv_multi(
-                fmt_up, &routed.up.data, up_stride, &experts,
-                &x_q8k, 0, cols, inter, &mut up_all);
-            gate_all.par_chunks_mut(inter)
-                .zip(up_all.par_chunks(inter))
-                .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
-                .for_each(|((g, u), q)| {
-                    crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
-                });
-            crate::cpu_moe::cpu_gemv_multi(
-                fmt_down, &routed.down.data, down_stride, &experts,
-                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+            // Phase timers run on every dispatch backend (repacked / spin-pool
+            // / plain rayon) so `INX_PROF` always prints the gate/up/swiglu/down
+            // split — the 18 ms CPU-expert bucket is opaque without them.
+            let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
+            if use_pool {
+                crate::cpu_moe::cpu_gemv_multi_pool(
+                    fmt_gate, &routed.gate.data, gate_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut gate_all);
+            } else {
+                crate::cpu_moe::cpu_gemv_multi(
+                    fmt_gate, &routed.gate.data, gate_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut gate_all);
+            }
+            let tg1 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            if use_pool {
+                crate::cpu_moe::cpu_gemv_multi_pool(
+                    fmt_up, &routed.up.data, up_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut up_all);
+            } else {
+                crate::cpu_moe::cpu_gemv_multi(
+                    fmt_up, &routed.up.data, up_stride, &experts,
+                    &x_q8k, 0, cols, inter, &mut up_all);
+            }
+            let tg2 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            if use_pool {
+                crate::cpu_moe::swiglu_quantize_all_pool(
+                    &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
+            } else {
+                gate_all.par_chunks_mut(inter)
+                    .zip(up_all.par_chunks(inter))
+                    .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
+                    .for_each(|((g, u), q)| {
+                        crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
+                    });
+            }
+            let tg3 = if prof {
+                let t = std::time::Instant::now();
+                PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+                Some(t)
+            } else { None };
+            if use_pool {
+                crate::cpu_moe::cpu_gemv_multi_pool(
+                    fmt_down, &routed.down.data, down_stride, &experts,
+                    &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+            } else {
+                crate::cpu_moe::cpu_gemv_multi(
+                    fmt_down, &routed.down.data, down_stride, &experts,
+                    &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
+            }
+            if prof {
+                PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
 
         // Weighted accumulation (cheap: n_used x hidden_dim mul-adds).
@@ -16196,6 +16229,49 @@ impl LlamaGpuModel {
             }
         }
         Ok(Some(out))
+    }
+
+    /// MTP (NextN) speculative step for callers that drive their OWN decode
+    /// loop — `inx run`'s REPL loop and `inx bench`'s decode passes cannot use
+    /// `generate_sampled_stop`, because they own the sampler, the stop-string
+    /// window and the streaming flush.
+    ///
+    /// Contract, identical to the call site inside `generate_sampled_stop`:
+    /// the caller has just pushed `tokens.last()` WITHOUT forwarding it, and
+    /// `pos` is the position that token occupies. On `Ok(Some(out))` the
+    /// caller pushes every token of `out` and advances `pos` by `out.len()` —
+    /// the KV and position state are already settled for that prefix. `out`
+    /// always ends with a corrective token (the target's own next token), so
+    /// a fully-rejected draft still yields one usable token. `Ok(None)` — no
+    /// drafter loaded, adaptive gate paused, or verify failed — means "run the
+    /// plain step"; the state is untouched in that case.
+    ///
+    /// Verification is argmax-based (greedy, lossless), so callers that
+    /// sample must not call it — the same `is_greedy()` condition
+    /// `generate_sampled_stop` applies itself.
+    pub fn mtp_step(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        eos_ids: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        if self.mtp.is_none() || !self.mtp_verify_enabled || self.mtp_gate_paused {
+            return Ok(None);
+        }
+        self.mtp_speculative_step(tokens, pos, eos_ids)
+    }
+
+    /// Whether a NextN drafter is resident (loaded via `load_mtp_from_gguf`).
+    pub fn mtp_loaded(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// `(drafted, accepted, rounds)` counters for the resident drafter, for
+    /// the `[MTP]` summary lines `inx run` / `inx bench` print. `None` when
+    /// no drafter is loaded (as opposed to "loaded but idle").
+    pub fn mtp_counters(&self) -> Option<(u64, u64, u64)> {
+        let m = self.mtp.as_ref()?;
+        Some((self.mtp_stats_drafted, self.mtp_stats_accepted, m.stats.total_steps))
     }
 
     /// Warm the MTP module's KV cache over the prompt: replay every captured
