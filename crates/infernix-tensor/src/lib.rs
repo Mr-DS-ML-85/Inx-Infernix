@@ -10,6 +10,12 @@ pub mod storage;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 
+/// GPT-2-family kernels (LayerNorm / GELU / absolute position embeddings).
+/// Separate compilation unit from [`cuda`] — nothing in the original module is
+/// touched to add or change a kernel here.
+#[cfg(feature = "cuda")]
+pub mod cuda_gpt2;
+
 #[cfg(feature = "cuda")]
 pub mod kernel_dispatch;
 

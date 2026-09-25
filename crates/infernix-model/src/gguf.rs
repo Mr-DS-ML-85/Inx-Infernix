@@ -418,7 +418,8 @@ impl GgufReader {
             DType::IQ2_XXS | DType::IQ2_XS | DType::IQ2_S => CpuStorage::from_iq2(raw, info.n_elements),
             DType::IQ3_XXS | DType::IQ3_S => CpuStorage::from_iq3(raw, info.n_elements),
             DType::IQ1_S => CpuStorage::from_iq1(raw, info.n_elements),
-            DType::IQ4_NL | DType::IQ4_XS => CpuStorage::from_iq4(raw, info.n_elements),
+            DType::IQ4_NL => CpuStorage::from_iq4_nl(raw, info.n_elements),
+            DType::IQ4_XS => CpuStorage::from_iq4_xs(raw, info.n_elements),
             _ => {
                 return Err(InfernixError::GgufParseError(
                     format!("Unsupported dtype for tensor {name}: {:?}", info.dtype)

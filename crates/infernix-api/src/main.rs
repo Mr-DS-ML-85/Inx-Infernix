@@ -196,8 +196,11 @@ struct ModelLoadArgs {
     /// costs ~1% decode and ~5% prefill, because at moderate context the KV is
     /// only a low single-digit percentage of per-token traffic. It is also not
     /// lossless: f16 reproduces f32 exactly on this model, int8 does not.
-    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "int4"], default_value = "f16")]
-    kv_type: String,
+    /// When set, this is the single source of truth for the KV element type
+    /// and overrides `--cache-type-k`. When absent, the KV type is derived
+    /// from `--cache-type-k` (llama.cpp style), defaulting to `f16`.
+    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "int4"])]
+    kv_type: Option<String>,
 
     /// PagedAttention KV cache (vLLM-style block table indirection).
     ///
@@ -414,21 +417,6 @@ impl ModelLoadArgs {
             self.gpu_memory_utilization.to_string(),
         );
 
-        match self.cache_type_k.to_lowercase().as_str() {
-            "f16" | "bf16" => std::env::set_var("INFERNIX_KV_F16", "1"),
-            "q8_0" | "q4_0" | "q4_k" => {
-                std::env::set_var("INFERNIX_KV_QUANT_K", self.cache_type_k.clone())
-            }
-            _ => {}
-        }
-        match self.cache_type_v.to_lowercase().as_str() {
-            "f16" | "bf16" => std::env::set_var("INFERNIX_KV_F16", "1"),
-            "q8_0" | "q4_0" | "q4_k" => {
-                std::env::set_var("INFERNIX_KV_QUANT_V", self.cache_type_v.clone())
-            }
-            _ => {}
-        }
-
         let mmap_on = self.mmap && !self.no_mmap;
         std::env::set_var("INFERNIX_MMAP", if mmap_on { "1" } else { "0" });
 
@@ -446,16 +434,55 @@ impl ModelLoadArgs {
             std::env::set_var("HF_TOKEN", t);
         }
 
-        match self.kv_type.as_str() {
+        // ── Single source of truth for the KV element type ────────────────
+        // Precedence: explicit --kv-type > --cache-type-k mapping > f16.
+        // All KV env vars are derived from this one value so the engine
+        // never sees contradictory F16/Q8/Q4 signals (the old code set
+        // cache-type vars first, then the kv-type match unconditionally
+        // overwrote them — `--cache-type-k q8_0` was silently ignored).
+        let effective_kv = self.effective_kv_type();
+        if let Some(kv) = &self.kv_type {
+            if let Some(mapped) = cache_type_to_kv(&self.cache_type_k) {
+                if mapped != *kv {
+                    eprintln!(
+                        "[kv] note: --kv-type {kv} overrides --cache-type-k {} (would map to {mapped})",
+                        self.cache_type_k
+                    );
+                }
+            }
+        }
+        if self.kv_type.is_none() {
+            if let (Some(k), Some(v)) = (
+                cache_type_to_kv(&self.cache_type_k),
+                cache_type_to_kv(&self.cache_type_v),
+            ) {
+                if k != v {
+                    eprintln!(
+                        "[kv] warning: --cache-type-k {} != --cache-type-v {} — one type is used for both sides; using {k}",
+                        self.cache_type_k, self.cache_type_v
+                    );
+                }
+            }
+        }
+        // Clear quant markers first so f16/f32 never inherit a stale
+        // INFERNIX_KV_QUANT_K/V from the shell (qwen35 treats *presence*
+        // of these vars as "quantization requested").
+        std::env::remove_var("INFERNIX_KV_QUANT_K");
+        std::env::remove_var("INFERNIX_KV_QUANT_V");
+        match effective_kv.as_str() {
             "int4" => {
                 std::env::set_var("INFERNIX_KV_Q4", "1");
                 std::env::set_var("INFERNIX_KV_Q8", "0");
                 std::env::set_var("INFERNIX_KV_F16", "0");
+                std::env::set_var("INFERNIX_KV_QUANT_K", "q4_0");
+                std::env::set_var("INFERNIX_KV_QUANT_V", "q4_0");
             }
             "int8" => {
                 std::env::set_var("INFERNIX_KV_Q4", "0");
                 std::env::set_var("INFERNIX_KV_Q8", "1");
                 std::env::set_var("INFERNIX_KV_F16", "0");
+                std::env::set_var("INFERNIX_KV_QUANT_K", "q8_0");
+                std::env::set_var("INFERNIX_KV_QUANT_V", "q8_0");
             }
             "f32" => {
                 std::env::set_var("INFERNIX_KV_Q4", "0");
@@ -474,29 +501,41 @@ impl ModelLoadArgs {
         }
     }
 
+    /// The one KV element type this run will actually allocate:
+    /// `f32`, `f16`, `int8` or `int4`. Explicit `--kv-type` wins;
+    /// otherwise derived from `--cache-type-k`; default `f16`.
+    fn effective_kv_type(&self) -> String {
+        if let Some(kv) = &self.kv_type {
+            return kv.clone();
+        }
+        match cache_type_to_kv(&self.cache_type_k) {
+            Some(kv) => kv.to_string(),
+            None => {
+                eprintln!(
+                    "[kv] warning: unsupported --cache-type-k '{}' — falling back to f16",
+                    self.cache_type_k
+                );
+                "f16".into()
+            }
+        }
+    }
+
     /// One-line transparency report — print which flags landed on a live
     /// engine path and which are accepted-but-deferred. Keeps users honest
     /// about what they're getting, especially when paying for cloud GPU time.
     fn print_acceptance_report(&self) {
+        let kv_fmt = self.effective_kv_type();
+        let kv_desc = match kv_fmt.as_str() {
+            "int8" => "kv-cache int8 (2x context, ~1% slower, lossy)",
+            "int4" => "kv-cache int4 (4x context, MORE lossy than int8)",
+            "f32" => "kv-cache f32",
+            _ => "kv-cache f16",
+        };
         let live = [
             ("ctx_size", self.ctx_size > 0),
             ("gpu_memory_utilization", true),
-            (
-                "kv-cache f16",
-                self.cache_type_k.eq_ignore_ascii_case("f16"),
-            ),
-            (
-                "kv-type int8 (2x context, ~1% slower, lossy)",
-                self.kv_type == "int8",
-            ),
-            (
-                "kv-type int4 (4x context, MORE lossy than int8)",
-                self.kv_type == "int4",
-            ),
-            ("kv-type f32", self.kv_type == "f32"),
+            (kv_desc, true),
             ("paged-kv (block-table KV)", self.paged_kv),
-            ("turboquant", !self.no_turboquant),
-            ("flash_attn", !self.no_fa),
             ("mmap", self.mmap && !self.no_mmap),
             (
                 "hf_token (HF_TOKEN for gated repos)",
@@ -516,6 +555,24 @@ impl ModelLoadArgs {
                     }
                 ));
             }
+            v.push(
+                "turboquant / --no-turboquant (TurboQuant is NOT wired to the GPU forward — \
+                 both the default and the negation are no-ops on the live path)"
+                    .into(),
+            );
+            v.push(
+                "--flash-attention / --no-flash-attention (FA kernels are not switchable \
+                 via flag; the GPU forward always uses its built-in attention)"
+                    .into(),
+            );
+            v.push(
+                "--moe-stackable / --no-moe-stackable (MoE Stackable is NOT wired to the \
+                 GPU forward)"
+                    .into(),
+            );
+            if self.dflash {
+                v.push("--dflash (engine-level drafter only; not used by the GPU forward)".into());
+            }
             v
         };
 
@@ -529,6 +586,19 @@ impl ModelLoadArgs {
                 ignored.join(", ")
             );
         }
+    }
+}
+
+/// Map a llama.cpp `--cache-type-*` value to the engine's KV element type
+/// (`f32`, `f16`, `int8`, `int4`). Returns `None` for values the GPU
+/// dense path cannot allocate (q5_*, unknown strings).
+fn cache_type_to_kv(ct: &str) -> Option<&'static str> {
+    match ct.to_lowercase().as_str() {
+        "f32" => Some("f32"),
+        "f16" | "bf16" => Some("f16"),
+        "q8_0" => Some("int8"),
+        "q4_0" | "q4_1" | "q4_k" | "iq4_nl" => Some("int4"),
+        _ => None,
     }
 }
 
@@ -1983,12 +2053,16 @@ async fn main() -> Result<()> {
                 let use_gpu = infernix_tensor::cuda::is_cuda_available();
                 let backend = if use_gpu { "GPU (CUDA)" } else { "CPU" };
 
-                // Show effective flags
-                let flags_desc =
-                    format!(
-                    "turboquant={}, flash_attn={}, dflash={}, moe={}, mla={}, ollm={}, kv_bits={}",
-                    !load.no_turboquant, !load.no_fa, load.dflash, !load.no_moe_stackable,
-                    !load.no_mla, load.ollm, load.kv_bits,
+                // Show effective flags. Only values that actually reach the
+                // GPU forward path are printed as "live"; deferred ones are
+                // marked so nobody reports a bench against a flag that did
+                // nothing.
+                let flags_desc = format!(
+                    "kv={}, paged_kv={}, dflash={}, kv_bits={} (turboquant/flash_attn/moe_stackable/mla/ollm: deferred, not wired to GPU forward)",
+                    load.effective_kv_type(),
+                    if load.paged_kv { "on" } else { "off" },
+                    load.dflash,
+                    load.kv_bits,
                 );
 
                 println!("═══════════════════════════════════════════════════");
@@ -2285,19 +2359,21 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                // Decoupled status reports — features that are CLI-flagged but
-                // not yet wired to the live forward path. No tok/s estimates.
+                // Decoupled status reports — what is actually wired to the
+                // live forward path versus accepted-but-deferred. Reads the
+                // exported env so it reflects what the engine just allocated,
+                // not what the CLI flags claim.
                 println!();
                 println!("─── Feature gating (live forward path) ───");
-                let kv_f16 = std::env::var("INFERNIX_KV_F16")
-                    .map(|v| v == "1")
-                    .unwrap_or(false);
+                let kv_fmt = load.effective_kv_type();
+                let paged_on = std::env::var("INFERNIX_PAGED_KV").is_ok_and(|v| v == "1");
                 println!(
-                    "  KV cache fmt    : {}  (set INFERNIX_KV_F16=1 to halve KV BW)",
-                    if kv_f16 {
-                        "f16  (live, halved DRAM)"
-                    } else {
-                        "f32  (default, bit-for-bit)"
+                    "  KV cache fmt    : {}",
+                    match kv_fmt.as_str() {
+                        "f32" => "f32  (bit-for-bit, 4B/elem)",
+                        "int8" => "int8  (2x context vs f16, lossy)",
+                        "int4" => "int4  (4x context vs f16, MORE lossy)",
+                        _ => "f16  (halved DRAM vs f32)",
                     }
                 );
                 println!(
@@ -2307,7 +2383,12 @@ async fn main() -> Result<()> {
                     "  MoE Stackable   : NOT wired  (sparse expert KV pending — task #3 T-Batch)"
                 );
                 println!(
-                    "  PagedAttention  : NOT wired  (block manager pending — task #3 T-Batch)"
+                    "  PagedAttention  : {}",
+                    if paged_on {
+                        "wired  (--paged-kv, block-table indirection)"
+                    } else {
+                        "off  (pass --paged-kv to enable)"
+                    }
                 );
                 println!(
                     "  FA-3 / WMMA     : NOT wired  (tensor-core attn pending — task #2 T-FA)"

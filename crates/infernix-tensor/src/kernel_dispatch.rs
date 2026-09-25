@@ -208,18 +208,27 @@ impl KernelDispatch {
         let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
 
         // ── Always-load kernels (model-agnostic) ──
+        // The inline source travels with each entry: a checked-in `.ptx` is
+        // only a precompiled copy of it, so it is rejected when the two have
+        // drifted and the NVRTC fallback below compiles the current source.
         let always_modules = [
-            ("rms_norm", "rms_norm.ptx"),
-            ("rope", "rope.ptx"),
-            ("elementwise", "elementwise.ptx"),
-            ("flash_attn", "flash_attn.ptx"),
+            ("rms_norm", "rms_norm.ptx", super::cuda::RMS_NORM_KERNEL),
+            ("rope", "rope.ptx", super::cuda::ROPE_KERNEL),
+            ("elementwise", "elementwise.ptx", super::cuda::ELEMENTWISE_KERNEL),
+            ("flash_attn", "flash_attn.ptx", super::cuda::FLASH_ATTN_KERNEL),
         ];
 
-        for (name, filename) in &always_modules {
+        for (name, filename, source) in &always_modules {
             let path = format!("{}/{}", kernel_dir, filename);
             if std::path::Path::new(&path).exists() {
-                if let Err(e) = self.ctx.load_ptx_file(name, &path) {
-                    eprintln!("[kernel] PTX load failed for {}: {}", name, e);
+                match self.ctx.load_ptx_file_checked(name, &path, source) {
+                    Ok(false) => {
+                        if !quiet {
+                            eprintln!("[kernel] stale PTX {name} skipped — recompiling inline");
+                        }
+                    }
+                    Err(e) => eprintln!("[kernel] PTX load failed for {}: {}", name, e),
+                    Ok(true) => {}
                 }
             }
         }
