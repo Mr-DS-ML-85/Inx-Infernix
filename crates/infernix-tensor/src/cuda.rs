@@ -726,6 +726,24 @@ impl CudaContextWrapper {
             .map_err(|e| format!("H2D memcpy f32 view failed: {}", e))
     }
 
+    /// Copy u8 host data into a pre-allocated device buffer (no allocation).
+    /// Used by the GPU expert cache to promote a host expert slab into VRAM.
+    pub fn memcpy_htod_u8(&self, data: &[u8], dst: &mut CudaSlice<u8>) -> Result<(), String> {
+        self.stream.memcpy_htod(data, dst)
+            .map_err(|e| format!("H2D memcpy u8 failed: {}", e))
+    }
+
+    /// H2D into a SUB-RANGE of a device u8 buffer — one expert's quantized
+    /// bundle lands at its slot offset inside the cache's contiguous pool.
+    pub fn memcpy_htod_u8_view(
+        &self,
+        data: &[u8],
+        dst: &mut cudarc::driver::safe::CudaViewMut<'_, u8>,
+    ) -> Result<(), String> {
+        self.stream.memcpy_htod(data, dst)
+            .map_err(|e| format!("H2D memcpy u8 view failed: {}", e))
+    }
+
     /// Copy i32 device data into a host slice (no allocation).
     /// Mirrors `memcpy_htod_i32`; used by the CPU MoE path to pull the
     /// top-k expert ids back to host.
