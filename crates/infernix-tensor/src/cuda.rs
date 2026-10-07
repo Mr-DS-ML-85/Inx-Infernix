@@ -744,6 +744,96 @@ impl CudaContextWrapper {
             .map_err(|e| format!("H2D memcpy u8 view failed: {}", e))
     }
 
+    /// Page-lock (pin) a host range so H2D transfers out of it are true DMA.
+    ///
+    /// This is the single-GPU case of the CPU-bypass transfer path: from
+    /// PAGEABLE memory — which every mmap'd GGUF slab is — `cudaMemcpyAsync`
+    /// is synchronous with respect to the host. The driver stages the bytes
+    /// through a bounce buffer and the calling thread blocks for the whole
+    /// transfer, so a 2 MB expert promotion stalls the CPU for the duration and
+    /// cannot overlap anything. Pinned, the same call returns immediately and
+    /// the copy proceeds on the stream.
+    ///
+    /// `cuMemHostRegister` is not wrapped by cudarc 0.19, so this binds it
+    /// directly. `PORTABLE` makes the mapping usable across contexts;
+    /// `READONLY` lets the driver skip copy-on-write bookkeeping, which is all
+    /// we ever need (weights are read-only for the life of the process).
+    ///
+    /// Costs: page-locking pins physical pages, so this RAM cannot be
+    /// reclaimed. Callers MUST budget it.
+    pub fn host_register_readonly(&self, ptr: *mut u8, bytes: usize) -> Result<(), String> {
+        const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x01;
+        const CU_MEMHOSTREGISTER_READONLY: u32 = 0x08;
+        // SAFETY: `ptr..ptr+bytes` must be a live host allocation for the whole
+        // call — the caller guarantees it (it owns the mmap). The driver
+        // validates the range and returns an error rather than faulting.
+        //
+        // Degrade the flags rather than give up: READONLY lets the driver skip
+        // copy-on-write bookkeeping, but it is rejected outright with
+        // CUDA_ERROR_NOT_SUPPORTED on some driver/OS combinations, and plain
+        // PORTABLE pinning still buys the thing we actually need — a DMA-capable
+        // source, which is what turns a host-blocking staged copy into an async
+        // stream copy.
+        let mut last = cudarc::driver::sys::CUresult::CUDA_SUCCESS;
+        for flags in [CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_READONLY,
+                      CU_MEMHOSTREGISTER_PORTABLE,
+                      0] {
+            last = unsafe {
+                cudarc::driver::sys::cuMemHostRegister_v2(
+                    ptr as *mut core::ffi::c_void,
+                    bytes,
+                    flags,
+                )
+            };
+            if last == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                return Ok(());
+            }
+            // Only an unsupported-flag rejection is worth retrying; a bad
+            // pointer or a too-small range will fail identically every time.
+            if last != cudarc::driver::sys::CUresult::CUDA_ERROR_NOT_SUPPORTED {
+                break;
+            }
+        }
+        Err(format!("cuMemHostRegister_v2 failed: {last:?}"))
+    }
+
+    /// Release a page-locked range. The memory MUST stay valid and unmodified
+    /// between register and unregister.
+    pub fn host_unregister(&self, ptr: *mut u8) -> Result<(), String> {
+        // SAFETY: caller guarantees this matches a live registration.
+        let rc = unsafe { cudarc::driver::sys::cuMemHostUnregister(ptr as *mut core::ffi::c_void) };
+        if rc != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            return Err(format!("cuMemHostUnregister failed: {rc:?}"));
+        }
+        Ok(())
+    }
+
+    /// Bytes still allowed to be page-locked on this host.
+    ///
+    /// Page-locking is charged against RLIMIT_MEMLOCK; 0 means unlimited. This
+    /// is read from `/proc/self/limits` rather than a libc binding so the crate
+    /// keeps its zero-foreign-dependency rule. A hard limit is NOT the real
+    /// budget — physical RAM is — so callers still budget explicitly; this only
+    /// makes an externally-capped environment visible up front instead of
+    /// failing later at register time.
+    pub fn host_registerable_bytes(&self) -> Result<u64, String> {
+        let limits = std::fs::read_to_string("/proc/self/limits")
+            .map_err(|e| format!("read /proc/self/limits: {e}"))?;
+        for line in limits.lines() {
+            let Some(rest) = line.strip_prefix("Max locked memory") else { continue };
+            let mut parts = rest.split_whitespace();
+            let _soft = parts.next();
+            // "unlimited" or "<soft> <hard>"
+            let value = parts.next().unwrap_or("unlimited");
+            if value.eq_ignore_ascii_case("unlimited") {
+                return Ok(u64::MAX);
+            }
+            let kb: u64 = value.parse().unwrap_or(0);
+            return Ok(kb.saturating_mul(1024));
+        }
+        Ok(u64::MAX)
+    }
+
     /// Copy i32 device data into a host slice (no allocation).
     /// Mirrors `memcpy_htod_i32`; used by the CPU MoE path to pull the
     /// top-k expert ids back to host.
@@ -5313,6 +5403,54 @@ extern "C" __global__ void quantize_q8_1_f32_blocks(
         ds[1] = f32_to_f16_rn(sum);
     }
 }
+
+// Same as quantize_q8_1_f32_blocks but reads row `x_elem_offset / cols` of a
+// MULTI-ROW source buffer, writing this call's Q8_1 row at `vy_byte_offset`.
+//
+// Needed by the batched MoE: a group of tokens sharing one expert is scattered
+// across the [n_tok * hidden] activation buffer (token t owns offset t*hidden),
+// so each column must be quantized in place rather than from a compacted copy.
+// Offsets are always multiples of `cols`, so no bounds logic changes.
+extern "C" __global__ void quantize_q8_1_f32_blocks_off(
+    const float* __restrict__ x,
+    char*        __restrict__ vy,
+    int          cols,
+    unsigned long long vy_byte_offset,
+    unsigned long long x_elem_offset
+) {
+    const int ib  = blockIdx.x;
+    const int iqs = threadIdx.x;
+    const int idx = ib * 32 + iqs;
+    if (idx >= cols) return;
+
+    char* y = vy + vy_byte_offset + ib * 36;
+    signed char*    qs = (signed char*)y;
+    unsigned short* ds = (unsigned short*)(y + 32);
+
+    const float xi = x[x_elem_offset + idx];
+
+    float amax = fabsf(xi);
+    float sum  = xi;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        sum  +=             __shfl_xor_sync(0xffffffff, sum,  o);
+    }
+
+    // Per-block delta + quantize this lane.
+    const float d  = amax / 127.0f;
+    const float id = (amax == 0.0f) ? 0.0f : (1.0f / d);
+    int q = __float2int_rn(xi * id);
+    if (q < -127) q = -127;
+    if (q >  127) q =  127;
+    qs[iqs] = (signed char)q;
+
+    // Lane 0 stores the (d, sum) half2 at the end of the block.
+    if (iqs == 0) {
+        ds[0] = f32_to_f16_rn(d);
+        ds[1] = f32_to_f16_rn(sum);
+    }
+}
 "#;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -6288,6 +6426,42 @@ extern "C" __global__ void gemv_q4k_mmvq_id_q8_1_f32(
     if (threadIdx.x == 0) dst[row0] = tmp;
 }
 
+
+// ─── MoE batched weighted accumulate (member list) ───────────────────────
+//
+//   acc      [n_tok * n]                  per-token accumulator
+//   inp      [ncols * n]                  expert outputs, column c = one member
+//   w        [n_tok * n_used]             router weights, (token, slot)
+//   members  [n_members]                  packed t*n_used + kx per member
+//
+// Accumulates column `col` ONLY into the tokens that actually selected this
+// expert — the member list, not every token in the batch. (Looping over all
+// n_tok would cross-contaminate: token t would pick up experts it never routed
+// to, and the error grows with the token's index.)
+extern "C" __global__ void moe_scale_accum_batch_f32(
+    float*       __restrict__ acc,
+    const float* __restrict__ inp,
+    const float* __restrict__ w,
+    const int*   __restrict__ members,
+    int                      member_off,
+    int                      col,
+    int                      n_members,
+    int                      n_used,
+    int                      n
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = n_members * n;
+    if (idx >= total) return;
+    const int c = idx / n;
+    const int r = idx - c * n;
+    const int m = members[member_off + c];
+    const int t = m / n_used;
+    const int kx = m - t * n_used;
+    acc[(long long)t * n + r] += w[(long long)t * n_used + kx] * inp[(long long)col * n + r];
+}
+
+
+
 // Q6_K mmvq dense GEMV. 64 threads = 2 warps × 32. blocks_per_iter = 2.
 extern "C" __global__ void gemv_q6k_mmvq_q8_1_f32(
     const char*  __restrict__ vx,
@@ -6531,6 +6705,248 @@ extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
     }
 
     // 2-warp reduce → warp 0 → lane 0 writes all columns for this row.
+    __shared__ float sm[MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) sm[c][threadIdx.x] = tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] += sm[c][threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c)
+            tmp[c] += __shfl_down_sync(0xffffffff, tmp[c], o);
+    }
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < ncols; ++c)
+            dst[(long long)c * rows + row0] = tmp[c];
+    }
+}
+
+// Q6_K sibling of gemv_q4k_mmvq_id_ncols_f32. Ornith-style models ship
+// gate/up = Q4_K but down = Q6_K, so the batched MoE needs BOTH — the Q4_K-only
+// version silently bails on every real qwen35moe checkpoint.
+// Q6_K re-derives its ql/qh per block inside vec_dot_q6_K_q8_1_lane, so there is
+// nothing to hoist out of the column loop here (unlike Q4_K); the win still
+// comes from reading the slab once per group instead of once per token.
+extern "C" __global__ void gemv_q6k_mmvq_id_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    const int* __restrict__ ids, int k_idx, unsigned long long expert_stride,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const char* vx_expert = vx + (unsigned long long)ids[k_idx] * expert_stride;
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 2;
+    const int kbx_init = tid/32;
+    const int kqs = tid%32;
+    const char* vx_row = vx_expert + (long long)row0*num_blocks*210;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx*8;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q6_K_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[1][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[0][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[0][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff, tmp[c], o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+
+// Slot-indirect + N-column sibling of `gemv_q5_0_mmvq_ncols_f32`, generated from it so the two
+// stay in lockstep. Lets one cached expert serve several batched tokens
+// with a single weight pass.
+extern "C" __global__ void gemv_q5_0_mmvq_id_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    const int* __restrict__ ids, int k_idx, unsigned long long expert_stride,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const char* vx_expert = vx + (unsigned long long)ids[k_idx] * expert_stride;
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 64;
+    const int kbx_init = tid/2;
+    const int kqs = 2*(tid%2);
+    const char* vx_row = vx_expert + (long long)row0*num_blocks*22;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q5_0_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[3][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[threadIdx.y-1][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l=0;l<3;++l)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[l][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+// Slot-indirect + N-column sibling of `gemv_q8_0_mmvq_ncols_f32`, generated from it so the two
+// stay in lockstep. Lets one cached expert serve several batched tokens
+// with a single weight pass.
+extern "C" __global__ void gemv_q8_0_mmvq_id_ncols_f32(
+    const char* __restrict__ vx, const char* __restrict__ vy,
+    const int* __restrict__ ids, int k_idx, unsigned long long expert_stride,
+    unsigned long long act_stride_bytes, float* __restrict__ dst,
+    int rows, int num_blocks, int ncols
+) {
+    const char* vx_expert = vx + (unsigned long long)ids[k_idx] * expert_stride;
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 32;
+    const int kbx_init = tid/4;
+    const int kqs = 2*(tid%4);
+    const char* vx_row = vx_expert + (long long)row0*num_blocks*34;
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
+        const int kby = kbx;
+        for (int c=0;c<ncols;++c) {
+            const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
+            tmp[c] += vec_dot_q8_0_q8_1_lane(vx_row, kbx, vy_col, kqs);
+        }
+    }
+    __shared__ float sm[3][MMVQ_MAX_NCOLS][32];
+    if (threadIdx.y > 0) {
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[threadIdx.y-1][c][threadIdx.x]=tmp[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    #pragma unroll
+    for (int l=0;l<3;++l)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[l][c][threadIdx.x];
+    #pragma unroll
+    for (int o=16;o>0;o>>=1)
+        #pragma unroll
+        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+    if (threadIdx.x==0)
+        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+// ─── MoE batched: slot-indirect AND N-token (the continuous-batching kernel) ──
+//
+// Merges the two mechanisms the MoE forward needs but which previously existed
+// only separately:
+//   * `gemv_q4k_mmvq_id_q8_1_f32`      — weight slab chosen from ids[k_idx]
+//   * `gemv_q4k_mmvq_ncols_f32`        — N activation columns, weights read ~1x
+//
+// Continuous batching needs both at once: several sequences (one token each) can
+// select the SAME expert, and that expert's slab must be read from DRAM once and
+// reused across every column that wants it. The weight decode (v/sc/m/dm) is
+// hoisted out of the column loop exactly as in the ncols kernel, so an expert
+// serving c tokens costs ~1 weight pass instead of c.
+//
+//   vx                : expert pool base (slot s slab at vx + s*expert_stride)
+//   vy                : Q8_1 activation columns, base of column 0
+//   ids, k_idx        : slot table + index selecting this expert's slab
+//   expert_stride     : bytes per slot
+//   act_stride_bytes  : byte stride between activation columns
+//   dst               : [ncols × rows] f32, column-major (dst[c*rows + row])
+//   ncols             : live column count, 1..MMVQ_MAX_NCOLS
+//
+// Launch: grid = (rows,1,1)  block = (32, 2, 1)
+extern "C" __global__ void gemv_q4k_mmvq_id_ncols_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    const int*   __restrict__ ids,
+    int                       k_idx,
+    unsigned long long        expert_stride,
+    unsigned long long        act_stride_bytes,
+    float*       __restrict__ dst,
+    int                       rows,
+    int                       num_blocks,
+    int                       ncols
+) {
+    const char* vx_expert = vx + (unsigned long long)ids[k_idx] * expert_stride;
+
+    const int row0 = blockIdx.x;
+    if (row0 >= rows) return;
+
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    constexpr int blocks_per_iter = 4;
+    const int kbx_init = tid / 16;
+    const int kqs      = 2 * (tid % 16);
+
+    const char* vx_row = vx_expert + (long long)row0 * num_blocks * 144;
+
+    float tmp[MMVQ_MAX_NCOLS];
+    #pragma unroll
+    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] = 0.0f;
+
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
+        const int kby = kbx * 8;
+
+        // ---- weight decode: ONCE per block, reused across all columns ----
+        const char* bq4_K = vx_row + kbx * 144;
+        const int bq8_offset = 2 * ((kqs/2) / 4);
+        const int* q4 = (const int*)(bq4_K + 16 + 16*bq8_offset + 4*((kqs/2) % 4));
+        int v[2]; v[0] = q4[0]; v[1] = q4[4];
+        const unsigned short* scales = (const unsigned short*)(bq4_K + 4);
+        unsigned short aux[2];
+        const int j = bq8_offset / 2;
+        if (j < 2) {
+            aux[0] = scales[j+0] & 0x3f3f;
+            aux[1] = scales[j+2] & 0x3f3f;
+        } else {
+            aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
+            aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j  ] & 0xc0c0) >> 2);
+        }
+        const unsigned char* sc = (const unsigned char*)aux;
+        const unsigned char* m  = sc + 2;
+        const unsigned short* dm = (const unsigned short*)bq4_K;
+        const float dm_x = f16_to_f32_mmvq(dm[0]);
+        const float dm_y = f16_to_f32_mmvq(dm[1]);
+
+        for (int c = 0; c < ncols; ++c) {
+            const char* vy_col = vy + (long long)c * act_stride_bytes
+                                    + (long long)kby * 36;
+            tmp[c] += vec_dot_q4_K_q8_1_act(v, sc, m, dm_x, dm_y,
+                                            bq8_offset, vy_col, kqs);
+        }
+    }
+
     __shared__ float sm[MMVQ_MAX_NCOLS][32];
     if (threadIdx.y > 0) {
         #pragma unroll

@@ -16,6 +16,7 @@ pub mod ollm;
 // registered as a module 2026-07-20 so llama_cuda's `crate::cpu_moe::*`
 // call sites resolve.
 pub mod cpu_moe;
+pub mod iq_dequant;
 pub mod mla;
 pub mod distributed;
 pub mod multimodal;

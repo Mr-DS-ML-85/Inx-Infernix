@@ -32,6 +32,11 @@ use super::cuda::{CudaContextWrapper, QuantFormat};
 pub enum KernelOp {
     /// Matrix-vector multiply (weight-only quantized → f32 output)
     Gemv,
+    /// MoE slot-indirect N-column GEMV: weight slab selected from an expert
+    /// pool via a device slot table, `ncols` activation columns per slab. This
+    /// is what lets one cached expert serve several batched tokens with a
+    /// single weight-DRAM pass (continuous batching).
+    MoeGemvBatchN,
     /// Fused gate+up GEMV with inline SiLU*mul (SwiGLU FFN)
     GemvFusedGateUp,
     /// f32 matrix-vector multiply (dequantized weights)
@@ -162,6 +167,22 @@ impl KernelDispatch {
         // F16 — f16 GEMV (for LM head)
         m.insert(KernelKey { format: QuantFormat::F16, op: KernelOp::Gemv },
             KernelEntry::new("gemv_f16", "gemv_f16"));
+
+        // ── MoE batched (slot-indirect, N columns) ──
+        // Continuous batching: an expert chosen by several tokens' routers is
+        // read from the pool ONCE and reused across their columns. One entry per
+        // quant format; the block-dim mirrors each format's single-column mmvq
+        // geometry (K-quants run 2 warps, the 32-wide ones run 4).
+        for (fmt, func, block_y) in [
+            (QuantFormat::Q4_K, "gemv_q4k_mmvq_id_ncols_f32", 2u32),
+            (QuantFormat::Q6_K, "gemv_q6k_mmvq_id_ncols_f32", 2u32),
+            (QuantFormat::Q5_0, "gemv_q5_0_mmvq_id_ncols_f32", 4u32),
+            (QuantFormat::Q8_0, "gemv_q8_0_mmvq_id_ncols_f32", 4u32),
+        ] {
+            m.insert(KernelKey { format: fmt, op: KernelOp::MoeGemvBatchN },
+                KernelEntry { module: "gemv_q4k_mmvq", function: func,
+                              block_dim: (32, block_y, 1), smem_bytes: 0 });
+        }
 
         // ── Fused gate+up kernels (format-specific) ──
         m.insert(KernelKey { format: QuantFormat::Q4_K, op: KernelOp::GemvFusedGateUp },
@@ -362,6 +383,19 @@ impl KernelDispatch {
     // ══════════════════════════════════════════════════════════════════════════
     // KERNEL LOOKUP — find the right kernel for a (format, op) pair
     // ══════════════════════════════════════════════════════════════════════════
+
+    /// **Registry lookup without a CUDA context.**
+    ///
+    /// Same (format, op) → kernel routing as [`Self::get`], backed by the same
+    /// [`Self::build_registry`] table, for callers that already own a context
+    /// and only need the routing decision. Keeps one registry authoritative
+    /// instead of a second format→kernel list drifting beside it.
+    pub fn lookup(format: QuantFormat, op: KernelOp) -> Option<&'static KernelEntry> {
+        use std::sync::OnceLock;
+        static REG: OnceLock<HashMap<KernelKey, KernelEntry>> = OnceLock::new();
+        REG.get_or_init(Self::build_registry)
+            .get(&KernelKey { format, op })
+    }
 
     /// Look up a kernel entry for the given format and operation.
     /// Returns None if no kernel is registered for this combination.

@@ -121,3 +121,56 @@ cargo test -p infernix-api
 - PTX binding + ASCII-patched em-dash + tests (earlier session).
 - MTP wiring for `run` / `bench` (earlier session).
 - This file + phase timers + any perf changes below.
+
+## Phase: CUDA-graph decode (target 80 tok/s) — research done 2026-09-25
+
+State: `INX_GPUEXPERT=1` decode = 60.3 tok/s (16.6 ms/tok). Per-token profile:
+`moe sync+d2h = 10.68 ms` (GPU busy absorbed by 40× `ctx.sync()`+ids D2H),
+`other (host launch overhead) = 6.06 ms` (GPU idle). `capture_decode_graph`
+skips capture (`captured=false`) because the sync inside `gpu_moe_cached`
+returns `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`. DRAM ceiling 133 tok/s;
+80 tok/s = 12.5 ms = need to kill ≥4 ms of the 6 ms host gap → full graph.
+
+### Research findings (CUDA docs, NVIDIA blogs, vLLM, llama.cpp, PyTorch best-practices)
+
+1. **Host nodes are graph-legal**: `cudaLaunchHostFunc` IS supported during
+   stream capture (becomes a host node); `cudaStreamAddCallback` is NOT.
+   Host-node body must not call CUDA APIs (`cudaErrorNotPermitted`) but may
+   do pure CPU work on pinned memory. Combined with captured memcpy nodes:
+   `kernels → cudaMemcpyAsync D2H (pinned) → host node (resolve) →
+   cudaMemcpyAsync H2D (pinned) → kernels`. Pageable async memcpy behaves
+   synchronously → forbidden during capture; staging must be pinned.
+2. **Conditional nodes** (CUDA 12.4+, we have 13.1; IF/ELSE+SWITCH in 12.8):
+   condition set **by a kernel** via `cudaGraphSetConditional`; bodies may
+   contain kernel/empty/child/memset/memcpy/conditional nodes → a device
+   miss-flag could gate an H2D promote branch inside the graph.
+3. **vLLM**: PIECEWISE mode keeps graph-incompatible ops eager, graphs the
+   rest; MoE routing kept fully on device (all weights resident) so FULL
+   graphs work. NVIDIA PyTorch best-practices doc: for dynamic control flow
+   → (1) GPU-native alternative, (2) custom kernel doing the logic on GPU,
+   (3) partial capture with outside-graph selection. i.e. industry answer =
+   **move the host decision to the device**, or split around it.
+4. **llama.cpp**: batch-1 stream capture per token; when params change,
+   `cudaGraphExecUpdate` instead of recapture; each CPU↔GPU transition is a
+   paid "graph split" (issue #22926: one extra CPU transition cost 1.5–3×
+   prefill) — they minimize splits rather than put host work in graphs.
+5. OLCF/NVIDIA CUDA-Graphs slides: graph nodes = kernels + **CPU function
+   nodes + memcpy/memset + child graphs** — heterogeneous execution is
+   first-class.
+
+### Options
+
+| # | Design | Expected | Risk/effort |
+|---|--------|----------|-------------|
+| A | **GPU-resident slot table**: move `slot_for` LRU to a device kernel (dense expert-id→slot array + per-layer tick counters); zero host work in forward → capture 1 full-token graph. Misses: eager warmup + post-replay miss flag → promote + replay token (full-token replay is safe: KV position p overwritten with same-or-correct values, sampling stays outside). | 16.6 → ~11 ms → **~90 tok/s** | med–high (device LRU kernel, capture unblock, miss path) |
+| B | **Host node in graph**: keep host LRU; capture D2H → `cudaLaunchHostFunc` → H2D between kernels, pinned staging; promote via conditional node or always-copy (2 MB/layer too costly) → still needs miss machinery. | ~14–15 ms → ~65–70 tok/s (GPU stalls behind 40 host nodes) | medium; strictly worse than A |
+| C | **Piecewise graphs** (vLLM style): per-layer 2 sub-graphs (attn+router / expert chain), host resolves between replays using event record/wait nodes. | ~13–14 ms → ~70–75 tok/s | low; may not reach 80 |
+| D | Micro: Q6_K/Q4_K `_w` mmvq for down projection (currently `gpu_gemv_bigrows_w` ~30% peak). | +1–2 ms back | low; do after A |
+
+**Recommendation**: A primary (only design that reaches 80+ with margin),
+D as follow-up. B/C are fallbacks if device-LRU proves too complex.
+
+### Work log (append results here)
+
+- **2026-09-25** CUDA-graph research completed (see above).
+- **NEXT**: implement Option A → bench → then deferred CLI unification.

@@ -66,6 +66,40 @@ pub struct MtpWeights {
     pub d_model: usize,
     pub num_heads: usize,
     pub d_ffn: usize,
+    /// Routed-expert set for the NextN block (`blk.{idx}.ffn_*_exps`).
+    /// `None` when the converter shipped no routed MTP tensors → the block
+    /// falls back to the shared expert alone (old behavior).
+    pub routed: Option<RoutedExperts>,
+}
+
+/// Routed experts of the MTP (NextN) block — the qwen3.5 MoE layer that
+/// llama.cpp's `graph_mtp` runs via `build_moe_ffn`. Expert weights stay
+/// quantized exactly as stored in the GGUF (raw bytes, expert-contiguous);
+/// compute goes through `cpu_moe::cpu_expert_chain` so the router math in
+/// `routed_moe_out` matches the trunk's host-MoE path bit-for-bit.
+#[derive(Debug, Clone)]
+pub struct RoutedExperts {
+    /// Router projection (n_expert, d_model) row-major f32 (`ffn_gate_inp`).
+    pub gate_inp: Vec<f32>,
+    /// Quantized expert slabs — `n_expert * stride` bytes each, slab `e` at
+    /// `e * stride`. gate/up = Q4_K, down = Q6_K for qwen3.5.
+    pub gate: Vec<u8>,
+    pub up: Vec<u8>,
+    pub down: Vec<u8>,
+    pub gate_stride: usize,
+    pub up_stride: usize,
+    pub down_stride: usize,
+    pub fmt_gate: crate::cpu_moe::CpuQuantFormat,
+    pub fmt_up: crate::cpu_moe::CpuQuantFormat,
+    pub fmt_down: crate::cpu_moe::CpuQuantFormat,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    /// Per-expert FFN width (`expert_feed_forward_length`).
+    pub ffn: usize,
+    /// `expert_weights_scale` — multiplied onto the renormalized top-k
+    /// weights (llama.cpp `build_moe_ffn` `w_scale`). 1.0 when the GGUF
+    /// carries no such key.
+    pub weights_scale: f32,
 }
 
 impl MtpWeights {
@@ -104,6 +138,31 @@ impl MtpWeights {
                 "MTP: n_kv_dim={n_kv} not divisible by num_heads={}",
                 self.num_heads
             )));
+        }
+        if let Some(r) = &self.routed {
+            check("routed.gate_inp", r.gate_inp.len(), r.n_expert * d)?;
+            if r.n_expert == 0 || r.n_expert_used == 0 || r.n_expert_used > r.n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: routed n_expert={} n_used={} invalid",
+                    r.n_expert, r.n_expert_used
+                )));
+            }
+            if r.ffn == 0 {
+                return Err(InfernixError::BackendError(
+                    "MTP: routed expert ffn width is 0".to_string()));
+            }
+            for (name, len, stride) in [
+                ("gate", r.gate.len(), r.gate_stride),
+                ("up", r.up.len(), r.up_stride),
+                ("down", r.down.len(), r.down_stride),
+            ] {
+                if stride == 0 || len != stride * r.n_expert {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: routed.{name} len {len} != stride {stride} x {} experts",
+                        r.n_expert
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -180,6 +239,84 @@ fn softmax(x: &mut [f32]) {
     }
 }
 
+/// Routed top-k MoE for the NextN block — mirrors llama.cpp
+/// `build_moe_ffn(..., LLM_FFN_SILU, norm_w=true, w_scale, SOFTMAX)`:
+///   `logits = gate_inp · x` → softmax over ALL experts → keep top-k →
+///   renormalize the selected weights by their (clamped) sum → multiply by
+///   `expert_weights_scale` → weighted sum of each selected expert's
+///   quantized SwiGLU chain (`cpu_moe::cpu_expert_chain`, same
+///   gate→up→SwiGLU→Q8_K→down decomposition as the trunk's host-MoE path).
+///
+/// Returns `None` when the weights carry no routed tensors — converters
+/// that ship the MTP block shared-only keep the old behavior.
+fn routed_moe_out(w: &MtpWeights, x: &[f32]) -> Option<Vec<f32>> {
+    let r = w.routed.as_ref()?;
+    let d = w.d_model;
+    debug_assert_eq!(x.len(), d);
+    let n = r.n_expert;
+    let k = r.n_expert_used.min(n).max(1);
+
+    let mut probs = matvec(&r.gate_inp, x, n, d);
+    softmax(&mut probs);
+    let mut sel: Vec<usize> = (0..n).collect();
+    sel.sort_by(|&a, &b| {
+        probs[b]
+            .partial_cmp(&probs[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    sel.truncate(k);
+    // ggml_clamp(weights_sum, 6.103515625e-5, inf) — the f16 min llama.cpp
+    // uses to avoid dividing by zero after softmax.
+    let wsum = sel
+        .iter()
+        .map(|&e| probs[e])
+        .sum::<f32>()
+        .max(6.103515625e-5);
+    let scale = r.weights_scale / wsum;
+
+    let inter = r.ffn;
+    let mut x_q8k = vec![0u8; (d / crate::cpu_moe::QK_K) * crate::cpu_moe::Q8_K_BYTES];
+    crate::cpu_moe::quantize_row_q8_k(x, &mut x_q8k);
+
+    // One rayon task per selected expert — the trunk's host-MoE decomposition
+    // (llama_cuda.rs cpu-moe step [4]): gate → up → fused SwiGLU/Q8_K → down
+    // all on one thread for L2 reuse; the weighted fold stays sequential.
+    use rayon::prelude::*;
+    let outs: Vec<Vec<f32>> = sel
+        .par_iter()
+        .map(|&e| {
+            let mut down = vec![0.0f32; d];
+            crate::cpu_moe::cpu_expert_chain(
+                r.fmt_gate,
+                r.fmt_up,
+                r.fmt_down,
+                &r.gate[e * r.gate_stride..(e + 1) * r.gate_stride],
+                &r.up[e * r.up_stride..(e + 1) * r.up_stride],
+                &r.down[e * r.down_stride..(e + 1) * r.down_stride],
+                &x_q8k,
+                d,
+                inter,
+                d,
+                &mut down,
+            );
+            down
+        })
+        .collect();
+
+    let mut out = vec![0.0f32; d];
+    for (&e, down) in sel.iter().zip(outs.iter()) {
+        let wt = probs[e] * scale;
+        for i in 0..d {
+            // Same non-finite guard as the trunk's host-MoE accumulator.
+            let v = down[i];
+            if v.is_finite() {
+                out[i] += wt * v;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// MTP speculative decoding engine.
 pub struct MtpProposer {
     pub weights: MtpWeights,
@@ -251,13 +388,20 @@ impl MtpProposer {
         rms_norm(h, &self.weights.shared_head_norm, self.eps)
     }
 
-    /// Faithful qwen3.5 Standard-layer forward (mirrors the GPU trunk path):
-    /// attn_norm → packed q+gate projection → de-interleave → per-head
-    /// Q/K RMSNorm → partial IM-RoPE (rope_dim of head_dim, mod-3 interleave)
-    /// → GQA attention (kq_scale = 1/sqrt(head_dim)) → sigmoid-gated output →
-    /// residual → post_attention_norm → shared-expert MoE (SwiGLU, scalar
-    /// sigmoid gate) → residual.
-    fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
+    /// Common slot-pushing prelude for module entries: DeepSeek-V3 concat →
+    /// eh_proj → input_layernorm → KV projection + partial IM-RoPE → push the
+    /// (K, V) pair onto the module cache at absolute position `pos`.
+    ///
+    /// Returns `(x, q, gate)` — `x` is the eh_proj output (the attention
+    /// block's residual anchor), `q`/`gate` the de-interleaved, per-head
+    /// normed, RoPEd query and sigmoid gate. When `with_q` is false the
+    /// w_q_gate projection is skipped and `(q, gate)` come back empty: a
+    /// KV-only slot fill (the plain decode step's cache-completeness push)
+    /// never attends, so it pays only for the weights the slot itself needs
+    /// (enorm/hnorm/eh_proj/input_layernorm/w_k/w_v ≈ 68 MB of reads).
+    fn slot_prelude(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize, with_q: bool)
+        -> (Vec<f32>, Vec<f32>, Vec<f32>)
+    {
         let w = &self.weights;
         let d = w.d_model;
         let eps = self.eps;
@@ -272,7 +416,6 @@ impl MtpProposer {
         concat[d..].copy_from_slice(&rms_norm(hidden, &w.hnorm, eps));
         let x = matvec(&w.eh_proj, &concat, d, 2 * d);
 
-        // ── Attention block ──
         let head_dim = w.head_dim.max(1);
         let n_head = w.num_heads.max(1);
         let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
@@ -280,21 +423,28 @@ impl MtpProposer {
         let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
 
         let normed = rms_norm(&x, &w.input_layernorm, eps);
-        // Packed q+gate: rows = 2*n_attn (row-major [2*n_attn, d]).
-        let qg = matvec(&w.w_q_gate, &normed, 2 * n_attn, d);
-        // Per-head de-interleave (trunk gpu_qwen35_split_qg): the projection
-        // emits [q_head0 | gate_head0 | q_head1 | gate_head1 | …], each head
-        // head_dim wide — NOT row-interleaved.
-        let mut q = vec![0.0f32; n_attn];
-        let mut gate = vec![0.0f32; n_attn];
-        for h in 0..n_head {
-            let src = h * 2 * head_dim;
-            let dst = h * head_dim;
-            q[dst..dst + head_dim].copy_from_slice(&qg[src..src + head_dim]);
-            gate[dst..dst + head_dim].copy_from_slice(&qg[src + head_dim..src + 2 * head_dim]);
+        let mut q = Vec::new();
+        let gate;
+        if with_q {
+            // Packed q+gate: rows = 2*n_attn (row-major [2*n_attn, d]).
+            let qg = matvec(&w.w_q_gate, &normed, 2 * n_attn, d);
+            // Per-head de-interleave (trunk gpu_qwen35_split_qg): the projection
+            // emits [q_head0 | gate_head0 | q_head1 | gate_head1 | …], each head
+            // head_dim wide — NOT row-interleaved.
+            q = vec![0.0f32; n_attn];
+            let mut g = vec![0.0f32; n_attn];
+            for h in 0..n_head {
+                let src = h * 2 * head_dim;
+                let dst = h * head_dim;
+                q[dst..dst + head_dim].copy_from_slice(&qg[src..src + head_dim]);
+                g[dst..dst + head_dim].copy_from_slice(&qg[src + head_dim..src + 2 * head_dim]);
+            }
+            // Per-head RMSNorm on q.
+            rms_norm_per_head_inplace(&mut q, &w.q_norm, eps);
+            gate = g;
+        } else {
+            gate = Vec::new();
         }
-        // Per-head RMSNorm on q and k.
-        rms_norm_per_head_inplace(&mut q, &w.q_norm, eps);
         let mut k = matvec(&w.w_k, &normed, n_kv_dim, d);
         rms_norm_per_head_inplace(&mut k, &w.k_norm, eps);
         let v = matvec(&w.w_v, &normed, n_kv_dim, d);
@@ -303,12 +453,48 @@ impl MtpProposer {
         // interleaved pairs (x[0],x[1] got theta_0, x[2],x[3] theta_1, … —
         // llama.cpp's IM_ROPE mode rotates consecutive pairs, NOT the
         // split-half GPT-NeoX layout).
-        apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos, w.rope_freq_base);
+        if with_q {
+            apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos, w.rope_freq_base);
+        }
         apply_imrope_inplace(&mut k, num_kv_heads, head_dim, w.rope_dim, pos, w.rope_freq_base);
 
-        // Append K/V to the module's own cache; attend over it.
+        // Append K/V to the module's own cache at index == absolute position.
         self.kv_k.push(k);
         self.kv_v.push(v);
+        (x, q, gate)
+    }
+
+    /// Push ONE module-KV slot for the plain decode step at absolute position
+    /// `pos`: (trunk h_{pos-1}, emb(token_pos), rope pos). The trunk writes
+    /// its own KV on every plain step, but the module only got slots at MTP
+    /// draft time — every other position stayed a hole, and the drafter
+    /// attended over half the sequence. `module_forward` runs attention (and
+    /// pays for w_q_gate) because a draft queries the cache; a fill slot
+    /// only needs the concat → eh_proj → KV projection + RoPE.
+    pub fn push_slot(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) {
+        let _ = self.slot_prelude(hidden, next_embed, pos, false);
+    }
+
+    /// Faithful qwen3.5 Standard-layer forward (mirrors the GPU trunk path):
+    /// attn_norm → packed q+gate projection → de-interleave → per-head
+    /// Q/K RMSNorm → partial IM-RoPE (rope_dim of head_dim, mod-3 interleave)
+    /// → GQA attention (kq_scale = 1/sqrt(head_dim)) → sigmoid-gated output →
+    /// residual → post_attention_norm → routed top-k MoE + sigmoid-gated
+    /// shared expert (SwiGLU) → residual.
+    fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
+        // Slot prelude pushes the KV entry (same place/order the old inline
+        // code did: push, then attend over the grown cache).
+        let (x, q, gate) = self.slot_prelude(hidden, next_embed, pos, true);
+        let w = &self.weights;
+        let d = w.d_model;
+        let eps = self.eps;
+
+        // ── Attention block ──
+        let head_dim = w.head_dim.max(1);
+        let n_head = w.num_heads.max(1);
+        let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
+        let num_kv_heads = (n_kv_dim / head_dim).max(1);
+        let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
         let cache_len = self.kv_k.len();
         let scale = 1.0 / (head_dim as f32).sqrt();
 
@@ -343,8 +529,17 @@ impl MtpProposer {
             residual[i] = x[i] + attn_proj[i];
         }
 
-        // ── FFN: shared-expert MoE with scalar sigmoid gate ──
+        // ── FFN: routed top-k MoE + sigmoid-gated shared expert ──
+        // Mirrors llama.cpp qwen35moe.cpp graph_mtp: build_moe_ffn(SOFTMAX,
+        // norm_w=true, w_scale=expert_weights_scale) over ffn_*_exps, plus
+        // build_ffn(ffn_*_shexp) * sigmoid(ffn_gate_inp_shexp), summed, then
+        // added to the residual. Converters without routed MTP tensors skip
+        // the first half (routed = None → shared expert alone).
         let normed2 = rms_norm(&residual, &w.post_attn_layernorm, eps);
+        let mut ffn_out = match routed_moe_out(w, &normed2) {
+            Some(v) => v,
+            None => vec![0.0f32; d],
+        };
         let gate_f = matvec(&w.w_gate, &normed2, w.d_ffn, d);
         let up = matvec(&w.w_up, &normed2, w.d_ffn, d);
         let mut ffn_in = vec![0.0f32; w.d_ffn];
@@ -357,7 +552,10 @@ impl MtpProposer {
         let gate_logit: f32 = w.shexp_gate.iter().zip(normed2.iter()).map(|(&a, &b)| a * b).sum();
         let g = 1.0 / (1.0 + (-gate_logit).exp());
         for i in 0..d {
-            residual[i] += down[i] * g;
+            ffn_out[i] += down[i] * g;
+        }
+        for i in 0..d {
+            residual[i] += ffn_out[i];
         }
         residual
     }
@@ -500,6 +698,7 @@ mod tests {
             n_kv_dim: 0,
             n_q_dim: 0,
             d_ffn: f,
+            routed: None,
         }
     }
 
@@ -629,6 +828,7 @@ mod tests {
             shexp_gate: shg, shared_head_norm: shn,
             head_dim, rope_dim, rope_freq_base: 1e7,
             d_model: d, num_heads: n_head, n_kv_dim, n_q_dim: n_attn, d_ffn,
+            routed: None,
         };
 
         let mut p = MtpProposer::new(w, 1e-6, 1).unwrap();

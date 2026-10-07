@@ -691,6 +691,7 @@ fn load_mtp_weights(
         n_kv_dim: d,
         n_q_dim: d,
         d_ffn,
+        routed: None,
     };
     Ok(weights)
 }

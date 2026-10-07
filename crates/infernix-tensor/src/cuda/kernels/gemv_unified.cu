@@ -745,6 +745,65 @@ extern "C" __global__ void gemv_bigrows_256_gate_up_f32(
 // Tie → lowest index, matching ggml_argsort_top_k's stable descending order.
 // One block; n_expert ≤ smem floats. `expert_weights_scale` lets DeepSeek-style
 // arches apply an extra multiplicative scale on the final selected weights.
+// ─── Batched router + top-k (continuous batching) ─────────────────────────
+//
+// Model-agnostic: works for any MoE arch, since it only assumes the standard
+// layout — gate_inp is [n_expert, cols] row-major, one token activation per
+// "row" of a [n_tok * x_row_stride] buffer. No arch-specific tensor naming.
+
+// moe_router_batch_f32 — gate_inp GEMV for n_tok tokens in ONE launch.
+//   out[t*n_expert + i] = <gate_inp[i,:], x[t*x_row_stride + :]>
+// One block per (token, row-group); mirrors gemv_f32's float4 loads + warp
+// reduction so the router stays negligible next to the expert slabs.
+extern "C" __global__ void moe_router_batch_f32(
+    const float* __restrict__ gate_inp,
+    const float* __restrict__ x,
+    float*       __restrict__ out,
+    int n_expert, int cols, int n_tok, int x_row_stride)
+{
+    const int tid = threadIdx.x;
+    const int warp_id = tid / 32;
+    const int lane_id = tid % 32;
+    const int num_warps = blockDim.x / 32;
+
+    const int rows_per_block = 4;
+    const int t   = blockIdx.y;
+    const int row0 = blockIdx.x * rows_per_block;
+
+    const float* xrow = x + (long long)t * x_row_stride;
+    const int cols4 = cols / 4;
+    const int remainder = cols - cols4 * 4;
+    const float4* x4 = reinterpret_cast<const float4*>(xrow);
+
+    __shared__ float s_red[8][4];   // [warp][row]: blockDim 256 = 8 warps, 4 rows
+
+    for (int r = 0; r < rows_per_block; r++) {
+        const int row = row0 + r;
+        if (row >= n_expert) return;
+
+        float sum = 0.0f;
+        const float4* w4 = reinterpret_cast<const float4*>(gate_inp + (long long)row * cols);
+        for (int j = tid; j < cols4; j += blockDim.x) {
+            float4 xv = x4[j];
+            float4 wv = w4[j];
+            sum += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+        const int base = cols4 * 4;
+        for (int j = base + tid; j < cols; j += blockDim.x)
+            sum += xrow[j] * gate_inp[(long long)row * cols + j];
+
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
+        if (lane_id == 0) s_red[warp_id][r] = sum;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int wp = 0; wp < num_warps; wp++) tot += s_red[wp][r];
+            out[(long long)t * n_expert + row] = tot;
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void moe_topk_softmax_f32(
     const float * __restrict__ logits,
     int   * __restrict__ ids,
@@ -807,7 +866,11 @@ extern "C" __global__ void moe_topk_softmax_f32(
         if (tid == 0) {
             ids[sel]     = s_red_i[0];
             weights[sel] = s_red[0];
-            s_probs[s_red_i[0]] = -1.0f;   // exclude from later rounds (probs ≥ 0)
+            // All-NaN probs leave best_i = 0x7fffffff — index-guard the
+            // exclusion write so the sentinel can't corrupt shared memory.
+            if (s_red_i[0] >= 0 && s_red_i[0] < n_expert) {
+                s_probs[s_red_i[0]] = -1.0f;   // exclude from later rounds (probs ≥ 0)
+            }
         }
         __syncthreads();
     }
@@ -824,6 +887,103 @@ extern "C" __global__ void moe_topk_softmax_f32(
     } else if (expert_weights_scale != 1.0f) {
         if (tid == 0) {
             for (int j = 0; j < k; j++) weights[j] *= expert_weights_scale;
+        }
+    }
+}
+
+// ─── Batched top-k: blockIdx.y selects the token ───────────────────────
+// Derived verbatim from `moe_topk_softmax_f32` (only the pointer bases are offset per token),
+// so batched routing is bit-identical to the single-token path.
+extern "C" __global__ void moe_topk_softmax_batch_f32(
+    const float * __restrict__ logits,
+    int   * __restrict__ ids,
+    float * __restrict__ weights,
+    int n_expert, int k, int norm_w, float expert_weights_scale,
+    int n_tok
+) {
+    extern __shared__ float s_probs[];   // [n_expert]
+    __shared__ float s_red[256];
+    __shared__ int   s_red_i[256];
+    const int tid = threadIdx.x;
+    // Continuous batching: one block per token (grid.y), each block owns a
+    // private [n_expert] logit row and its own [k] id/weight pair.
+    const int    t_i     = blockIdx.y;
+    const float* __restrict__ logits_t = logits   + (long long)t_i * n_expert;
+    int*   __restrict__ ids_t     = ids     + (long long)t_i * k;
+    float* __restrict__ weights_t = weights + (long long)t_i * k;
+
+    // 1. max logit
+    float m = __int_as_float(0xff800000); // -inf (NVRTC has no INFINITY)
+    for (int i = tid; i < n_expert; i += blockDim.x) m = fmaxf(m, logits_t[i]);
+    s_red[tid] = m;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_red[tid] = fmaxf(s_red[tid], s_red[tid + s]);
+        __syncthreads();
+    }
+    const float mx = s_red[0];
+    __syncthreads();
+
+    // 2. exp + sum → normalized probs in shared
+    float part = 0.0f;
+    for (int i = tid; i < n_expert; i += blockDim.x) {
+        const float e = __expf(logits_t[i] - mx);
+        s_probs[i] = e;
+        part += e;
+    }
+    s_red[tid] = part;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / s_red[0];
+    __syncthreads();
+    for (int i = tid; i < n_expert; i += blockDim.x) s_probs[i] *= inv_sum;
+    __syncthreads();
+
+    // 3. top-k by repeated block-wide argmax (k, n_expert both small)
+    for (int sel = 0; sel < k; sel++) {
+        float best = -1.0f; int best_i = 0x7fffffff;
+        for (int i = tid; i < n_expert; i += blockDim.x) {
+            const float p = s_probs[i];
+            if (p > best || (p == best && i < best_i)) { best = p; best_i = i; }
+        }
+        s_red[tid] = best; s_red_i[tid] = best_i;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_red[tid + s] > s_red[tid] ||
+                    (s_red[tid + s] == s_red[tid] && s_red_i[tid + s] < s_red_i[tid])) {
+                    s_red[tid] = s_red[tid + s]; s_red_i[tid] = s_red_i[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ids_t[sel]     = s_red_i[0];
+            weights_t[sel] = s_red[0];
+            // All-NaN probs leave best_i = 0x7fffffff — index-guard the
+            // exclusion write so the sentinel can't corrupt shared memory.
+            if (s_red_i[0] >= 0 && s_red_i[0] < n_expert) {
+                s_probs[s_red_i[0]] = -1.0f;   // exclude from later rounds (probs ≥ 0)
+            }
+        }
+        __syncthreads();
+    }
+
+    // 4. Mixtral/Qwen3-MoE flavor: renormalize the k selected weights so they
+    //    sum to 1.0, then apply expert_weights_scale (DeepSeek-style).
+    if (norm_w == 1) {
+        if (tid == 0) {
+            float s = 0.0f;
+            for (int j = 0; j < k; j++) s += weights_t[j];
+            const float inv = (s > 0.0f) ? (expert_weights_scale / s) : 0.0f;
+            for (int j = 0; j < k; j++) weights_t[j] *= inv;
+        }
+    } else if (expert_weights_scale != 1.0f) {
+        if (tid == 0) {
+            for (int j = 0; j < k; j++) weights_t[j] *= expert_weights_scale;
         }
     }
 }
@@ -884,7 +1044,9 @@ extern "C" __global__ void moe_topk_sigmoid_f32(
         if (tid == 0) {
             ids[sel]     = s_red_i[0];
             weights[sel] = s_red[0];
-            s_probs[s_red_i[0]] = -1.0f;
+            if (s_red_i[0] >= 0 && s_red_i[0] < n_expert) {
+                s_probs[s_red_i[0]] = -1.0f;
+            }
         }
         __syncthreads();
     }
@@ -907,6 +1069,79 @@ extern "C" __global__ void moe_topk_sigmoid_f32(
     }
 }
 
+// ─── Batched top-k: blockIdx.y selects the token ───────────────────────
+// Derived verbatim from `moe_topk_sigmoid_f32` (only the pointer bases are offset per token),
+// so batched routing is bit-identical to the single-token path.
+extern "C" __global__ void moe_topk_sigmoid_batch_f32(
+    const float * __restrict__ logits,
+    int   * __restrict__ ids,
+    float * __restrict__ weights,
+    int n_expert, int k, int norm_w, float expert_weights_scale,
+    int n_tok
+) {
+    extern __shared__ float s_probs[];   // [n_expert]
+    __shared__ float s_red[256];
+    __shared__ int   s_red_i[256];
+    const int tid = threadIdx.x;
+    // Continuous batching: one block per token (grid.y), each block owns a
+    // private [n_expert] logit row and its own [k] id/weight pair.
+    const int    t_i     = blockIdx.y;
+    const float* __restrict__ logits_t = logits   + (long long)t_i * n_expert;
+    int*   __restrict__ ids_t     = ids     + (long long)t_i * k;
+    float* __restrict__ weights_t = weights + (long long)t_i * k;
+
+    // 1. sigmoid over ALL experts (independent — no cross-expert reduction).
+    for (int i = tid; i < n_expert; i += blockDim.x) {
+        s_probs[i] = 1.0f / (1.0f + __expf(-logits_t[i]));
+    }
+    __syncthreads();
+
+    // 2. top-k by repeated block-wide argmax (identical to the softmax version).
+    for (int sel = 0; sel < k; sel++) {
+        float best = -1.0f; int best_i = 0x7fffffff;
+        for (int i = tid; i < n_expert; i += blockDim.x) {
+            const float p = s_probs[i];
+            if (p > best || (p == best && i < best_i)) { best = p; best_i = i; }
+        }
+        s_red[tid] = best; s_red_i[tid] = best_i;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (s_red[tid + s] > s_red[tid] ||
+                    (s_red[tid + s] == s_red[tid] && s_red_i[tid + s] < s_red_i[tid])) {
+                    s_red[tid] = s_red[tid + s]; s_red_i[tid] = s_red_i[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ids_t[sel]     = s_red_i[0];
+            weights_t[sel] = s_red[0];
+            if (s_red_i[0] >= 0 && s_red_i[0] < n_expert) {
+                s_probs[s_red_i[0]] = -1.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Normalize + scale.
+    //   norm_w==1: renormalize the k selected sigmoid probs to sum to 1, then
+    //     multiply by expert_weights_scale (GLM-4.5/DeepSeek convention).
+    //   norm_w==0: raw sigmoid probs, optionally scaled.
+    if (norm_w == 1) {
+        if (tid == 0) {
+            float s = 0.0f;
+            for (int j = 0; j < k; j++) s += weights_t[j];
+            const float inv = (s > 0.0f) ? (expert_weights_scale / s) : 0.0f;
+            for (int j = 0; j < k; j++) weights_t[j] *= inv;
+        }
+    } else if (expert_weights_scale != 1.0f) {
+        if (tid == 0) {
+            for (int j = 0; j < k; j++) weights_t[j] *= expert_weights_scale;
+        }
+    }
+}
+
 // MoE combine: out[i] = (k_idx==0 ? 0 : out[i]) + weights[k_idx] * in[i].
 // k_idx==0 doubles as the zero-init so no separate memset is needed in the graph.
 extern "C" __global__ void moe_scale_accum_f32(
@@ -918,8 +1153,42 @@ extern "C" __global__ void moe_scale_accum_f32(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float prev = (k_idx == 0) ? 0.0f : out[i];
-        out[i] = prev + weights[k_idx] * in[i];
+        const float add  = weights[k_idx] * in[i];
+        // Never propagate a non-finite expert contribution (garbage-dequant
+        // NaN/Inf): drop it so one poisoned expert can't NaN the residual
+        // stream and take down the next layer's router.
+        out[i] = prev + (isfinite(add) ? add : 0.0f);
     }
+}
+
+// GPU-side expert-slot resolution for CUDA-graph decode (INX_GPUEXPERT graph
+// mode). The host owns a per-layer (expert id -> VRAM slot) table uploaded
+// between replays; inside the graph this kernel alone turns the top-k ids into
+// the GEMV slot list — no sync, no D2H, no host loop, so the forward body
+// stays capturable.
+//
+// Not-resident experts get a FALLBACK slot (any in-bounds slot — the GEMV
+// output for them is garbage but memory-safe) and their expert id is written
+// to miss_out for the post-replay host fix-up: the host promotes, refreshes
+// the table, and replays the token. miss_out is fully overwritten every
+// replay (hit = -1, miss = expert id), so flags never go stale across replays.
+extern "C" __global__ void moe_resolve_slots(
+    const int * __restrict__ ids,       // top-k expert ids, length n_used
+    const int * __restrict__ table,     // base of [n_layers * n_expert] slots
+    int table_off,                      // layer * n_expert
+    int * __restrict__ slot_out,        // [n_used] slots for the GEMV kernels
+    int * __restrict__ miss_out,        // base of [n_layers * n_used] flags
+    int miss_off,                       // layer * n_used
+    int n_used, int n_expert, int fallback, int n_slots
+) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_used) return;
+    const int e = ids[k];
+    int s = -1;
+    if (e >= 0 && e < n_expert) s = table[table_off + e];
+    if (s >= n_slots || s < -1) s = -1;   // garbage table entry → miss, never OOB
+    slot_out[k] = (s >= 0) ? s : fallback;
+    miss_out[miss_off + k] = (s >= 0) ? -1 : e;
 }
 
 // ─── Unified fused gate+up GEMV ───
