@@ -73,6 +73,93 @@ pub fn split_reasoning(text: &str) -> (Option<String>, String) {
     }
 }
 
+/// Streaming counterpart to [`split_reasoning`].
+///
+/// The REPL prints tokens as they are produced, so the non-streaming split is
+/// too late. This holds text back only until it can tell reasoning from answer:
+///
+///   * `<think>R</think>C` — opener seen, so we enter reasoning and discard `R`.
+///   * `R</think>C`        — no opener (some templates inject `<think>` into the
+///     prompt, so the model emits only the closing tag). Nothing is emitted
+///     until `</think>` appears; everything before it is reasoning.
+///   * neither tag       — ordinary text. Emitted immediately once the
+///     hold-back window passes without a delimiter.
+///
+/// The hold-back is bounded by `MAX_HOLD`: a model that rambles past it without
+/// any delimiter is treated as plain text, so a long non-reasoning answer still
+/// streams instead of buffering forever.
+pub struct ReasoningFilter {
+    held: String,
+    in_reasoning: bool,
+    /// Bytes held before we conclude "no reasoning tags here".
+    hold_budget: usize,
+}
+
+/// Hold-back ceiling (chars) before concluding a reply has no reasoning block.
+const MAX_HOLD: usize = 4096;
+
+impl ReasoningFilter {
+    pub fn new() -> Self {
+        ReasoningFilter { held: String::new(), in_reasoning: false, hold_budget: MAX_HOLD }
+    }
+
+    /// Feed one decoded chunk; returns whatever is now safe to print.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() { return String::new(); }
+        self.held.push_str(chunk);
+        self.drain()
+    }
+
+    /// End of generation. Matches [`split_reasoning`]'s contract: if we are
+    /// still inside a reasoning block at EOS, that text is reasoning and is
+    /// dropped (an unterminated `<think>` means the answer never started).
+    /// Otherwise the held text is ordinary answer text and is flushed, so
+    /// nothing visible is ever lost.
+    pub fn finish(&mut self) -> String {
+        let out = if self.in_reasoning { String::new() } else { std::mem::take(&mut self.held) };
+        self.in_reasoning = false;
+        out
+    }
+
+    fn drain(&mut self) -> String {
+        if self.in_reasoning {
+            match self.held.find(THINK_CLOSE) {
+                Some(i) => {
+                    // Everything up to and including `</think>` is reasoning.
+                    self.held.drain(..i + THINK_CLOSE.len());
+                    self.in_reasoning = false;
+                    // Whatever followed the close tag is answer text; hold it
+                    // only until the budget is spent (a second block is legal).
+                    self.drain()
+                }
+                None => String::new(),
+            }
+        } else {
+            if let Some(i) = self.held.find(THINK_OPEN) {
+                self.held.drain(..i + THINK_OPEN.len());
+                self.in_reasoning = true;
+                return self.drain();
+            }
+            if let Some(i) = self.held.find(THINK_CLOSE) {
+                // Unterminated opener: everything before the close is reasoning.
+                let rest = self.held.split_off(i + THINK_CLOSE.len());
+                let _ = std::mem::replace(&mut self.held, rest);
+                return self.held.split_off(0);
+            }
+            // No delimiter yet. Once the budget is spent, treat it as plain text
+            // so long answers still stream.
+            if self.held.len() >= self.hold_budget {
+                return std::mem::take(&mut self.held);
+            }
+            String::new()
+        }
+    }
+}
+
+impl Default for ReasoningFilter {
+    fn default() -> Self { Self::new() }
+}
+
 /// Extract Hermes/Qwen `<tool_call>{json}</tool_call>` blocks.
 /// Returns `(tool_calls, leading_content)`, where content is whatever precedes
 /// the first `<tool_call>` (matching vLLM Hermes). A block whose body is not
@@ -618,5 +705,54 @@ mod tests {
             }
         }
         assert_eq!(content, "Hello, world!");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_filter_tests {
+    use super::{ReasoningFilter, THINK_CLOSE};
+
+    fn run(chunks: &[&str]) -> String {
+        let mut f = ReasoningFilter::new();
+        let mut out = String::new();
+        for c in chunks { out.push_str(&f.push(c)); }
+        out.push_str(&f.finish());
+        out
+    }
+
+    #[test]
+    fn drops_full_think_block() {
+        assert_eq!(run(&["<think>weighing</think>The answer is 4."]), "The answer is 4.");
+    }
+
+    #[test]
+    fn drops_unopened_reasoning_then_tag() {
+        // The shape Ornith actually emits: template injected `<think>`, so the
+        // model streams reasoning text and only the CLOSING tag arrives.
+        assert_eq!(run(&["The user said hi. I should greet.", THINK_CLOSE, "Hello!"]), "Hello!");
+    }
+
+    #[test]
+    fn token_by_token_split() {
+        let toks = ["<thi", "nk>rea", "son", "ing</thi", "nk>ans", "wer"];
+        assert_eq!(run(&toks), "answer");
+    }
+
+    #[test]
+    fn plain_text_is_preserved() {
+        assert_eq!(run(&["plain ", "answer"]), "plain answer");
+    }
+
+    #[test]
+    fn unterminated_reasoning_is_dropped() {
+        assert_eq!(run(&["<think>never closed"]), "");
+    }
+
+    #[test]
+    fn long_plain_answer_still_emits() {
+        // No tags at all, longer than the hold-back: must stream, not buffer.
+        let long = "x".repeat(5000);
+        let out = run(&[&long]);
+        assert_eq!(out.len(), 5000);
     }
 }

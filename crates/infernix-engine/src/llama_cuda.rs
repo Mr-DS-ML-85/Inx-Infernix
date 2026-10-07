@@ -141,6 +141,8 @@ macro_rules! mitm_check {
 pub(crate) enum FfnFormat {
     Q4_K, Q5_K, Q6_K, Q2_K, Q3_K,
     Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
+    /// IQ2_XS: 74-byte codebook blocks (ggml-common.h block_iq2_xs).
+    IQ2_XS,
     F32,
 }
 
@@ -158,6 +160,10 @@ fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
         Some(DType::Q4_1) => FfnFormat::Q4_1,
         Some(DType::Q5_0) => FfnFormat::Q5_0,
         Some(DType::Q5_1) => FfnFormat::Q5_1,
+        // IQ types carry a codebook; `F32` used to be the catch-all here,
+        // which reported a misleading "format F32 not supported" for every
+        // UD-Q2_K_XL / Q2_K_XL GGUF (IQ2_XS experts).
+        Some(DType::IQ2_XS) => FfnFormat::IQ2_XS,
         _ => FfnFormat::F32,
     }
 }
@@ -165,6 +171,32 @@ fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
 /// Map [`FfnFormat`] to the small enum the CPU MoE module understands.
 /// Errors for any format the AVX2 / scalar dot products haven't been ported
 /// for yet (only Q4_K + Q6_K are supported in Session J).
+/// Bridge the engine's expert-weight format tag onto the tensor crate's
+/// `QuantFormat` so the central [`infernix_tensor::kernel_dispatch::KernelDispatch`]
+/// registry can be queried for it. Identity for every format that exists on
+/// both sides; the registry — not this function — decides what a format
+/// actually supports, so adding a GGUF quant never needs a dispatch change here.
+#[cfg(feature = "cuda")]
+impl From<FfnFormat> for infernix_tensor::cuda::QuantFormat {
+    fn from(f: FfnFormat) -> Self {
+        use infernix_tensor::cuda::QuantFormat as Q;
+        match f {
+            FfnFormat::Q4_K => Q::Q4_K,
+            FfnFormat::Q5_K => Q::Q5_K,
+            FfnFormat::Q6_K => Q::Q6_K,
+            FfnFormat::Q2_K => Q::Q2_K,
+            FfnFormat::Q3_K => Q::Q3_K,
+            FfnFormat::Q8_0 => Q::Q8_0,
+            FfnFormat::Q4_0 => Q::Q4_0,
+            FfnFormat::Q4_1 => Q::Q4_1,
+            FfnFormat::Q5_0 => Q::Q5_0,
+            FfnFormat::Q5_1 => Q::Q5_1,
+            FfnFormat::IQ2_XS => Q::IQ2_XS,
+            FfnFormat::F32 => Q::F32,
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn host_fmt(f: FfnFormat) -> Result<crate::cpu_moe::CpuQuantFormat> {
     match f {
@@ -179,7 +211,7 @@ fn host_fmt(f: FfnFormat) -> Result<crate::cpu_moe::CpuQuantFormat> {
 fn weights_per_block(fmt: FfnFormat) -> usize {
     match fmt {
         FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q6_K |
-        FfnFormat::Q2_K | FfnFormat::Q3_K => 256,
+        FfnFormat::Q2_K | FfnFormat::Q3_K | FfnFormat::IQ2_XS => 256,
         FfnFormat::Q8_0 | FfnFormat::Q4_0 | FfnFormat::Q4_1 |
         FfnFormat::Q5_0 | FfnFormat::Q5_1 => 32,
         FfnFormat::F32 => 1,
@@ -201,6 +233,7 @@ fn ffn_block_bytes(fmt: FfnFormat) -> usize {
         FfnFormat::Q4_1 => 24,
         FfnFormat::Q5_0 => 22,
         FfnFormat::Q5_1 => 24,
+        FfnFormat::IQ2_XS => 74,
         FfnFormat::F32 => 4,
     }
 }
@@ -1075,12 +1108,61 @@ pub struct GpuExpertCache {
     /// serves every layer — FATE's O(1) key→slot lookup.
     resident: HashMap<(usize, u32), i32>,
     slot_key: Vec<Option<(usize, u32)>>,
+    /// Expert Deferral (KTransformers): on a cache MISS, compute the expert on
+    /// the host from RAM instead of promoting 2 MB over PCIe.
+    ///
+    /// PCIe is the scarce channel on this class of box — CoX-MoE measures it as
+    /// ~10x slower than DDR5 — so trading a host GEMV for a host-to-device
+    /// transfer is a large win whenever the host can keep up. Measured here:
+    /// a decode with EVERY expert computed on the host still sustains 33.3 tok/s,
+    /// against 37 tok/s for the VRAM-cached path, which is what makes deferring
+    /// only the ~19% misses nearly free.
+    ///
+    /// Off by default because the host path quantizes activations to Q8_K where
+    /// the GPU path uses Q8_1, so results are close but not bit-identical.
+    defer_misses: bool,
     slot_epoch: Vec<u64>,
     epoch: u64,
+    /// Per-(layer, expert) request counts, and the same count recorded for
+    /// whatever currently occupies each slot. Victim selection reads these
+    /// instead of `slot_epoch`: LRU throws away an expert that is requested
+    /// constantly but happens to go a few tokens without a hit, which is
+    /// exactly what a scan-heavy routing distribution produces. Aging halves
+    /// the counters periodically so a distribution shift (new prompt, new
+    /// domain) can take over instead of being locked out forever by stale heat.
+    key_freq: Vec<u32>,
+    slot_freq: Vec<u32>,
+    freq_limit: u32,
     hits: u64,
     misses: u64,
     evictions: u64,
     promote_bytes: u64,
+    /// Graph-mode decode support (CUDA-graph capture): a per-layer device
+    /// table mapping expert id → slot, so the in-graph `moe_resolve_slots`
+    /// kernel can turn top-k ids into GEMV slots with no sync/D2H/host loop.
+    /// len = n_layers * n_expert; -1 = not resident.
+    slot_table: CudaSlice<i32>,
+    /// Host mirror of `slot_table` — written by `slot_for` bookkeeping, H2D'd
+    /// whole-table whenever dirty (40 KB, only on change).
+    table_host: Vec<i32>,
+    table_dirty: bool,
+    /// Layer index for a gate-slab base ptr — lets an eviction clear the
+    /// OTHER layer's `slot_table` entry when a slot is reused.
+    key_to_layer: HashMap<usize, usize>,
+    /// Per-replay miss flags: len = n_layers * n_used, expert id on miss,
+    /// -1 on hit. Written by the in-graph resolve kernel, D2H'd after each
+    /// replay by the fix-up path. Stale flags are harmless — a live (eager)
+    /// token never consults them; only replays do, and every replay
+    /// overwrites the whole buffer.
+    miss_flags: CudaSlice<i32>,
+    miss_host: Vec<i32>,
+    n_layers: usize,
+    /// Total experts per layer (router width) — table row stride.
+    n_expert: usize,
+    /// True only while a capture closure is executing: `gpu_moe_cached` takes
+    /// the on-device resolve branch instead of the eager sync/D2H/host path.
+    /// Replays never re-enter the host body; live tokens run with this false.
+    graph_mode: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -1094,6 +1176,8 @@ impl GpuExpertCache {
         gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
         pool: (usize, usize, usize),
         n_slots: usize, n_used: usize,
+        n_layers: usize, n_expert: usize,
+        key_to_layer: HashMap<usize, usize>,
     ) -> Result<Self> {
         let (g, u, d) = pool;
         let slab = |stride: usize, role: &str| -> Result<CudaSlice<u8>> {
@@ -1102,6 +1186,16 @@ impl GpuExpertCache {
         };
         let slot_ids = ctx.alloc_i32(n_used)
             .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot_ids: {e}")))?;
+        let mut slot_table = ctx.alloc_i32(n_layers * n_expert)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot_table: {e}")))?;
+        let mut miss_flags = ctx.alloc_i32(n_layers * n_used)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert miss_flags: {e}")))?;
+        let table_host = vec![-1i32; n_layers * n_expert];
+        let miss_host = vec![-1i32; n_layers * n_used];
+        ctx.memcpy_htod_i32(&table_host, &mut slot_table)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot_table init: {e}")))?;
+        ctx.memcpy_htod_i32(&miss_host, &mut miss_flags)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert miss_flags init: {e}")))?;
         Ok(Self {
             gate: QWeight3D { buf: slab(g, "gate")?, rows: gate.rows, cols: gate.cols,
                               blocks: gate.blocks, fmt: gate.fmt, expert_stride: gate.expert_stride },
@@ -1113,32 +1207,107 @@ impl GpuExpertCache {
             slot_host: vec![0i32; n_used],
             n_slots, n_used, g_stride: g, u_stride: u, d_stride: d,
             resident: HashMap::new(),
-            slot_key: vec![None; n_slots],
-            slot_epoch: vec![0u64; n_slots],
+            slot_key: {
+                // Slot 0 is the PERMANENT zero-fallback slab: moe_resolve_slots
+                // emits 0 for every not-resident expert, and zeros dequant to
+                // 0.0 in ANY format. A real expert's bytes in slot 0 would be
+                // decoded with the CALLING layer's fmt (down_proj mixes Q6_K
+                // and Q4_K across layers) → non-finite scales → NaN → the
+                // next layer's router blows up. Sentinel key/epoch keep slot 0
+                // out of both the free-list search and the LRU eviction.
+                let mut sk: Vec<Option<(usize, u32)>> = vec![None; n_slots];
+                sk[0] = Some((usize::MAX, u32::MAX));
+                sk
+            },
+            slot_epoch: {
+                let mut se = vec![0u64; n_slots];
+                se[0] = u64::MAX;
+                se
+            },
             epoch: 0,
+            key_freq: vec![0u32; n_layers * n_expert],
+            slot_freq: vec![0u32; n_slots],
+            // Age after roughly two full pool turnovers.
+            freq_limit: (n_slots as u32).saturating_mul(2).max(1024),
             hits: 0, misses: 0, evictions: 0, promote_bytes: 0,
+            slot_table,
+            table_host,
+            table_dirty: false,
+            key_to_layer,
+            miss_flags,
+            miss_host,
+            n_layers,
+            n_expert,
+            graph_mode: false,
+            defer_misses: false,
         })
     }
 
     /// Resolve expert `e` to a VRAM slot. Hit → touch LRU and return. Miss →
     /// async H2D promote of its (gate, up, down) bundle (same stream as every
     /// GEMV → ordering is free), evicting the coldest slot when full.
+    ///
+    /// `layer` keeps the graph-mode `slot_table` coherent: the row for this
+    /// layer gets the new slot, and an eviction clears the evicted expert's
+    /// row in ITS layer (keys are layer-unique via the gate-slab ptr). Rows
+    /// are only marked dirty here — the caller flushes whole rows with
+    /// [`Self::flush_table`] (40 KB, on change only).
     fn slot_for(
         &mut self,
         ctx: &CudaContextWrapper,
         key: (usize, u32),
         e: usize,
         gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+        layer: usize,
     ) -> Result<i32> {
+        debug_assert!(layer < self.n_layers, "gpuxpert: layer {layer} out of range");
         if let Some(&s) = self.resident.get(&key) {
             self.hits += 1;
             self.epoch += 1;
             self.slot_epoch[s as usize] = self.epoch;
+            {
+                let i = layer * self.n_expert + e;
+                self.key_freq[i] = self.key_freq[i].saturating_add(1);
+                self.slot_freq[s as usize] = self.key_freq[i];
+            }
+            // Defensive write-through: the table should already agree (it is
+            // the source the in-graph resolve kernel reads), but a stale row
+            // would silently GEMV the wrong expert for the rest of the run.
+            if self.table_host[layer * self.n_expert + e] != s {
+                self.table_host[layer * self.n_expert + e] = s;
+                self.table_dirty = true;
+            }
             return Ok(s);
         }
         self.misses += 1;
+        // Aging: halve the heat so long-dead experts stop outvoting whatever
+        // the model is routing to now. Cheap (n_layers*n_expert adds) and only
+        // runs once per pool turnover.
+        if self.misses > self.freq_limit as u64 {
+            for f in self.key_freq.iter_mut() { *f >>= 1; }
+            for f in self.slot_freq.iter_mut() { *f >>= 1; }
+            self.freq_limit = self.freq_limit.saturating_mul(2);
+        }
+        let idx = layer * self.n_expert + e;
+        self.key_freq[idx] = self.key_freq[idx].saturating_add(1);
+        let incoming = self.key_freq[idx];
+        let lfu = matches!(
+            std::env::var("INX_GPUEXPERT_ADMISSION").as_deref(),
+            Ok("lfu") | Ok("1") | Ok("true") | Ok("on"));
         let slot = match self.slot_key.iter().position(|k| k.is_none()) {
             Some(i) => i,
+            None if lfu => {
+                // Least frequently used, oldest-epoch tiebreak. Same loop shape
+                // as the LRU path so the cost is identical (n_slots compares).
+                let mut best = 0usize;
+                for i in 1..self.n_slots {
+                    if self.slot_freq[i] < self.slot_freq[best]
+                        || (self.slot_freq[i] == self.slot_freq[best]
+                            && self.slot_epoch[i] < self.slot_epoch[best])
+                    { best = i; }
+                }
+                best
+            }
             None => { // full → coldest (LRU)
                 let mut best = 0usize;
                 for i in 1..self.n_slots {
@@ -1150,7 +1319,15 @@ impl GpuExpertCache {
         if let Some(old) = self.slot_key[slot] {
             self.resident.remove(&old);
             self.evictions += 1;
+            // The evicted expert's table entry (possibly another layer's row)
+            // must go stale, or a later replay would GEMV a slot that now
+            // holds someone else's weights.
+            if let Some(&old_layer) = self.key_to_layer.get(&old.0) {
+                self.table_host[old_layer * self.n_expert + old.1 as usize] = -1;
+            }
+            self.table_dirty = true;
         }
+        self.slot_freq[slot] = incoming;
         // Layer strides may be smaller than the pool pitch (mixed quant):
         // promote only the real bytes at slot*pool_pitch.
         let (gl, ul, dl) = (gate.expert_stride as usize,
@@ -1176,8 +1353,20 @@ impl GpuExpertCache {
         self.slot_epoch[slot] = self.epoch;
         self.slot_key[slot] = Some(key);
         self.resident.insert(key, slot as i32);
+        self.table_host[layer * self.n_expert + e] = slot as i32;
+        self.table_dirty = true;
         self.promote_bytes += (gl + ul + dl) as u64;
         Ok(slot as i32)
+    }
+
+    /// H2D the host table mirror if any row changed since the last flush.
+    /// Whole table (n_layers * n_expert i32 = 40 KB on Ornith) — one memcpy,
+    /// only on change, never inside a capture region.
+    fn flush_table(&mut self, ctx: &CudaContextWrapper) -> Result<()> {
+        if !self.table_dirty { return Ok(()); }
+        self.table_dirty = false;
+        ctx.memcpy_htod_i32(&self.table_host, &mut self.slot_table)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert table h2d: {e}")))
     }
 }
 
@@ -1201,13 +1390,78 @@ impl Drop for GpuExpertCache {
 /// layer's expert bundle has the same strides/fmt (one pool serves all) —
 /// heterogeneous experts → `Ok(None)` + reason (forward keeps CPU-MoE).
 #[cfg(feature = "cuda")]
-fn maybe_init_gpu_expert_cache(
+/// Page-lock routed-expert slabs so promotion H2D is real DMA (module #1).
+///
+/// Every expert slab is an mmap'd slice of the GGUF, i.e. PAGEABLE memory,
+/// and a pageable `cudaMemcpyAsync` blocks the calling host thread for the
+/// whole transfer — the driver stages through a bounce buffer. At ~16 expert
+/// misses per token that is a ~170 µs stall per promotion, paid serially on the
+/// same thread that also drives slot resolution. Pinned, the copy returns
+/// immediately and runs on the stream, which is also the precondition for
+/// overlapping the next layer's promotion with the current layer's compute.
+///
+/// Pinning is charged against physical RAM, so it is budgeted and opt-in:
+/// `--pin-experts-mb N` (0 = off). Slabs are pinned in layer order until the
+/// budget is spent; the rest stay pageable. Returns `(bytes, slabs, ok)` so the
+/// caller can report what it actually got rather than what it asked for.
+fn pin_expert_slabs<'a>(
     ctx: &CudaContextWrapper,
-    layers: &[(&HostQWeight3D, &HostQWeight3D, &HostQWeight3D)],
+    layers: &'a mut [(&'a mut HostQWeight3D, &'a mut HostQWeight3D, &'a mut HostQWeight3D)],
+    budget_mb: u64,
+) -> (u64, usize, usize) {
+    if budget_mb == 0 { return (0, 0, 0); }
+    let budget = budget_mb.saturating_mul(1 << 20);
+    let mut pinned_bytes = 0u64;
+    let mut slabs = 0usize;
+    let mut failed = 0usize;
+    // `iter_mut` on the outer slice lets each layer's three `&mut` slab refs be
+    // moved out by value, which is what makes the in-place swap legal.
+    for entry in layers.iter_mut() {
+        let (gate, up, down) = entry;
+        for w in [gate, up, down] {
+            let bytes = w.data.as_slice().len() as u64;
+            if pinned_bytes + bytes > budget { continue; }
+            // Page-locking a FILE-BACKED mmap is rejected by the NVIDIA driver
+            // on Linux (cuMemHostRegister -> CUDA_ERROR_INVALID_VALUE: those
+            // pages are not anonymous and cannot be pinned). So materialize the
+            // slab into anonymous memory -- the copy is a sequential read, which
+            // also prefaults the source -- and pin THAT. The cost is the slab's
+            // bytes in anonymous RSS, which is exactly what the budget tracks.
+            let owned: Vec<u8> = w.data.as_slice().to_vec();
+            let ptr = owned.as_ptr() as *mut u8;
+            match ctx.host_register_readonly(ptr, owned.len()) {
+                Ok(()) => {
+                    // Hand the pinned copy to the slab, so every later promotion
+                    // reads from page-locked memory.
+                    w.data = HostBytes::owned(owned);
+                    pinned_bytes += bytes;
+                    slabs += 1;
+                }
+                Err(e) => {
+                    // Unsupported / out of budget: stop rather than re-attempt
+                    // on every remaining slab. Reported at WARN because a silent
+                    // zero looks exactly like "pinning did nothing".
+                    eprintln!("[pin-experts] first failure at {pinned_bytes} B pinned: {e}");
+                    tracing::warn!("pin-experts: stopping at {pinned_bytes} B: {e}");
+                    failed += 1;
+                    break;
+                }
+            }
+        }
+    }
+    (pinned_bytes, slabs, failed)
+}
+
+fn maybe_init_gpu_expert_cache<'a>(
+    ctx: &CudaContextWrapper,
+    layers: &'a mut [(&'a mut HostQWeight3D, &'a mut HostQWeight3D, &'a mut HostQWeight3D)],
     n_used: usize,
+    n_expert: usize,
+    budget_mb: u64,
+    label: &str,
 ) -> Result<Option<Box<GpuExpertCache>>> {
     if !gpu_expert_cache_enabled() { return Ok(None); }
-    let (g0, u0, d0) = layers[0];
+    let (g0, u0, d0) = (&layers[0].0, &layers[0].1, &layers[0].2);
     // Per-role slot pitch = max expert stride across layers: layers may mix
     // quants (Ornith: down_proj Q6_K on some layers, Q4_K on others) — one
     // pool serves all, padded to the widest payload; per-layer fmt rides the
@@ -1242,19 +1496,42 @@ fn maybe_init_gpu_expert_cache(
     }
     let (gate, up, down) = (g0, u0, d0);
     let bundle = (g_pool + u_pool + d_pool) as u64;
-    let budget_mb = std::env::var("INX_GPUEXPERT_MB").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096);
+    let budget_mb = budget_mb;
     let (free, _total) = ctx.mem_get_info()
         .map_err(|e| InfernixError::BackendError(format!("gpuxpert vram query: {e}")))?;
     let budget = (budget_mb << 20).min((free as u64).saturating_sub(512 << 20));
     let n_slots = (budget / bundle.max(1)) as usize;
     if n_slots < n_used {
-        eprintln!("[gpuxpert] OFF: {budget} B budget fits only {n_slots} slots < {n_used} needed");
+        eprintln!("[gpuxpert{label}] OFF: {budget} B budget fits only {n_slots} slots < {n_used} needed");
         return Ok(None);
     }
-    let c = GpuExpertCache::new(ctx, gate, up, down, (g_pool, u_pool, d_pool), n_slots, n_used)?;
+    let mut c = GpuExpertCache::new(ctx, gate, up, down, (g_pool, u_pool, d_pool), n_slots, n_used,
+                                layers.len(), n_expert,
+                                layers.iter().enumerate()
+                                    .map(|(i, (g, _, _))| (g.data.as_ptr() as usize, i))
+                                    .collect())?;
+    // Module #1: pin the expert slabs (opt-in, budgeted) so promotion H2D is
+    // DMA instead of a host-blocking staged copy. Done AFTER the budget check
+    // so a pool that cannot be built does not pin anything.
+    let pin_mb = std::env::var("INX_PIN_EXPERTS_MB").ok()
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let (pinned, pinned_slabs, pin_fail) = pin_expert_slabs(ctx, layers, pin_mb);
+    if pin_mb > 0 {
+        eprintln!(
+            "[gpuxpert{label}] pinned {pinned_slabs} expert slabs = {:.0} MB of a {} MB budget{}",
+            pinned as f64 / 1e6, pin_mb,
+            if pin_fail > 0 { " (stopped early)" } else { "" });
+    }
+    // Expert Deferral (KTransformers): a cache miss is computed on the host
+    // from RAM instead of promoted over PCIe.
+    c.defer_misses = matches!(
+        std::env::var("INX_DEFER_MISSES").as_deref(),
+        Ok("1") | Ok("true") | Ok("on") | Ok("yes"));
+    if c.defer_misses {
+        eprintln!("[gpuxpert{label}] Expert Deferral ON — misses computed on host, not promoted");
+    }
     eprintln!(
-        "[gpuxpert] ON — {n_slots} slots = {:.0} MB VRAM (bundle {:.2} MB/expert, budget {} MB, free {} MB, top-{n_used} routing)",
+        "[gpuxpert{label}] ON — {n_slots} slots = {:.0} MB VRAM (bundle {:.2} MB/expert, budget {} MB, free {} MB, top-{n_used} routing)",
         (n_slots * bundle as usize) as f64 / 1e6,
         bundle as f64 / 1e6, budget_mb, free >> 20,
     );
@@ -1583,6 +1860,10 @@ pub struct LlamaGpuModel {
     /// MTP (NextN) speculative drafter — Some when --spec-type draft-mtp and
     /// the GGUF carries blk.*.nextn.* weights (loaded post-construction).
     pub mtp: Option<crate::mtp::MtpProposer>,
+    /// GPU-resident drafter (see `MtpGpu`); None = CPU proposer path.
+    pub mtp_gpu: Option<MtpGpu>,
+    /// Set when `scratch` was filled from the verify capture instead of a norm pass.
+    mtp_ctx_from_capture: bool,
     /// Live MTP drafting in the decode loop. ON by default now that the
     /// verify path settles recurrence + position via verify_commit (GDN
     /// snapshot restore + KV overwrite) — measured degenerate-output bug is
@@ -1591,6 +1872,15 @@ pub struct LlamaGpuModel {
     /// MTP acceptance counters (accepted / drafted tokens) for diagnostics.
     pub mtp_stats_accepted: u64,
     pub mtp_stats_drafted: u64,
+    /// Completed speculative rounds. Kept here rather than on each drafter so
+    /// there is a single source of truth: the CPU proposer and the GPU drafter
+    /// are both resident under `--mtp-gpu`, and reading "the other" one's
+    /// counter is what produced rounds=0 against 41 drafted tokens.
+    pub mtp_stats_rounds: u64,
+    /// Wall time of the most recent PLAIN decode step, fed in by the caller's
+    /// own decode loop (the trunk forward happens outside the engine). Used to
+    /// decide whether a speculative round actually paid for itself.
+    pub mtp_plain_ms: f64,
     /// MTP prefill capture: (pos0, post-final-norm trunk hidden per prompt
     /// position). Filled by the prefill tail when an MTP drafter is loaded;
     /// `mtp_warm_after_prefill` replays it through the module so its KV cache
@@ -1598,12 +1888,31 @@ pub struct LlamaGpuModel {
     /// token and drafts are near-random once real context matters.
     pub mtp_warm_capture: Vec<f32>,
     pub mtp_warm_pos0: usize,
+    /// Last capture row of the previous warm chunk (h at absolute position
+    /// `pos0 - 1` of the next chunk) so cross-chunk slot pairing stays
+    /// contiguous: slot P consumes h_{P-1}.
+    pub mtp_warm_prev_row: Option<Vec<f32>>,
     /// Adaptive spec-decode gate (sglang-style): rolling acceptance over the
     /// last `MTP_GATE_WINDOW` rounds; drafting pauses when it drops below
     /// `MTP_GATE_MIN_ACC` so a weak/untrained nextn head can't turn the
     /// verify overhead into a 2x slowdown.
     pub mtp_gate_window: Vec<f64>,
     pub mtp_gate_paused: bool,
+    /// Plain-step MTP module-KV fill: when true, `embed_and_forward*` pushes
+    /// this step's module slot (h_{pos-1}, emb(tok), rope pos) so the module
+    /// cache stays contiguous across plain decode — the per-draft-only pushes
+    /// left every other position a hole (half the sequence missing). Set by
+    /// the caller only when MTP will actually draft this turn (greedy, verify
+    /// on, drafter resident); false everywhere else so plain decode pays
+    /// nothing (the push is ~3-5 ms of host weight reads).
+    pub mtp_engaged: bool,
+    /// Pending h_{P} for the next module slot at position P+1: `(P, h)` from
+    /// the post-final-norm trunk row that warm/post-verify just produced.
+    /// Preferred h source in `mtp_fill_slot` (checked before
+    /// `mtp_warm_capture`, which a later verify may have replaced).
+    pub mtp_slot_h: Option<(usize, Vec<f32>)>,
+    /// Warn-once latch for `mtp_fill_slot` misalignments (stale cache / no h).
+    mtp_hook_warned: bool,
     q_buf: CudaSlice<f32>,
     k_buf: CudaSlice<f32>,
     v_buf: CudaSlice<f32>,
@@ -1674,6 +1983,14 @@ pub struct LlamaGpuModel {
     /// host-routed experts, shared by every MoE arch's forward through
     /// `gpu_moe_cached`. None = off → CPU-MoE fallback.
     gpu_expert_cache: Option<Box<GpuExpertCache>>,
+    /// Recurrent-state snapshot taken before the gpuxpert replay round-0 pass.
+    ///
+    /// Round0 may execute with all-fallback experts (garbage activations). The
+    /// GDN conv/ssm state is a read-modify-write accumulator, so that garbage
+    /// pass advances it a second time per token — non-idempotent, unlike KV
+    /// (slot at pos_buf, overwritten by the clean replay). Without a restore
+    /// the corruption compounds and topk logits go NaN a few layers deep.
+    gpuxpert_snap: Option<RecurrentSnapshot>,
 
     // Mamba2 recurrent state (per layer; empty Vecs for non-SSM models) + scratch
     conv_state: Vec<CudaSlice<f32>>,        // [conv_dim × (d_conv-1)] channel-major
@@ -4857,7 +5174,20 @@ impl LlamaGpuModel {
                 } else {
                     768 * 1024 * 1024
                 };
-                let usable = free.saturating_sub(headroom);
+                // Same expert-pool reserve as the qwen35moe loader: KV and the
+                // GPU expert pool share VRAM and the pool is built after this,
+                // so an implicit context that "fits" would otherwise starve it
+                // into a 0%-hit cache. Explicit -c is handled by `env_ctx.is_none()`
+                // above and stays untouched.
+                let expert_reserve: usize = if gpu_expert_cache_enabled() {
+                    std::env::var("INX_GPUEXPERT_MB").ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+                        .unwrap_or(4096 * 1024 * 1024)
+                } else {
+                    0
+                };
+                let usable = free.saturating_sub(headroom).saturating_sub(expert_reserve);
                 let max_fit_pos = (usable / bytes_per_pos).max(512);
                 if max_seq_len > max_fit_pos {
                     eprintln!(
@@ -5261,10 +5591,13 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             mtp: None,
+            mtp_gpu: None,
+            mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0,
-            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0,
+            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
+            mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
             norm, output_norm_bias, pos_embd, layers,
             embed_buf, hidden_buf, scratch, logits_buf, q_buf, k_buf, v_buf, gate_buf, up_buf,
             hidden_buf_t1, scratch_n2, gate_buf_n2,
@@ -5277,6 +5610,7 @@ impl LlamaGpuModel {
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
             gpu_expert_cache: None,
+            gpuxpert_snap: None,
             conv_state, ssm_state,
             mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf, mamba_xdb_buf,
             k_cache, v_cache, k_cache_f16, v_cache_f16, kv_f16, kv_dim, max_seq_len,
@@ -5638,7 +5972,29 @@ impl LlamaGpuModel {
                     } else {
                         768 * 1024 * 1024
                     };
-                    let usable = free.saturating_sub(headroom);
+                    // Reserve the GPU expert pool BEFORE sizing KV.
+                    //
+                    // Both the KV cache and the expert pool come out of the same
+                    // VRAM, and the pool is created after this. Without the
+                    // reserve, auto-fit gives KV everything and the pool is left
+                    // with the remainder — and a GGUF training context usually
+                    // DOES "fit", so no clamp fires. Measured on Ornith: no -c
+                    // meant ctx=262144 -> KV 5.37 GB -> 787 MB left -> 141 expert
+                    // slots -> hit rate 0.0% and 559 GB promoted over one
+                    // session, i.e. the offloaded-MoE fast path was silently off
+                    // and every expert crossed PCIe on every token.
+                    //
+                    // An explicit -c is still honored verbatim: the reserve only
+                    // feeds the clamp that applies to an IMPLICIT context.
+                    let expert_reserve: usize = if gpu_expert_cache_enabled() {
+                        std::env::var("INX_GPUEXPERT_MB").ok()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+                            .unwrap_or(4096 * 1024 * 1024)
+                    } else {
+                        0
+                    };
+                    let usable = free.saturating_sub(headroom).saturating_sub(expert_reserve);
                     let max_fit_pos = (usable / bytes_per_pos).max(512);
                     if max_seq_len > max_fit_pos && !ctx_explicit {
                         // Auto-clamp ONLY when the user did NOT pin -c/-ctx-size.
@@ -5650,11 +6006,14 @@ impl LlamaGpuModel {
                         let kv_gb = (max_fit_pos * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
                             "[{mtag}] auto-fit: requested ctx {} exceeds VRAM budget \
-                             (free {:.2} GB / total {:.2} GB); clamping to ctx={} \
+                             (free {:.2} GB / total {:.2} GB{}); clamping to ctx={} \
                              ({} std layers, {:.2} GB KV {})",
                             max_seq_len,
                             free as f64 / 1e9,
                             total as f64 / 1e9,
+                            if expert_reserve > 0 {
+                                format!(", {:.2} GB reserved for the GPU expert pool", expert_reserve as f64 / 1e9)
+                            } else { String::new() },
                             max_fit_pos,
                             n_std_layers,
                             kv_gb,
@@ -5907,9 +6266,13 @@ impl LlamaGpuModel {
         let gpu_expert_cache = if data.routed.is_empty() {
             None
         } else {
-            let triples: Vec<(&HostQWeight3D, &HostQWeight3D, &HostQWeight3D)> =
-                data.routed.iter().map(|r| (&r.gate, &r.up, &r.down)).collect();
-            maybe_init_gpu_expert_cache(&ctx, &triples, data.dims.n_expert_used)?
+            let mut triples: Vec<(&mut HostQWeight3D, &mut HostQWeight3D, &mut HostQWeight3D)> =
+                data.routed.iter_mut().map(|r| (&mut r.gate, &mut r.up, &mut r.down)).collect();
+            maybe_init_gpu_expert_cache(&ctx, &mut triples, data.dims.n_expert_used,
+                                        data.dims.n_expert,
+                                        std::env::var("INX_GPUEXPERT_MB").ok()
+                                            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096),
+                                        "")?
         };
 
         Ok(Self {
@@ -5920,11 +6283,15 @@ impl LlamaGpuModel {
             prefix_cache_disabled: false,
             ctx,
             gpu_expert_cache,
+            gpuxpert_snap: None,
             mtp: None,
+            mtp_gpu: None,
+            mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0,
-            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0,
+            mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
+            mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
             embed_tokens, lm_head, lm_head_q50: None,
             lm_head_rows: 0, lm_head_cols: 0, lm_head_blocks: 0,
             norm, output_norm_bias: None, pos_embd: None, layers: Vec::new(),
@@ -6677,6 +7044,10 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn qwen35_prefill_chunk_impl(&mut self, tokens: &[u32], pos0: usize,
                                  data: &mut Qwen35MoeData) -> Result<()> {
+        // qwen35moe never routes through `forward`, and `forward_qwen35moe_body`
+        // MOVES the arch data out of `self` for its duration — so hand the
+        // validator `data` directly; `self.qwen35moe` is None down here.
+        self.maybe_validate_moe_batch(pos0, Some(&*data));
         let m = tokens.len();
         let width = prefill_width();
         let dims = data.dims;
@@ -7112,6 +7483,102 @@ impl LlamaGpuModel {
                     let n_used = dims.n_expert_used;
                     let n_expert = dims.n_expert;
 
+                    // ── [G0] Two-tier routed-MoE dispatch ──────────────────────
+                    // The grouped host GEMM below is the right algorithm for a
+                    // big super-chunk (m up to 1024): it bounds expert-slab
+                    // reads at 256 per layer no matter how many columns there
+                    // are. But it reads those slabs from RAM, and for the SMALL
+                    // batches a verify round produces (m = depth+1, ≤ 8) that
+                    // host pass is the dominant cost — measured 46 ms for a
+                    // 2-column verify against 2 × 16.6 ms of plain decode, i.e.
+                    // the verify was MORE expensive than the decode it was
+                    // supposed to replace, so speculative decoding could never
+                    // pay for itself no matter how good the drafter was.
+                    //
+                    // For m ≤ PREFILL_MAX_N, drive the same per-column chain the
+                    // decode path uses (`gpu_moe_cached`), which streams experts
+                    // from the VRAM hot-expert pool instead of host RAM. Below
+                    // the crossover the slab traffic is small either way, so we
+                    // trade the grouping win for bandwidth.
+                    //
+                    // Raw-pointer escape for the cache: `gpu_moe_cached` takes
+                    // `&self` and `&mut GpuExpertCache` at the same time, which
+                    // the borrow checker cannot see as disjoint.
+                    let cache_ptr: *mut GpuExpertCache = match self.gpu_expert_cache.as_mut() {
+                        Some(c) => &mut **c as *mut GpuExpertCache,
+                        None => std::ptr::null_mut(),
+                    };
+                    let moe_bufs = (
+                            self.moe_logits_buf.as_mut().map(|b| b as *mut CudaSlice<f32>),
+                            self.moe_ids_buf.as_mut().map(|b| b as *mut CudaSlice<i32>),
+                            self.moe_w_buf.as_mut().map(|b| b as *mut CudaSlice<f32>),
+                            self.moe_eout_buf.as_mut().map(|b| b as *mut CudaSlice<f32>),
+                            self.moe_acc_buf.as_mut().map(|b| b as *mut CudaSlice<f32>),
+                        );
+                        let scratch_ok = moe_bufs.0.is_some() && moe_bufs.1.is_some()
+                            && moe_bufs.2.is_some() && moe_bufs.3.is_some() && moe_bufs.4.is_some()
+                            && unsafe { (*moe_bufs.0.unwrap()).len() } >= n_expert
+                            && unsafe { (*moe_bufs.1.unwrap()).len() } >= n_used
+                            && unsafe { (*moe_bufs.2.unwrap()).len() } >= n_used
+                            && unsafe { (*moe_bufs.3.unwrap()).len() } >= n_embd
+                            && unsafe { (*moe_bufs.4.unwrap()).len() } >= n_embd
+                            && sc.s_ff_gate.len() >= dims.n_ff
+                            && sc.s_ff_up.len() >= dims.n_ff
+                            && sc.s_shexp.len() >= n_embd;
+                    if !cache_ptr.is_null() && m <= PREFILL_MAX_N && scratch_ok
+                        && std::env::var("INFERNIX_VERIFY_MOE").as_deref() == Ok("gpu")
+                    {
+                        let routed = &(&(*dptr).routed)[il];
+                        // Every scratch buffer here is read/written through raw
+                        // pointers: the decode helper takes `&self` plus several
+                        // `&mut` scratch slices at once, which the borrow checker
+                        // cannot see as disjoint. Chosen because each is dead by
+                        // the time [G] runs for this layer — the GDN work that
+                        // uses s_xc/s_z happened in [A]-[F] above, and the
+                        // per-column moe buffers are re-derived every column.
+                        let p_x: *mut CudaSlice<f32> = &mut sc.s_normed_ffn;
+                        let p_row: *mut CudaSlice<f32> = &mut sc.s_shexp;
+                        let p_gate: *mut CudaSlice<f32> = &mut sc.s_ff_gate;
+                        let p_up: *mut CudaSlice<f32> = &mut sc.s_ff_up;
+                        let p_row: *mut CudaSlice<f32> = &mut sc.s_shexp;
+                        let (p_logits, p_ids, p_w, p_eout, p_acc) = (
+                            moe_bufs.0.unwrap(), moe_bufs.1.unwrap(), moe_bufs.2.unwrap(),
+                            moe_bufs.3.unwrap(), moe_bufs.4.unwrap(),
+                        );
+                        let sup_mut = sup_ptr as *mut Qwen35Super;
+                        for c in 0..m {
+                            let (off, o2) = (c * n_embd, (c + 1) * n_embd);
+                            self.ctx.stream.memcpy_dtod(
+                                &(*(sup_ptr as *const Qwen35Super)).norm.slice(off..o2),
+                                &mut *p_x)
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("verify moe norm cp: {e}")))?;
+                            self.ctx.stream.memcpy_dtod(
+                                &(*(sup_ptr as *const Qwen35Super)).hidden.slice(off..o2),
+                                &mut *p_row)
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("verify moe row cp: {e}")))?;
+                            // `hidden` is the staged residual row, so the routed
+                            // sum accumulates into it and the store below puts it
+                            // home — no signature change to the decode helper.
+                            // ids/w land in the super buffer, which this tier
+                            // never reads back to the host.
+                            self.gpu_moe_cached(
+                                &mut *cache_ptr, il, ffn_gate_inp,
+                                &routed.gate, &routed.up, &routed.down,
+                                n_expert, n_used,
+                                &*p_x, &mut *p_logits,
+                                &mut *p_ids, &mut *p_w,
+                                &mut *p_gate, &mut *p_up,
+                                &mut *p_eout, &mut *p_acc, &mut *p_row)?;
+                            self.ctx.stream.memcpy_dtod(
+                                &*p_row,
+                                &mut (*sup_mut).hidden.slice_mut(off..o2))
+                                .map_err(|e| InfernixError::BackendError(
+                                    format!("verify moe row cp back: {e}")))?;
+                        }
+                    } else {
+
                     // [G1] Router + top-k per column, all staged on device. The
                     // gemv and the top-k for one column are ordered by the stream,
                     // so a single logits buffer is reused; only the RESULTS need
@@ -7193,6 +7660,7 @@ impl LlamaGpuModel {
                             &(*(sup_ptr as *const Qwen35Super)).acc.slice(0..m * n_embd),
                             m * n_embd)?;
                     }
+                    }   // end [G0] cached-tier / host-grouped-tier
 
                     // [G5] Shared expert, per column. Left per column because its
                     // whole weight set is ~2 MB and lives in L2 across the chunk,
@@ -7288,8 +7756,19 @@ impl LlamaGpuModel {
                 self.ctx.memcpy_dtoh_f32_view(
                     &(*(sup_ptr as *const Qwen35Super)).norm.slice(0..m * n_embd), &mut rows)
                     .map_err(|e| InfernixError::BackendError(format!("mtp warm d2h: {e}")))?;
-                self.mtp_warm_capture = rows;
-                self.mtp_warm_pos0 = pos0;
+                // Accumulate contiguous chunks: one `prefill_prompt` runs the
+                // tail once for the WHOLE slice, and its internal chunker (or
+                // an outer chunked caller) overwrites this per chunk — without
+                // appending, only the last chunk's rows would reach the warm
+                // and `n != tokens.len()` would skip it entirely on prompts
+                // longer than one chunk.
+                let cap_end = self.mtp_warm_pos0 + self.mtp_warm_capture.len() / n_embd;
+                if !self.mtp_warm_capture.is_empty() && cap_end == pos0 {
+                    self.mtp_warm_capture.extend_from_slice(&rows);
+                } else {
+                    self.mtp_warm_capture = rows;
+                    self.mtp_warm_pos0 = pos0;
+                }
             }
 
             // Leave `pos_buf` at the chunk's last position so a following
@@ -7315,11 +7794,34 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn qwen35_graph_eligible(&self) -> bool {
         let Some(ref d) = self.qwen35moe else { return false };
-        if !d.layers.iter().all(|l| matches!(l.ffn, Qwen35Ffn::Dense { .. })) { return false; }
-        if !d.routed.is_empty() { return false; }
+        // Dense-FFN models: the layer stack is pure GPU work (the only host
+        // step, the embedding row, lives in the prologue outside capture).
+        // Routed-MoE models qualify ONLY with the GPU expert cache bound: the
+        // cached path resolves slots on-device in graph mode (no sync/D2H —
+        // see `gpu_moe_cached`), while the CPU-offload fallback does host
+        // work per layer and would poison the capture.
+        let dense_ok = d.routed.is_empty()
+            && d.layers.iter().all(|l| matches!(l.ffn, Qwen35Ffn::Dense { .. }));
+        // The VRAM hot-expert cache is deliberately NOT capture-eligible. Inside a
+        // capture, slot resolution runs on-device (`graph_mode`), so any expert
+        // not already resident falls back to slot 0 and the whole token has to
+        // be recomputed after replay — a fix-up loop that promotes the miss
+        // bundle and replays. Measured on Ornith-1.5-35B / RTX 4060
+        // (`inx bench -p 512 -n 128`, cache on, identical binary): capture ON
+        // → 12.7 tok/s with 68.7 GB promoted and 33805 evictions; capture OFF
+        // → 37.3 tok/s with 48.6 GB promoted. Replay was 2.9× SLOWER than the
+        // live forward it replaced, so "graph replay" was silently a pessimization
+        // on exactly the MoE models that benefit most from the cache — and it
+        // only engaged because the cache was present, which made the fast
+        // configuration look like the slow one.
+        //
+        // Dense-only capture stays allowed: it has no host-side expert
+        // bookkeeping, so there is nothing to replay.
+        if !dense_ok { return false; }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
         if std::env::var("INX_PROF").is_ok() { return false; }
         if std::env::var("INFERNIX_NO_QWEN_GRAPH").is_ok() { return false; }
+        if std::env::var("INFERNIX_NO_GRAPH").is_ok() { return false; }
         true
     }
 
@@ -7671,7 +8173,7 @@ impl LlamaGpuModel {
                         let routed = &(&(*dptr).routed)[il];
                         if let (Some(cp), Some(eo)) = (gpu_cache_ptr, moe_eout_ptr) {
                             self.gpu_moe_cached(
-                                &mut *cp, ffn_gate_inp,
+                                &mut *cp, il, ffn_gate_inp,
                                 &routed.gate, &routed.up, &routed.down,
                                 dims.n_expert, dims.n_expert_used,
                                 &sc.s_normed_ffn,
@@ -7915,7 +8417,8 @@ impl LlamaGpuModel {
             FfnFormat::F32 => true,
             // Re-quantize at load via dequant_to_f32 → quantize_f32_to_q5_0.
             FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K
-            | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 => false,
+            | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1
+            | FfnFormat::IQ2_XS => false,
         };
 
         if !compatible {
@@ -8174,6 +8677,7 @@ impl LlamaGpuModel {
         // pos_buf + call `forward_decode` through these same guards.
         self.paged_prepare(pos)?;
 
+        self.maybe_validate_moe_batch(pos, None);
         // qwen35moe (Gated DeltaNet hybrid) uses a dedicated forward path that
         // consumes `self.qwen35moe`. L1 (load) is wired; L2-L4 (the actual
         // forward math) are in progress. Until they land, return a clean error
@@ -8652,7 +9156,7 @@ impl LlamaGpuModel {
                                 return Err(InfernixError::BackendError("MoE buffers not allocated".into()));
                             };
                             let up = &mut *up_ptr;
-                            self.gpu_moe_cached(&mut *cp, &m.gate_inp,
+                            self.gpu_moe_cached(&mut *cp, layer_idx, &m.gate_inp,
                                 &m.gate, &m.up, &m.down,
                                 m.n_expert, m.n_expert_used,
                                 scratch, &mut *lg, &mut *ids, &mut *w,
@@ -9552,7 +10056,8 @@ impl LlamaGpuModel {
             FfnFormat::Q8_0 => (2i32, 32usize),
             FfnFormat::Q6_K => (3i32, 256usize),
             FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K
-            | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1 | FfnFormat::F32 => {
+            | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1
+            | FfnFormat::IQ2_XS | FfnFormat::F32 => {
                 // Fallback to f32 GEMV (data was dequantized at load time)
                 return self.gpu_gemv_f32(input, data, output, rows, cols);
             },
@@ -9971,6 +10476,7 @@ impl LlamaGpuModel {
     fn gpu_moe_cached(
         &self,
         cache: &mut GpuExpertCache,
+        layer_idx: usize,
         gate_inp: &CudaSlice<f32>,
         gate: &HostQWeight3D,
         up: &HostQWeight3D,
@@ -10000,33 +10506,74 @@ impl LlamaGpuModel {
         self.gpu_gemv_f32(x, gi_bytes, logits, n_expert, cols)?;
         self.gpu_moe_topk(logits, ids, w, n_expert, n_used)?;
 
-        // [2] One sync, then pull ONLY the top-k ids (n_used × 4 B). x and w
-        // stay resident on the device — the CPU path pulled all three.
-        let prof = PROF_ON.load(Ordering::Relaxed);
-        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
-        self.ctx.sync()
-            .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
-        self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
-            .map_err(|e| InfernixError::BackendError(format!("gpuxpert ids d2h: {e}")))?;
-        if let Some(t0) = t0 {
-            PROF_MOE_SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-
-        // [3] Host-side slot resolution: O(1) map hit, else async H2D promote
-        // of just this expert's (gate, up, down) bundle into a free/coldest slot.
-        let key_base = gate.data.as_ptr() as usize;
-        for kx in 0..n_used {
-            let e = cache.slot_host[kx];
-            if e < 0 || e as usize >= n_expert {
-                return Err(InfernixError::BackendError(format!(
-                    "gpuxpert: expert id {e} out of range (n_expert={n_expert})")));
+        if cache.graph_mode {
+            // [2g] GRAPH MODE (inside a CUDA-graph capture): resolve slots
+            // entirely on-device from the per-layer table the host keeps
+            // fresh between replays. No sync, no D2H, no host loop — this is
+            // the branch that makes the forward body capturable at all; the
+            // eager path below would StreamCaptureUnsupported (error 901) on
+            // its first ctx.sync(). Not-resident experts get a fallback slot
+            // plus a miss flag; the post-replay fix-up promotes them and
+            // replays the token.
+            self.gpu_moe_resolve(cache, &*ids, layer_idx, n_expert, n_used)?;
+        } else {
+            // [2] One sync, then pull ONLY the top-k ids (n_used × 4 B). x and w
+            // stay resident on the device — the CPU path pulled all three.
+            let prof = PROF_ON.load(Ordering::Relaxed);
+            let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+            self.ctx.sync()
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
+            self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert ids d2h: {e}")))?;
+            if let Some(t0) = t0 {
+                PROF_MOE_SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let slot = cache.slot_for(&self.ctx, (key_base, e as u32),
-                                      e as usize, gate, up, down)?;
-            cache.slot_host[kx] = slot;   // swap id → slot for the H2D below
+
+            // [3] Host-side slot resolution: O(1) map hit, else async H2D promote
+            // of just this expert's (gate, up, down) bundle into a free/coldest slot.
+            let key_base = gate.data.as_ptr() as usize;
+            for kx in 0..n_used {
+                let e = cache.slot_host[kx];
+                if e < 0 || e as usize >= n_expert {
+                    return Err(InfernixError::BackendError(format!(
+                        "gpuxpert-eager: expert id {e} out of range (n_expert={n_expert}) kx={kx} layer={layer_idx} ids={:?}", cache.slot_host)));
+                }
+                // Hit? cheap. Miss? Either promote over PCIe (the old
+                // behaviour) or, when deferring, mark it for the host and
+                // skip the transfer entirely. `-(e+1)` is the marker: expert
+                // ids are non-negative, and the chain below turns it back into
+                // `e` when it goes looking for the slab.
+                // Every resolution goes through `slot_for`, including hits.
+                //
+                // Short-circuiting resident hits here (as this used to) skipped
+                // ALL of slot_for's hit bookkeeping: the `hits` counter, the
+                // `slot_epoch` LRU refresh, the LFU `key_freq`/`slot_freq`
+                // update, and the table write-through. Two consequences, both
+                // measured: the pool reported hit=0.0% forever, and — worse — hot
+                // slots never got their epoch refreshed, so the LRU victim scan
+                // kept evicting the hottest experts. Every access missed, so the
+                // pool filled and then thrashed: access=38607, evict=36503,
+                // promoted=74 GB, for a workload whose working set fits.
+                //
+                // Expert Deferral still skips the transfer on a miss, but by
+                // testing residency here and handing the miss marker back —
+                // never by bypassing slot_for on a hit.
+                let key = (key_base, e as u32);
+                let defer_this = cache.defer_misses && !cache.resident.contains_key(&key);
+                let slot = if defer_this {
+                    -(e as i32 + 1)
+                } else {
+                    cache.slot_for(&self.ctx, key, e as usize, gate, up, down, layer_idx)?
+                };
+                cache.slot_host[kx] = slot;   // swap id → slot for the H2D below
+            }
+            self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot h2d: {e}")))?;
+            // Write-through: keep the graph-mode device table in step with the
+            // host mirror so the NEXT capture/replay sees these slots. Only on
+            // change (hit-everything tokens skip the 40 KB memcpy).
+            cache.flush_table(&self.ctx)?;
         }
-        self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
-            .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot h2d: {e}")))?;
 
         // [4] Per-call weight views: real pool buffers + THIS layer's
         // fmt/blocks (pool pitch may be padded past this layer's stride).
@@ -10047,22 +10594,564 @@ impl LlamaGpuModel {
 
         // [5] Per-expert chain — mirrors gpu_moe_ffn, reading the VRAM pool
         // through the device slot table (slot_ids[kx] picks each slab).
+        //
+        // Expert Deferral: a negative slot means this expert missed the VRAM
+        // cache and was marked for the host. Its slab is already in host RAM,
+        // so the expert FFN is computed there and only the 8 KB RESULT crosses
+        // PCIe, instead of 2 MB of weights. The activation also has to come
+        // back once (8 KB), and it can ride the barrier we already take for
+        // slot resolution, so no new synchronization class is introduced.
+        let deferred: Vec<usize> = (0..n_used)
+            .filter(|&kx| cache.slot_host[kx] < 0)
+            .collect();
+        let mut x_q8k: Vec<u8> = Vec::new();
+        let mut deferred_out: Vec<f32> = Vec::new();
+        if !deferred.is_empty() {
+            let d = x.len();
+            let mut x_host = vec![0f32; d];
+            self.ctx.memcpy_dtoh_f32(x, &mut x_host)
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer x d2h: {e}")))?;
+            x_q8k.resize((d / crate::cpu_moe::QK_K) * crate::cpu_moe::Q8_K_BYTES, 0);
+            crate::cpu_moe::quantize_row_q8_k(&x_host, &mut x_q8k);
+            // Intermediate width is the gate/up OUTPUT (n_ff); the down
+            // projection's `rows` is the model hidden and would size the down
+            // GEMV's activation blocks wrong (2x too many), reading past the
+            // slab. `gate.rows` is n_ff; `hidden_dim` (down.rows) is d.
+            let ffn = gate.rows;
+            deferred_out.resize(deferred.len() * hidden_dim, 0f32);
+            let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
+            let (gs, us, ds) = (gate.expert_stride as usize,
+                                up.expert_stride as usize,
+                                down.expert_stride as usize);
+            use rayon::prelude::*;
+            // Independent experts → parallel host GEMVs, exactly as the host
+            // MoE path does. This is the work that overlaps GPU compute.
+            deferred
+                .par_iter()
+                .zip(deferred_out.par_chunks_mut(hidden_dim))
+                .for_each(|(&kx, out)| {
+                    let e = (-cache.slot_host[kx] - 1) as usize;
+                    crate::cpu_moe::cpu_expert_chain(
+                        gf, uf, df,
+                        &gate.data[e * gs..(e + 1) * gs],
+                        &up.data[e * us..(e + 1) * us],
+                        &down.data[e * ds..(e + 1) * ds],
+                        &x_q8k, cols, ffn, hidden_dim,
+                        out,
+                    );
+                });
+        }
+        let mut deferred_idx = 0usize;
         for kx in 0..n_used {
-            if mmvq_ok {
+            if cache.slot_host[kx] < 0 {
+                // Host-computed: publish the result into `eout` so the
+                // accumulate below is identical in form to the GPU path.
+                self.ctx.memcpy_htod_f32(
+                    &deferred_out[deferred_idx * hidden_dim..(deferred_idx + 1) * hidden_dim],
+                    eout)
+                    .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer h2d: {e}")))?;
+                deferred_idx += 1;
+            } else if mmvq_ok {
                 self.gpu_gemv_q4k_mmvq_w(&gview, gate_sc, &cache.slot_ids, kx)?;
                 self.gpu_gemv_q4k_mmvq_w(&uview, up_sc, &cache.slot_ids, kx)?;
+                self.gpu_silu_mul(gate_sc, up_sc)?;
+                self.gpu_gemv_bigrows_w(gate_sc, &dview, eout, &cache.slot_ids, kx)?;
             } else {
                 self.gpu_gemv_bigrows_w(x, &gview, gate_sc, &cache.slot_ids, kx)?;
                 self.gpu_gemv_bigrows_w(x, &uview, up_sc, &cache.slot_ids, kx)?;
+                self.gpu_silu_mul(gate_sc, up_sc)?;
+                self.gpu_gemv_bigrows_w(gate_sc, &dview, eout, &cache.slot_ids, kx)?;
             }
-            self.gpu_silu_mul(gate_sc, up_sc)?;
-            self.gpu_gemv_bigrows_w(gate_sc, &dview, eout, &cache.slot_ids, kx)?;
             self.gpu_moe_scale_accum(acc, eout, w, kx, hidden_dim)?;
         }
 
         // [6] residual add
         self.gpu_add_into(hidden, acc)?;
         Ok(())
+    }
+
+    /// **Batched routed-MoE forward (continuous batching core).**
+    ///
+    /// Computes the routed FFN for `n_tok` tokens that arrive from `n_tok`
+    /// different sequences, amortizing expert weights across them. Same result
+    /// as calling [`Self::gpu_moe_cached`] once per token — but an expert chosen
+    /// by `c` tokens is read from VRAM ~once instead of `c` times.
+    ///
+    /// Buffers are column-major per token: token `t`'s hidden lives at
+    /// `t * hidden_dim`. That lets one [n_tok * hidden] scratch serve the whole
+    /// batch, so no per-token allocation happens in the loop.
+    ///
+    /// `group_slots` is a caller-owned device table of length `n_groups`; group
+    /// `g`'s slot index is `g`, which is what the `ids[k_idx]` kernels read.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_batch_cached(
+        &self,
+        cache: &mut GpuExpertCache,
+        layer_idx: usize,
+        gate_inp: &CudaSlice<f32>,
+        gate: &HostQWeight3D,
+        up: &HostQWeight3D,
+        down: &HostQWeight3D,
+        n_expert: usize,
+        n_expert_used: usize,
+        n_tok: usize,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        w: &mut CudaSlice<f32>,
+        group_slots: &mut CudaSlice<i32>,
+        members_dev: &mut CudaSlice<i32>,
+        acc: &mut CudaSlice<f32>,
+        hidden: &mut CudaSlice<f32>,
+        gate_sc: &mut CudaSlice<f32>,
+        up_sc: &mut CudaSlice<f32>,
+        eout: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let hidden_dim = down.rows;
+        let cols = gate.cols;
+        let inter = gate.rows;
+        let n_used = n_expert_used;
+        debug_assert_eq!(n_used, cache.n_used, "gpuxpert: top-k mismatch vs init");
+        debug_assert_eq!(cols, up.cols, "gpuxpert: gate.cols != up.cols");
+        debug_assert_eq!(down.cols, inter, "gpuxpert: down.cols != gate.rows");
+        if n_tok == 0 { return Ok(()); }
+        // The mmvq ncols kernel registers MMVQ_MAX_NCOLS columns per thread.
+        let max_cols = 8usize;
+
+        // ── [1] Router + top-k for the WHOLE batch in two launches. This is the
+        // arch-generic entry point: no per-token host slicing, and one sync
+        // below covers every sequence.
+        self.gpu_moe_router_batch(gate_inp, x, logits, n_expert, cols, n_tok, hidden_dim)?;
+        self.gpu_moe_topk_batch(logits, ids, w, n_expert, n_used, n_tok)?;
+
+        // ── [2] ONE sync for the whole batch, then pull just the top-k ids.
+        // This is the property that makes batching cheap: the single-token path
+        // pays a PCIe round-trip per token, the batch pays one for all of them.
+        let mut ids_host = vec![0i32; n_tok * n_used];
+        self.ctx.sync()
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch sync: {e}")))?;
+        self.ctx.memcpy_dtoh_i32(&*ids, &mut ids_host)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch ids d2h: {e}")))?;
+
+        // ── [3] Group tokens by expert, resolve slots (O(1) hit / promote miss).
+        // Order is preserved per group so accumulation is deterministic.
+        let key_base = gate.data.as_ptr() as usize;
+        let mut order: Vec<(u32, Vec<usize>)> = Vec::new();   // (expert, [(t*n_used)+kx])
+        for ti in 0..(n_tok * n_used) {
+            let e = ids_host[ti];
+            if e < 0 || e as usize >= n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "moe-batch: expert id {e} out of range (n_expert={n_expert}) layer={layer_idx} ids={ids_host:?}")));
+            }
+            match order.iter_mut().find(|(g, _)| *g == e as u32) {
+                Some((_, v)) => v.push(ti),
+                None => order.push((e as u32, vec![ti])),
+            }
+        }
+
+        // Slot resolution + promotion, mirroring the single-token path.
+        let mut group_slot_host: Vec<i32> = Vec::with_capacity(order.len());
+        for (e, members) in &order {
+            let key = (key_base, *e);
+            let slot = match cache.resident.get(&key).copied() {
+                Some(s) => s,
+                None => cache.slot_for(&self.ctx, key, *e as usize, gate, up, down, layer_idx)?,
+            };
+            group_slot_host.push(slot);
+            let _ = members;
+        }
+        // Groups wider than the register width run in chunks.
+        let mut chunk_of = Vec::new();
+        let mut slot_of_chunk: Vec<i32> = Vec::new();
+        let mut next_slot: usize = 0;
+        for (gi, (_e, members)) in order.iter().enumerate() {
+            for chunk in members.chunks(max_cols) {
+                chunk_of.push((gi, next_slot, chunk.to_vec()));
+                slot_of_chunk.push(group_slot_host[gi]);
+                next_slot += 1;
+            }
+        }
+        self.ctx.memcpy_htod_i32(&slot_of_chunk, group_slots)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch slots h2d: {e}")))?;
+        // One member list per chunk, concatenated; each chunk's slice offsets
+        // into it. These are the (token, kx) pairs that routed to that expert.
+        let mut members_flat: Vec<i32> = Vec::new();
+        let mut chunk_member_off: Vec<usize> = Vec::new();
+        for (_gi, _slot, members) in &chunk_of {
+            chunk_member_off.push(members_flat.len());
+            members_flat.extend(members.iter().map(|v| *v as i32));
+        }
+        self.ctx.memcpy_htod_i32(&members_flat, members_dev)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch members h2d: {e}")))?;
+
+
+        // ── [4] Zero the accumulators once.
+        self.ctx.stream.memset_zeros(acc)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch zero acc: {e}")))?;
+
+        // Format-agnostic eligibility: every role's quant format must have a
+        // slot-indirect N-column kernel. Nothing about the model is hardcoded.
+        let has = |f: FfnFormat| {
+            let qf: infernix_tensor::cuda::QuantFormat = f.into();
+            infernix_tensor::kernel_dispatch::KernelDispatch::lookup(
+                qf, infernix_tensor::kernel_dispatch::KernelOp::MoeGemvBatchN).is_some()
+        };
+        let mmvq_ok = has(gate.fmt) && has(up.fmt) && has(down.fmt)
+            && gate.cols % 256 == 0
+            && inter % 256 == 0
+            && std::env::var("INFERNIX_NO_MMVQ").is_err();
+        if !mmvq_ok {
+            return Err(InfernixError::BackendError(format!(
+                "moe-batch: no slot-indirect ncols kernel for gate={:?} up={:?} down={:?}",
+                gate.fmt, up.fmt, down.fmt)));
+        }
+
+        let gview = WtView { buf: &cache.gate.buf, rows: inter, cols,
+                             blocks: gate.blocks, fmt: gate.fmt,
+                             expert_stride: cache.g_stride as u64 };
+        let uview = WtView { buf: &cache.up.buf, rows: inter, cols,
+                             blocks: up.blocks, fmt: up.fmt,
+                             expert_stride: cache.u_stride as u64 };
+        let dview = WtView { buf: &cache.down.buf, rows: hidden_dim, cols: inter,
+                             blocks: down.blocks, fmt: down.fmt,
+                             expert_stride: cache.d_stride as u64 };
+
+        // ── [5] Per (expert, chunk): one weight pass for up to 8 columns.
+        let x_act_stride = ((cols / 32) * 36) as u64;
+        let g_act_stride = ((inter / 32) * 36) as u64;
+        for (chunk_idx, (gi, slot_idx, members)) in chunk_of.into_iter().enumerate() {
+            let c = members.len();
+            // Each member is (t, kx); the kx selects this token's router weight
+            // row inside `w`, which the batched accumulate indexes as t*n_used+kx.
+            // Pack the group's activations into consecutive act columns.
+            for (col, ti) in members.iter().enumerate() {
+                let t = ti / n_used;
+                self.gpu_quantize_q8_1_row_at(x, cols, col, t)?;
+            }
+            self.gpu_gemv_q4k_mmvq_id_ncols_w(&gview, gate_sc, group_slots, slot_idx, c, x_act_stride)?;
+            self.gpu_gemv_q4k_mmvq_id_ncols_w(&uview, up_sc, group_slots, slot_idx, c, x_act_stride)?;
+            // gate_sc/up_sc are [c*inter] column-major, so a single elementwise
+            // SwiGLU over the whole buffer pairs (col,r) with (col,r) correctly.
+            self.gpu_silu_mul_n(gate_sc, up_sc, c * inter)?;
+            // Quantize this chunk's SwiGLU outputs as c columns for the down pass.
+            for col in 0..c {
+                self.gpu_quantize_q8_1_row_at(gate_sc, inter, col, col)?;
+            }
+            self.gpu_gemv_q4k_mmvq_id_ncols_w(&dview, eout, group_slots, slot_idx, c, g_act_stride)?;
+            if self.ctx.get_module("gemv_q4k_mmvq").is_some() {
+                // Full-length dst: memcpy_dtoh_* requires dst.len() >= src.len().
+                let mut probe = vec![0f32; up_sc.len()];
+                self.ctx.memcpy_dtoh_f32(&up_sc, &mut probe)
+                    .map_err(|e| InfernixError::BackendError(format!("d2h probe: {e}")))?;
+            }
+            // Weight each column by its own token's routing weight and
+            // accumulate — only for the tokens that chose this expert.
+            let off = chunk_member_off[chunk_idx];
+            for col in 0..c {
+                self.gpu_moe_scale_accum_batch(acc, eout, w, members_dev, off, col, c,
+                                               n_used, hidden_dim)?;
+            }
+        }
+
+        // ── [6] residual add
+        // Elementwise over the packed [n_tok * hidden] buffers: token t's
+        // residual sits at t*hidden, so one add covers the whole batch.
+        self.gpu_add_into(hidden, acc)?;
+        Ok(())
+    }
+
+    /// Runs the batched-MoE self-check at most once per process, when
+    /// `--validate-moe-batch <n>` was passed. Called from both the generic
+    /// `forward` and the qwen35moe prefill entry, because those are separate
+    /// paths (qwen35moe never reaches `forward`).
+    fn maybe_validate_moe_batch(&mut self, pos: usize, qwen: Option<&Qwen35MoeData>) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if pos != 0 { return; }
+        let Some(n) = std::env::var("INX_VALIDATE_MOE_BATCH")
+            .ok().and_then(|v| v.parse::<usize>().ok()) else { return; };
+        let mut ran = false;
+        ONCE.call_once(|| { ran = true; });
+        if ran {
+            // Do NOT swallow: a failed launch here would otherwise leave the
+            // comparison buffers uninitialized and look like a numeric bug.
+            if let Err(e) = self.validate_moe_batch(n, qwen) {
+                eprintln!("[validate-moe-batch] FAILED: {e}");
+            }
+        }
+    }
+
+    /// **Self-check for the batched MoE forward** (opt-in via
+    /// `--validate-moe-batch <n_tok>`, needs `--gpu-expert`).
+    ///
+    /// Runs one routed layer twice on identical deterministic activations — as
+    /// `n_tok` independent single-token calls, and once through
+    /// `gpu_moe_batch_cached` — then reports elementwise divergence plus each
+    /// path's latency. Both reduce the same expert weights over the same
+    /// columns, so divergence should be ~0: an equality check, not a tolerance.
+    fn validate_moe_batch(&mut self, n_tok: usize,
+                        qwen: Option<&Qwen35MoeData>) -> Result<()> {
+        let n_tok = n_tok.clamp(1, 8);
+        // Only the fused 3D-slab layout is batched: the batched kernels index a
+        // slab by cache slot, and per-expert 2D matrices have no slab stride to
+        // amortize. Two sources, same triple:
+        //   * qwen35moe — routed slabs in `qwen35moe.routed`, router in the
+        //     layer's `Qwen35Ffn::Moe`
+        //   * generic   — `FfnKind::MoeCpuFused`, router in the same struct
+        // Raw pointers, because the MoE forwards take `&self` alongside
+        // `&mut GpuExpertCache` and both live on `self`; the decode path uses
+        // the same `gpu_cache_ptr` trick.
+        let (gate_inp, gate, up, down, n_expert, n_used, hidden_dim, inter, cols) =
+            if let Some(d) = qwen.or_else(|| self.qwen35moe.as_deref()) {
+                if d.routed.is_empty() {
+                    eprintln!("[validate-moe-batch] no routed experts loaded");
+                    return Ok(());
+                }
+                let il = d.layers.iter().position(|l| {
+                    matches!(l.ffn, Qwen35Ffn::Moe { .. })
+                });
+                let Some(il) = il else {
+                    eprintln!("[validate-moe-batch] no routed layer in qwen35moe");
+                    return Ok(());
+                };
+                let dp: *const Qwen35MoeData = d;
+                let (gi, r) = unsafe {
+                    let d = &*dp;
+                    let Qwen35Ffn::Moe { ffn_gate_inp, .. } = &d.layers[il].ffn else { unreachable!() };
+                    let r = &d.routed[il];
+                    (ffn_gate_inp as *const CudaSlice<f32>, r as *const Qwen35RoutedExperts)
+                };
+                unsafe {
+                    let r = &*r;
+                    (&*gi, &r.gate, &r.up, &r.down,
+                     d.dims.n_expert, d.dims.n_expert_used,
+                     r.down.rows, r.gate.rows, r.gate.cols)
+                }
+            } else {
+                let Some(li) =
+                    self.layers.iter().position(|l| matches!(l.ffn, FfnKind::MoeCpuFused(_)))
+                else {
+                    eprintln!("[validate-moe-batch] no fused routed layer found");
+                    return Ok(());
+                };
+                // Raw here too, so both branches yield references with the same
+                // (unbounded) lifetime and the tuple types unify.
+                let layer_ptr: *const LayerWeights = &self.layers[li];
+                unsafe {
+                    let l = &*layer_ptr;
+                    let FfnKind::MoeCpuFused(m) = &l.ffn else { unreachable!() };
+                    (&*(&m.gate_inp as *const CudaSlice<f32>),
+                     &m.gate, &m.up, &m.down,
+                     m.n_expert, m.n_expert_used, m.down.rows, m.gate.rows, m.gate.cols)
+                }
+            };
+        let li = 0usize;   // per-arch cache key uses the routed slab ptr, not this
+
+        if self.gpu_expert_cache.is_none() {
+            eprintln!("[validate-moe-batch] needs --gpu-expert (no expert cache)");
+            return Ok(());
+        }
+        // Raw pointer, same trick the decode path uses (`gpu_cache_ptr`): the
+        // MoE forwards take `&self` together with `&mut GpuExpertCache`, and the
+        // cache is a field of `self`, so a safe borrow would alias.
+        let cache_ptr = self.gpu_expert_cache.as_deref_mut().unwrap() as *mut GpuExpertCache;
+
+        let al = |n: usize| self.ctx.alloc_f32(n).map_err(InfernixError::BackendError);
+        let ai = |n: usize| self.ctx.alloc_i32(n).map_err(InfernixError::BackendError);
+        let mut x = al(n_tok * hidden_dim)?;
+        let mut logits = al(n_tok * n_expert)?;
+        let mut ids = ai(n_tok * n_used)?;
+        let mut w = al(n_tok * n_used)?;
+        let mut acc = al(n_tok * hidden_dim)?;
+        let mut hidden = al(n_tok * hidden_dim)?;
+        let mut gate_sc = al(8 * inter)?;
+        let mut up_sc = al(8 * inter)?;
+        let mut eout = al(8 * hidden_dim)?;
+        let mut group_slots = ai(n_tok * n_used)?;
+        let mut members_dev = ai(n_tok * n_used)?;
+
+        // Deterministic, distinct per token.
+        let host_x: Vec<f32> = (0..(n_tok * hidden_dim))
+            .map(|i| (((i % hidden_dim) as f32) * 0.013).sin()
+                    * (1.0 + 0.37 * (i / hidden_dim) as f32))
+            .collect();
+        self.ctx.memcpy_htod_f32(&host_x, &mut x)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch x h2d: {e}")))?;
+        // Both paths must start from the same `hidden`. Production seeds it with
+        // the residual stream and does `hidden += acc`; zeroing it here makes
+        // each path's result exactly `acc`, so any divergence is the MoE math
+        // itself rather than an unmatched starting value.
+        self.ctx.stream.memset_zeros(&mut hidden)
+            .map_err(|e| InfernixError::BackendError(format!("moe-batch hidden zero: {e}")))?;
+
+        macro_rules! run_batch {
+            () => {
+                self.gpu_moe_batch_cached(unsafe { &mut *cache_ptr }, li, gate_inp, gate, up, down,
+                    n_expert, n_used, n_tok,
+                    &x, &mut logits, &mut ids, &mut w, &mut group_slots, &mut members_dev,
+                    &mut acc, &mut hidden, &mut gate_sc, &mut up_sc, &mut eout)
+            };
+        }
+
+        run_batch!();   // warm: promote whatever the batch needs
+        self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("sync: {e}")))?;
+        let h_batch = self.ctx.device_to_host(&hidden)
+            .map_err(|e| InfernixError::BackendError(format!("d2h batch: {e}")))?;
+
+        // Reference buffers for the serial path.
+        let mut rx = al(hidden_dim)?;
+        let mut rlg = al(n_expert)?;
+        let mut rids = ai(n_used)?;
+        let mut rw = al(n_used)?;
+        let mut racc = al(hidden_dim)?;
+        let mut rhid = al(hidden_dim)?;
+        let mut rgs = al(inter)?;
+        let mut rus = al(inter)?;
+        let mut reo = al(hidden_dim)?;
+
+        // Macro (not a closure) so the ref buffers and the raw cache pointer are
+        // used in place, with no capture conflict against `run_batch!`.
+        // `$collect` adds the D2H the correctness check needs. Production's
+        // single-token path never reads the result back, so the timed variant
+        // omits it — otherwise the comparison measures sync overhead, not MoE.
+        macro_rules! run_serial {
+            ($collect:expr) => {{
+                let mut out: Vec<f32> = Vec::with_capacity(n_tok * hidden_dim);
+                for t in 0..n_tok {
+                    let row = &host_x[t * hidden_dim..(t + 1) * hidden_dim];
+                    self.ctx.memcpy_htod_f32(row, &mut rx)
+                        .map_err(|e| InfernixError::BackendError(format!("ref x h2d: {e}")))?;
+                    self.ctx.stream.memset_zeros(&mut rhid)
+                        .map_err(|e| InfernixError::BackendError(format!("ref zero: {e}")))?;
+                    self.gpu_moe_cached(unsafe { &mut *cache_ptr }, li, gate_inp, gate, up, down,
+                        n_expert, n_used,
+                        &rx, &mut rlg, &mut rids, &mut rw,
+                        &mut rgs, &mut rus, &mut reo, &mut racc, &mut rhid)?;
+                    if $collect {
+                        let h = self.ctx.device_to_host(&rhid)
+                            .map_err(|e| InfernixError::BackendError(format!("ref d2h: {e}")))?;
+                        out.extend_from_slice(&h);
+                    }
+                }
+                out
+            }};
+        }
+
+        let h_ref = run_serial!(true);
+
+        {
+            // ── Kernel A/B: same slot, same activation, ncols=1, both kernels.
+            // `gpu_gemv_q4k_mmvq_w` is what the serial MoE path launches;
+            // `gpu_gemv_q4k_mmvq_id_ncols_w(ncols=1)` is what the batched path
+            // launches. They must be bit-identical for one column.
+            let cache = unsafe { &mut *cache_ptr };
+            // Use slot 0 of the group table with this token's activation.
+            self.gpu_quantize_q8_1(&x, cols)?;
+            let mut ab_ref = al(inter)?;
+            let mut ab_new = al(inter)?;
+            let gv = WtView { buf: &cache.up.buf, rows: inter, cols,
+                              blocks: up.blocks, fmt: up.fmt,
+                              expert_stride: cache.u_stride as u64 };
+            self.gpu_gemv_q4k_mmvq_w(&gv, &mut ab_ref, &group_slots, 0)?;
+            self.gpu_gemv_q4k_mmvq_id_ncols_w(&gv, &mut ab_new, &group_slots, 0, 1,
+                                              ((cols / 32) * 36) as u64)?;
+            self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("sync: {e}")))?;
+            let hr = self.ctx.device_to_host(&ab_ref)
+                .map_err(|e| InfernixError::BackendError(format!("d2h ref: {e}")))?;
+            let hn = self.ctx.device_to_host(&ab_new)
+                .map_err(|e| InfernixError::BackendError(format!("d2h new: {e}")))?;
+            let dmax = (0..inter).map(|r| (hr[r] - hn[r]).abs()).fold(0f32, f32::max);
+            let nz_ref = hr.iter().filter(|v| **v != 0.0).count();
+            let nz_new = hn.iter().filter(|v| **v != 0.0).count();
+
+            let g_b = self.ctx.device_to_host(&gate_sc)
+                .map_err(|e| InfernixError::BackendError(format!("d2h gate_sc: {e}")))?;
+            let g_s = self.ctx.device_to_host(&rgs)
+                .map_err(|e| InfernixError::BackendError(format!("d2h rgs: {e}")))?;
+            let gmax = (0..inter).map(|r| (g_b[r] - g_s[r]).abs()).fold(0f32, f32::max);
+            let amax = g_s[..inter].iter().fold(0f32, |a, v| a.max(v.abs()));
+            let e_b = self.ctx.device_to_host(&eout)
+                .map_err(|e| InfernixError::BackendError(format!("d2h eout: {e}")))?;
+            let e_s = self.ctx.device_to_host(&reo)
+                .map_err(|e| InfernixError::BackendError(format!("d2h reo: {e}")))?;
+            let emax = (0..hidden_dim).map(|r| (e_b[r] - e_s[r]).abs()).fold(0f32, f32::max);
+            let u_b = self.ctx.device_to_host(&up_sc)
+                .map_err(|e| InfernixError::BackendError(format!("d2h up_sc: {e}")))?;
+            let u_s = self.ctx.device_to_host(&rus)
+                .map_err(|e| InfernixError::BackendError(format!("d2h rus: {e}")))?;
+        }
+        let (mut max_abs, mut max_rel) = (0f32, 0f32);
+        for i in 0..(n_tok * hidden_dim) {
+            let d = (h_batch[i] - h_ref[i]).abs();
+            if d > max_abs { max_abs = d; }
+            let r = d / h_ref[i].abs().max(1e-6);
+            if r > max_rel { max_rel = r; }
+        }
+        eprintln!(
+            "[validate-moe-batch] layer{li} n_tok={n_tok} n_expert={n_expert} k={n_used} \
+             max_abs_diff={max_abs:.3e} max_rel_diff={max_rel:.3e}  {}",
+            if max_abs < 2e-3 { "PASS" } else { "FAIL" });
+
+        // Throughput of the same work, batched vs serial.
+        const ITERS: usize = 8;
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS { run_batch!(); }
+        self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("sync: {e}")))?;
+        let tb = t0.elapsed().as_secs_f64() / ITERS as f64;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS { let _ = run_serial!(false); }
+        let ts = t0.elapsed().as_secs_f64() / ITERS as f64;
+        eprintln!(
+            "[validate-moe-batch] per-layer MoE: batched {:.3} ms  serial {:.3} ms  \
+             speedup {:.2}x  ({:.1} -> {:.1} tok/layer/s)",
+            tb * 1e3, ts * 1e3, ts / tb, n_tok as f64 / ts, n_tok as f64 / tb);
+        Ok(())
+    }
+
+    /// Launch `moe_resolve_slots` — the in-graph slot resolver. Reads this
+    /// layer's row of the host-maintained `slot_table`, writes the GEMV slot
+    /// list and the miss flags. Pure device work: capture-safe (no sync, no
+    /// memcpy, no host callback). Fallback slot 0 covers not-resident
+    /// experts — in-bounds so the GEMVs stay memory-safe until the
+    /// post-replay fix-up promotes them and the token is replayed.
+    fn gpu_moe_resolve(
+        &self,
+        cache: &GpuExpertCache,
+        ids: &CudaSlice<i32>,
+        layer_idx: usize,
+        n_expert: usize,
+        n_used: usize,
+    ) -> Result<()> {
+        let module = self.ctx.get_module("gemv_unified")
+            .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
+        let func = module.load_function("moe_resolve_slots")
+            .map_err(|e| InfernixError::BackendError(format!("moe_resolve_slots: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (((n_used + 255) / 256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let table_off = (layer_idx * n_expert) as i32;
+        let miss_off = (layer_idx * n_used) as i32;
+        let n_used_i = n_used as i32;
+        let n_expert_i = n_expert as i32;
+        let fallback = 0i32;
+        let n_slots_i = cache.n_slots as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(ids)
+                .arg(&cache.slot_table as &CudaSlice<i32>)
+                .arg(&table_off)
+                .arg(&cache.slot_ids as &CudaSlice<i32>)
+                .arg(&cache.miss_flags as &CudaSlice<i32>)
+                .arg(&miss_off)
+                .arg(&n_used_i)
+                .arg(&n_expert_i)
+                .arg(&fallback)
+                .arg(&n_slots_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("moe_resolve_slots: {e}")))
     }
 
     /// **qwen35moe routed-MoE** — same fused-slab CPU offload as
@@ -10514,6 +11603,64 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{}: {}", func_name, e)))
     }
 
+    /// **Batched router** — `gate_inp` GEMV for `n_tok` tokens in one launch.
+    ///
+    /// Model-agnostic: assumes only the standard MoE layout (gate_inp is
+    /// [n_expert, cols], each token owns `x_row_stride` floats of `x`). Works for
+    /// every MoE arch, sigmoid or softmax gating.
+    fn gpu_moe_router_batch(&self, gate_inp: &CudaSlice<f32>, x: &CudaSlice<f32>,
+                            out: &mut CudaSlice<f32>, n_expert: usize, cols: usize,
+                            n_tok: usize, x_row_stride: usize) -> Result<()> {
+        let module = self.ctx.get_module("gemv_unified")
+            .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
+        let func = module.load_function("moe_router_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("moe_router_batch_f32: {e}")))?;
+        let rows_per_block = 4usize;
+        let cfg = LaunchConfig {
+            grid_dim: (((n_expert + rows_per_block - 1) / rows_per_block) as u32, n_tok as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (8 * rows_per_block * 4) as u32,
+        };
+        let (ne, co, nt, st) = (n_expert as i32, cols as i32, n_tok as i32, x_row_stride as i32);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(gate_inp).arg(x).arg(out)
+                .arg(&ne).arg(&co).arg(&nt).arg(&st)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("moe_router_batch: {e}")))
+    }
+
+    /// **Batched softmax/sigmoid top-k** — one block per token (grid.y). Routing
+    /// for the whole batch is a single launch, so a batch costs one kernel
+    /// instead of `n_tok` of them.
+    fn gpu_moe_topk_batch(&self, logits: &CudaSlice<f32>, ids: &mut CudaSlice<i32>,
+                          w: &mut CudaSlice<f32>, n_expert: usize, k: usize,
+                          n_tok: usize) -> Result<()> {
+        let module = self.ctx.get_module("gemv_unified")
+            .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
+        let fname = if self.arch_variant.moe_gate_sigmoid {
+            "moe_topk_sigmoid_batch_f32"
+        } else {
+            "moe_topk_softmax_batch_f32"
+        };
+        let func = module.load_function(fname)
+            .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, n_tok as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (n_expert * 4) as u32,
+        };
+        let norm_w: i32 = if self.arch_variant.moe_normalize_weights { 1 } else { 0 };
+        let scale: f32 = self.arch_variant.moe_expert_weights_scale;
+        let (ne, kk, nt) = (n_expert as i32, k as i32, n_tok as i32);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(logits).arg(ids).arg(w)
+                .arg(&ne).arg(&kk).arg(&norm_w).arg(&scale).arg(&nt)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))
+    }
+
     /// Q4_K MoE mmvq — port of llama.cpp `mul_mat_vec_q` with `ids != nullptr`
     /// (mmvq.cu:510-512). Weight base = wt.buf + ids[k_idx] * expert_stride.
     /// Caller MUST have called `gpu_quantize_q8_1` on the input before this.
@@ -10551,6 +11698,113 @@ impl LlamaGpuModel {
                 .arg(&num_blocks)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_id: {e}")))
+    }
+
+    /// Quantize row `src_row` of a multi-row f32 source into Q8_1 row
+    /// `dst_row` of `q8_1_act_buf`. The batched MoE uses this to pack a
+    /// group's scattered token activations into consecutive act columns without
+    /// a device-to-device compaction pass.
+    fn gpu_quantize_q8_1_row_at(&self, input: &CudaSlice<f32>, cols: usize,
+                                dst_row: usize, src_row: usize) -> Result<()> {
+        debug_assert!(cols % 32 == 0);
+        let module = self.ctx.get_module("quantize_q8_1")
+            .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
+        let func = module.load_function("quantize_q8_1_f32_blocks_off")
+            .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_f32_blocks_off: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (((cols / 32) as u32), 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let buf = unsafe { &mut *self.q8_1_act_buf.get() };
+        let vy_byte_offset = (dst_row as u64) * ((cols / 32) as u64 * 36);
+        let x_elem_offset = (src_row as u64) * (cols as u64);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(input).arg(buf).arg(&(cols as i32))
+                .arg(&vy_byte_offset).arg(&x_elem_offset)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("quantize_q8_1_f32_blocks_off: {e}")))
+    }
+
+    /// MoE slot-indirect **and** N-column Q4_K GEMV — the continuous-batching
+    /// kernel. Combines `gemv_q4k_mmvq_w` (slab from `ids[k_idx]`) with the
+    /// ncols weight-once behaviour: `ncols` activation columns live in
+    /// `q8_1_act_buf` at `act_stride_bytes`, output column-major.
+    ///
+    /// This is what lets one expert's slab serve several sequences at once, so
+    /// B tokens routed to the same expert cost ~1 weight-DRAM pass instead of B.
+    fn gpu_gemv_q4k_mmvq_id_ncols_w(&self, wv: &WtView<'_>, output: &mut CudaSlice<f32>,
+                                    ids: &CudaSlice<i32>, k_idx: usize,
+                                    ncols: usize, act_stride_bytes: u64) -> Result<()> {
+        // Route through the central kernel registry — the batched MoE asks
+        // "slot-indirect N-column GEMV for this quant format" exactly like every
+        // other op, so no model or format list is hardcoded here.
+        let qf: infernix_tensor::cuda::QuantFormat = wv.fmt.into();
+        use infernix_tensor::kernel_dispatch::{KernelDispatch, KernelOp};
+        let entry = KernelDispatch::lookup(qf, KernelOp::MoeGemvBatchN)
+            .ok_or_else(|| InfernixError::BackendError(format!(
+                "moe-batch: no MoE batched-N GEMV registered for {qf:?}")))?;
+        let module = self.ctx.get_module(entry.module)
+            .ok_or_else(|| InfernixError::BackendError(format!(
+                "{} not loaded", entry.module)))?;
+        let func = module.load_function(entry.function)
+            .map_err(|e| InfernixError::BackendError(format!("{}: {e}", entry.function)))?;
+        debug_assert!(wv.cols % 256 == 0);
+        debug_assert!((1..=8).contains(&ncols), "ncols {ncols} out of 1..=8");
+        let num_blocks = (wv.cols / 256) as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (wv.rows as u32, 1, 1),
+            block_dim: entry.block_dim,
+            shared_mem_bytes: entry.smem_bytes,
+        };
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        let stride = wv.expert_stride;
+        let ncols_i = ncols as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(wv.buf)
+                .arg(buf)
+                .arg(ids)
+                .arg(&(k_idx as i32))
+                .arg(&stride)
+                .arg(&act_stride_bytes)
+                .arg(output)
+                .arg(&(wv.rows as i32))
+                .arg(&num_blocks)
+                .arg(&ncols_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("gemv_q4k_mmvq_id_ncols: {e}")))
+    }
+
+    /// Batched weighted accumulate: folds column `col` of a multi-column expert
+    /// output into the accumulators of ONLY the tokens in `members` (packed
+    /// `t*n_used + kx`), each with its own router weight.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_scale_accum_batch(&self, acc: &mut CudaSlice<f32>, inp: &CudaSlice<f32>,
+                                 w: &CudaSlice<f32>, members: &CudaSlice<i32>,
+                                 member_off: usize, col: usize, n_members: usize,
+                                 n_used: usize, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("gemv_unified")
+            .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
+        let func = module.load_function("moe_scale_accum_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("moe_scale_accum_batch_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (((n_members * n + 255) / 256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (off_i, col_i, nm_i, n_used_i, n_i) =
+            (member_off as i32, col as i32, n_members as i32, n_used as i32, n as i32);
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(acc).arg(inp).arg(w).arg(members)
+                .arg(&off_i).arg(&col_i).arg(&nm_i).arg(&n_used_i).arg(&n_i)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(
+            format!("moe_scale_accum_batch: {e}")))
     }
 
     /// Expert-indirect bigrows GEMV: weight slab chosen via ids[k_idx] on device.
@@ -12275,6 +13529,10 @@ impl LlamaGpuModel {
             }
         }
         match fmt {
+            FfnFormat::IQ2_XS => {
+                let v = crate::iq_dequant::dequant_row_iq2_xs(data, n);
+                out.extend_from_slice(&v);
+            }
             FfnFormat::Q8_0 => {
                 let nb = n / 32;                for b in 0..nb {
                     let off = b * 34;
@@ -14385,7 +15643,7 @@ impl LlamaGpuModel {
                                 (moe_logits_ptr, moe_ids_ptr, moe_w_ptr, moe_eout_ptr, moe_acc_ptr)
                             else { return Err(InfernixError::BackendError("MoE buffers not allocated".into())); };
                             let up = &mut *up_ptr;
-                            self.gpu_moe_cached(&mut *cp, &m.gate_inp,
+                            self.gpu_moe_cached(&mut *cp, layer_idx, &m.gate_inp,
                                 &m.gate, &m.up, &m.down,
                                 m.n_expert, m.n_expert_used,
                                 scratch, &mut *lg, &mut *ids, &mut *w,
@@ -15519,6 +16777,10 @@ impl LlamaGpuModel {
                 pos, self.max_seq_len, pos + 1
             )));
         }
+        // MTP plain-step module-KV fill (KV completeness): one hook for the
+        // qwen35 branch and the generic embed+forward below. Guard-only when
+        // MTP isn't engaged this turn, so plain decode pays nothing.
+        self.mtp_fill_slot(token, pos);
         // qwen35moe: embedding is host-dequant inside the forward.
         if self.qwen35moe.is_some() {
             self.qwen_token = token;
@@ -15672,6 +16934,11 @@ impl LlamaGpuModel {
                 pos, self.max_seq_len, pos + 1
             )));
         }
+        // MTP plain-step module-KV fill (KV completeness) — placed BEFORE the
+        // qwen35 dispatch below so one hook covers both the generic graph
+        // path and embed_and_forward_graph_qwen35 (which is only reached from
+        // here). No-op unless MTP is engaged this turn.
+        self.mtp_fill_slot(token, pos);
         // qwen35: the token embedding is a host dequant (the table is host
         // resident to save VRAM), so it runs in the prologue OUTSIDE the capture
         // region and the graph covers the layer stack only — exactly the split
@@ -15753,15 +17020,14 @@ impl LlamaGpuModel {
 
         // Step 3: replay, capture, or run live.
         if self.graph_captured {
-            if let Some(ref graph) = self.decode_graph {
-                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
-                graph.replay(stream_handle)
-                    .map_err(|e| InfernixError::BackendError(format!("qwen35 graph replay: {}", e)))?;
-                return Ok(());
+            if self.decode_graph.is_some() {
+                // Replay + GPU-expert miss fix-up loop (promote → replay for
+                // experts the host table had not resolved at capture time).
+                return self.graph_replay_with_gpuxpert(pos);
             }
             // Pinned true with no graph — the model was found ineligible at
-            // capture time (routed MoE, CPU-MoE, or an observability mode).
-            // Run the body live, every step.
+            // capture time (routed MoE without the GPU expert cache,
+            // CPU-MoE, or an observability mode). Run the body live, every step.
             return self.forward_qwen35moe_body(pos);
         }
         if pos >= 2 {
@@ -15769,12 +17035,8 @@ impl LlamaGpuModel {
             // RECORDS without executing, so logits would otherwise be stale for
             // exactly this token.
             self.capture_qwen35_graph(pos)?;
-            if let Some(ref graph) = self.decode_graph {
-                let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
-                graph.replay(stream_handle)
-                    .map_err(|e| InfernixError::BackendError(
-                        format!("qwen35 graph replay (post-capture): {}", e)))?;
-                return Ok(());
+            if self.decode_graph.is_some() {
+                return self.graph_replay_with_gpuxpert(pos);
             }
             return self.forward_qwen35moe_body(pos);
         }
@@ -15808,6 +17070,12 @@ impl LlamaGpuModel {
         let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
         infernix_tensor::cuda::mitm_phase_pin("decode-graph");
         let self_ptr = self as *mut LlamaGpuModel;
+        // Graph mode ON for the duration of the capture closure: each
+        // `gpu_moe_cached` inside the body takes the on-device resolve branch
+        // (no sync/D2H) so the capture records instead of erroring 901. The
+        // body is only RECORDED here — it must be replayed once after capture
+        // (done by the caller) before logits are valid.
+        if let Some(c) = self.gpu_expert_cache.as_mut() { c.graph_mode = true; }
         let captured = unsafe {
             CudaGraph::capture(stream_handle, || {
                 let model = &mut *self_ptr;
@@ -15816,6 +17084,7 @@ impl LlamaGpuModel {
                 }
             })
         };
+        if let Some(c) = self.gpu_expert_cache.as_mut() { c.graph_mode = false; }
         infernix_tensor::cuda::mitm_phase_unpin();
 
         match captured {
@@ -15830,6 +17099,7 @@ impl LlamaGpuModel {
                 // pay the sync each time.
                 self.decode_graph = None;
                 self.graph_captured = true;
+                eprintln!("  [GRAPH] qwen35 capture FAILED: {e}");
                 // Name the cause. The raw driver text is "CUDA 2", which tells
                 // the user nothing; code 2 is CUDA_ERROR_OUT_OF_MEMORY, and by
                 // far the most common way to hit it here is a large -c leaving
@@ -15846,6 +17116,165 @@ impl LlamaGpuModel {
             }
         }
         Ok(())
+    }
+
+    /// Post-replay GPU-expert miss check (graph mode). D2H the flags the
+    /// in-graph `moe_resolve_slots` kernel wrote, promote every miss through
+    /// the same host path the eager forward uses (LRU touch + table
+    /// write-through included), and report whether the token must be replayed
+    /// against the refreshed table.
+    ///
+    /// `data` is passed in — the caller takes `self.qwen35moe` out first so
+    /// the disjoint-borrow story stays simple (same pattern as
+    /// `forward_qwen35moe_body`).
+    fn gpuxpert_fix_misses(&mut self, data: &Qwen35MoeData) -> Result<bool> {
+        if let Some(ids) = self.moe_ids_buf.as_ref() {
+            let mut idh = vec![0i32; 8];
+            let _ = self.ctx.memcpy_dtoh_i32(ids, &mut idh);
+        }
+        let Some(cache) = self.gpu_expert_cache.as_mut() else { return Ok(false) };
+        let n_f = cache.n_layers * cache.n_used;
+        self.ctx.memcpy_dtoh_i32(&cache.miss_flags, &mut cache.miss_host)
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert miss d2h: {e}")))?;
+        let n_miss = cache.miss_host.iter().filter(|&&m| m >= 0).count();
+        if n_miss == 0 {
+            // Fully resolved on-device — count the hits the eager path would
+            // have (slot_for never ran during the replay).
+            cache.hits += n_f as u64;
+            return Ok(false);
+        }
+        let mut bad_logged = false;
+        for i in 0..n_f {
+            let m = cache.miss_host[i];
+            if m < 0 { cache.hits += 1; continue; }
+            if m as usize >= cache.n_expert {
+                // Non-finite router top-k (INT_MAX sentinel from an all-NaN
+                // softmax): don't abort the run — skip the promote. The token
+                // stays dirty, so after 3 rounds the loop degrades to the
+                // live recompute path (restore + forward_qwen35moe_body).
+                if !bad_logged {
+                    eprintln!("gpuxpert-fix: non-finite router id {m} at i={i} — skipping; degrades to live fallback after 3 dirty rounds");
+                    bad_logged = true;
+                }
+                continue;
+            }
+            let layer = i / cache.n_used;
+            let routed = &data.routed[layer];
+            let key_base = routed.gate.data.as_ptr() as usize;
+            cache.slot_for(&self.ctx, (key_base, m as u32), m as usize,
+                           &routed.gate, &routed.up, &routed.down, layer)?;
+        }
+        cache.flush_table(&self.ctx)?;
+        Ok(true)
+    }
+
+    /// Replay the decode graph and run the miss fix-up loop. Each replay's
+    /// resolve kernel reads the host-refreshed table, so a promote round is
+    /// followed by a replay that should come back clean. Three dirty rounds
+    /// in a row → recompute the token live: the eager path performs the same
+    /// promotions (with correct LRU touching) and yields a valid token no
+    /// matter what the replays computed. For models without the GPU expert
+    /// cache this is a plain replay.
+    /// Save the recurrent state before a gpuxpert round0 replay pass.
+    /// Lazy one-time alloc of the shadow buffers; then one D2D copy per layer.
+    #[cfg(feature = "cuda")]
+    fn gpuxpert_state_save(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.gpuxpert_snap.is_none() {
+            let n_layer = self.conv_state.len();
+            let mut conv = Vec::with_capacity(n_layer);
+            let mut ssm  = Vec::with_capacity(n_layer);
+            let mut conv_len = Vec::with_capacity(n_layer);
+            let mut ssm_len  = Vec::with_capacity(n_layer);
+            for il in 0..n_layer {
+                let cl = self.conv_state[il].len();
+                let sl = self.ssm_state[il].len();
+                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
+                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
+                conv_len.push(cl);
+                ssm_len.push(sl);
+            }
+            self.gpuxpert_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len });
+        }
+        for il in 0..self.conv_state.len() {
+            // SAFETY: the live state and the shadow are disjoint allocations;
+            // both copies go on the one stream that orders this work.
+            let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
+            let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
+            let snap = unsafe { &mut *(self.gpuxpert_snap.as_mut().unwrap() as *mut RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il])
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert state save: {e}")))?;
+            self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il])
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert state save: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Restore the recurrent state saved by `gpuxpert_state_save`, discarding
+    /// the state advanced by a garbage (all-fallback) replay pass.
+    #[cfg(feature = "cuda")]
+    fn gpuxpert_state_restore(&mut self) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.gpuxpert_snap.is_none() { return Ok(()); }
+        for il in 0..self.conv_state.len() {
+            let snap = unsafe { &*(self.gpuxpert_snap.as_ref().unwrap() as *const RecurrentSnapshot) };
+            self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert state restore: {e}")))?;
+            self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il])
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert state restore: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn graph_replay_with_gpuxpert(&mut self, pos: usize) -> Result<()> {
+        let replay = |m: &mut Self| -> Result<()> {
+            let sh = infernix_tensor::cuda::raw_stream_handle(&m.ctx.stream);
+            let g = m.decode_graph.as_ref().ok_or_else(||
+                InfernixError::BackendError("gpuxpert: decode_graph missing".into()))?;
+            g.replay(sh).map_err(|e| InfernixError::BackendError(
+                format!("qwen35 graph replay: {e}")))
+        };
+        if self.gpu_expert_cache.is_none() {
+            return replay(self);
+        }
+        for round in 0..3 {
+            if round == 0 {
+                // Boundary state before the first pass: consumed only if this
+                // pass turns out to be garbage (fix finds misses).
+                self.gpuxpert_state_save()?;
+            } else {
+                // Round0 ran on all-fallback experts and advanced the GDN
+                // state; discard that before the clean replay.
+                self.gpuxpert_state_restore()?;
+            }
+            if round > 0 && std::env::var("INX_GPUEXPERT_DEBUG_LIVE").is_ok() {
+                self.forward_qwen35moe_body(pos)?;
+                let mut idh = vec![0i32; 8];
+                if let Some(ids) = self.moe_ids_buf.as_ref() {
+                    let _ = self.ctx.memcpy_dtoh_i32(ids, &mut idh);
+                }
+                if idh.iter().any(|&v| v < 0 || v >= 256) {
+                    return Err(InfernixError::BackendError(format!(
+                        "gpuxpert-live: NaN/garbage ids after live body round={round}: {idh:?}")));
+                }
+                return Ok(());
+            }
+            replay(self)?;
+            let fixed = match self.qwen35moe.take() {
+                Some(d) => {
+                    let r = self.gpuxpert_fix_misses(&d);
+                    self.qwen35moe = Some(d);
+                    r?
+                }
+                None => return Err(InfernixError::BackendError(
+                    "gpuxpert: qwen35moe data missing".into())),
+            };
+            if !fixed { return Ok(()); }
+        }
+        // Still dirty after three promote+replay rounds — recompute live from
+        // the boundary state (the three garbage passes advanced it).
+        self.gpuxpert_state_restore()?;
+        self.forward_qwen35moe_body(pos)
     }
 
     /// Generate tokens — prefill + autoregressive decode.
@@ -16048,6 +17477,13 @@ impl LlamaGpuModel {
             if let Some(d) = sdec.as_mut() { tail.push_str(&d.push(first)); }
         }
 
+        // MTP plain-step module-KV fill follows the same conditions
+        // `mtp_step` itself is gated on below (resident + verify on + greedy)
+        // — the hook must not pay ~3-5ms of host weight reads per token when
+        // drafting will never run this turn.
+        self.set_mtp_engaged(self.mtp.is_some()
+            && self.mtp_verify_enabled
+            && sampler.map(|s| s.is_greedy()).unwrap_or(true));
         // Decode loop. `max_new_tokens - 1` because the first token was already
         // drawn from the PREFILL logits above and pushed. Running the full count
         // here produced `max_tokens + 1` completion tokens on every response
@@ -16215,12 +17651,533 @@ impl LlamaGpuModel {
 
     // ===================== MTP (NextN) speculative drafting =====================
 
-    /// Load DeepSeek-style MTP (NextN) weights from a GGUF carrying
-    /// `blk.{i}.nextn.*` tensors. Dims come from the tensors themselves —
-    /// the NextN block can be a different width than the trunk (e.g. a
-    /// 4096-wide dense head on a 2048-wide MoE trunk).
+}
+
+/// **GPU-resident NextN (MTP) drafter.**
+///
+/// The CPU drafter (`crate::mtp::MtpProposer`) dequantizes the whole nextn
+/// block to host f32 and runs naive `matvec`s, which measured 25 ms per draft
+/// step — more than an entire 16.6 ms decode step on this model, so speculative
+/// decoding could not pay for itself even at 92-98% acceptance. This is the
+/// same graph executed with the engine's existing kernels, keeping the GGUF's
+/// native quantization instead of round-tripping through host f32.
+///
+/// Architecture-generic by construction: every dimension (d_model, head count,
+/// head_dim, rope_dim/freq_base, expert counts, gating) is read from the GGUF
+/// or derived from tensor shapes, and the FFN variant is chosen by which
+/// tensors the file actually ships — dense (Qwen3-style nextn), MoE
+/// (Qwen3.5/3.6, GLM-style), with an optional sigmoid-gated shared expert, and
+/// any hybrid/recurrent arch's nextn block simply arrives with the standard
+/// attention tensors it uses. There are no qwen constants in here; the trunk's
+/// head and output norm are reused for the final projection, exactly as
+/// `graph_mtp` prefers `nextn.shared_head_*` and falls back to the target's.
+#[cfg(feature = "cuda")]
+pub struct MtpGpu {
+    pub d: usize,
+    pub head_dim: usize,
+    pub n_head: usize,
+    pub n_kv_head: usize,
+    pub kv_dim: usize,
+    pub n_attn: usize,
+    pub rope_dim: usize,
+    pub rope_freq_base: f32,
+    /// IM-RoPE (4-stream interleaved) vs plain multi-section. Text-only decode
+    /// puts the same position in all four streams, so the choice only affects
+    /// which stream index is selected — but it must match the trunk's kernel
+    /// or the module's K/Q rotate differently than it was trained to.
+    pub is_imrope: bool,
+    enorm: CudaSlice<f32>,
+    hnorm: CudaSlice<f32>,
+    eh_proj: QWeight,
+    attn_norm: CudaSlice<f32>,
+    post_attn_norm: CudaSlice<f32>,
+    w_q_gate: QWeight,
+    w_k: QWeight,
+    w_v: QWeight,
+    w_o: QWeight,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    head_norm: CudaSlice<f32>,
+    // ── FFN variant, detected from tensor presence ──
+    is_moe: bool,
+    n_expert: usize,
+    n_expert_used: usize,
+    gate_inp: Option<CudaSlice<f32>>,
+    gate_inp_shexp: Option<CudaSlice<f32>>,
+    shexp_gate: Option<QWeight>,
+    shexp_up: Option<QWeight>,
+    shexp_down: Option<QWeight>,
+    d_ffn: usize,
+    routed: Option<(HostQWeight3D, HostQWeight3D, HostQWeight3D)>,
+    cache: Option<Box<GpuExpertCache>>,
+    // ── module KV cache, indexed by absolute position ──
+    kv_k: CudaSlice<f32>,
+    kv_v: CudaSlice<f32>,
+    cache_len: usize,
+    // ── scratch ──
+    concat: CudaSlice<f32>,
+    x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    qg: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    proj: CudaSlice<f32>,
+    normed_ffn: CudaSlice<f32>,
+    ff_gate: CudaSlice<f32>,
+    ff_up: CudaSlice<f32>,
+    acc: CudaSlice<f32>,
+    scalar: CudaSlice<f32>,
+    out: CudaSlice<f32>,
+    pos1: CudaSlice<i32>,
+    pos4: CudaSlice<i32>,
+    sections: CudaSlice<i32>,
+    moe_logits: CudaSlice<f32>,
+    moe_ids: CudaSlice<i32>,
+    moe_w: CudaSlice<f32>,
+    eout: CudaSlice<f32>,
+    emb: CudaSlice<f32>,
+    h_in: CudaSlice<f32>,
+}
+
+#[cfg(feature = "cuda")]
+impl MtpGpu {
+    pub fn cache_len(&self) -> usize { self.cache_len }
+
+    /// Drop speculative tail beyond `keep` — the committed prefix length. The
+    /// module cache is indexed by absolute position, so this is the same
+    /// truncate semantics the trunk uses.
+    pub fn truncate(&mut self, keep: usize) {
+        if keep < self.cache_len { self.cache_len = keep; }
+    }
+
+    pub fn reset(&mut self) { self.cache_len = 0; }
+}
+
+#[cfg(feature = "cuda")]
+impl LlamaGpuModel {
+    /// Execute one drafter step entirely on the GPU:
+    /// `concat[e_norm;h_norm] → eh_proj → attn_norm → q/k/v (+q_norm,k_norm,RoPE)
+    /// → cache store + decode attention → sigmoid gate → wo → residual →
+    /// post_attn_norm → FFN → residual`, leaving the module's output hidden in
+    /// `g.out` for the shared head.
+    ///
+    /// `hidden` is the trunk state after position `pos-1` and `emb` the
+    /// embedding of the token occupying `pos` — the pairing `graph_mtp` builds
+    /// from the target's `t_h_nextn`.
+    #[cfg(feature = "cuda")]
+    fn mtp_gpu_forward(&mut self, hidden: &CudaSlice<f32>, emb: &CudaSlice<f32>, pos: usize)
+        -> Result<()>
+    {
+        let g_ptr: *mut MtpGpu = match self.mtp_gpu.as_mut() {
+            Some(g) => g as *mut MtpGpu,
+            None => return Err(InfernixError::BackendError("MTP: no GPU drafter".into())),
+        };
+        // Split borrow: kernels are `&self`, the drafter's buffers are `&mut`.
+        // Distinct allocations, so the aliasing is disjoint in practice — the
+        // same escape the forward paths use for `dptr`.
+        let m: &LlamaGpuModel = unsafe { &*(self as *const LlamaGpuModel) };
+        let g: &mut MtpGpu = unsafe { &mut *g_ptr };
+        let d = g.d;
+        let hd = g.head_dim;
+        let kv_dim = g.kv_dim;
+
+        if pos + 1 > g.kv_k.len() / kv_dim.max(1) {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: pos {pos} exceeds module KV capacity")));
+        }
+
+        // ── enorm / hnorm into the concat buffer ──
+        // [e_norm ; h_norm] — embedding FIRST, hidden SECOND (graph_mtp).
+        // Direct disjoint-field borrows: `enorm`/`hnorm` are shared reborrows of
+        // `*g`, the two halves of `concat` are separate fields of the borrow
+        // checker only because they are non-overlapping `slice_mut` views.
+        {
+            let enorm = &g.enorm;
+            let hnorm = &g.hnorm;
+            let concat = &mut g.concat;
+            m.gpu_rms_norm_rows_v(&emb.as_view(), enorm,
+                                  &mut concat.slice_mut(0..d), 1, d)?;
+            m.gpu_rms_norm_rows_v(&hidden.as_view(), hnorm,
+                                  &mut concat.slice_mut(d..2 * d), 1, d)?;
+        }
+        // ── eh_proj: [2d] → [d] ──
+        m.gpu_gemv(&g.concat, &g.eh_proj.buf, &mut g.x,
+                   g.eh_proj.rows, g.eh_proj.cols, g.eh_proj.blocks, g.eh_proj.fmt)?;
+        // ── attention ──
+        m.gpu_rms_norm_into(&g.x, &g.attn_norm, &mut g.normed)?;
+        m.gpu_gemv(&g.normed, &g.w_q_gate.buf, &mut g.qg,
+                   g.w_q_gate.rows, g.w_q_gate.cols, g.w_q_gate.blocks, g.w_q_gate.fmt)?;
+        m.gpu_qwen35_split_qg(&g.qg, &mut g.q, &mut g.gate, hd, g.n_head)?;
+        {
+            let qin: *const CudaSlice<f32> = &g.q;   // in-place: shared alias of the output
+            let kin: *const CudaSlice<f32>;
+            m.gpu_rms_norm_per_head(unsafe { &*qin }, &g.q_norm, &mut g.q, g.n_head, hd)?;
+            kin = &g.k;
+            m.gpu_rms_norm_per_head(unsafe { &*kin }, &g.k_norm, &mut g.k, g.n_kv_head, hd)?;
+        }
+        m.gpu_gemv(&g.normed, &g.w_k.buf, &mut g.k,
+                   g.w_k.rows, g.w_k.cols, g.w_k.blocks, g.w_k.fmt)?;
+        m.gpu_gemv(&g.normed, &g.w_v.buf, &mut g.v,
+                   g.w_v.rows, g.w_v.cols, g.w_v.blocks, g.w_v.fmt)?;
+        // RoPE: all four streams carry the same text position, so one H2D of
+        // pos1 (read by the cache store + attention) and one of pos4 (read by
+        // the rope kernel) covers both.
+        m.ctx.memcpy_htod_i32(&[pos as i32], &mut g.pos1)
+            .map_err(|e| InfernixError::BackendError(format!("MTP pos: {e}")))?;
+        m.ctx.memcpy_htod_i32(&[pos as i32; 4], &mut g.pos4)
+            .map_err(|e| InfernixError::BackendError(format!("MTP pos4: {e}")))?;
+        m.gpu_rope_multi_partial(&mut g.q, &g.pos4, &g.sections,
+                                 g.n_head, hd, g.rope_dim, g.rope_freq_base, g.is_imrope)?;
+        m.gpu_rope_multi_partial(&mut g.k, &g.pos4, &g.sections,
+                                 g.n_kv_head, hd, g.rope_dim, g.rope_freq_base, g.is_imrope)?;
+        m.gpu_store_cache_graph_v(&mut g.kv_k, &g.k.as_view(), &g.pos1.as_view(), kv_dim)?;
+        m.gpu_store_cache_graph_v(&mut g.kv_v, &g.v.as_view(), &g.pos1.as_view(), kv_dim)?;
+        m.gpu_attn_decode_graph_v(&g.q.as_view(), &g.kv_k, &g.kv_v,
+                                  &mut g.attn.as_view_mut(), &g.pos1.as_view())?;
+        g.cache_len = pos + 1;
+        // Sigmoid-gated attention output, then the output projection and the
+        // residual against the eh_proj output (graph_mtp `mtp_attn_residual`).
+        {
+            let up: *const CudaSlice<f32> = &g.attn;   // sigmoid(x)*x, in place
+            m.gpu_fused_sigmoid_mul(&mut g.attn, unsafe { &*up }, &g.gate, g.n_attn)?;
+        }
+        m.gpu_gemv(&g.attn, &g.w_o.buf, &mut g.proj,
+                   g.w_o.rows, g.w_o.cols, g.w_o.blocks, g.w_o.fmt)?;
+        m.gpu_add_into(&mut g.x, &g.proj)?;
+        // ── FFN ──
+        m.gpu_rms_norm_into(&g.x, &g.post_attn_norm, &mut g.normed_ffn)?;
+        if g.is_moe {
+            let cache_ptr: *mut GpuExpertCache = match g.cache.as_mut() {
+                Some(c) => &mut **c as *mut GpuExpertCache,
+                None => return Err(InfernixError::BackendError(
+                    "MTP: MoE drafter needs its expert cache".into())),
+            };
+            let (gate, up, down) = g.routed.as_ref().ok_or_else(|| {
+                InfernixError::BackendError("MTP: MoE drafter has no routed slabs".into())})?;
+            let gate_inp = g.gate_inp.as_ref().ok_or_else(|| {
+                InfernixError::BackendError("MTP: MoE drafter has no router".into())})?;
+            // The routed half lands in `acc`; `gpu_moe_cached` accumulates into
+            // its `hidden` argument, so hand it a private row and add below.
+            let row = unsafe { &mut *(&mut g.out as *mut CudaSlice<f32>) };
+            // Layer index 0: the drafter's cache holds exactly this one block
+            // (built from blk.40's slabs alone), so its slot table has one row.
+            m.gpu_moe_cached(
+                unsafe { &mut *cache_ptr }, 0, gate_inp,
+                gate, up, down, g.n_expert, g.n_expert_used,
+                &g.normed_ffn,
+                &mut g.moe_logits, &mut g.moe_ids, &mut g.moe_w,
+                &mut g.ff_gate, &mut g.ff_up,
+                &mut g.eout, &mut g.acc, row)?;
+            m.gpu_add_into(&mut g.x, &g.acc)?;
+        } else {
+            let (gw, uw, dw) = (
+                g.shexp_gate.as_ref().unwrap(), g.shexp_up.as_ref().unwrap(),
+                g.shexp_down.as_ref().unwrap());
+            m.gpu_gemv(&g.normed_ffn, &gw.buf, &mut g.ff_gate,
+                       gw.rows, gw.cols, gw.blocks, gw.fmt)?;
+            m.gpu_gemv(&g.normed_ffn, &uw.buf, &mut g.ff_up,
+                       uw.rows, uw.cols, uw.blocks, uw.fmt)?;
+            m.gpu_silu_mul(&mut g.ff_gate, &g.ff_up)?;
+            m.gpu_gemv(&g.ff_gate, &dw.buf, &mut g.proj,
+                       dw.rows, dw.cols, dw.blocks, dw.fmt)?;
+            m.gpu_add_into(&mut g.x, &g.proj)?;
+        }
+        // Sigmoid-gated shared expert (present on this model; routed first, so
+        // the f32 add order matches the reference).
+        if let (Some(gw), Some(uw), Some(dw), Some(gs)) = (
+            g.shexp_gate.as_ref(), g.shexp_up.as_ref(),
+            g.shexp_down.as_ref(), g.gate_inp_shexp.as_ref())
+        {
+            let gs_u8: &CudaSlice<u8> =
+                unsafe { &*(gs as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+            m.gpu_gemv_f32(&g.normed_ffn, gs_u8, &mut g.scalar, 1, d)?;
+            m.gpu_gemv(&g.normed_ffn, &gw.buf, &mut g.ff_gate,
+                       gw.rows, gw.cols, gw.blocks, gw.fmt)?;
+            m.gpu_gemv(&g.normed_ffn, &uw.buf, &mut g.ff_up,
+                       uw.rows, uw.cols, uw.blocks, uw.fmt)?;
+            m.gpu_silu_mul(&mut g.ff_gate, &mut g.ff_up)?;
+            m.gpu_gemv(&g.ff_gate, &dw.buf, &mut g.proj,
+                       dw.rows, dw.cols, dw.blocks, dw.fmt)?;
+            m.gpu_sigmoid_scale_inplace(&mut g.proj, &g.scalar, dw.rows)?;
+            m.gpu_add_into(&mut g.x, &g.proj)?;
+        }
+        // ── head norm → h' ready for the shared LM head ──
+        m.gpu_rms_norm_into(&g.x, &g.head_norm, &mut g.out)?;
+        Ok(())
+    }
+
+    /// Build the GPU drafter from the same `nextn` tensors the CPU proposer
+    /// reads. Keeps each tensor in its GGUF format (`load_quant`), so a Q4_K
+    /// nextn block costs ~50 MB of VRAM instead of ~200 MB of dequantized f32 —
+    /// and gets the mmvq kernels instead of a host matvec.
+    #[cfg(feature = "cuda")]
+    fn load_mtp_gpu(
+        gguf: &infernix_model::GgufReader,
+        ctx: &CudaContextWrapper,
+        mtp: &crate::mtp::MtpWeights,
+        max_seq: usize,
+        arch: &str,
+        rope_is_imrope: bool,
+        rope_sections: [i32; 4],
+    ) -> Result<MtpGpu> {
+        // The drafter reuses the graph decode kernels (`store_to_cache_pos_f32`
+        // + `flash_attn_decode_pos_f32`), which the qwen35moe constructor never
+        // loads because its own path has no CUDA graph. Registering them here,
+        // scoped to the drafter, is cheaper than making every model pay for two
+        // modules it will not call.
+        if !ctx.has_module("graph_cache") {
+            let _ = ctx.load_ptx("graph_cache", infernix_tensor::cuda::GRAPH_STORE_CACHE_KERNEL);
+        }
+        if !ctx.has_module("graph_attn") {
+            let _ = ctx.load_ptx("graph_attn", infernix_tensor::cuda::GRAPH_ATTN_DECODE_KERNEL);
+        }
+        let idx = (0..gguf.tensors.len())
+            .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
+            .ok_or_else(|| InfernixError::BackendError(
+                "MTP: no blk.*.nextn.eh_proj.weight in GGUF".into()))?;
+        let p = format!("blk.{idx}.nextn");
+        let nx = |s: &str| format!("{p}.{s}");
+        let blk = |s: &str| format!("blk.{idx}.{s}");
+        // nextn.* first (the module's own tensors), then the inline blk.* the
+        // converters that fold the nextn block into the layer emit.
+        let pick = |n: &str, b: &str| -> Option<String> {
+            if gguf.tensor_exists(n) { Some(n.to_string()) }
+            else if gguf.tensor_exists(b) { Some(b.to_string()) }
+            else { None }
+        };
+        let need = |what: &str, n: &str, b: &str| -> Result<String> {
+            pick(n, b).ok_or_else(|| InfernixError::BackendError(format!(
+                "MTP: {what} missing (tried {n}, {b})")))
+        };
+        let f32w = |name: &str| -> Result<CudaSlice<f32>> {
+            let v = gguf.load_tensor_f32(name)?;
+            ctx.stream.clone_htod(&v)
+                .map_err(|e| InfernixError::BackendError(format!("MTP: {name} upload: {e}")))
+        };
+        let qw = |name: &str| -> Result<QWeight> {
+            let (buf, rows, cols, blocks, fmt) = Self::load_quant(gguf, ctx, name)?;
+            Ok(QWeight { buf, rows, cols, blocks, fmt })
+        };
+
+        let f32w_r = |r: Result<String>| -> Result<CudaSlice<f32>> { f32w(&r?) };
+        let qw_r = |r: Result<String>| -> Result<QWeight> { qw(&r?) };
+        let d = mtp.d_model;
+        let head_dim = mtp.head_dim.max(1);
+        let n_head = mtp.num_heads.max(1);
+        let kv_dim = if mtp.n_kv_dim == 0 { d } else { mtp.n_kv_dim };
+        let n_kv_head = (kv_dim / head_dim).max(1);
+        let n_attn = if mtp.n_q_dim == 0 { n_head * head_dim } else { mtp.n_q_dim };
+
+        // ── FFN variant from tensor presence ──
+        let routed_names = pick(&blk("ffn_gate_exps.weight"), &nx("ffn_up_exps.weight"));
+        let is_moe = routed_names.is_some();
+        let (gate_inp, gate_inp_shexp, mut routed, mut cache) =
+            if is_moe {
+                let gi = f32w_r(need("ffn_gate_inp", &blk("ffn_gate_inp.weight"), &blk("ffn_gate_inp.weight")))?;
+                let gs = match pick(&blk("ffn_gate_inp_shexp.weight"), &blk("ffn_gate_inp_shexp.weight")) {
+                    Some(n) => Some(f32w(&n)?),
+                    None => None,
+                };
+                let n_expert = gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0);
+                let n_used = gguf.get_usize(&format!("{arch}.expert_used_count")).unwrap_or(0);
+                let (mut g, mut u, mut dn) = (
+                    Self::load_quant_3d_host(gguf, &blk("ffn_gate_exps.weight"), n_expert)?,
+                    Self::load_quant_3d_host(gguf, &blk("ffn_up_exps.weight"), n_expert)?,
+                    Self::load_quant_3d_host(gguf, &blk("ffn_down_exps.weight"), n_expert)?);
+                // Own pool: blk.40's slabs are distinct allocations from the
+                // trunk's, and the cache is keyed by slab pointer, so one shared
+                // instance would work — but then the drafter would evict the
+                // trunk's hot experts, which is worth far more than the drafter.
+                let mb = std::env::var("INX_MTP_EXPERT_MB").ok()
+                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
+                let c = maybe_init_gpu_expert_cache(
+                    ctx, &mut [(&mut g, &mut u, &mut dn)], n_used, n_expert, mb, ":mtp")?;
+                (Some(gi), gs, Some((g, u, dn)), c)
+            } else {
+                (None, None, None, None)
+            };
+        if is_moe && cache.is_none() {
+            return Err(InfernixError::BackendError(
+                "MTP: no VRAM budget for the drafter's experts".into()));
+        }
+
+        let opt_qw = |n: &str, b: &str| -> Result<Option<QWeight>> {
+            match pick(n, b) { Some(t) => Ok(Some(qw(&t)?)), None => Ok(None) }
+        };
+        let d_ffn = mtp.d_ffn.max(1);
+        let af = |n: usize| ctx.alloc_f32(n).map_err(InfernixError::BackendError);
+        let rope_dim = mtp.rope_dim.min(head_dim);
+        let g = MtpGpu {
+            d,
+            head_dim,
+            n_head,
+            n_kv_head,
+            kv_dim,
+            n_attn,
+            rope_dim,
+            rope_freq_base: mtp.rope_freq_base,
+            is_imrope: rope_is_imrope,
+            enorm: f32w_r(need("enorm", &nx("enorm.weight"), &nx("enorm.weight")))?,
+            hnorm: f32w_r(need("hnorm", &nx("hnorm.weight"), &nx("hnorm.weight")))?,
+            eh_proj: qw_r(need("eh_proj", &nx("eh_proj.weight"), &nx("eh_proj.weight")))?,
+            attn_norm: f32w_r(need("attn_norm", &nx("attn_norm.weight"), &blk("attn_norm.weight")))?,
+            post_attn_norm: f32w_r(need(
+                "post_attention_norm", &nx("post_attention_norm.weight"),
+                &blk("post_attention_norm.weight")))?,
+            w_q_gate: qw_r(need("attn_q", &nx("attn_q.weight"), &blk("attn_q.weight")))?,
+            w_k: qw_r(need("attn_k", &nx("attn_k.weight"), &blk("attn_k.weight")))?,
+            w_v: qw_r(need("attn_v", &nx("attn_v.weight"), &blk("attn_v.weight")))?,
+            w_o: qw_r(need("attn_output", &nx("attn_output.weight"), &blk("attn_output.weight")))?,
+            q_norm: f32w_r(need("attn_q_norm", &nx("attn_q_norm.weight"), &blk("attn_q_norm.weight")))?,
+            k_norm: f32w_r(need("attn_k_norm", &nx("attn_k_norm.weight"), &blk("attn_k_norm.weight")))?,
+            head_norm: f32w(&pick(&nx("shared_head_norm.weight"), &blk("output_norm.weight"))
+                .ok_or_else(|| InfernixError::BackendError("MTP: no head norm".into()))?)?,
+            is_moe,
+            n_expert: if is_moe { gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0) } else { 0 },
+            n_expert_used: if is_moe { gguf.get_usize(&format!("{arch}.expert_used_count")).unwrap_or(0) } else { 0 },
+            gate_inp,
+            gate_inp_shexp,
+            shexp_gate: opt_qw(&blk("ffn_gate_shexp.weight"), &blk("ffn_gate_shexp.weight"))?,
+            shexp_up: opt_qw(&blk("ffn_up_shexp.weight"), &blk("ffn_up_shexp.weight"))?,
+            shexp_down: opt_qw(&blk("ffn_down_shexp.weight"), &blk("ffn_down_shexp.weight"))?,
+            d_ffn,
+            routed,
+            cache,
+            kv_k: af(max_seq * kv_dim)?,
+            kv_v: af(max_seq * kv_dim)?,
+            cache_len: 0,
+            concat: af(2 * d)?,
+            x: af(d)?,
+            normed: af(d)?,
+            qg: af(2 * n_attn)?,
+            q: af(n_attn)?,
+            gate: af(n_attn)?,
+            k: af(kv_dim)?,
+            v: af(kv_dim)?,
+            attn: af(n_attn)?,
+            proj: af(d)?,
+            normed_ffn: af(d)?,
+            ff_gate: af(d_ffn)?,
+            ff_up: af(d_ffn)?,
+            acc: af(d)?,
+            scalar: af(1)?,
+            out: af(d)?,
+            pos1: ctx.alloc_i32(1).map_err(InfernixError::BackendError)?,
+            pos4: ctx.alloc_i32(4).map_err(InfernixError::BackendError)?,
+            sections: {
+                let v = rope_sections.to_vec();
+                ctx.host_to_device_i32(&v)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP sections: {e}")))?
+            },
+            moe_logits: af(if is_moe { gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0) } else { 1 })?,
+            moe_ids: ctx.alloc_i32(if is_moe {
+                gguf.get_usize(&format!("{arch}.expert_used_count")).unwrap_or(1) } else { 1 })
+                .map_err(InfernixError::BackendError)?,
+            moe_w: af(if is_moe { gguf.get_usize(&format!("{arch}.expert_used_count")).unwrap_or(1) } else { 1 })?,
+            eout: af(d)?,
+            emb: af(d)?,
+            h_in: af(d)?,
+        };
+        tracing::info!(
+            "MTP GPU drafter: blk.{idx} d={d} heads={n_head}/{n_kv_head} hd={head_dim} \
+             rope={rope_dim} ffn={} kv={} slots",
+            if is_moe { "moe" } else { "dense" },
+            max_seq,
+        );
+        Ok(g)
+    }
+}
+
+impl LlamaGpuModel {
+    /// Same as `mtp_gpu_step`, but the trunk hidden arrives on the host (the
+    /// prefill/verify capture rows). Used by warm-up, which replays the whole
+    /// prompt through the drafter before the first draft.
+    #[cfg(feature = "cuda")]
+    pub fn mtp_gpu_step_row(&mut self, row: &[f32], tok: u32, pos: usize) -> Result<u32> {
+        let gp: *mut MtpGpu = self.mtp_gpu.as_mut().map(|g| g as *mut MtpGpu)
+            .ok_or_else(|| InfernixError::BackendError("MTP: no GPU drafter".into()))?;
+        let g: &mut MtpGpu = unsafe { &mut *gp };
+        let d = g.d;
+        if row.len() < d {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: warm row {} < hidden {d}", row.len())));
+        }
+        let hbuf: *mut CudaSlice<f32> = &mut g.h_in;
+        self.ctx.memcpy_htod_f32(&row[..d], unsafe { &mut *hbuf })
+            .map_err(|e| InfernixError::BackendError(format!("MTP warm row: {e}")))?;
+        let hb: *const CudaSlice<f32> = unsafe { &*hbuf };
+        self.mtp_gpu_step(unsafe { &*hb }, tok, pos)
+    }
+
     /// Load a [rows, d] weight keeping only the first `rows` of the tensor's
     /// output rows (drops the gate half of qwen3.5's packed q+gate matrices).
+
+    /// One GPU draft step: embedding of `tok` + the module forward at absolute
+    /// `pos`, then the shared LM head, returning the drafted token.
+    ///
+    /// `hidden_dev` must already carry the trunk state AFTER position `pos-1`
+    /// with the trunk's final norm applied — i.e. exactly the `t_h_nextn` the
+    /// reference feeds the drafter. Keeping it on device is what removes the
+    /// D2H/H2D the CPU path pays per draft step.
+    #[cfg(feature = "cuda")]
+    pub fn mtp_gpu_step(&mut self, hidden_dev: &CudaSlice<f32>, tok: u32, pos: usize)
+        -> Result<u32>
+    {
+
+        // Embedding row: dequantized on the host from the same table the trunk
+        // reads (`tok_host` / `tok_fmt`), then uploaded — one row, format
+        // agnostic, and identical to what the CPU drafter feeds the module.
+        let mut row_out: Vec<f32> = Vec::new();
+        let emb_buf: *mut CudaSlice<f32> = {
+            let gp: *mut MtpGpu = self.mtp_gpu.as_mut().map(|g| g as *mut MtpGpu)
+                .ok_or_else(|| InfernixError::BackendError("MTP: no GPU drafter".into()))?;
+            let gb: &mut MtpGpu = unsafe { &mut *gp };
+            &mut gb.emb as *mut CudaSlice<f32>
+        };
+        let emb_buf: &mut CudaSlice<f32> = unsafe { &mut *emb_buf };
+        {
+            let d = self.qwen35moe.as_ref()
+                .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
+            let (row_bytes, fmt) = (d.tok_row_bytes, d.tok_fmt);
+            let t = tok as usize;
+            if row_bytes == 0 || (t + 1) * row_bytes > d.tok_host.len() {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: token {tok} outside embedding table")));
+            }
+            let raw = d.tok_host[t * row_bytes..(t + 1) * row_bytes].to_vec();
+            row_out.clear();
+            Self::dequant_to_f32_into(&raw, &mut row_out, d.dims.n_embd, fmt);
+            self.ctx.memcpy_htod_f32(&row_out, emb_buf)
+                .map_err(|e| InfernixError::BackendError(format!("MTP emb: {e}")))?;
+        }
+        self.mtp_gpu_forward(hidden_dev, emb_buf, pos)?;
+        // Shared head: the module's output norm is already applied inside the
+        // forward, so this is exactly `output_norm → output.weight → argmax`
+        // with no host round trip (module #1).
+        let g_ptr: *mut MtpGpu = self.mtp_gpu.as_mut().map(|g| g as *mut MtpGpu)
+            .ok_or_else(|| InfernixError::BackendError("MTP: no GPU drafter".into()))?;
+        let g: &mut MtpGpu = unsafe { &mut *g_ptr };
+        let h = unsafe { &*(&g.out as *const CudaSlice<f32>) };
+        let head_ptr: *const QWeight = {
+            let d = self.qwen35moe.as_ref()
+                .ok_or_else(|| InfernixError::BackendError("MTP: no output_head".into()))?;
+            d.output_head.as_ref()
+                .ok_or_else(|| InfernixError::BackendError("MTP: no output_head".into()))?
+                as *const QWeight
+        };
+        let head: &QWeight = unsafe { &*head_ptr };
+        self.ctx.stream.memcpy_dtod(h, &mut self.embed_buf)
+            .map_err(|e| InfernixError::BackendError(format!("MTP h' D2D: {e}")))?;
+        let in_ptr: *const CudaSlice<f32> = &self.embed_buf;
+        let out_ptr: *mut CudaSlice<f32> = &mut self.logits_buf;
+        self.gpu_gemv(unsafe { &*in_ptr }, &head.buf, unsafe { &mut *out_ptr },
+                      head.rows, head.cols, head.blocks, head.fmt)?;
+        self.gpu_argmax()
+    }
+
     fn load_mtp_q_half(gguf: &infernix_model::GgufReader, names: &[String],
                        rows: usize, d: usize) -> Result<Vec<f32>> {
         for n in names {
@@ -16239,6 +18196,10 @@ impl LlamaGpuModel {
             "MTP: none of {names:?} present")))
     }
 
+    /// Load DeepSeek-style MTP (NextN) weights from a GGUF carrying
+    /// `blk.{i}.nextn.*` tensors. Dims come from the tensors themselves —
+    /// the NextN block can be a different width than the trunk (e.g. a
+    /// 4096-wide dense head on a 2048-wide MoE trunk).
     pub fn load_mtp_from_gguf(&mut self, gguf: &infernix_model::GgufReader) -> Result<()> {
         let idx = (0..gguf.tensors.len())
             .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
@@ -16287,9 +18248,10 @@ impl LlamaGpuModel {
 
         // Attention dims from the block's own tensors (this converter keeps
         // attn/ffn under blk.{idx}.* and only enorm/hnorm/eh_proj under
-        // nextn.*). FFN: no dense ffn_* exists in the MTP block — reuse the
-        // trunk's shared expert (ffn_*_shexp), which is what the NextN block
-        // computes in this conversion.
+        // nextn.*). FFN: the block ships BOTH the shared expert (dense
+        // ffn_*_shexp, loaded as w_gate/w_up/w_down below) and the routed
+        // experts (quantized ffn_*_exps, loaded as `routed` below) — graph_mtp
+        // runs the two halves together.
         // NOTE: TensorInfo.shape mirrors GGUF ne = [cols, rows] (column-major
         // convention), so shape[0] is the INPUT width here — derive the output
         // rows from n_elements / d instead.
@@ -16318,6 +18280,87 @@ impl LlamaGpuModel {
         // argmax degenerates (measured: token 0 wins every draft).
         let shared_head_norm = tl(&[nx("shared_head_norm.weight"),
                                      blk("output_norm.weight")], d)?;
+
+        // ── Routed experts (optional) ──
+        // graph_mtp (qwen35moe.cpp:677+) runs build_moe_ffn over the block's
+        // ffn_{gate,up,down}_exps (SOFTMAX, norm_w=true,
+        // w_scale=expert_weights_scale) IN ADDITION TO the gated shared
+        // expert. This converter ships both under blk.{idx}. Missing the
+        // routed half made the drafter a shared-expert-only network — a
+        // different function than the trunk's NextN block — and drafts were
+        // never accepted (measured 0/16 before this loader change).
+        // Converters without routed MTP tensors keep routed = None (the old
+        // shared-only fallback).
+        let routed = if gguf.tensor_exists(&blk("ffn_gate_inp.weight")) {
+            let n_expert = gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0);
+            let n_used = gguf.get_usize(&format!("{arch}.expert_used_count"))
+                .unwrap_or(if n_expert > 0 { 8 } else { 0 });
+            let weights_scale = gguf.get_f32(&format!("{arch}.expert_weights_scale"))
+                .unwrap_or(1.0);
+            if n_expert == 0 || n_used == 0 {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {p}.ffn_gate_inp present but expert_count={n_expert} \
+                     expert_used_count={n_used}")));
+            }
+            let gate_inp = load(&blk("ffn_gate_inp.weight"), n_expert * d)?;
+            // Raw quantized slab, [cols, rows, n_expert] GGUF shape order —
+            // same math as load_quant_3d_host (expert e at e * stride).
+            let slab = |name: &str|
+                -> Result<(crate::cpu_moe::CpuQuantFormat, usize, Vec<u8>)> {
+                let shape = gguf.tensors.get(name)
+                    .map(|t| t.shape.clone()).unwrap_or_default();
+                if shape.len() != 3 || shape[2] != n_expert {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: {name}: expected 3D expert tensor with {n_expert} \
+                         experts, got shape {shape:?}")));
+                }
+                let (cols, rows) = (shape[0], shape[1]);
+                if cols % 256 != 0 {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: {name}: cols {cols} not a multiple of 256")));
+                }
+                let ffmt = detect_ffn_format(gguf, name);
+                let block_bytes = match ffmt {
+                    FfnFormat::Q4_K => crate::cpu_moe::Q4_K_BYTES,
+                    FfnFormat::Q6_K => crate::cpu_moe::Q6_K_BYTES,
+                    other => {
+                        return Err(InfernixError::BackendError(format!(
+                            "MTP: {name}: expert format {other:?} not supported \
+                             (need Q4_K/Q6_K)")));
+                    }
+                };
+                let fmt = host_fmt(ffmt)?;
+                let stride = rows * (cols / 256) * block_bytes;
+                let bytes = gguf.tensor_bytes(name)?.to_vec();
+                if bytes.len() != stride * n_expert {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: {name}: size {} != stride {stride} x {n_expert} experts",
+                        bytes.len())));
+                }
+                Ok((fmt, stride, bytes))
+            };
+            let (fmt_gate, gate_stride, gate) = slab(&blk("ffn_gate_exps.weight"))?;
+            let (fmt_up, up_stride, up) = slab(&blk("ffn_up_exps.weight"))?;
+            let (fmt_down, down_stride, down) = slab(&blk("ffn_down_exps.weight"))?;
+            let ffn = info(&blk("ffn_up_exps.weight"))?.n_elements / (n_expert * d);
+            if ffn == 0 {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {p}.ffn_up_exps has zero per-expert FFN width")));
+            }
+            tracing::info!(
+                "MTP routed experts: blk.{idx} n_expert={n_expert} used={n_used} \
+                 ffn={ffn} scale={weights_scale} gate={}B up={}B down={}B",
+                gate.len(), up.len(), down.len());
+            Some(crate::mtp::RoutedExperts {
+                gate_inp, gate, up, down,
+                gate_stride, up_stride, down_stride,
+                fmt_gate, fmt_up, fmt_down,
+                n_expert, n_expert_used: n_used, ffn, weights_scale,
+            })
+        } else {
+            None
+        };
+        let routed_info = if routed.is_some() { "yes" } else { "no" };
 
         let weights = crate::mtp::MtpWeights {
             enorm: load(&nx("enorm.weight"), d)?,
@@ -16357,6 +18400,7 @@ impl LlamaGpuModel {
             n_kv_dim,
             n_q_dim: n_attn,
             d_ffn,
+            routed,
         };
 
         let eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
@@ -16366,7 +18410,34 @@ impl LlamaGpuModel {
             .unwrap_or(1).clamp(1, 4);
 
         let proposer = crate::mtp::MtpProposer::new(weights, eps, depth)?;
-        tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth}");
+        tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth} routed={routed_info}");
+        // GPU drafter (INFERNIX_MTP_GPU=1). Built from the SAME tensors, in
+        // their GGUF format, and arch-derived exactly like the CPU proposer —
+        // this is a second implementation of one graph, not a second model.
+        // It replaces a 25 ms host draft step with ~1-2 ms of device work, which
+        // is the difference between speculative decoding losing and winning
+        // (a draft step cost MORE than a whole decode step at 92-98%
+        // acceptance). Falls back silently to the CPU proposer on any
+        // structural surprise, so the default path is never at risk.
+        // Accept every spelling a boolean can arrive as: the CLI flag publishes
+        // "true", the env var is traditionally "1". Gating on "1" alone made
+        // `--mtp-gpu` silently do nothing.
+        if matches!(
+            std::env::var("INFERNIX_MTP_GPU").as_deref(),
+            Ok("1") | Ok("true") | Ok("on") | Ok("yes")) {
+            let arch = gguf.architecture().to_string();
+            let mut sections = [0i32; 4];
+            if let Some(s) = gguf.get_array_i32(&format!("{arch}.rope.dimension_sections")) {
+                for (i, v) in s.iter().take(4).enumerate() { sections[i] = *v; }
+            }
+            let is_imrope = self.arch_variant.rope_is_imrope;
+            match Self::load_mtp_gpu(gguf, &self.ctx, &proposer.weights,
+                                     self.max_seq_len, &arch, is_imrope, sections) {
+                Ok(g) => { self.mtp_gpu = Some(g); }
+                Err(e) => tracing::warn!(
+                    "MTP GPU drafter unavailable ({e}) — using the host proposer"),
+            }
+        }
         self.mtp = Some(proposer);
         Ok(())
     }
@@ -16415,12 +18486,31 @@ impl LlamaGpuModel {
                     .gpu_gemv(&*embed_ptr, head_buf, &mut *logits_ptr, rows, cols, blocks, fmt)?;
             }
         }
-        let vocab = rows;
-        let logits = self.ctx.device_to_host(&self.logits_buf)
-            .map_err(|e| InfernixError::BackendError(format!("MTP: logits D2H: {e}")))?;
-        Ok(logits.iter().take(vocab).enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(i, _)| i as u32).unwrap_or(0))
+        // Argmax ON DEVICE. Reading `logits_buf` back to the host just to argmax
+        // pulled vocab×4 B (≈993 KB at vocab 248320) across PCIe per draft step —
+        // ~3 MB/round at depth 3, and it was the single largest PCIe transfer in
+        // the whole MTP path. `gpu_argmax` reduces it to one u32. The host copy
+        // now happens only for the top-5 debug readout, and only on request.
+        let head_top5 = std::env::var("INFERNIX_MTP_HEADTOP5").is_ok()
+            || (self.mtp_stats_drafted < 1
+                && tracing::enabled!(tracing::Level::DEBUG)
+                && self.spec.vocab_size <= 4096);
+        if head_top5 {
+            let vocab = rows;
+            let logits = self.ctx.device_to_host(&self.logits_buf)
+                .map_err(|e| InfernixError::BackendError(format!("MTP: logits D2H: {e}")))?;
+        if self.mtp_stats_drafted < 1 {
+            let mut top: Vec<(usize, f32)> = logits.iter().take(vocab).enumerate()
+                .map(|(i, &v)| (i, v)).collect();
+            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let t5: String = top[..5.min(top.len())].iter()
+                .map(|(i, v)| format!("{i}:{v:.2}")).collect::<Vec<_>>().join(" ");
+tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x| x.1).unwrap_or(0.0), top[0].1);
+        }
+        }
+        // One u32 back, not a full logit row. Arch-independent: every MTP
+        // variant (dense / MoE / hybrid / SSM) ends at the same shared head.
+        self.gpu_argmax()
     }
 
     /// Static wrapper so callers that hold split borrows of the head fields
@@ -16495,21 +18585,63 @@ impl LlamaGpuModel {
         // holds the PRE-final-norm residual. The MTP module consumes the trunk's
         // POST-final-norm hidden (what lm_head reads), so apply the final
         // RMSNorm ourselves before the D2H.
+        // A verify leaves the drafter's context already in hand: the settle
+        // block seeds `mtp_slot_h` with the post-final-norm trunk row for the
+        // last committed position. When that row is exactly the one this draft
+        // needs (h_{pos-1}), upload it and skip BOTH the norm and the plain
+        // decode step that would otherwise have produced it. That plain step
+        // cost a full decode (~40 ms here) to recompute a row the verify had
+        // already produced — pure duplicated work, and it is why an MTP round
+        // advanced 3 tokens for 1 plain + 2 drafted instead of 2 for one verify.
+        if let Some((p, row)) = self.mtp_slot_h.as_ref() {
+            if *p + 1 == pos && row.len() >= hidden_size {
+                self.ctx.memcpy_htod_f32(&row[..hidden_size], &mut self.scratch)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP: ctx row H2D: {e}")))?;
+                self.mtp_ctx_from_capture = true;
+            }
+        }
+        if !self.mtp_ctx_from_capture {
         {
-            // Split borrows for the borrow checker: hidden_buf (in) and
-            // scratch (out) are distinct allocations.
-            let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, .. } = self;
-            Self::gpu_rms_norm_into_ref(ctx, hidden_buf, norm, scratch,
+            // Arch-based dispatch for the final norm (same lesson as the
+            // output head above): `self.norm` is a 1-ELEMENT STUB on the
+            // qwen35moe path (`from_gguf_qwen35moe`: `alloc_f32(1)`, next to
+            // the stubbed embed_tokens/lm_head), while the arch's real
+            // output norm lives in `Qwen35MoeData::output_norm` — the very
+            // tensor the prefill/verify captures apply (7424) and the decode
+            // path consumes (7893). Norming a 2048-wide hidden with a
+            // 1-element weight silently corrupts h, so the drafter's own
+            // slot Q/K/V came out garbage: warm-slot self-test MATCHED the
+            // trunk argmax while every draft-time round was a near-miss.
+            // Fall back to the generic field for arches that populate it.
+            let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, qwen35moe, .. } = self;
+            let qwen_norm: Option<&CudaSlice<f32>> =
+                qwen35moe.as_ref().map(|d| &d.output_norm);
+            let weight: &CudaSlice<f32> = qwen_norm.unwrap_or(norm);
+            if weight.len() < spec.hidden_size {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: final norm weight len {} < hidden {} — drafter h would be corrupt",
+                    weight.len(), spec.hidden_size)));
+            }
+            Self::gpu_rms_norm_into_ref(ctx, hidden_buf, weight, scratch,
                                         spec.hidden_size, spec.rms_norm_eps)
                 .map_err(|e| InfernixError::BackendError(format!("MTP: final norm: {e}")))?;
         }
-        let h = self.ctx.device_to_host(&self.scratch)
-            .map_err(|e| InfernixError::BackendError(format!("MTP: hidden D2H: {e}")))?;
-        if h.len() < hidden_size {
-            return Err(InfernixError::BackendError(format!(
-                "MTP: hidden buf {} < hidden {}", h.len(), hidden_size)));
         }
-        let h = h[..hidden_size].to_vec();
+        // GPU drafter: the post-norm trunk hidden is already exactly where the
+        // module wants it, so it STAYS on the device. The host proposer needs
+        // it on the host, hence the split here rather than inside the loop.
+        let gpu_draft = self.mtp_gpu.is_some();
+        let h: Vec<f32> = if gpu_draft {
+            Vec::new()
+        } else {
+            let h = self.ctx.device_to_host(&self.scratch)
+                .map_err(|e| InfernixError::BackendError(format!("MTP: hidden D2H: {e}")))?;
+            if h.len() < hidden_size {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: hidden buf {} < hidden {}", h.len(), hidden_size)));
+            }
+            h[..hidden_size].to_vec()
+        };
 
         // ── 2. Embedding lookup: GPU table row + D2H ──
         // The trunk's own embedding path (embed_tokens f16 table on GPU) is
@@ -16518,29 +18650,6 @@ impl LlamaGpuModel {
         // same GPU kernel the decode step uses cannot disagree with the trunk.
         self.qwen35moe.as_ref()
             .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
-        let mut emb_buf = self.ctx.alloc_f32(hidden_size)
-            .map_err(InfernixError::BackendError)?;
-        fn embed_lookup(model: &mut LlamaGpuModel, tok: u32,
-                        _emb_buf: &mut CudaSlice<f32>, hidden_size: usize) -> Result<Vec<f32>> {
-            // Host dequant of the quantized table row — IDENTICAL to what
-            // qwen35_prologue does for the decode step itself (the GPU f16
-            // table is a 1-element stub on this arch), so the drafter sees
-            // exactly the embedding the trunk consumed.
-            let data = model.qwen35moe.as_ref()
-                .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
-            let t = tok as usize;
-            let rb = data.tok_row_bytes;
-            if rb == 0 || (t + 1) * rb > data.tok_host.len() {
-                return Err(InfernixError::BackendError(format!(
-                    "MTP: embedding row out of range (tok={t} row_bytes={rb} table={})",
-                    data.tok_host.len())));
-            }
-            let row = t * rb;
-            let mut out = Vec::new();
-            LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
-            Ok(out)
-        }
-
         // ── 3. Draft k tokens (module + shared LM head on GPU) ──
         let anchor = *all_tokens.last().unwrap();
         let mut drafted: Vec<u32> = Vec::with_capacity(depth);
@@ -16552,11 +18661,35 @@ impl LlamaGpuModel {
         // previous round (rejected drafts), then attend over the full prefix.
         // A full reset made every draft attend over ONE token — drafts were
         // exact near pos 0 (warmup) and garbage once real context mattered.
+        let hard_reset = std::env::var("INFERNIX_MTP_RESET").is_ok();
         if let Some(m) = self.mtp.as_mut() {
-            m.truncate_cache(pos.min(m.cache_len()));
+            if hard_reset { m.reset_cache(); } else { m.truncate_cache(pos.min(m.cache_len())); }
         }
+        if let Some(g) = self.mtp_gpu.as_mut() {
+            if hard_reset { g.reset(); } else { g.truncate(pos.min(g.cache_len())); }
+        }
+        let round_start = std::time::Instant::now();
         for di in 0..depth {
-            let emb = embed_lookup(self, cur_tok, &mut emb_buf, hidden_size)?;
+          if self.mtp_gpu.is_some() {
+            // Device-resident draft step. di=0 consumes the trunk hidden that
+            // the final norm above left in `scratch`; later steps chain the
+            // module's own pre-head-norm residual (g.x), which is what the CPU
+            // path feeds as `cur_hidden` too.
+            let tok = if di == 0 {
+                let hb: *const CudaSlice<f32> = &self.scratch;
+                self.mtp_gpu_step(unsafe { &*hb }, cur_tok, pos + di)?
+            } else {
+                let gx: *const CudaSlice<f32> = {
+                    let gp: *mut MtpGpu = self.mtp_gpu.as_mut().unwrap() as *mut MtpGpu;
+                    unsafe { &(*gp).x as *const CudaSlice<f32> }
+                };
+                self.mtp_gpu_step(unsafe { &*gx }, cur_tok, pos + di)?
+            };
+            drafted.push(tok);
+            cur_tok = tok;
+            continue;
+          }
+            let emb = self.mtp_embed_lookup(cur_tok)?;
             if self.mtp_stats_drafted < 1 && di == 0 {
                 let cn: f32 = cur_hidden.iter().map(|v| v * v).sum::<f32>().sqrt();
                 let en: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -16585,6 +18718,7 @@ impl LlamaGpuModel {
             cur_hidden = h_prime;
             cur_tok = tok;
         }
+        let draft_done = std::time::Instant::now();
 
         // ── 4. Batched verify — one weight sweep for all drafts ──
         // forward_qwen35_verify(tokens, pos0) runs tokens[0..n] as verify
@@ -16647,24 +18781,115 @@ impl LlamaGpuModel {
         // Settle recurrence + position to the accepted prefix: state after
         // consuming drafted[..n_accepted], i.e. after column n_accepted.
         self.verify_commit(pos0, drafted.len() + 1, n_accepted)?;
+        if std::env::var("INX_PROF").is_ok() {
+            let now = std::time::Instant::now();
+            tracing::warn!(
+                "MTP PROF: draft={:.1}ms verify+commit={:.1}ms round_total={:.1}ms \
+                 drafted={} accepted={} tokens_out={}",
+                draft_done.duration_since(round_start).as_secs_f64() * 1e3,
+                now.duration_since(draft_done).as_secs_f64() * 1e3,
+                now.duration_since(round_start).as_secs_f64() * 1e3,
+                drafted.len(), n_accepted, n_accepted + 1);
+        }
 
-        self.mtp_stats_accepted += out.len() as u64;
+        // ── Module-KV settle (KV completeness) ──
+        // The draft loop pushed module slots for EVERY speculative column
+        // (pos0 .. pos0+depth-1). Truncate the rejected tail, fill any slot
+        // the committed prefix still lacks (the all-accepted case: no column
+        // covers the last committed position), and seed `mtp_slot_h` so the
+        // next plain step can push its own slot without a norm round-trip.
+        // Rows come from the verify capture: row i = post-final-norm trunk
+        // state AFTER absolute position mtp_warm_pos0+i (contiguous across
+        // the capture keyer's extend branch).
+        {
+            let committed_end = pos0 + n_accepted;
+            let next_pos = committed_end + 1;
+            if let Some(m) = self.mtp.as_mut() {
+                m.truncate_cache(next_pos.min(m.cache_len()));
+            }
+            let mwp0 = self.mtp_warm_pos0;
+            let rows = self.mtp_warm_capture.len() / hidden_size.max(1);
+            let row_of = move |abs_pos: usize| -> Option<usize> {
+                abs_pos.checked_sub(mwp0).filter(|&i| i < rows)
+            };
+            let clen = self.mtp.as_ref().map(|m| m.cache_len()).unwrap_or(0);
+            for p in clen..=committed_end {
+                // Slot p consumes h_{p-1} (slot convention: entry at index ==
+                // position, fed h_{position-1} + emb(token at position)).
+                let Some(hidx) = p.checked_sub(1).and_then(row_of) else { break };
+                let Some(di) = p.checked_sub(pos0 + 1) else { break };
+                let Some(&d_tok) = drafted.get(di) else { break };
+                let h = self.mtp_warm_capture[hidx * hidden_size..(hidx + 1) * hidden_size].to_vec();
+                let emb = match self.mtp_embed_lookup(d_tok) {
+                    Ok(e) => e,
+                    Err(e) => { tracing::warn!("MTP fill: embedding lookup failed at pos {p}: {e}"); break; }
+                };
+                if let Some(m) = self.mtp.as_mut() {
+                    m.push_slot(&h, &emb, p);
+                }
+            }
+            // Next plain step (the corrective token at next_pos) needs h for
+            // the slot at next_pos, i.e. h_{committed_end}.
+            self.mtp_slot_h = row_of(committed_end).map(|i| {
+                (committed_end, self.mtp_warm_capture[i * hidden_size..(i + 1) * hidden_size].to_vec())
+            });
+        }
+
+        // Count only REAL accepts: `out` always carries the guaranteed
+        // corrective token (out.len() == n_accepted + 1), so counting it made
+        // every round look like 100% acceptance. The gate below already
+        // subtracts that bonus — this counter must too.
+        self.mtp_stats_accepted += n_accepted as u64;
         self.mtp_stats_drafted += drafted.len() as u64;
+        self.mtp_stats_rounds += 1;
         // Adaptive gate: rolling acceptance over the last 32 rounds. When the
         // drafter contributes less than 0.35 accepted tokens per round on
         // average, pause it — at that rate the verify sweep costs more than
         // the accepted tokens return (measured 15 vs 31 tok/s on a weak head).
+        // Adaptive gate — measured in TOKENS PER SECOND, not acceptance.
+        //
+        // The old rule paused when acceptance fell below 0.35 tokens/round. That
+        // is the wrong question: a round pays for itself only if the tokens it
+        // accepted save more than the round cost. Measured on Ornith (35B MoE,
+        // Q4_K gate/up + Q6_K down, 79% expert-cache hit):
+        //
+        //     plain                      37.4 tok/s
+        //     + MTP                      37.1 tok/s   (draft rounds 27.5)
+        //     + MTP --verify-moe gpu     37.0 tok/s   (draft rounds 31.3)
+        //
+        // Acceptance was 0.46-0.50, comfortably above the old 0.35 threshold,
+        // so the gate kept MTP enabled while it contributed NOTHING. Why: each
+        // round yields ~1.5 tokens at ~55 ms, of which the plain step is ~27 ms
+        // — so verifying the 2nd position costs roughly as much as decoding a
+        // whole plain token. Unlike a dense model, two tokens route to
+        // different experts, so the union of slots is nearly 2x and there is no
+        // weight reuse to amortize. That is structural, not a tuning miss.
+        //
+        // So: keep the round only while round_ms < accepted * plain_ms. If the
+        // caller never reported a plain step, fall back to the old acceptance
+        // rule rather than disabling something we cannot yet measure.
         const MTP_GATE_WINDOW: usize = 32;
         const MTP_GATE_MIN_ACC: f64 = 0.35;
         {
             const BONUS: f64 = 1.0; // the corrective token each round guarantees
-            self.mtp_gate_window.push(out.len() as f64 - BONUS);
-            if self.mtp_gate_window.len() > MTP_GATE_WINDOW {
-                self.mtp_gate_window.remove(0);
-            }
-            if self.mtp_gate_window.len() == MTP_GATE_WINDOW {
-                let acc = self.mtp_gate_window.iter().sum::<f64>() / MTP_GATE_WINDOW as f64;
-                self.mtp_gate_paused = acc < MTP_GATE_MIN_ACC;
+            let accepted = out.len() as f64 - BONUS;
+            let round_ms = std::time::Instant::now().duration_since(round_start)
+                .as_secs_f64() * 1e3;
+            // Ratios, not absolutes, so the window is scale-free:
+            //   saved = accepted / round_ms   (tokens the speculation added)
+            //   plain = 1 / plain_ms          (tokens a plain step yields)
+            let win = &mut self.mtp_gate_window;
+            win.push(if self.mtp_plain_ms > 0.0 && round_ms > 0.0 {
+                (accepted / round_ms) / (1.0 / self.mtp_plain_ms)
+            } else {
+                accepted / MTP_GATE_MIN_ACC.max(1e-6)
+            });
+            if win.len() > MTP_GATE_WINDOW { win.remove(0); }
+            if win.len() == MTP_GATE_WINDOW {
+                let mean = win.iter().sum::<f64>() / MTP_GATE_WINDOW as f64;
+                // >= 1.0 means the batch of rounds, on average, returned at
+                // least as many tokens per second as plain decoding.
+                self.mtp_gate_paused = mean < 1.0;
             }
         }
         Ok(Some(out))
@@ -16708,9 +18933,152 @@ impl LlamaGpuModel {
     /// `(drafted, accepted, rounds)` counters for the resident drafter, for
     /// the `[MTP]` summary lines `inx run` / `inx bench` print. `None` when
     /// no drafter is loaded (as opposed to "loaded but idle").
+    /// `(drafted, accepted, rounds)`. The round count must come from whichever
+    /// drafter actually ran — `--mtp-gpu` drafts on the GPU while the CPU
+    /// module stays untouched, so reading only `self.mtp` reported rounds=0.
+    /// Report the measured cost of one plain decode step. The speculative gate
+    /// compares a round's wall time against `accepted * plain_ms` — acceptance
+    /// alone cannot tell you whether speculation pays, because on MoE a second
+    /// token routes to *different* experts and buys almost no weight reuse.
+    pub fn set_mtp_plain_step_ms(&mut self, ms: f64) {
+        if ms > 0.0 { self.mtp_plain_ms = ms; }
+    }
+
     pub fn mtp_counters(&self) -> Option<(u64, u64, u64)> {
-        let m = self.mtp.as_ref()?;
-        Some((self.mtp_stats_drafted, self.mtp_stats_accepted, m.stats.total_steps))
+        // Either drafter makes the run an MTP run; the round count is the
+        // model's own tally, so it is correct whichever one actually drafted.
+        if self.mtp.is_none() && self.mtp_gpu.is_none() { return None; }
+        Some((self.mtp_stats_drafted, self.mtp_stats_accepted, self.mtp_stats_rounds))
+    }
+
+    /// Arm/disarm the plain-step module-KV fill. Callers set `true` only for
+    /// turns that will actually draft (drafter resident, verify on, greedy
+    /// sampler) — the gate/environment checks stay dynamic inside
+    /// `mtp_fill_slot`, so a mid-run paused gate stops the fill too.
+    pub fn set_mtp_engaged(&mut self, on: bool) {
+        self.mtp_engaged = on;
+        if on {
+            self.mtp_hook_warned = false;
+        }
+    }
+
+    /// KV-completeness fill for the plain decode step at absolute `pos`
+    /// (called from `embed_and_forward*` before the trunk forward). Pushes
+    /// the module slot (h_{pos-1}, emb(token_at_pos), rope pos) so the
+    /// drafter's cache is contiguous — per-draft-only pushes left every
+    /// plain position a hole (~half the sequence missing) and acceptance
+    /// collapsed on real prompts. Invariants:
+    /// * slot index == absolute position (warm + settle + draft all keep it);
+    /// * `mtp_slot_h` is `(P, h_P)` from the most recent warm/verify capture;
+    /// * `mtp_warm_capture` row i = h after position `mtp_warm_pos0 + i`.
+    /// Order: cache-length check FIRST (a same-or-next-slot cache needs no
+    /// h at all), then h resolution, then the embedding.
+    fn mtp_fill_slot(&mut self, token: u32, pos: usize) {
+        if !self.mtp_engaged
+            || self.mtp.is_none()
+            || !self.mtp_verify_enabled
+            || self.mtp_gate_paused
+        {
+            return;
+        }
+        // Operate on whichever drafter is actually active. With `--mtp-gpu` the
+        // warm loop builds the GPU module's KV and `self.mtp` stays empty, so
+        // reading the CPU module's length here reported clen=0 for every token
+        // ("module cache desync"), the fill was skipped, and the cache the
+        // drafter actually attends over stayed one token deep.
+        let gpu_active = self.mtp_gpu.is_some();
+        if !gpu_active && self.mtp.is_none() { return; }
+        let clen = if gpu_active {
+            self.mtp_gpu.as_ref().unwrap().cache_len()
+        } else {
+            self.mtp.as_ref().unwrap().cache_len()
+        };
+        // Slot already present: failed-verify rounds leave their speculative
+        // slots (clen == pos+depth ≥ pos+1) with correct content for the
+        // committed prefix; the next mtp round truncates. depth==1 fail →
+        // clen == pos+1 exactly. Nothing to do.
+        if clen > pos {
+            return;
+        }
+        if clen < pos {
+            // Stale module cache (capture consumed by an early-return warm,
+            // skipped embedding rows, …). Pushing would desync index from
+            // position; skip and let the next mtp truncate heal.
+            if !self.mtp_hook_warned {
+                tracing::warn!(
+                    "MTP fill: module cache desync (clen={clen} pos={pos}) — skipping fill"
+                );
+                self.mtp_hook_warned = true;
+            }
+            return;
+        }
+        // clen == pos: the slot we must push. h_{pos-1}: prefer the seeded
+        // pair, fall back to the capture row (both are post-final-norm).
+        let (h, h_missing) = match self.mtp_slot_h.as_ref() {
+            Some((p, hh)) if p + 1 == pos => (hh.clone(), false),
+            _ => {
+                let mwp0 = self.mtp_warm_pos0;
+                let rows = self.mtp_warm_capture.len() / self.spec.hidden_size.max(1);
+                match pos.checked_sub(1)
+                    .and_then(|q| q.checked_sub(mwp0))
+                    .filter(|&i| i < rows)
+                {
+                    Some(i) => {
+                        let hs = self.spec.hidden_size;
+                        (self.mtp_warm_capture[i * hs..(i + 1) * hs].to_vec(), false)
+                    }
+                    None => (vec![0.0f32; self.spec.hidden_size], true),
+                }
+            }
+        };
+        if h_missing && !self.mtp_hook_warned {
+            // No h available (e.g. warm early-returned, pos==0). Push zeros
+            // so index/position stay aligned — the slot only exists as
+            // attention context — and warn once per engagement.
+            tracing::warn!("MTP fill: no hidden row for pos={pos} — pushing zero slot");
+            self.mtp_hook_warned = true;
+        }
+        let emb = match self.mtp_embed_lookup(token) {
+            Ok(e) => e,
+            Err(e) => {
+                if !self.mtp_hook_warned {
+                    tracing::warn!("MTP fill: embedding lookup failed (tok={token}): {e}");
+                    self.mtp_hook_warned = true;
+                }
+                return;
+            }
+        };
+        if gpu_active {
+            if let Err(e) = self.mtp_gpu_step_row(&h, token, pos) {
+                if !self.mtp_hook_warned {
+                    tracing::warn!("MTP fill: GPU drafter slot push failed at pos={pos}: {e}");
+                    self.mtp_hook_warned = true;
+                }
+            }
+        } else if let Some(m) = self.mtp.as_mut() {
+            m.push_slot(&h, &emb, pos);
+        }
+    }
+
+    /// Host-dequant embedding lookup for MTP slots — IDENTICAL to what
+    /// qwen35_prologue does for the decode step itself (the GPU f16 table is
+    /// a 1-element stub on this arch), so the drafter sees exactly the
+    /// embedding the trunk consumed.
+    fn mtp_embed_lookup(&self, tok: u32) -> Result<Vec<f32>> {
+        let data = self.qwen35moe.as_ref()
+            .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
+        let t = tok as usize;
+        let rb = data.tok_row_bytes;
+        if rb == 0 || (t + 1) * rb > data.tok_host.len() {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: embedding row out of range (tok={t} row_bytes={rb} table={})",
+                data.tok_host.len())));
+        }
+        let row = t * rb;
+        let mut out = Vec::new();
+        LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out,
+                                           self.spec.hidden_size, data.tok_fmt);
+        Ok(out)
     }
 
     /// Warm the MTP module's KV cache over the prompt: replay every captured
@@ -16720,6 +19088,20 @@ impl LlamaGpuModel {
     /// token and acceptance collapses on real prompts.
     fn mtp_warm_after_prefill(&mut self, tokens: &[u32], pos0: usize) {
         if self.mtp.is_none() { return; }
+        let base = self.mtp_warm_pos0; // absolute position of capture row 0
+        // Fresh sequence (absolute position 0): drop whatever cache the
+        // previous prompt left behind. Later chunks of the same prompt
+        // (pos0 > 0) must APPEND, or only the last chunk would survive and
+        // the drafter would attend over 8 tokens instead of the prompt.
+        if base == 0 {
+            if let Some(m) = self.mtp.as_mut() {
+                m.reset_cache();
+            }
+            self.mtp_warm_prev_row = None;
+            // Fresh sequence: any pending fill-h refers to the old prompt.
+            // The post-warm seed below re-establishes it.
+            self.mtp_slot_h = None;
+        }
         let cap = std::mem::take(&mut self.mtp_warm_capture);
         if cap.is_empty() { return; }
         let hidden_size = self.spec.hidden_size;
@@ -16728,15 +19110,37 @@ impl LlamaGpuModel {
             tracing::debug!("MTP warm: capture len {n} != prompt len {} — skipping", tokens.len());
             return;
         }
-        let base = self.mtp_warm_pos0; // absolute position of capture row 0
-        if let Some(m) = self.mtp.as_mut() {
-            m.reset_cache();
-        }
-        // Rows [0..n-1] warm the cache; the last row's module output also
-        // primes `h_prime` but the caller re-drafts anyway, so only the
-        // cache side matters here.
+        // Pairing must match the drafter exactly. `mtp_speculative_step`
+        // appends the module entry for absolute position P with input
+        // (h_{P-1}, emb(token_P)) — the trunk state entering position P plus
+        // the token sitting at P — then RoPEs it at P. Capture row i is the
+        // trunk state AFTER position base+i (h_{base+i}), so the entry for
+        // slot base+i must consume row i-1, not row i. Pairing row i with
+        // token i (the old code) shifted every warm KV one position ahead of
+        // the query the drafter produces, which is what collapsed acceptance
+        // to ~0%.
+        // Owned, not borrowed: a `&self` slice would stay live across the loop
+        // (the compiler cannot know it is only read at i == 0) and collide with
+        // the `&mut self` the GPU draft step needs.
+        let prev_hidden: Option<Vec<f32>> = if base == 0 {
+            None
+        } else {
+            self.mtp_warm_prev_row.clone()
+        };
+        let mut last_h_prime: Option<(Vec<f32>, usize)> = None;
         for i in 0..n {
-            let h_row = cap[i * hidden_size..(i + 1) * hidden_size].to_vec();
+            // Hidden context entering slot base+i = trunk state at base+i-1.
+            let h_in: Vec<f32> = if i == 0 {
+                match prev_hidden.as_ref() {
+                    Some(p) => p.clone(),
+                    // Absolute position 0 has no h_{-1}; use h_0 as the
+                    // stand-in context for this single slot (only ever used
+                    // as attention context, never queried directly).
+                    None => cap[0..hidden_size].to_vec(),
+                }
+            } else {
+                cap[(i - 1) * hidden_size..i * hidden_size].to_vec()
+            };
             let emb = {
                 // Same embedding source the drafter uses (tok_host dequant).
                 let data = self.qwen35moe.as_ref().expect("qwen35moe present when mtp is");
@@ -16749,9 +19153,85 @@ impl LlamaGpuModel {
                 out
             };
             let pos_i = base + i;
+            if self.mtp_gpu.is_some() {
+                // GPU drafter: replay the captured row through the device
+                // graph so its own module KV ends up holding the same prefix the
+                // host proposer would have built.
+                let h_row = h_in.to_vec();   // h_in borrows self; the step needs &mut self
+                if let Err(e) = self.mtp_gpu_step_row(&h_row, tokens[i], pos_i) {
+                    // Warm-up is best-effort: a failure here must not take the
+                    // run down, but it must be visible, because a half-warmed
+                    // drafter degrades acceptance rather than erroring.
+                    tracing::warn!("MTP GPU warm step at pos {pos_i} failed: {e}");
+                    return;
+                }
+                continue;
+            }
             let m = self.mtp.as_mut().unwrap();
-            let _ = m.module_forward_pub(&h_row, &emb, pos_i);
+            let h_prime = m.module_forward_pub(&h_in, &emb, pos_i);
+            if i + 1 == n {
+                last_h_prime = Some((h_prime, pos_i));
+            }
         }
+        // Self-test oracle (INFERNIX_MTP_SELFTEST=1): the last warm slot is
+        // built entirely from prefill capture rows — no hook-filled slot, no
+        // draft-time hidden. Its prediction is the token that follows the
+        // prompt, i.e. exactly the first token the trunk samples from the
+        // prefill logits. So the module's argmax here MUST equal that token.
+        // Match  => module math + warm pairing are correct, so any later
+        //           miss lives in the hook slot or the draft-time hidden.
+        // Miss   => a weight slab decodes wrong or the warm rows/tokens are
+        //           misaligned; the graph itself is provably faithful.
+        if std::env::var("INFERNIX_MTP_SELFTEST").is_ok() {
+            if let Some((hp, p)) = last_h_prime.as_ref() {
+                // Trunk oracle FIRST: logits_buf still holds the prefill logits
+                // for the last prompt position, whose argmax IS the first
+                // generated token. Read it before the module's head GEMV
+                // overwrites logits_buf.
+                let trunk_pred = self
+                    .ctx
+                    .device_to_host(&self.logits_buf)
+                    .ok()
+                    .and_then(|l| {
+                        let n = l.len().min(self.spec.vocab_size);
+                        if n == 0 {
+                            return None;
+                        }
+                        l[..n]
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                            .map(|(i, _)| i as u32)
+                    });
+                let hn = { self.mtp.as_ref().unwrap().output_norm(hp) };
+                let hn_norm = hn.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let hp_norm = hp.iter().map(|v| v * v).sum::<f32>().sqrt();
+                match self.mtp_lm_head_argmax(hn.as_slice()) {
+                    Ok(t) => {
+                        let verdict = match trunk_pred {
+                            Some(tr) if tr == t => "MATCH",
+                            Some(_) => "MISMATCH",
+                            None => "no-trunk-oracle",
+                        };
+                        tracing::warn!(
+                            "MTP SELFTEST: warm slot pos={p} module={t} trunk_prefill_argmax={:?} \
+                             => {verdict} (h' norm {hp_norm:.3}, normed h norm {hn_norm:.3})",
+                            trunk_pred);
+                    }
+                    Err(e) => tracing::warn!("MTP SELFTEST: head failed: {e}"),
+                }
+            } else {
+                tracing::warn!("MTP SELFTEST: no warm slot output captured");
+            }
+        }
+        // Last row becomes the h_{base+n-1} context for the next chunk's
+        // first slot (continuation prefill), so cross-chunk pairing stays
+        // contiguous. Seed `mtp_slot_h` with the same row so the first plain
+        // step after prefill can push its slot (h_{base+n-1} → slot base+n)
+        // without a norm round-trip of its own.
+        let last_row = cap[(n - 1) * hidden_size..n * hidden_size].to_vec();
+        self.mtp_slot_h = Some((base + n - 1, last_row.clone()));
+        self.mtp_warm_prev_row = Some(last_row);
         tracing::info!("MTP module cache warmed over {n} prompt positions (pos0={base})");
     }
 }

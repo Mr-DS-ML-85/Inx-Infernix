@@ -209,6 +209,40 @@ struct ModelLoadArgs {
     #[arg(long = "paged-kv")]
     paged_kv: bool,
 
+    /// VRAM budget (MB) for the routed-expert hot cache.
+    ///
+    /// MoE decode is bound by streaming expert weights, so the top-k experts of
+    /// the active layers are staged in VRAM and the rest stay in host RAM. This
+    /// is that pool's budget, clamped to whatever is free after weights + KV
+    /// (minus a 512 MB reserve), so over-asking is safe. Passing it also
+    /// enables the cache — one flag, one intent.
+    ///
+    /// Measured on Ornith-1.5-35B / RTX 4060 (`bench -p 512 -n 128`): 4096 MB
+    /// → 2105 slots, 79.3% hit, **36.9 tok/s**; 6000 MB (clamped to 5622) →
+    /// 2756 slots, 94.4% hit but only 14.5 tok/s. A bigger pool DOES raise the
+    /// hit rate and cut promotions (68.7 → 37.6 GB) without raising throughput,
+    /// so the miss traffic is not the binding constraint — do not assume more
+    /// VRAM here is faster and always re-measure.
+    #[arg(long = "n-hot-expert", value_name = "MB")]
+    n_hot_expert_mb: Option<usize>,
+
+    /// Per-phase GPU/CPU timing for the forward path (the `INX_PROF=1` output:
+    /// total / moe / sync+d2h / cpu_experts / h2d+add per token).
+    #[arg(long = "inx-prof")]
+    inx_prof: bool,
+
+    /// Which MoE implementation the batched/verify path uses.
+    ///
+    /// `host` (default) = grouped host GEMV over expert slabs read from RAM;
+    /// one barrier per layer, and the grouping bounds slab reads at 256/layer
+    /// however many columns there are. `gpu` = drive the same chain through the
+    /// VRAM hot-expert cache per column, which trades the grouping win for
+    /// bandwidth. `gpu` is only expected to win for SMALL batches (verify) and
+    /// only with a pool large enough that the doubled access rate does not
+    /// thrash — hence opt-in rather than default.
+    #[arg(long = "verify-moe", value_parser = ["host", "gpu"], default_value = "host")]
+    verify_moe: String,
+
     /// Positions per KV block when `--paged-kv` is on. Power of two.
     #[arg(long = "paged-block", default_value_t = 256)]
     paged_block: usize,
@@ -385,7 +419,299 @@ struct ServerExtraArgs {
     reasoning: String,
 }
 
+
+/// Declarative engine-tuning flags.
+///
+/// Every knob the engine reads from the environment is declared here once, so
+/// `inx --help` is the authoritative list instead of a scavenger hunt through
+/// the source. A flag publishes its env var, and an env var the user already
+/// set WINS, so precedence is `explicit env > flag > default` and every
+/// existing script and CI job keeps working unchanged. The engine reads these
+/// through `OnceLock` at model-load time; routing 100 knobs through setters
+/// instead would be a much larger change than the UX win, and would leave the
+/// tuning surface defined in two places.
+macro_rules! engine_tunables {
+    // Boolean knobs are bare switches (`--gpu-expert`) that also take an
+    // explicit value (`--gpu-expert=false`): a flag you must type `=true` for
+    // gets abandoned in favour of the env var it was meant to replace.
+    ($name:ident, $heading:literal, { $( $flag:literal => $field:ident = $env:literal : bool => $help:literal; )* }) => {
+        #[derive(Args, Clone, Debug, Default)]
+        pub(crate) struct $name {
+            $(
+                // `require_equals` is load-bearing: without it a bare switch
+                // swallows the NEXT token as its optional value, so
+                // `--gpu-expert /path/model.gguf` (model last — the natural
+                // ordering) failed with "invalid value '<path>' for
+                // '--gpu-expert'". With it, `--gpu-expert` is a switch and an
+                // explicit value must be attached: `--gpu-expert=false`.
+                #[arg(long = $flag, help = $help, help_heading = $heading,
+                      num_args = 0..=1, default_missing_value = "true",
+                      require_equals = true)]
+                pub(crate) $field: Option<bool>,
+            )*
+        }
+        engine_tunables!(@impl $name, $( $env, $field, )*);
+    };
+    ($name:ident, $heading:literal, { $( $flag:literal => $field:ident = $env:literal : $ty:ty => $help:literal; )* }) => {
+        #[derive(Args, Clone, Debug, Default)]
+        pub(crate) struct $name {
+            $(
+                #[arg(long = $flag, help = $help, help_heading = $heading)]
+                pub(crate) $field: Option<$ty>,
+            )*
+        }
+        engine_tunables!(@impl $name, $( $env, $field, )*);
+    };
+    (@impl $name:ident, $( $env:literal, $field:ident, )*) => {
+        impl $name {
+            fn apply_env(&self) {
+                $( if self.$field.is_some() && std::env::var($env).is_err() {
+                       std::env::set_var($env, self.$field.as_ref().unwrap().to_string());
+                   } )*
+            }
+            fn describe(&self) -> Vec<(&'static str, String)> {
+                vec![ $( ($env, self.$field.as_ref().map(|v| v.to_string())
+                            .unwrap_or_else(|| "<unset>".into())) ),* ]
+            }
+        }
+    };
+}
+
+
+engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
+    "defer-misses" => defer_misses = "INX_DEFER_MISSES" : bool => "Expert Deferral: compute cache-missing experts on the host from RAM instead of promoting 2 MB over PCIe (PCIe is ~10x slower than DDR5).";
+    "gpu-expert" => gpu_expert = "INX_GPUEXPERT" : bool => "Enable routed-expert offload: stage the top-k experts in VRAM instead of host RAM. Off by default - only helps when the model does not fit in VRAM (measured 1.8x on an 8 GB card with a 35B MoE). Size it with --n-hot-expert.";
+    "repack" => repack = "INX_REPACK" : bool => "Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only).";
+});
+
+engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
+    "n-hot-expert" => n_hot_expert_mb = "INX_GPUEXPERT_MB" : usize => "VRAM budget (MB) for the expert pool; SIZES it only, does not enable it (needs --gpu-expert). Only useful when the model does not fit in VRAM - on a card that holds the model, leave off.";
+    "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM.";
+    "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
+    "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
+    "moe-threads" => moe_threads = "INX_MOE_THREADS" : usize => "Rayon threads for the host MoE GEMV; 0 = all cores.";
+    "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
+});
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct ExpertTune {
+    #[command(flatten)]
+    pub expertflags: ExpertFlags,
+    #[command(flatten)]
+    pub expertargs: ExpertArgs,
+}
+impl ExpertTune {
+    fn apply_env(&self) { self.expertflags.apply_env(); self.expertargs.apply_env(); }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.expertflags.describe());
+        v.extend(self.expertargs.describe());
+        v
+    }
+}
+engine_tunables!(MtpFlags, "MTP / NextN drafter", {
+    "mtp-gpu" => mtp_gpu = "INFERNIX_MTP_GPU" : bool => "Run the drafter on the GPU: draft 25 ms -> 2 ms. Same graph, same weights, dims derived from the GGUF.";
+    "mtp-verify" => mtp_verify = "INFERNIX_MTP_VERIFY" : bool => "Verify drafts against the trunk (on = correct, off = draft and hope).";
+    "mtp-selftest" => mtp_selftest = "INFERNIX_MTP_SELFTEST" : bool => "Assert the drafter reproduces the trunk argmax on a warm slot - the oracle that caught the stub-norm bug.";
+    "mtp-headtop5" => mtp_headtop5 = "INFERNIX_MTP_HEADTOP5" : bool => "Log the drafter's top-5 logits (pulls the logit row to the host).";
+    "mtp-reset" => mtp_reset = "INFERNIX_MTP_RESET" : bool => "Reset the drafter KV each round instead of truncating to the committed prefix. Debug switch for cache desync.";
+    "prefill-verify" => prefill_verify = "INFERNIX_PREFILL_VERIFY" : bool => "Use the batched path for prefill.";
+});
+
+engine_tunables!(MtpArgs, "MTP / NextN drafter", {
+    "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4). Only useful for a MULTI-LAYER nextn: a single-layer module chained on its own output collapses acceptance to ~35%.";
+    "verify-moe" => verify_moe = "INFERNIX_VERIFY_MOE" : String => "MoE implementation for the batched/verify path: host (grouped RAM GEMV) or gpu (VRAM pool per column).";
+    "spec-draft-n-max" => spec_draft_n_max = "INFERNIX_SPEC_DRAFT_N_MAX" : usize => "Max drafts per n-gram chain verify.";
+});
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct MtpTune {
+    #[command(flatten)]
+    pub mtpflags: MtpFlags,
+    #[command(flatten)]
+    pub mtpargs: MtpArgs,
+}
+impl MtpTune {
+    fn apply_env(&self) { self.mtpflags.apply_env(); self.mtpargs.apply_env(); }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.mtpflags.describe());
+        v.extend(self.mtpargs.describe());
+        v
+    }
+}
+engine_tunables!(KvFlags, "KV cache", {
+    "kv-f16" => kv_f16 = "INFERNIX_KV_F16" : bool => "Store KV in f16 (default) rather than f32.";
+    "kv-q8" => kv_q8 = "INFERNIX_KV_Q8" : bool => "Quantize KV to int8: memory win, ~1% decode cost, not lossless.";
+    "kv-q4" => kv_q4 = "INFERNIX_KV_Q4" : bool => "Quantize KV to int4.";
+    "paged-kv" => paged_kv = "INFERNIX_PAGED_KV" : bool => "PagedAttention block-table indirection (prerequisite for multi-sequence serving).";
+    "paged-shuffle" => paged_shuffle = "INFERNIX_PAGED_SHUFFLE" : bool => "Shuffle paged block order to spread physical pages.";
+});
+
+engine_tunables!(KvArgs, "KV cache", {
+    "kv-quant-k" => kv_quant_k = "INFERNIX_KV_QUANT_K" : String => "Per-channel K quantization type (overrides --kv-type).";
+    "kv-quant-v" => kv_quant_v = "INFERNIX_KV_QUANT_V" : String => "Per-channel V quantization type (overrides --kv-type).";
+    "paged-block" => paged_block = "INFERNIX_PAGED_BLOCK" : usize => "Tokens per KV block when --paged-kv is on; power of two.";
+});
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct KvTune {
+    #[command(flatten)]
+    pub kvflags: KvFlags,
+    #[command(flatten)]
+    pub kvargs: KvArgs,
+}
+impl KvTune {
+    fn apply_env(&self) { self.kvflags.apply_env(); self.kvargs.apply_env(); }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.kvflags.describe());
+        v.extend(self.kvargs.describe());
+        v
+    }
+}
+engine_tunables!(KernelFlags, "Kernel selection / numerics", {
+    "no-graph" => no_graph = "INFERNIX_NO_GRAPH" : bool => "Never capture or replay CUDA graphs (bisect harness).";
+    "no-qwen-graph" => no_qwen_graph = "INFERNIX_NO_QWEN_GRAPH" : bool => "Disable graph capture for the qwen35 MoE path only.";
+    "no-mmvq" => no_mmvq = "INFERNIX_NO_MMVQ" : bool => "Disable the mmvq quantized GEMV fast path.";
+    "fused-down" => fused_down = "INFERNIX_FUSED_DOWN" : bool => "Fuse the down-projection residual add into the GEMV.";
+    "f32-down" => f32_down = "INFERNIX_F32_DOWN" : bool => "Force f32 down-projections.";
+    "no-fa-v2" => no_fa_v2 = "INFERNIX_NO_FA_V2" : bool => "Disable the FA2 decode attention kernel.";
+    "no-fused-ffn" => no_fused_ffn = "INFERNIX_NO_FUSED_FFN" : bool => "Disable the fused FFN path.";
+    "no-fused-q5-0-mmvq" => no_fused_q5_0_mmvq = "INFERNIX_NO_FUSED_Q5_0_MMVQ" : bool => "Disable the fused Q5_0 mmvq gate/up kernel.";
+    "no-n2-batch" => no_n2_batch = "INFERNIX_NO_N2_BATCH" : bool => "Disable the 2-token batched decode path.";
+    "no-nrows2" => no_nrows2 = "INFERNIX_NO_NROWS2" : bool => "Disable the 2-rows-per-warp mmvq variant.";
+    "no-prefill-batch" => no_prefill_batch = "INFERNIX_NO_PREFILL_BATCH" : bool => "Disable batched prefill.";
+    "no-qwen-prefill-batch" => no_qwen_prefill_batch = "INFERNIX_NO_QWEN_PREFILL_BATCH" : bool => "Disable batched prefill for qwen35 only.";
+    "rope-interleaved" => rope_interleaved = "INFERNIX_ROPE_INTERLEAVED" : bool => "Interleaved (IM) RoPE pair layout instead of split-half.";
+    "force-fused-q5-0" => force_fused_q5_0 = "INFERNIX_FORCE_FUSED_Q5_0" : bool => "Force the fused Q5_0 mmvq path.";
+    "force-giant-kernels" => force_giant_kernels = "INFERNIX_FORCE_GIANT_KERNELS" : bool => "Force the many-rows-per-warp GEMV kernels.";
+    "no-bias" => no_bias = "INFERNIX_NO_BIAS" : bool => "Ignore bias tensors when present.";
+    "load-all-kernels" => load_all_kernels = "INFERNIX_LOAD_ALL_KERNELS" : bool => "Compile every kernel module, not only the ones this model uses.";
+    "kernel-quiet" => kernel_quiet = "INFERNIX_KERNEL_QUIET" : bool => "Suppress per-kernel compile logs.";
+    "cpu-moe" => cpu_moe = "INFERNIX_CPU_MOE" : bool => "Force the host MoE path.";
+    "cpu-moe-f" => cpu_moe_f = "INFERNIX_CPU_MOE_F" : bool => "Host MoE: fused per-expert variant.";
+    "cpu-moe-compute" => cpu_moe_compute = "INFERNIX_CPU_MOE_COMPUTE" : bool => "Host MoE: fused compute variant.";
+    "allow-experimental-arch" => allow_experimental_arch = "INFERNIX_ALLOW_EXPERIMENTAL_ARCH" : bool => "Allow architectures still marked experimental.";
+});
+
+engine_tunables!(KernelArgs, "Kernel selection / numerics", {
+    "mmvq-nwarps" => mmvq_nwarps = "INFERNIX_MMVQ_NWARPS" : usize => "Warps per mmvq block.";
+    "prefill-n" => prefill_n = "INFERNIX_PREFILL_N" : usize => "Columns per prefill chunk, clamped to the kernel maximum (8).";
+    "n-cpu-moe" => n_cpu_moe = "INFERNIX_N_CPU_MOE" : usize => "Layers whose MoE runs on the host; 0 = all when --cpu-moe.";
+});
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct KernelTune {
+    #[command(flatten)]
+    pub kernelflags: KernelFlags,
+    #[command(flatten)]
+    pub kernelargs: KernelArgs,
+}
+impl KernelTune {
+    fn apply_env(&self) { self.kernelflags.apply_env(); self.kernelargs.apply_env(); }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.kernelflags.describe());
+        v.extend(self.kernelargs.describe());
+        v
+    }
+}
+engine_tunables!(DiagFlags, "Diagnostics", {
+    "inx-prof" => inx_prof = "INX_PROF" : bool => "Per-phase forward timing. NOTE: this ALSO disables graph capture, which is why a fast number quoted with it must be re-checked without it.";
+    "debug-tokens" => debug_tokens = "INFERNIX_DEBUG_TOKENS" : bool => "Verbose token and layer tracing.";
+    "debug-mitm" => debug_mitm = "INFERNIX_DEBUG_MITM" : bool => "MITM GPU-vs-CPU comparison at every op; prints the first divergence.";
+    "mitm" => mitm = "INFERNIX_MITM" : bool => "Dump activations for offline comparison.";
+    "debug-mamba" => debug_mamba = "INFERNIX_DEBUG_MAMBA" : bool => "Trace Mamba/SSM state transitions.";
+    "cpu-trace" => cpu_trace = "INFERNIX_CPU_TRACE" : bool => "Trace the CPU reference forward.";
+    "cpu-oracle" => cpu_oracle = "INFERNIX_CPU_ORACLE" : bool => "Run the CPU oracle beside the GPU path and compare.";
+    "dump-act" => dump_act = "INFERNIX_DUMP_ACT" : bool => "Dump activations to disk.";
+    "trace-launch" => trace_launch = "INFERNIX_TRACE_LAUNCH" : bool => "Log every kernel launch.";
+    "dim-probe" => dim_probe = "INFERNIX_DIM_PROBE" : bool => "Probe and print inferred tensor dims.";
+    "n2-debug" => n2_debug = "INFERNIX_N2_DEBUG" : bool => "Trace the 2-token batched path.";
+    "inspect-all" => inspect_all = "INFERNIX_INSPECT_ALL" : bool => "inspect: dump every tensor instead of a sample.";
+    "validate-kernels" => validate_kernels = "INFERNIX_VALIDATE_KERNELS" : bool => "Numerically validate every compiled kernel at startup.";
+    "gpu-expert-debug-live" => gpu_expert_debug_live = "INX_GPUEXPERT_DEBUG_LIVE" : bool => "Print expert-cache hit/miss per token.";
+    "bench-trace" => bench_trace = "INX_BENCH" : bool => "Extra bench tracing.";
+    "dbg" => dbg = "INX_DBG" : bool => "General engine debug chatter.";
+    "rayon-diag" => rayon_diag = "INX_RAYON_DIAG" : bool => "Print Rayon thread-pool diagnostics.";
+});
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct DiagTune {
+    #[command(flatten)]
+    pub diagflags: DiagFlags,
+}
+impl DiagTune {
+    fn apply_env(&self) { self.diagflags.apply_env(); }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.diagflags.describe());
+        v
+    }
+}
+
+/// Every engine tunable, grouped. Flattened into the model-loading commands so
+/// one `inx <cmd> --help` lists the lot.
+/// Every engine tunable, grouped. Flattened into the model-loading commands so
+/// one `inx <cmd> --help` lists the lot.
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct Tunables {
+    #[command(flatten)]
+    pub expert: ExpertTune,
+    #[command(flatten)]
+    pub mtp: MtpTune,
+    #[command(flatten)]
+    pub kv: KvTune,
+    #[command(flatten)]
+    pub kernel: KernelTune,
+    #[command(flatten)]
+    pub diag: DiagTune,
+}
+
+impl Tunables {
+    fn apply_env(&self) {
+        self.expert.apply_env();
+        self.mtp.apply_env();
+        self.kv.apply_env();
+        self.kernel.apply_env();
+        self.diag.apply_env();
+    }
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        v.extend(self.expert.describe());
+        v.extend(self.mtp.describe());
+        v.extend(self.kv.describe());
+        v.extend(self.kernel.describe());
+        v.extend(self.diag.describe());
+        v
+    }
+}
+
 impl ModelLoadArgs {
+    fn apply_env(&self) {
+        // Env-var bridge for the flags that configure engine-side policy. The
+        // engine reads these through `OnceLock`, so they must be set before the
+        // model is built — hence "apply early", not "read at use site".
+        if let Some(mb) = self.n_hot_expert_mb {
+            // Sizes the pool ONLY — it deliberately does NOT enable it.
+            //
+            // This used to imply `INX_GPUEXPERT=1` so that one flag carried one
+            // intent. That is wrong for the general case: expert offload is a
+            // workaround for a model that does not fit in VRAM, so on any card
+            // that holds the model outright (24-32 GB and a 35B) the offload
+            // path is pure overhead — extra copies, a 0%/100% hit-rate pool,
+            // and PCIe traffic for experts that were never needed to move.
+            // Hardware also varies (NVIDIA/AMD, different PCIe topology), and a
+            // default tuned to one box should not leak into the others.
+            //
+            // So: --gpu-expert is the explicit opt-in, --n-hot-expert only sizes
+            // what that opt-in asked for.
+            std::env::set_var("INX_GPUEXPERT_MB", mb.to_string());
+        }
+        if self.inx_prof {
+            std::env::set_var("INX_PROF", "1");
+        }
+        if self.verify_moe == "gpu" {
+            std::env::set_var("INFERNIX_VERIFY_MOE", "gpu");
+        }
+    }
+
     fn overrides(&self) -> FlagOverrides {
         build_flag_overrides(
             self.no_turboquant,
@@ -649,6 +975,10 @@ enum Commands {
         #[command(flatten)]
         load: ModelLoadArgs,
 
+        /// Engine tunables (expert cache, MTP, KV, kernels, diagnostics).
+        #[command(flatten)]
+        tune: Tunables,
+
         #[command(flatten)]
         runtime: RuntimeArgs,
 
@@ -675,6 +1005,10 @@ enum Commands {
 
         #[command(flatten)]
         load: ModelLoadArgs,
+
+        /// Engine tunables (expert cache, MTP, KV, kernels, diagnostics).
+        #[command(flatten)]
+        tune: Tunables,
 
         #[command(flatten)]
         runtime: RuntimeArgs,
@@ -740,6 +1074,10 @@ enum Commands {
         #[command(flatten)]
         load: ModelLoadArgs,
 
+        /// Engine tunables (expert cache, MTP, KV, kernels, diagnostics).
+        #[command(flatten)]
+        tune: Tunables,
+
         /// Speculative decoding — `draft-mtp` adds a decode pass that drafts
         /// with the model's NextN head and verifies the batch, so the report
         /// shows what MTP actually earns against plain decode.
@@ -800,6 +1138,10 @@ enum Commands {
 
         #[command(flatten)]
         load: ModelLoadArgs,
+
+        /// Engine tunables (expert cache, MTP, KV, kernels, diagnostics).
+        #[command(flatten)]
+        tune: Tunables,
     },
 }
 
@@ -890,6 +1232,17 @@ async fn main() -> Result<()> {
     let argv = rewrite_llamacpp_argv(std::env::args().collect());
     let cli = Cli::parse_from(argv);
 
+    // Engine-policy flags (`--n-hot-expert`, `--inx-prof`, `--verify-moe`) must
+    // land before the model is built: the engine latches them through
+    // `OnceLock` at load time, so setting them later would be silently ignored.
+    // Every subcommand that loads a model carries a `ModelLoadArgs`.
+    match &cli.command {
+        Commands::Serve { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        Commands::Run { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        Commands::Bench { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        _ => {}
+    }
+
     // Top-level flag propagation.
     if cli.verbose {
         std::env::set_var("INFERNIX_DEBUG", "1");
@@ -917,6 +1270,7 @@ async fn main() -> Result<()> {
             runtime,
             speculative,
             server_extra,
+            tune,
         } => {
             export_speculative_env(&speculative);
             export_server_extra_env(&server_extra);
@@ -1119,6 +1473,7 @@ async fn main() -> Result<()> {
             runtime,
             interactive,
             speculative,
+            tune,
         } => {
             export_speculative_env(&speculative);
             #[cfg(feature = "cuda")]
@@ -1321,9 +1676,35 @@ async fn main() -> Result<()> {
                 // those flags were accepted and silently ignored — the REPL
                 // always waited on stdin.
                 use std::io::{self, BufRead, Write};
+
                 let stdin = io::stdin();
                 let mut stdout = io::stdout();
                 let mut history: Vec<infernix_core::ChatMessage> = Vec::new();
+                // One-shot per session: the MTP-disabled warning must not repeat
+                // on every turn.
+                let mut mtp_warned = false;
+                // Reasoning filter — declared ahead of `emit!` because a
+                // macro_rules body resolves its locals at the DEFINITION site.
+                // Reasoning models emit a `<think>` block (often only the CLOSING
+                // tag, since the chat template injects the opener) that must not
+                // reach the terminal. Reset per turn below.
+                let mut rfilter = crate::parsers::ReasoningFilter::new();
+
+                // Print only the part of a streamed chunk that is known not to be
+                // reasoning; the filter holds text back until the opening/closing
+                // tag tells it which side of the boundary it is on.
+                macro_rules! emit {
+                    ($tid:expr) => {{
+                        let piece = tokenizer.decode(&[$tid]).unwrap_or_default();
+                        if !piece.is_empty() {
+                            let safe = rfilter.push(&piece);
+                            if !safe.is_empty() {
+                                print!("{safe}");
+                                let _ = stdout.flush();
+                            }
+                        }
+                    }};
+                }
                 loop {
                     // Drain one-shot input first (if any), then fall through to
                     // interactive reads only when stay_interactive.
@@ -1333,8 +1714,22 @@ async fn main() -> Result<()> {
                         print!("\n>>> ");
                         stdout.flush()?;
                         let mut line = String::new();
-                        if stdin.lock().read_line(&mut line).is_err() || line.trim().is_empty() {
-                            break;
+                        // Empty input = re-prompt, NOT exit. Only real EOF
+                        // (`read_line` -> 0 bytes) or an explicit /quit ends the
+                        // session. Pressing Enter on a bare prompt used to break
+                        // the loop, so the REPL looked like it shut itself off
+                        // mid-conversation.
+                        let n = match stdin.lock().read_line(&mut line) {
+                            Ok(n) => n,
+                            // A read error is not a reason to hang or to spin;
+                            // treat it like EOF and end the session.
+                            Err(_) => break,
+                        };
+                        if n == 0 {
+                            break;   // EOF (Ctrl-D / closed pipe)
+                        }
+                        if line.trim().is_empty() {
+                            continue;
                         }
                         let t = line.trim().to_string();
                         if t == "/quit" || t == "/exit" {
@@ -1394,6 +1789,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
+                    rfilter = crate::parsers::ReasoningFilter::new();
                     // Generate tokens — proper prefill + autoregressive decode
                     let mut tokens = token_ids.clone();
                     // Prefer the GGUF's own EOS (e.g. Qwen2.5 <|im_end|>=151645);
@@ -1664,7 +2060,7 @@ async fn main() -> Result<()> {
                     }
                     if !hit_eos(&tokens, first) {
                         tokens.push(first);
-                        print!("{}", tokenizer.decode(&[first]).unwrap_or_default());
+                        emit!(first);
                         // First token: always flush so the user sees something
                         // arrive immediately (TTFT signal).
                         stdout.flush()?;
@@ -1704,7 +2100,31 @@ async fn main() -> Result<()> {
                     // argmax-compare, which is lossless for greedy and would
                     // silently change a sampling distribution; and off under
                     // grammar constraints, exactly like the n-gram path.
+                    // A loaded-but-inert drafter is the worst outcome: the model
+                    // loads it, warms its cache, prints "[MTP] rounds=0", and
+                    // looks broken while actually running plain decode. MTP
+                    // verifies by argmax-compare, which is only lossless under
+                    // greedy sampling -- and --temp defaults to 0.8, so this was
+                    // the DEFAULT state. Say so, once, with the fix.
+                    if gpu_model.mtp_loaded() && !greedy && !mtp_warned {
+                        mtp_warned = true;
+                        eprintln!(
+                            "[MTP] drafter LOADED but DISABLED — speculative verify is \
+                             argmax-based and therefore greedy-only.{} Sampling is \
+                             active (--temp {:.2}), so every token takes the plain \
+                             path and rounds will be 0. Pass --temp 0 (or --top-k 1) \
+                             to enable speculative decoding.",
+                            if grammar_backend.is_some() { " A grammar is also active." } else { "" },
+                            sampling.temperature,
+                        );
+                    }
                     let use_mtp = gpu_model.mtp_loaded() && greedy && grammar_backend.is_none();
+                    // Plain-step module-KV fill for MTP: arm the hook only when
+                    // this turn will actually draft (same conditions). Mutual
+                    // exclusion with the n-gram paths is applied at their
+                    // selection sites below — both draft mechanisms must not
+                    // share one decode loop, or the fill slots desync.
+                    gpu_model.set_mtp_engaged(use_mtp);
                     // eos_ids for the MTP step: same set `hit_eos` checks.
                     let eos_ids: Vec<u32> = stop_ids.iter().copied().collect();
                     // 2-gram cache: (prev_token, current_token) → most-likely-next.
@@ -1720,13 +2140,25 @@ async fn main() -> Result<()> {
                     // "context length exceeded" error from forward().
                     let target_end = (token_ids.len() + max_tokens)
                         .min(gpu_model.max_seq_len().saturating_sub(1));
-                    let mut pos = tokens.len();
+                    // pos = position of the NEXT token to forward = prompt length.
+                    // `tokens` already includes `first` (pushed above) — starting
+                    // from tokens.len() was off-by-one: the first plain forward
+                    // wrote trunk KV at prompt_len+1, leaving slot prompt_len a
+                    // permanent hole and shifting every generated rope position
+                    // by one (serve uses tokens.len() where tokens = untouched
+                    // prompt; bench uses seq.len() BEFORE the first push — same
+                    // token_ids.len() semantics).
+                    let mut pos = token_ids.len();
                     let mut spec_attempts = 0u64;
                     let mut spec_accepts = 0u64;
                     let mut spec_drafted = 0u64;
                     // Batched chain verify — available when the model has the
-                    // N-column forward AND an ncols-capable LM head.
-                    let spec_batched = use_spec && gpu_model.qwen35_verify_eligible();
+                    // N-column forward AND an ncols-capable LM head. MTP
+                    // exclusivity: the module-KV fill assumes one drafter per
+                    // loop; the n-gram chain would draft positions the fill
+                    // never pushed (and vice versa).
+                    let spec_batched = use_spec && !use_mtp
+                        && gpu_model.qwen35_verify_eligible();
                     let draft_max = std::env::var("INFERNIX_SPEC_DRAFT_N_MAX")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
@@ -1735,6 +2167,14 @@ async fn main() -> Result<()> {
                     if debug {
                         eprintln!("  [SPEC] use_spec={use_spec} batched={spec_batched} draft_max={draft_max}");
                     }
+                    // True when the previous iteration ended on an MTP step, so
+                    // `tokens.last()` is the un-forwarded bonus token and `pos`
+                    // is its slot — already the exact state `mtp_step` wants.
+                    // Forcing a plain forward there re-ran a whole decode step
+                    // (~40 ms on this model) to recompute a hidden the verify had
+                    // already produced, so every MTP round paid one wasted decode
+                    // and only advanced 3 tokens instead of 2 per verify.
+                    let mut mtp_carry = false;
                     while pos < target_end {
                         let last_tok = *tokens.last().unwrap();
 
@@ -1818,7 +2258,7 @@ async fn main() -> Result<()> {
                                             ngram2.insert((pp, p), t);
                                         }
                                     }
-                                    print!("{}", tokenizer.decode(&[t]).unwrap_or_default());
+                                    emit!(t);
                                     tok_since_flush += 1;
                                     flush_now(&mut stdout, &mut tok_since_flush, false)?;
                                 }
@@ -1830,7 +2270,7 @@ async fn main() -> Result<()> {
                             }
                         }
 
-                        let draft_opt = if use_spec && !spec_batched {
+                        let draft_opt = if use_spec && !use_mtp && !spec_batched {
                             // 2-gram first; fall back to 1-gram if no 2-gram match.
                             if tokens.len() >= 2 {
                                 let prev_tok = tokens[tokens.len() - 2];
@@ -1861,7 +2301,7 @@ async fn main() -> Result<()> {
                                 break;
                             }
                             tokens.push(real_next);
-                            print!("{}", tokenizer.decode(&[real_next]).unwrap_or_default());
+                            emit!(real_next);
                             tok_since_flush += 1;
                             flush_now(&mut stdout, &mut tok_since_flush, false)?;
                             if hit_reverse(&tokens) {
@@ -1886,7 +2326,7 @@ async fn main() -> Result<()> {
                                     break;
                                 }
                                 tokens.push(next_next);
-                                print!("{}", tokenizer.decode(&[next_next]).unwrap_or_default());
+                                emit!(next_next);
                                 tok_since_flush += 1;
                                 flush_now(&mut stdout, &mut tok_since_flush, false)?;
                                 ngram1.insert(real_next, next_next);
@@ -1910,7 +2350,13 @@ async fn main() -> Result<()> {
                             // (no MITM/timing overhead, single cuGraphLaunch).
                             // This is the path bench's decode_real measures,
                             // so run now matches its tok/s line.
+                            if !mtp_carry {
+                            let plain_t0 = std::time::Instant::now();
                             gpu_model.embed_and_forward_graph(last_tok, pos)?;
+                            // Feed the measured plain-step cost to the MTP gate so
+                            // it can compare tokens/sec instead of acceptance.
+                            gpu_model.set_mtp_plain_step_ms(
+                                plain_t0.elapsed().as_secs_f64() * 1e3);
                             let next = pick_next(
                                 &mut gpu_model,
                                 &sampler,
@@ -1927,7 +2373,7 @@ async fn main() -> Result<()> {
                                 break;
                             }
                             tokens.push(next);
-                            print!("{}", tokenizer.decode(&[next]).unwrap_or_default());
+                            emit!(next);
                             tok_since_flush += 1;
                             flush_now(&mut stdout, &mut tok_since_flush, false)?;
                             if hit_reverse(&tokens) {
@@ -1941,6 +2387,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                             pos += 1;
+                            }  // end `!mtp_carry`
                             // ── MTP (NextN) speculative step ──
                             // `pos` now indexes the slot the token just pushed
                             // will occupy, and that token has NOT been
@@ -1952,6 +2399,7 @@ async fn main() -> Result<()> {
                             // advance `pos` by that many and let the loop top
                             // forward the last one.
                             if use_mtp {
+                                mtp_carry = false;
                                 match gpu_model.mtp_step(&tokens, pos, &eos_ids) {
                                     Ok(Some(out)) if !out.is_empty() => {
                                         let mut stop_here = false;
@@ -1981,7 +2429,7 @@ async fn main() -> Result<()> {
                                                     ngram2.insert((pp, prev_tok), t);
                                                 }
                                             }
-                                            print!("{}", tokenizer.decode(&[t]).unwrap_or_default());
+                                            emit!(t);
                                             tok_since_flush += 1;
                                             flush_now(&mut stdout, &mut tok_since_flush, false)?;
                                             if hit_reverse(&tokens) {
@@ -1990,6 +2438,11 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                         pos += took;
+                                        // Carry: the last token pushed is the
+                                        // un-forwarded bonus, so the next
+                                        // iteration drafts straight from it
+                                        // instead of spending a decode step.
+                                        mtp_carry = true;
                                         if stop_here {
                                             break;
                                         }
@@ -2081,12 +2534,24 @@ async fn main() -> Result<()> {
                             accepted,
                             per_round,
                             if gpu_model.mtp_gate_paused {
-                                " (gate PAUSED — drafter earning <0.35 tokens/round)"
+                                // The gate compares tokens/sec (a round must cost
+                                // less than `accepted * plain_step`), NOT acceptance.
+                                // High acceptance still loses here: on MoE each
+                                // extra token routes to different experts, so there
+                                // is no weight reuse to amortise.
+                                " (gate PAUSED — rounds are not beating plain decode \
+                                 on tokens/sec, despite acceptance)"
                             } else {
                                 ""
                             }
                         );
                     }
+                    // Flush anything the filter was still holding at EOS.
+                    let tail = rfilter.finish();
+                    if !tail.is_empty() {
+                        print!("{tail}");
+                    }
+                    let _ = stdout.flush();
                     let elapsed = start.elapsed().as_secs_f64();
                     let generated = tokens.len() - token_ids.len();
                     if generated > 0 {
@@ -2150,6 +2615,7 @@ async fn main() -> Result<()> {
             output: _,
             load,
             speculative,
+            tune,
         } => {
             let ctx_size = load.ctx_size;
             // Speculative knobs (`--spec-type draft-mtp`) reach bench_gpu
@@ -2705,6 +3171,7 @@ async fn main() -> Result<()> {
             against,
             api_key,
             load,
+            tune,
         } => {
             load.export_env();
 
@@ -3567,11 +4034,13 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
 
     let pp_batched = model.prefill_is_batched();
     let (pp_tps, pp_ms_mean) = if n_prompt > 0 {
-        let step = if pp_batched {
-            infernix_engine::llama_cuda::prefill_width()
-        } else {
-            1
-        };
+        // Hand the engine the WHOLE prompt in one call and let its own chunker
+        // pick the width. Chunking here at `prefill_width()` (8) re-ran the
+        // per-chunk bookkeeping 64 times for a 512-token prompt — and, with a
+        // drafter loaded, re-ran `mtp_warm_after_prefill` on every chunk, which
+        // is where the measured 51.7 s TTFT came from. Per-token timing is
+        // unaffected: the elapsed time is still divided by the token count.
+        let step = if pp_batched { n_prompt.max(1) } else { 1 };
         let pp_warm = (n_prompt / 16).clamp(2, 8).min(n_prompt.saturating_sub(1));
         let prompt: Vec<u32> = (0..n_prompt).map(|i| (i % 256) as u32 + 1).collect();
         let mut samples = Vec::with_capacity(n_prompt);
@@ -3732,6 +4201,10 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     let mut mtp_decode: Option<LatencyStats> = None;
     let mut mtp_counters: Option<(u64, u64, u64)> = None;
     if model.mtp_loaded() {
+        // Arm the plain-step module-KV fill for this pass only; the bench's
+        // three earlier passes (which also call embed_and_forward*) run with
+        // the default false and pay nothing.
+        model.set_mtp_engaged(true);
         let drafted0 = model.mtp_stats_drafted;
         let accepted0 = model.mtp_stats_accepted;
         let prompt: Vec<u32> = (0..n_prompt.max(1)).map(|i| (i % 256) as u32 + 1).collect();
@@ -3745,17 +4218,27 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
         let mut rounds = 0u64;
         let mut emitted = 1usize;
         let mut samples: Vec<f64> = Vec::with_capacity(n);
+        // Same carry rule as the run loop: after an MTP step the last pushed
+        // token is the un-forwarded bonus, so skip the plain step and let the
+        // drafter consume it. Otherwise every round pays an extra decode step
+        // and the pass reports throughput the run path never achieves.
+        let mut carry = false;
         while emitted < n {
             let t0 = std::time::Instant::now();
-            model.embed_and_forward_graph(*seq.last().unwrap(), pos)?;
-            model.sync_gpu()?;
-            let next = model.gpu_argmax()?;
-            seq.push(next);
-            pos += 1;
-            let mut step_emitted = 1usize;
+            if !carry {
+                model.embed_and_forward_graph(*seq.last().unwrap(), pos)?;
+                model.sync_gpu()?;
+                let next = model.gpu_argmax()?;
+                seq.push(next);
+                pos += 1;
+            }
+            // The plain step emitted 1 token; a carried round emitted none and
+            // the draft round below accounts for all of them.
+            let mut step_emitted = usize::from(!carry);
             match model.mtp_step(&seq, pos, &[]) {
                 Ok(Some(out)) if !out.is_empty() => {
                     rounds += 1;
+                    carry = true;
                     for t in out {
                         seq.push(t);
                         pos += 1;
@@ -3765,8 +4248,9 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => { carry = false; }
                 Err(e) => {
+                    carry = false;
                     // Drafting state may be half-settled after a verify
                     // error — stop rather than report a pass that mixed
                     // MTP and plain steps.
@@ -3804,6 +4288,7 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
                 );
             }
         }
+        model.set_mtp_engaged(false);
     }
 
     // Sampled here, with `model` still resident. `model` is a local and is
