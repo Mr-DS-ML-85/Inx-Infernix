@@ -97,7 +97,9 @@ impl TokenizerWrapper {
             let token_types = gguf.token_types();
             let unk_id = gguf.get_usize("tokenizer.ggml.unknown_token_id").map(|v| v as u32);
 
-            let spm = SpmTokenizer::from_arrays(tokens.clone(), scores, token_types, unk_id);
+            let mut spm = SpmTokenizer::from_arrays(tokens.clone(), scores, token_types, unk_id);
+            spm.add_space_prefix = gguf.get_usize("tokenizer.ggml.add_space_prefix")
+                .map(|v| v != 0).unwrap_or(true);
 
             let bos_token_id = gguf.bos_token_id_opt()
                 .or_else(|| spm.token_to_id("<s>"))
@@ -282,15 +284,30 @@ impl TokenizerWrapper {
                 if inject_bos {
                     if let Some(bos) = self.bos_token_id { out.push(bos); }
                 }
-                // llama.cpp `LLAMA_VOCAB_TYPE_SPM` (lines 3314-3325): prepend a
-                // phantom space because the previous fragment was "special"
-                // (BOS we just injected, or start-of-input), then escape ASCII
-                // spaces to U+2581 `▁`.
-                let mut t = String::with_capacity(text.len() + 1);
-                t.push(' ');
-                t.push_str(text);
-                let escaped = t.replace(' ', "\u{2581}");
-                spm.tokenize_fragment(&escaped, &mut out);
+                // Special-token text becomes the token; each plain-text
+                // fragment that starts the input or follows a special token
+                // gets the phantom leading space when the vocab asks for it
+                // (add_space_prefix), then ASCII spaces escape to U+2581 `▁`.
+                let mut prev_special = true;
+                for frag in spm.split_specials(text) {
+                    match frag {
+                        SpmFragment::Special(id) => { out.push(id); prev_special = true; }
+                        SpmFragment::Text(s) => {
+                            let mut t = String::with_capacity(s.len() + 1);
+                            if spm.add_space_prefix && prev_special { t.push(' '); }
+                            t.push_str(s);
+                            let escaped = t.replace(' ', "\u{2581}");
+                            spm.tokenize_fragment(&escaped, &mut out);
+                            prev_special = false;
+                        }
+                    }
+                }
+                // A chat template that writes its own `<bos>` plus the
+                // tokenizer's auto-BOS would put two BOS tokens up front.
+                if inject_bos && out.len() >= 2 && Some(out[1]) == self.bos_token_id
+                    && Some(out[0]) == self.bos_token_id {
+                    out.remove(1);
+                }
                 Ok(out)
             }
         }
@@ -518,7 +535,20 @@ pub(crate) struct SpmTokenizer {
     /// 256-entry byte-fallback lookup (token id of `<0xHH>` if present).
     byte_to_id: [Option<u32>; 256],
     unk_id:     Option<u32>,
+    /// Control / user-defined / unknown tokens, by first byte, longest text
+    /// first. Their text in the input is emitted as the token itself — chat
+    /// templates write `<start_of_turn>`, `[INST]`, `<bos>` as text, and
+    /// running those through BPE merges produces `<`, `start`, `_of`, … which
+    /// the model was never trained on.
+    specials: HashMap<u8, Vec<(String, u32)>>,
+    /// `tokenizer.ggml.add_space_prefix` (default true; Gemma ships false):
+    /// whether a text fragment that starts the input or follows a special
+    /// token gets the phantom leading space.
+    pub(crate) add_space_prefix: bool,
 }
+
+/// One piece of the input after special-token partitioning.
+enum SpmFragment<'a> { Special(u32), Text(&'a str) }
 
 impl SpmTokenizer {
     pub fn from_arrays(
@@ -565,7 +595,41 @@ impl SpmTokenizer {
             }
         }
 
-        Self { tokens, scores, text_to_id, byte_to_id, unk_id }
+        let mut specials: HashMap<u8, Vec<(String, u32)>> = HashMap::new();
+        if let Some(tt) = &token_types {
+            for (id, &ty) in tt.iter().enumerate() {
+                let Some(tok) = tokens.get(id) else { continue };
+                if matches!(ty, 2 | 3 | 4) && !tok.is_empty() {
+                    specials.entry(tok.as_bytes()[0]).or_default().push((tok.clone(), id as u32));
+                }
+            }
+        }
+        for v in specials.values_mut() { v.sort_by(|a, b| b.0.len().cmp(&a.0.len())); }
+
+        Self { tokens, scores, text_to_id, byte_to_id, unk_id, specials, add_space_prefix: true }
+    }
+
+    /// Split `text` into special-token matches (longest wins) and plain text.
+    fn split_specials<'a>(&self, text: &'a str) -> Vec<SpmFragment<'a>> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let (mut start, mut i) = (0usize, 0usize);
+        while i < bytes.len() {
+            let hit = self.specials.get(&bytes[i]).and_then(|cands| {
+                cands.iter().find(|(t, _)| text[i..].starts_with(t.as_str()))
+            });
+            if let Some((t, id)) = hit {
+                if start < i { out.push(SpmFragment::Text(&text[start..i])); }
+                out.push(SpmFragment::Special(*id));
+                i += t.len();
+                start = i;
+            } else {
+                i += 1;
+                while i < bytes.len() && !text.is_char_boundary(i) { i += 1; }
+            }
+        }
+        if start < bytes.len() { out.push(SpmFragment::Text(&text[start..])); }
+        out
     }
 
     pub fn n_tokens(&self) -> usize { self.tokens.len() }
@@ -806,6 +870,30 @@ mod spm_tests {
         // ids: ["▁the", "m"-byte, "T"] → " them" + "T" → " themT"
         let s = tk.decode(&[259, 3 + 0x6D, 264]);
         assert_eq!(s, " themT");
+    }
+
+    /// Special-token text is emitted as the token (not merged as text), the
+    /// space prefix follows add_space_prefix, and a template BOS is not doubled.
+    #[test]
+    fn specials_are_partitioned_out() {
+        let mut spm = toy();
+        // Make `T` (264) act as a control token for the test.
+        let mut tokens: Vec<String> = (0..spm.n_tokens()).map(|i| spm.id_to_token(i as u32).to_string()).collect();
+        tokens.push("<turn>".into());                                   // 265
+        let mut types = vec![2i32, 3, 3];
+        types.extend(std::iter::repeat(6).take(256));
+        types.extend([1, 1, 1, 1, 1, 1, 4]);
+        let scores = vec![0.0f32; tokens.len()];
+        spm = SpmTokenizer::from_arrays(tokens, scores, Some(types), Some(0));
+        let tk = TokenizerWrapper {
+            backend: Backend::Spm(spm),
+            bos_token_id: Some(1), eos_token_id: Some(2), auto_add_bos: true,
+            vocab_text: Default::default(),
+        };
+        // "<s>" in the text + auto BOS -> one BOS; "<turn>" -> 265; text after
+        // a special gets the phantom space ("▁the" = 259).
+        assert_eq!(tk.encode("<s><turn>the", false).unwrap(), vec![1, 265, 259]);
+        if let Backend::Spm(s) = &tk.backend { assert!(s.add_space_prefix); }
     }
 
     /// Streaming must reproduce a whole-sequence decode: the leading-space

@@ -119,6 +119,26 @@ pub(crate) fn gelu_inplace(ctx: &CudaContextWrapper, buf: &mut CudaSlice<f32>, n
     .map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gelu_f32_gpt2: {e}")))
 }
 
+/// GEGLU in place: `gate[..n] = gelu_tanh(gate) * up`.
+#[cfg(feature = "cuda")]
+pub(crate) fn geglu_mul(ctx: &CudaContextWrapper, gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>,
+                        n: usize) -> Result<()> {
+    let m = module(ctx)?;
+    let f = m.load_function("geglu_mul_f32")
+        .map_err(|e| InfernixError::BackendError(format!("geglu_mul_f32: {e}")))?;
+    let cfg = LaunchConfig {
+        grid_dim: ((n as u32 + 255) / 256, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        ctx.stream.launch_builder(&f)
+            .arg(gate).arg(up).arg(&(n as i32))
+            .launch(cfg)
+    }
+    .map(|_| ()).map_err(|e| InfernixError::BackendError(format!("geglu_mul_f32: {e}")))
+}
+
 /// `hidden += wpe[pos]` — host-side position (prefill path).
 #[cfg(feature = "cuda")]
 pub(crate) fn pos_embd_add(

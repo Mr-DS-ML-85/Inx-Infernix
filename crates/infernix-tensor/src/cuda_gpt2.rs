@@ -153,6 +153,22 @@ extern "C" __global__ void gelu_f32_gpt2(float* __restrict__ x, const int n)
 }
 "#;
 
+/// GEGLU (Gemma 1/2): `gate[i] = gelu_tanh(gate[i]) * up[i]` — the gated
+/// counterpart of SwiGLU with the same tanh-approximation GELU as above.
+pub const GEGLU_KERNEL: &str = r#"
+extern "C" __global__ void geglu_mul_f32(float* __restrict__ gate, const float* __restrict__ up,
+                                         const int n)
+{
+    const int i0 = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int st = (int)(blockDim.x * gridDim.x);
+    for (int i = i0; i < n; i += st) {
+        const float v = gate[i];
+        const float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        gate[i] = 0.5f * v * (1.0f + tanhf(u)) * up[i];
+    }
+}
+"#;
+
 /// `hidden[0..n] += wpe[pos * n .. pos * n + n]` — absolute position embedding.
 /// Host-supplied `pos` (prefill path).
 pub const GPT2_POS_EMBD_KERNEL: &str = r#"
@@ -198,7 +214,7 @@ pub fn load_gpt2_kernels(ctx: &crate::cuda::CudaContextWrapper) -> Result<(), St
     if ctx.has_module("gpt2") { return Ok(()); }
     let src = format!(
         "{GPT2_NORM_KERNEL}\n{GPT2_RESIDUAL_NORM_KERNEL}\n{GPT2_GELU_KERNEL}\n\
-         {GPT2_POS_EMBD_KERNEL}\n{GPT2_POS_EMBD_GRAPH_KERNEL}\n"
+         {GEGLU_KERNEL}\n{GPT2_POS_EMBD_KERNEL}\n{GPT2_POS_EMBD_GRAPH_KERNEL}\n"
     );
     ctx.load_ptx("gpt2", &src)
 }

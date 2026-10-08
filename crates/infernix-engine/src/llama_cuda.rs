@@ -2252,7 +2252,6 @@ pub(crate) fn dense_graph_blockers(
         out.push("the GGUF declares LayerNorm; the dense forward would run RMSNorm".into());
     }
     match arch {
-        "gemma" | "gemma2" => out.push("GEGLU (gelu-gated) FFN is not implemented".into()),
         "arcee" | "nemotron" | "jais2" | "apertus" => out.push(
             "squared-ReLU FFN is not implemented".into()),
         _ => {}
@@ -2398,6 +2397,10 @@ pub struct ArchVariant {
     /// true = GPT-2 `gelu(ffn_up)` — there is no `ffn_gate` tensor, so
     /// `DenseFfn::up` carries `ffn_up` and `DenseFfn::gate` is an unused stub.
     pub ffn_gelu: bool,
+    /// Gated GELU FFN (Gemma 1/2): `gelu_tanh(ffn_gate) * ffn_up`, i.e.
+    /// SwiGLU's shape with GELU in place of SiLU. The SiLU-fused gate/up
+    /// kernels are bypassed for these arches.
+    pub ffn_geglu: bool,
     /// Absolute learned position embeddings (`position_embd`, a.k.a. wpe),
     /// added to the hidden state immediately after the token embedding.
     pub use_abs_pos_embd: bool,
@@ -2507,6 +2510,7 @@ impl Default for ArchVariant {
             use_post_ffn_norm: false,
             use_layer_norm: false,
             ffn_gelu: false,
+            ffn_geglu: false,
             use_abs_pos_embd: false,
             use_rope: true,
             force_f32_weights: false,
@@ -2623,6 +2627,7 @@ impl ArchVariant {
             }
             // gemma2: sandwich norms + ISWA + softcaps + embed scaling.
             "gemma2" => {
+                v.ffn_geglu = true;
                 v.use_post_attn_norm = true;
                 v.use_post_ffn_norm = true;
                 v.sliding_window = gguf.get_usize(&format!("{}.attention.sliding_window", arch))
@@ -2636,6 +2641,13 @@ impl ArchVariant {
                     .unwrap_or(30.0);
                 v.qk_norm_per_head = true;  // gemma2.cpp:64-65 — norms are [n_embd_head_k]
                 let hidden = gguf.get_usize(&format!("{}.embedding_length", arch)).unwrap_or(2304);
+                v.embed_scale = (hidden as f32).sqrt();
+            }
+            // Gemma v1: GEGLU FFN and embeddings scaled by sqrt(n_embd); the
+            // converter already folds Gemma's (1 + w) into the norm weights.
+            "gemma" => {
+                v.ffn_geglu = true;
+                let hidden = gguf.get_usize(&format!("{}.embedding_length", arch)).unwrap_or(2048);
                 v.embed_scale = (hidden as f32).sqrt();
             }
             "gemma3" | "gemma3n" | "gemma4" => {
@@ -2714,7 +2726,6 @@ impl ArchVariant {
             | "nemotron"
             | "ernie4-5" | "ernie4_5"
             | "falcon"                  // Falcon-1 dense (NOT falcon-h1)
-            | "gemma"                   // Gemma v1 (NOT gemma2/3/4)
             | "chatglm"
             | "hunyuan-dense"
             | "bitnet"                  // BitNet uses Llama shape + special quant
@@ -4563,7 +4574,9 @@ impl LlamaGpuModel {
         }
         // One idempotent NVRTC pass, and ONLY for arches that actually need
         // these kernels — every other model pays nothing for their existence.
-        if arch_variant.use_layer_norm || arch_variant.ffn_gelu || arch_variant.use_abs_pos_embd {
+        if arch_variant.use_layer_norm || arch_variant.ffn_gelu || arch_variant.use_abs_pos_embd
+            || arch_variant.ffn_geglu
+        {
             crate::gpt2_gpu::ensure_loaded(&ctx)?;
         }
         if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
@@ -9634,11 +9647,17 @@ impl LlamaGpuModel {
                         mitm_check!(ctx_ptr, hidden, &format!("layer{}.ffn_out", layer_idx), pos);
                     }
                     FfnKind::Dense(d) => {
-                        let fused_result = self.gpu_fused_gate_up(
-                            scratch, &d.gate.buf, &d.up.buf, gate,
-                            d.gate.rows, d.gate.cols, d.gate.blocks,
-                            d.gate.fmt, d.up.fmt,
-                        );
+                        // The fused kernels hard-code SiLU; GEGLU arches take
+                        // the separate gate/up path below.
+                        let fused_result = if self.arch_variant.ffn_geglu {
+                            Err(InfernixError::BackendError("geglu: unfused".into()))
+                        } else {
+                            self.gpu_fused_gate_up(
+                                scratch, &d.gate.buf, &d.up.buf, gate,
+                                d.gate.rows, d.gate.cols, d.gate.blocks,
+                                d.gate.fmt, d.up.fmt,
+                            )
+                        };
                         if fused_result.is_ok() {
                             // Fused path: silu(gate·x) * (up·x) written to gate, then down GEMV
                             mitm_check!(ctx_ptr, gate, &format!("layer{}.fused_gate_up", layer_idx), pos);
@@ -9649,7 +9668,11 @@ impl LlamaGpuModel {
                             mitm_check!(ctx_ptr, gate, &format!("layer{}.gate_proj", layer_idx), pos);
                             self.gpu_gemv(scratch, &d.up.buf, up, d.up.rows, d.up.cols, d.up.blocks, d.up.fmt)?;
                             mitm_check!(ctx_ptr, up, &format!("layer{}.up_proj", layer_idx), pos);
-                            self.gpu_silu_mul(gate, up)?;
+                            if self.arch_variant.ffn_geglu {
+                                crate::gpt2_gpu::geglu_mul(&self.ctx, gate, up, d.gate.rows)?;
+                            } else {
+                                self.gpu_silu_mul(gate, up)?;
+                            }
                             mitm_check!(ctx_ptr, gate, &format!("layer{}.silu_mul", layer_idx), pos);
                         }
                         if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
@@ -16297,16 +16320,26 @@ impl LlamaGpuModel {
                         self.gpu_add_into(hidden, scratch2)?;
                     }
                     FfnKind::Dense(d) => {
-                        let fused_result = self.gpu_fused_gate_up(
-                            scratch, &d.gate.buf, &d.up.buf, gate,
-                            d.gate.rows, d.gate.cols, d.gate.blocks,
-                            d.gate.fmt, d.up.fmt,
-                        );
+                        // The fused kernels hard-code SiLU; GEGLU arches take
+                        // the separate gate/up path below.
+                        let fused_result = if self.arch_variant.ffn_geglu {
+                            Err(InfernixError::BackendError("geglu: unfused".into()))
+                        } else {
+                            self.gpu_fused_gate_up(
+                                scratch, &d.gate.buf, &d.up.buf, gate,
+                                d.gate.rows, d.gate.cols, d.gate.blocks,
+                                d.gate.fmt, d.up.fmt,
+                            )
+                        };
                         if fused_result.is_err() {
                             let up = &mut *up_ptr;
                             self.gpu_gemv(scratch, &d.gate.buf, gate, d.gate.rows, d.gate.cols, d.gate.blocks, d.gate.fmt)?;
                             self.gpu_gemv(scratch, &d.up.buf, up, d.up.rows, d.up.cols, d.up.blocks, d.up.fmt)?;
-                            self.gpu_silu_mul(gate, up)?;
+                            if self.arch_variant.ffn_geglu {
+                                crate::gpt2_gpu::geglu_mul(&self.ctx, gate, up, d.gate.rows)?;
+                            } else {
+                                self.gpu_silu_mul(gate, up)?;
+                            }
                         }
 
                         // [10] Down projection + (optional Gemma post-FFN-norm) + residual
@@ -16442,6 +16475,7 @@ impl LlamaGpuModel {
         {
             return Some("GPT-2-style block (LayerNorm/GELU/absolute positions)".into());
         }
+        if self.arch_variant.ffn_geglu { return Some("GEGLU FFN".into()); }
         // INT8/INT4 KV: `gpu_attn_decode_q8/q4` take a single 1-element `pos`
         // and have no per-column variant (the batched chunker rops/stores one
         // column at a time and would need a `_v` store/attn pair that the
@@ -17322,7 +17356,7 @@ impl LlamaGpuModel {
         // layer; this arch computes all three differently, so it must run
         // two independent `forward_decode` calls instead.
         if self.arch_variant.use_layer_norm || self.arch_variant.ffn_gelu
-            || !self.arch_variant.use_rope
+            || !self.arch_variant.use_rope || self.arch_variant.ffn_geglu
         {
             return false;
         }

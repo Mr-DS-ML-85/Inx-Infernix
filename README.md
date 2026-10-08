@@ -82,22 +82,30 @@ useful.
 
 ---
 
-## ⚡ Live Performance — RTX 4060 8GB, Q4_K_M
+## ⚡ Live Performance — RTX 4060 8GB
 
-| Model | Class | tok/s (graph) | Memory peak ceiling | % of peak |
-|---|---|---|---|---|
-| **Falcon-H1-0.5B** | Mamba2 Hybrid | **552.8** | ~776 | **71%** |
-| **Qwen2.5-0.5B** | Dense | **297.1** | ~1200 | 25% |
-| **OLMoE-1B-7B** | Sparse MoE (8/64) | **191.7** | ~480 | 40% |
-| **Ornith-1.5-35B** | Sparse MoE (8/256) hybrid | **60.3** | ~133 | 45% |
+Measured with `inx bench <model> -p {512,2048} -n 128` (decode = `tg128 decode_real`,
+prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth ceiling).
 
-All numbers measured on a stock RTX 4060 (272 GB/s BW, 24 SMs, sm_89). Greedy correctness is checked against an independent reference forward: llama-arch (TinyStories-656K, f16 and Q8_0, with and without `rope_freqs`/linear scaling) matches a numpy reference token-for-token; Qwen2.5 / Qwen3.5 produce correct greedy answers.
+| Model | Quant | Decode tok/s | % of ceiling | Prefill pp512 | Prefill pp2048 |
+|---|---|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | Q4_K_M | 486 | 76% | 12,370 | 11,030 |
+| Llama-3.2-1B-Instruct | Q4_K_M | 271 | 86% | 6,270 | 5,560 |
+| Llama-3.2-1B-Instruct | Q8_0 | 178 | 92% | 4,850 | 4,500 |
+| Qwen3-1.7B | Q8_0 | 123 | 91% | 3,380 | 3,150 |
+| Mistral-7B-Instruct-v0.3 | Q4_K_M | 52 | 87% | 1,114 | 1,025 |
+| Qwen3.5-2B (DeltaNet hybrid) | Q4_K_M | 155 | 82% | 470 | 435 |
+| OLMoE-1B-7B (MoE 8/64) | Q4_K_M | 184 | 59% | 155 | 136 |
+| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 44–49 | — | ~65 | — |
 
-**Ornith-1.5-35B (Q4_K_M, 21.7 GB)** runs on the VRAM hot-expert cache —
-`INX_GPUEXPERT=1 INX_PROF=1 ./inx bench <model> -p 64 -n 4 -c 8192`:
-pp64 prefill **64.0 tok/s**, decode **60.3 tok/s** (16.6 ms/tok graph, 75.4%
-cache hit, 4294 MB expert pool) vs **33.5 tok/s** without the cache — a
-**1.8× decode speedup**, measured at 45% of the 133 tok/s DRAM ceiling.
+- **Prefill** runs on int8 tensor cores (`mma.m16n8k32`, MMQ-style: Q8_1 activations ×
+  int8-unpacked GGUF weights, scales applied per 32 MACs) with FlashAttention-2-shaped
+  causal attention. The Qwen3.5 / MoE prefill paths do not use it yet.
+- **Correctness**: Llama-3.2-1B and TinyStories match an independent numpy reference
+  token for token (`scripts/llama_numpy_ref.py`); batched-vs-per-token prefill logits
+  stay inside the kernel noise floor (`INFERNIX_PREFILL_VERIFY=1`).
+- **Ornith on 8 GB** is bound by expert-cache misses (PCIe) and per-layer host
+  synchronization, not kernels: kernels are ~9.4 ms of a ~21–23 ms token.
 
 ## 🎯 Goals
 
@@ -160,7 +168,7 @@ infernix-py        ←  optional Python bindings (feature-gated)
 [![OLMoE](https://img.shields.io/badge/OLMoE_MoE-✓-success)](#)
 [![Falcon-H1](https://img.shields.io/badge/Falcon--H1_Mamba2_hybrid-✓-success)](#)
 [![Phi3](https://img.shields.io/badge/Phi3_(4k)-routed;_LongRoPE_refused-yellow)](#)
-[![Gemma2](https://img.shields.io/badge/Gemma1%2F2%2F3-refused_(GEGLU%2Fvalidation)-lightgrey)](#)
+[![Gemma2](https://img.shields.io/badge/Gemma2-✓_(Gemma1_routed,_Gemma3_pending)-success)](#)
 [![DeepSeek-V2/V3](https://img.shields.io/badge/DeepSeek--V2%2FV3-Phase_9-lightgrey)](#)
 [![Mamba1/RWKV](https://img.shields.io/badge/Mamba1%2FRWKV%2FJamba-Phase_9-lightgrey)](#)
 [![Vision/Multimodal](https://img.shields.io/badge/Vision%2FMultimodal-Phase_10-lightgrey)](#)
@@ -184,7 +192,8 @@ is refused at load with the missing feature named, instead of decoding garbage.
 - **MoE flavor** (Mixtral vs OLMoE renormalization, DeepSeek expert-weights-scale)
 - **Q/K-norm shape** (per-head Qwen3 vs full-vec OLMoE)
 - **Hybrid recurrent** (Falcon-H1 Mamba2; Qwen3.5 / Qwen3-Next Gated DeltaNet)
-- Refused at load until implemented: GEGLU (Gemma 1/2), LayerNorm decoders
+- GEGLU FFN (Gemma 1/2), with Gemma-2 softcaps and sliding-window attention.
+- Refused at load until implemented: LayerNorm decoders
   (GPT-NeoX, Falcon, Phi-2, StableLM, Command-R), ALiBi (BLOOM, MPT), shared-expert
   MoE in the dense path (Qwen2-MoE, GLM-4-MoE), LongRoPE (Phi-3 128k), YaRN.
 
@@ -295,7 +304,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] PagedAttention block manager
 
 ### Phase 4 — Arch coverage (ONGOING)
-- [ ] Wire Gemma2 (sandwich norm + softcap + ISWA) into forward()
+- [x] Gemma2 (GEGLU + sandwich norm + softcap + ISWA) — validated on gemma-2-2b-it
 - [ ] Wire Phi3 longrope
 - [ ] Mixtral MoE end-to-end test
 - [ ] Llama4 use_kq_norm post-RoPE

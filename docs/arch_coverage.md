@@ -16,10 +16,10 @@ Kept: **184 architectures covering 894,925 Hub models (80.9% of all scanned mode
 
 | status | meaning | archs | Hub models |
 |---|---|---:|---:|
-| verified | run end to end on this machine and checked | 4 | 324,952 |
+| verified | run end to end on this machine and checked | 8 | 445,830 |
 | supported | dedicated path in the engine | 8 | 47,574 |
-| routed | accepted by the generic dense path (structural check at load) | 38 | 129,726 |
-| guarded | refused at load with the missing feature named | 28 | 50,188 |
+| routed | accepted by the generic dense path (structural check at load) | 36 | 28,985 |
+| guarded | refused at load with the missing feature named | 26 | 30,051 |
 | refused | refused by name or graph family not implemented | 52 | 281,704 |
 | missing | no GGUF mapping in the reference converter | 54 | 60,781 |
 
@@ -30,8 +30,8 @@ Kept: **184 architectures covering 894,925 Hub models (80.9% of all scanned mode
 | `llama` | 199,489 | text-generation | llama | verified | TinyStories-656K f16/Q8_0: greedy tokens match an independent numpy reference |
 | `qwen2` | 99,179 | text-generation | qwen2 | verified | Qwen2.5-0.5B-Instruct Q4_K_M: coherent greedy output, 499 tok/s |
 | `bert` | 95,252 | embedding | bert | refused | refused by name (Phase 9 / Encoder) |
-| `qwen3` | 61,491 | text-generation | qwen3 | routed | generic dense path; structural check at load |
-| `mistral` | 48,049 | text-generation | llama | routed | generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load |
+| `qwen3` | 61,491 | text-generation | qwen3 | verified | Qwen3-1.7B Q8_0: correct chat answer, 123 tok/s decode |
+| `mistral` | 48,049 | text-generation | llama | verified | Mistral-7B-Instruct-v0.3 Q4_K_M: correct chat answer, 52 tok/s decode, ~1,100 tok/s prefill |
 | `gpt2` | 44,080 | text-generation | gpt2 | supported | GPT-2 path (LayerNorm + GELU + learned positions) |
 | `distilbert` | 41,404 | embedding | bert | refused | refused by name (Phase 9 / Encoder) |
 | `roberta` | 34,855 | embedding | bert | refused | refused by name (Phase 9 / Encoder) |
@@ -40,10 +40,10 @@ Kept: **184 architectures covering 894,925 Hub models (80.9% of all scanned mode
 | `qwen3_5` | 15,848 | text-generation | qwen35 | verified | Qwen3.5-2B Q4_K_M: correct greedy answer, 139 tok/s |
 | `gpt_neox` | 12,228 | text-generation | gptneox | guarded | load-time guard refuses: LayerNorm |
 | `marian` | 11,289 | text-generation (seq2seq) | — | missing | encoder / seq2seq graph not implemented; no GGUF arch in the reference converter |
-| `gemma2` | 11,000 | text-generation | gemma2 | guarded | load-time guard refuses: GEGLU FFN |
+| `gemma2` | 11,000 | text-generation | gemma2 | verified | gemma-2-2b-it Q4_K_M: correct chat answer and completion (GEGLU + softcaps + SWA) |
 | `qwen3_5_moe` | 10,436 | text-generation | qwen35moe | verified | Ornith-1.5-35B Q4_K_M: this repo's production model (agent_handover.md) |
 | `gemma3_text` | 9,299 | text-generation | gemma3 | refused | refused by name (Phase 9 / Validation) |
-| `gemma` | 9,137 | text-generation | gemma | guarded | load-time guard refuses: GEGLU FFN |
+| `gemma` | 9,137 | text-generation | gemma | routed | generic dense path; structural check at load |
 | `bart` | 7,847 | text-generation (seq2seq) | — | missing | encoder / seq2seq graph not implemented; no GGUF arch in the reference converter |
 | `gemma3` | 7,391 | text-generation | gemma3 | refused | refused by name (Phase 9 / Validation) |
 | `stablelm` | 7,123 | text-generation | stablelm | guarded | load-time guard refuses: LayerNorm |
@@ -100,7 +100,7 @@ Kept: **184 architectures covering 894,925 Hub models (80.9% of all scanned mode
 | `gemma4_text` | 354 | text-generation | gemma4 | refused | refused by name (Phase 9 / Validation) |
 | `mamba` | 345 | text-generation | mamba | routed | generic dense path; structural check at load |
 | `lfm2_moe` | 339 | text-generation | lfm2moe | refused | refused by name (Phase 9 / SSM) |
-| `olmoe` | 338 | text-generation | olmoe | routed | generic dense path; structural check at load |
+| `olmoe` | 338 | text-generation | olmoe | verified | OLMoE-1B-7B Q4_K_M: correct chat answer, 184 tok/s decode |
 | `seed_oss` | 334 | text-generation | seed_oss | routed | generic dense path; structural check at load |
 | `glm4` | 330 | text-generation | glm4 | routed | generic dense path; structural check at load |
 | `glm4_moe_lite` | 281 | text-generation | deepseek2 | refused | refused by name (Phase 9 / MLA) |
