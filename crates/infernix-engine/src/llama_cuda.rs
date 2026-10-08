@@ -838,6 +838,16 @@ pub struct Qwen35Batch {
     pub gbuf:   CudaSlice<f32>,   // [n × n_v_heads]
     pub ff_gate: CudaSlice<f32>,  // [n × n_ff]
     pub ff_up:   CudaSlice<f32>,  // [n × n_ff]
+    /// Q8_1 encoding of the current projection input for the int8 tensor-core
+    /// GEMM. Present only when `max_n > PREFILL_MAX_N` (GEMM-capable build).
+    pub xq: Option<CudaSlice<u8>>,
+    /// DeltaNet recurrence output for every column, [n × value_dim].
+    pub gdn_out: CudaSlice<f32>,
+    /// Full-attention layers, batched: split Q and gate [n × n_head*head_dim]
+    /// and the four mRoPE position streams per column [n × 4].
+    pub aq: CudaSlice<f32>,
+    pub agate: CudaSlice<f32>,
+    pub pos4: CudaSlice<i32>,
 }
 
 /// Tokens per SUPER-chunk on the routed-MoE prefill path.
@@ -6761,9 +6771,16 @@ impl LlamaGpuModel {
         // FFN runs its experts on the host, so batching its projections would
         // amortize nothing. ~1.6 MB at N=8 on the 9B, allocated once.
         if dims.n_ff > 0 || dims.n_expert > 0 {
-            let n = PREFILL_MAX_N;
+            // Tensor-core prefill (sm_80+): 256-column sub-chunks whose
+            // projections run on the int8/f16 GEMMs. Otherwise the dp4a
+            // N-column kernels cap a sub-chunk at PREFILL_MAX_N.
+            let gemm = ctx.has_module("prefill")
+                || ctx.load_ptx("prefill", infernix_tensor::cuda::PREFILL_KERNEL).is_ok();
+            let n = if gemm { PREFILL_GEMM_N } else { PREFILL_MAX_N };
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let hd_h2 = dims.head_dim * dims.n_head * 2;
+            let widest_in = n_embd.max(dims.value_dim).max(dims.head_dim * dims.n_head)
+                .max(dims.n_ff).max(dims.n_ff_shexp);
             let batch = Qwen35Batch {
                 max_n: n,
                 pos:     ctx.alloc_i32(n).map_err(InfernixError::BackendError)?,
@@ -6780,6 +6797,13 @@ impl LlamaGpuModel {
                 gbuf:    af(dims.n_v_heads.max(1))?,
                 ff_gate: af(dims.n_ff.max(dims.n_ff_shexp))?,
                 ff_up:   af(dims.n_ff.max(dims.n_ff_shexp))?,
+                gdn_out: af(dims.value_dim.max(1))?,
+                aq:      af((dims.head_dim * dims.n_head).max(1))?,
+                agate:   af((dims.head_dim * dims.n_head).max(1))?,
+                pos4:    ctx.alloc_i32(n * 4).map_err(InfernixError::BackendError)?,
+                xq: if gemm {
+                    Some(ctx.alloc_u8(n * (widest_in / 32 + 1) * 36).map_err(InfernixError::BackendError)?)
+                } else { None },
             };
             if let Some(ref mut sc) = data.scratch { sc.batch = Some(Box::new(batch)); }
         }
@@ -7574,7 +7598,11 @@ impl LlamaGpuModel {
         // validator `data` directly; `self.qwen35moe` is None down here.
         self.maybe_validate_moe_batch(pos0, Some(&*data));
         let m = tokens.len();
-        let width = prefill_width();
+        // Sub-chunk width: the batch's capacity when the tensor-core GEMM path
+        // is built (256), else the dp4a N-column cap.
+        let gemm_w = data.scratch.as_ref().and_then(|sc| sc.batch.as_ref())
+            .filter(|b| b.xq.is_some()).map(|b| b.max_n);
+        let width = gemm_w.unwrap_or_else(prefill_width);
         let dims = data.dims;
         let n_embd = dims.n_embd;
         let eps = dims.rms_eps;
@@ -7596,7 +7624,7 @@ impl LlamaGpuModel {
         let pos4_all: Vec<i32> = (0..m).flat_map(|i| [(pos0 + i) as i32; 4]).collect();
         // Per-sub-chunk staging for `Qwen35Batch::pos`, which is `PREFILL_MAX_N`
         // wide and must be written whole.
-        let mut pos_stage = [0i32; PREFILL_MAX_N];
+        let mut pos_stage = vec![0i32; gemm_w.unwrap_or(PREFILL_MAX_N)];
 
         // ── Embeddings: dequant each token row on the host into its column ──
         // Written straight into the SUPER-chunk residual stream; the per-layer
@@ -7727,10 +7755,15 @@ impl LlamaGpuModel {
                         &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                         &layer.attn_norm,
                         &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
-                    // Quantize the N norm columns ONCE — every projection below
-                    // reads this same Q8_1 scratch at stride qstride(n_embd).
-                    self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).norm, n * n_embd)?;
+                    // Projections for this sub-chunk: tensor-core GEMM when it
+                    // is wider than the dp4a cap, else the N-column GEMVs over
+                    // one shared Q8_1 encoding of the norm columns.
+                    let use_gemm = n > PREFILL_MAX_N && b.xq.is_some();
+                    if !use_gemm {
+                        self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).norm, n * n_embd)?;
+                    }
                     let sh = qstride(n_embd);
+                    let mut norm_q8 = false;
 
                     match &layer.variant {
                         Qwen35MoeAttnVariant::LinearGdn {
@@ -7738,6 +7771,20 @@ impl LlamaGpuModel {
                             ssm_beta, ssm_alpha, ssm_norm, ssm_out,
                         } => {
                             // ── [B] Batched projections (the weight traffic) ──
+                            if use_gemm {
+                                self.prefill_proj(&wqkv.buf, wqkv.rows, wqkv.cols, wqkv.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).wide, n, wqkv.rows, false, "gdn_qkv")?;
+                                self.prefill_proj(&wqkv_gate.buf, wqkv_gate.rows, wqkv_gate.cols, wqkv_gate.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).zbuf, n, wqkv_gate.rows, false, "gdn_z")?;
+                                self.prefill_proj(&ssm_beta.buf, ssm_beta.rows, ssm_beta.cols, ssm_beta.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).beta, n, ssm_beta.rows, false, "ssm_beta")?;
+                                self.prefill_proj(&ssm_alpha.buf, ssm_alpha.rows, ssm_alpha.cols, ssm_alpha.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).gbuf, n, ssm_alpha.rows, false, "ssm_alpha")?;
+                            } else {
                             self.ncols_gemm(&wqkv.buf, &mut b.wide, wqkv.rows, wqkv.cols,
                                             wqkv.fmt, n, sh, il, "gdn_qkv")?;
                             self.ncols_gemm(&wqkv_gate.buf, &mut b.zbuf, wqkv_gate.rows,
@@ -7746,6 +7793,7 @@ impl LlamaGpuModel {
                                             ssm_beta.cols, ssm_beta.fmt, n, sh, il, "ssm_beta")?;
                             self.ncols_gemm(&ssm_alpha.buf, &mut b.gbuf, ssm_alpha.rows,
                                             ssm_alpha.cols, ssm_alpha.fmt, n, sh, il, "ssm_alpha")?;
+                            }
 
                             // ── [C0] Both gates for ALL columns in one launch ──
                             // sigmoid(beta) and softplus(alpha + dt_bias) * a are
@@ -7766,6 +7814,31 @@ impl LlamaGpuModel {
                             // buffers, which is why leaving it serial is cheap.
                             let conv_state = &mut (&mut (*conv_ptr))[il];
                             let ssm_state  = &mut (&mut (*ssm_ptr))[il];
+                            // Chunk-wide recurrence: a fixed number of launches
+                            // per layer instead of ~10 per column. Verify mode
+                            // needs the state after EVERY column, so it keeps the
+                            // per-column loop below.
+                            let s_v = dims.head_k_dim;
+                            let batched = self.verify_snap_depth == 0
+                                && s_v % 32 == 0 && s_v <= 256 && dims.d_conv <= 9
+                                && dims.head_k_dim == dims.head_v_dim;
+                            if batched {
+                                let b = &mut *b_ptr;
+                                let vd = dims.value_dim;
+                                self.gpu_gdn_conv_l2_batch(&mut b.wide, conv_state, ssm_conv1d,
+                                    dims.conv_dim, dims.d_conv, dims.key_dim, dims.head_k_dim,
+                                    dims.n_k_heads, n, eps)?;
+                                self.gpu_gdn_scan(ssm_state, &mut b.gdn_out,
+                                    &*(&b.wide as *const CudaSlice<f32>), dims.conv_dim, dims.key_dim,
+                                    &*(&b.gbuf as *const CudaSlice<f32>),
+                                    &*(&b.beta as *const CudaSlice<f32>),
+                                    s_v, nv, dims.n_k_heads, n)?;
+                                let go = &mut b.gdn_out as *mut CudaSlice<f32>;
+                                self.gpu_rms_norm_rows_v(
+                                    &(*(go as *const CudaSlice<f32>)).slice(0..n * vd), ssm_norm,
+                                    &mut (*go).slice_mut(0..n * vd), n * nv, dims.head_v_dim)?;
+                                self.gpu_silu_mul_n(&mut b.zbuf, &*(go as *const CudaSlice<f32>), n * vd)?;
+                            } else {
                             for c in 0..n {
                                 let bc = &*(b_ptr as *const Qwen35Batch);
                                 // qkv-mixed column → conv → silu → per-head L2
@@ -7809,29 +7882,56 @@ impl LlamaGpuModel {
                                     self.verify_snap_save(il, s0 + c)?;
                                 }
                             }
+                            }
 
                             // ── [D] Batched output projection + residual ──
+                            if use_gemm {
+                                let mut rdy = false;
+                                self.prefill_proj(&ssm_out.buf, ssm_out.rows, ssm_out.cols, ssm_out.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).zbuf, (&mut *b_ptr).xq.as_mut().unwrap(), &mut rdy,
+                                    &mut (&mut *b_ptr).proj, n, ssm_out.rows, false, "ssm_out")?;
+                            } else {
                             let b = &mut *b_ptr;
                             self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).zbuf,
                                                    n * dims.value_dim)?;
                             self.ncols_gemm(&ssm_out.buf, &mut b.proj, ssm_out.rows, ssm_out.cols,
                                             ssm_out.fmt, n, qstride(dims.value_dim), il, "ssm_out")?;
+                            }
                         }
                         Qwen35MoeAttnVariant::Standard {
                             wq, wk, wv, wo, attn_q_norm, attn_k_norm,
                         } => {
                             // ── [B] Batched Q+gate, K, V ──
+                            if use_gemm {
+                                self.prefill_proj(&wq.buf, wq.rows, wq.cols, wq.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).wide, n, wq.rows, false, "wq")?;
+                                self.prefill_proj(&wk.buf, wk.rows, wk.cols, wk.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).kbuf, n, wk.rows, false, "wk")?;
+                                self.prefill_proj(&wv.buf, wv.rows, wv.cols, wv.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut norm_q8,
+                                    &mut (&mut *b_ptr).vbuf, n, wv.rows, false, "wv")?;
+                            } else {
                             self.ncols_gemm(&wq.buf, &mut b.wide, wq.rows, wq.cols,
                                             wq.fmt, n, sh, il, "wq")?;
                             self.ncols_gemm(&wk.buf, &mut b.kbuf, wk.rows, wk.cols,
                                             wk.fmt, n, sh, il, "wk")?;
                             self.ncols_gemm(&wv.buf, &mut b.vbuf, wv.rows, wv.cols,
                                             wv.fmt, n, sh, il, "wv")?;
+                            }
 
                             // ── [C] Per-token RoPE + KV store + causal attention ──
                             // Serial by necessity: column c must attend over columns
                             // 0..c, so its KV has to be resident first.
                             let kvd = dims.kv_dim;
+                            if use_gemm && kv_f16 && !kv_q8 && !kv_q4 && dims.head_dim <= 256 {
+                                self.qwen35_attn_batch(&mut *b_ptr, &dims,
+                                    &*(&sc.rope_sections as *const CudaSlice<i32>),
+                                    attn_q_norm, attn_k_norm,
+                                    &mut (&mut (*kc16_ptr))[il], &mut (&mut (*vc16_ptr))[il],
+                                    &pos4_all[s0 * 4..(s0 + n) * 4], n, freq_base)?;
+                            } else {
                             for c in 0..n {
                                 let bc = &*(b_ptr as *const Qwen35Batch);
                                 // Per-column positions. Both buffers are read by the
@@ -7909,12 +8009,20 @@ impl LlamaGpuModel {
                                     &mut (&mut *b_ptr).zbuf.slice_mut(c * hd_h..(c + 1) * hd_h))
                                     .map_err(|e| InfernixError::BackendError(format!("prefill attn wb: {e}")))?;
                             }
+                            }
 
                             // ── [D] Batched output projection ──
+                            if use_gemm {
+                                let mut rdy = false;
+                                self.prefill_proj(&wo.buf, wo.rows, wo.cols, wo.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).zbuf, (&mut *b_ptr).xq.as_mut().unwrap(), &mut rdy,
+                                    &mut (&mut *b_ptr).proj, n, wo.rows, false, "wo")?;
+                            } else {
                             let b = &mut *b_ptr;
                             self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).zbuf, n * hd_h)?;
                             self.ncols_gemm(&wo.buf, &mut b.proj, wo.rows, wo.cols,
                                             wo.fmt, n, qstride(hd_h), il, "wo")?;
+                            }
                         }
                     }
 
@@ -7934,11 +8042,21 @@ impl LlamaGpuModel {
                                 &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                                 &layer.post_attention_norm,
                                 &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
+                            if use_gemm {
+                                let mut rdy = false;
+                                self.prefill_proj(&gate.buf, gate.rows, gate.cols, gate.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut rdy,
+                                    &mut (&mut *b_ptr).ff_gate, n, gate.rows, false, "ffn_gate")?;
+                                self.prefill_proj(&up.buf, up.rows, up.cols, up.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).norm, (&mut *b_ptr).xq.as_mut().unwrap(), &mut rdy,
+                                    &mut (&mut *b_ptr).ff_up, n, up.rows, false, "ffn_up")?;
+                            } else {
                             self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).norm, n * n_embd)?;
                             self.ncols_gemm(&gate.buf, &mut b.ff_gate, gate.rows, gate.cols,
                                             gate.fmt, n, sh, il, "ffn_gate")?;
                             self.ncols_gemm(&up.buf, &mut b.ff_up, up.rows, up.cols,
                                             up.fmt, n, sh, il, "ffn_up")?;
+                            }
                             // Elementwise over the whole packed region — the columns
                             // are contiguous and aligned, so this is ONE launch for
                             // all N tokens rather than N.
@@ -7946,9 +8064,16 @@ impl LlamaGpuModel {
                             self.gpu_silu_mul_n(&mut b.ff_gate,
                                                 &*(&(*(b_ptr as *const Qwen35Batch)).ff_up
                                                    as *const CudaSlice<f32>), nf)?;
+                            if use_gemm {
+                                let mut rdy = false;
+                                self.prefill_proj(&down.buf, down.rows, down.cols, down.fmt,
+                                    &(*(b_ptr as *const Qwen35Batch)).ff_gate, (&mut *b_ptr).xq.as_mut().unwrap(), &mut rdy,
+                                    &mut (&mut *b_ptr).proj, n, down.rows, false, "ffn_down")?;
+                            } else {
                             self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).ff_gate, nf)?;
                             self.ncols_gemm(&down.buf, &mut b.proj, down.rows, down.cols,
                                             down.fmt, n, qstride(dims.n_ff), il, "ffn_down")?;
+                            }
                             let src = (*(b_ptr as *const Qwen35Batch)).proj.slice(0..n * n_embd);
                             let mut dst = b.hidden.slice_mut(0..n * n_embd);
                             self.gpu_add_into_vv(&mut dst, &src, n * n_embd)?;
@@ -13232,6 +13357,152 @@ impl LlamaGpuModel {
         self.gdn_step_inner(state, out, xc, q_off, k_off, v_off, g, beta, s_v, h_v, h_k)
     }
 
+    /// Qwen3.5 full-attention layer for a whole prefill chunk (f16 KV):
+    /// split Q/gate, per-head q/k norm, partial mRoPE, K/V store, causal flash
+    /// attention, sigmoid gate — a fixed launch count instead of ~12 per column.
+    /// Input b.wide (Q+gate), b.kbuf, b.vbuf; output b.zbuf [n × n_head*head_dim].
+    #[allow(clippy::too_many_arguments)]
+    fn qwen35_attn_batch(&self, b: &mut Qwen35Batch, dims: &Qwen35Dims,
+                         sections: &CudaSlice<i32>, q_norm: &CudaSlice<f32>, k_norm: &CudaSlice<f32>,
+                         k_cache: &mut CudaSlice<half::f16>, v_cache: &mut CudaSlice<half::f16>,
+                         pos4: &[i32], n: usize, freq_base: f32) -> Result<()> {
+        let be = |n: &'static str| move |e: cudarc::driver::DriverError|
+            InfernixError::BackendError(format!("qwen35 attn batch {n}: {e}"));
+        let (hd, nh, nkv) = (dims.head_dim, dims.n_head, dims.n_head_kv);
+        let (hd_h, kvd) = (hd * nh, dims.kv_dim);
+        let mut p4 = vec![0i32; b.max_n * 4];
+        p4[..n * 4].copy_from_slice(&pos4[..n * 4]);
+        self.ctx.memcpy_htod_i32(&p4, &mut b.pos4).map_err(InfernixError::BackendError)?;
+
+        let em = self.ctx.get_module("qwen35_elementwise")
+            .ok_or_else(|| InfernixError::BackendError("qwen35_elementwise not loaded".into()))?;
+        let f = em.load_function("qwen35_split_qg_n_f32")
+            .map_err(|e| InfernixError::BackendError(format!("qwen35_split_qg_n_f32: {e}")))?;
+        let tot = (n * hd_h) as u32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(&b.wide).arg(&mut b.aq).arg(&mut b.agate)
+                .arg(&(hd as i32)).arg(&(nh as i32)).arg(&(n as i32))
+                .launch(LaunchConfig { grid_dim: ((tot + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("split"))?;
+
+        unsafe {
+            let qp = &mut b.aq as *mut CudaSlice<f32>;
+            self.gpu_rms_norm_rows_v(&(*(qp as *const CudaSlice<f32>)).slice(0..n * hd_h), q_norm,
+                                     &mut (*qp).slice_mut(0..n * hd_h), n * nh, hd)?;
+            let kp = &mut b.kbuf as *mut CudaSlice<f32>;
+            self.gpu_rms_norm_rows_v(&(*(kp as *const CudaSlice<f32>)).slice(0..n * kvd), k_norm,
+                                     &mut (*kp).slice_mut(0..n * kvd), n * nkv, hd)?;
+        }
+
+        let rm = self.ctx.get_module("rope_multi")
+            .ok_or_else(|| InfernixError::BackendError("rope_multi not loaded".into()))?;
+        let f = rm.load_function("rope_multi_partial_n_f32")
+            .map_err(|e| InfernixError::BackendError(format!("rope_multi_partial_n_f32: {e}")))?;
+        let half = dims.rope_dim / 2;
+        for (buf, heads, stride) in [(&mut b.aq, nh, hd_h), (&mut b.kbuf, nkv, kvd)] {
+            unsafe {
+                self.ctx.stream.launch_builder(&f)
+                    .arg(buf).arg(&b.pos4).arg(sections)
+                    .arg(&(heads as i32)).arg(&(hd as i32)).arg(&(dims.rope_dim as i32))
+                    .arg(&freq_base).arg(&1i32).arg(&(stride as i32))
+                    .launch(LaunchConfig { grid_dim: (((heads * half + 255) / 256) as u32, n as u32, 1),
+                                           block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(be("rope"))?;
+        }
+
+        let pm = self.ctx.get_module("prefill")
+            .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+        let (bt, has_bt, bs) = match self.paged_kv.as_ref() {
+            Some(pk) => (&pk.block_table, 1i32, pk.block_size as i32),
+            None => (&b.pos, 0i32, 1i32),
+        };
+        let f = pm.load_function("prefill_store_n_f16")
+            .map_err(|e| InfernixError::BackendError(format!("prefill_store_n_f16: {e}")))?;
+        for (cache, src) in [(&mut *k_cache, &b.kbuf), (&mut *v_cache, &b.vbuf)] {
+            unsafe {
+                self.ctx.stream.launch_builder(&f)
+                    .arg(cache).arg(src).arg(&b.pos).arg(bt).arg(&has_bt).arg(&bs).arg(&(kvd as i32))
+                    .launch(LaunchConfig { grid_dim: (((kvd + 255) / 256) as u32, n as u32, 1),
+                                           block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(be("store"))?;
+        }
+        let scale = self.arch_variant.attention_scale_or_default(hd);
+        let mma = hd % 16 == 0 && hd <= 128;
+        let (name, qt) = if mma { ("prefill_flash_attn_mma_f16", 64) } else { ("prefill_flash_attn_f16", 16) };
+        let f = pm.load_function(name).map_err(|e| InfernixError::BackendError(format!("{name}: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(&mut b.zbuf).arg(&b.aq).arg(&*k_cache).arg(&*v_cache)
+                .arg(&b.pos).arg(bt).arg(&has_bt).arg(&bs)
+                .arg(&(n as i32)).arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale)
+                .launch(LaunchConfig { grid_dim: (((n + qt - 1) / qt) as u32, nh as u32, 1),
+                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("attention"))?;
+        unsafe {
+            let zp = &mut b.zbuf as *mut CudaSlice<f32>;
+            self.gpu_fused_sigmoid_mul(&mut *zp, &*(zp as *const CudaSlice<f32>), &b.agate, n * hd_h)?;
+        }
+        Ok(())
+    }
+
+    /// Chunk-wide DeltaNet front half: conv + SiLU in place over [n][conv_dim],
+    /// then per-head L2 norm of q and k for every column.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gdn_conv_l2_batch(&self, x: &mut CudaSlice<f32>, conv_state: &mut CudaSlice<f32>,
+                             w: &CudaSlice<f32>, conv_dim: usize, d_conv: usize,
+                             key_dim: usize, head_k_dim: usize, n_k_heads: usize,
+                             n: usize, eps: f32) -> Result<()> {
+        let be = |n: &'static str| move |e: cudarc::driver::DriverError|
+            InfernixError::BackendError(format!("{n}: {e}"));
+        let m = self.ctx.get_module("gdn_conv_qwen35")
+            .ok_or_else(|| InfernixError::BackendError("gdn_conv_qwen35 not loaded".into()))?;
+        let f = m.load_function("gdn_conv_silu_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("gdn_conv_silu_batch_f32: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(&mut *x).arg(conv_state).arg(w)
+                .arg(&(conv_dim as i32)).arg(&(d_conv as i32)).arg(&(n as i32))
+                .launch(LaunchConfig { grid_dim: (((conv_dim + 255) / 256) as u32, 1, 1),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("gdn_conv_silu_batch"))?;
+        let m = self.ctx.get_module("l2_norm_per_head")
+            .ok_or_else(|| InfernixError::BackendError("l2_norm_per_head not loaded".into()))?;
+        let f = m.load_function("l2_norm_qk_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("l2_norm_qk_batch_f32: {e}")))?;
+        let block = (head_k_dim.min(256).next_power_of_two().max(32)) as u32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(x).arg(&(conv_dim as i32)).arg(&(key_dim as i32))
+                .arg(&(head_k_dim as i32)).arg(&(n_k_heads as i32)).arg(&eps)
+                .launch(LaunchConfig { grid_dim: ((n * n_k_heads * 2) as u32, 1, 1),
+                                       block_dim: (block, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("l2_norm_qk_batch"))?;
+        Ok(())
+    }
+
+    /// DeltaNet recurrence over every column of a chunk (see `gdn_scan_qwen35_v2`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gdn_scan(&self, state: &mut CudaSlice<f32>, out: &mut CudaSlice<f32>,
+                    xc: &CudaSlice<f32>, conv_dim: usize, key_dim: usize,
+                    g: &CudaSlice<f32>, beta: &CudaSlice<f32>,
+                    s_v: usize, h_v: usize, h_k: usize, n: usize) -> Result<()> {
+        let m = self.ctx.get_module("gdn_step_qwen35")
+            .ok_or_else(|| InfernixError::BackendError("gdn_step_qwen35 not loaded".into()))?;
+        let f = m.load_function("gdn_scan_qwen35_v2")
+            .map_err(|e| InfernixError::BackendError(format!("gdn_scan_qwen35_v2: {e}")))?;
+        let scale: f32 = 1.0 / (s_v as f32).sqrt();
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(state).arg(out).arg(xc)
+                .arg(&(conv_dim as i32)).arg(&(key_dim as i32))
+                .arg(g).arg(beta).arg(&scale)
+                .arg(&(s_v as i32)).arg(&(h_v as i32)).arg(&(h_k as i32)).arg(&(n as i32))
+                .launch(LaunchConfig { grid_dim: (h_v as u32, (s_v / 32) as u32, 1),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_scan: {e}")))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gdn_step_inner(
         &self,
@@ -17219,7 +17490,12 @@ impl LlamaGpuModel {
                 // copies for nothing.
                 let dense = self.qwen35moe.as_ref()
                     .map(|d| d.dims.is_dense_ffn()).unwrap_or(true);
-                let step = if dense { prefill_width() } else { PREFILL_SUPER_M };
+                // Dense: one sub-chunk per call, as wide as the batch scratch
+                // (256 with the tensor-core GEMM, else the dp4a cap).
+                let gemm_w = self.qwen35moe.as_ref()
+                    .and_then(|d| d.scratch.as_ref()).and_then(|sc| sc.batch.as_ref())
+                    .filter(|b| b.xq.is_some()).map(|b| b.max_n);
+                let step = if dense { gemm_w.unwrap_or_else(prefill_width) } else { PREFILL_SUPER_M };
                 let mut i = 0usize;
                 while i < tokens.len() {
                     let end = (i + step).min(tokens.len());

@@ -2218,6 +2218,61 @@ extern "C" __global__ void rope_multi_partial_f32(
     data[base]           = x0 * cos_val - x1 * sin_val;
     data[base + half_rot] = x0 * sin_val + x1 * cos_val;
 }
+
+extern "C" __global__ void rope_multi_partial_n_f32(
+    float* __restrict__ data,
+    const int* __restrict__ pos_buf,    // [4] position streams (text: all equal)
+    const int* __restrict__ sections,   // [4] section pair-counts (sum == n_rot/2)
+    int num_heads, int head_dim, int n_rot,
+    float freq_base,
+    int is_imrope,
+    int stride
+) {
+    // Column-batched: grid.y = column c; data row at c*stride, positions at
+    // pos_buf[4*c .. 4*c+4]. Arithmetic identical to rope_multi_partial_f32.
+    data += (long long)blockIdx.y * stride;
+    pos_buf += 4 * blockIdx.y;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_rot = n_rot / 2;
+    int total = num_heads * half_rot;
+    if (idx >= total) return;
+
+    int d = idx % half_rot;
+    int head_idx = idx / half_rot;
+
+    int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    if (sect_dims <= 0) sect_dims = half_rot;
+    int sec_w = sections[0] + sections[1];
+
+    int sector = d % sect_dims;
+    int pos_stream;
+    if (is_imrope != 0) {
+        int mod3 = sector % 3;
+        if (mod3 == 0 && sector < 3 * sections[0])      pos_stream = 0;
+        else if (mod3 == 1 && sector < 3 * sections[1]) pos_stream = 1;
+        else if (mod3 == 2 && sector < 3 * sections[2]) pos_stream = 2;
+        else                                            pos_stream = 3;
+    } else {
+        if (sector < sections[0])                   pos_stream = 0;
+        else if (sector < sec_w)                    pos_stream = 1;
+        else if (sector < sec_w + sections[2])      pos_stream = 2;
+        else                                        pos_stream = 3;
+    }
+
+    int pos = pos_buf[pos_stream];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
+    float theta = (float)pos * powf(theta_scale, (float)d);
+
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int base = head_idx * head_dim + d;
+    float x0 = data[base];
+    float x1 = data[base + half_rot];
+    data[base]           = x0 * cos_val - x1 * sin_val;
+    data[base + half_rot] = x0 * sin_val + x1 * cos_val;
+}
 "#;
 
 /// **Qwen 3.5 / 3.5-MoE / 3-Next Gated DeltaNet 1D-conv step** —
@@ -2278,6 +2333,34 @@ extern "C" __global__ void gdn_conv_step_qwen35_f32(
         st[j] = st[j + 1];
     }
     st[d_conv - 2] = xnew;
+}
+
+// Whole prefill chunk in one launch: x is [n][conv_dim] (qkv-mixed columns),
+// rewritten in place with silu(conv(x)). One thread per channel walks the
+// tokens in order with the (d_conv-1)-sample window in registers, so the
+// recurrence carries exactly as n calls of the step kernel would; the state is
+// read once and written once. Requires d_conv <= 9.
+extern "C" __global__ void gdn_conv_silu_batch_f32(
+    float* __restrict__ x, float* __restrict__ conv_state, const float* __restrict__ w,
+    int conv_dim, int d_conv, int n
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const float* wc = w + (long long)c * d_conv;
+    float* st = conv_state + (long long)c * (d_conv - 1);
+    const int dm1 = d_conv - 1;
+    float win[8];
+    for (int j = 0; j < dm1; j++) win[j] = st[j];
+    for (int t = 0; t < n; t++) {
+        const long long at = (long long)t * conv_dim + c;
+        const float xn = x[at];
+        float acc = xn * wc[dm1];
+        for (int j = 0; j < dm1; j++) acc += win[j] * wc[j];
+        for (int j = 0; j + 1 < dm1; j++) win[j] = win[j + 1];
+        win[dm1 - 1] = xn;
+        x[at] = acc / (1.0f + expf(-acc));
+    }
+    for (int j = 0; j < dm1; j++) st[j] = win[j];
 }
 "#;
 
@@ -2438,6 +2521,62 @@ extern "C" __global__ void __launch_bounds__(256) gdn_step_gda_qwen35_v2(
     }
     if (grp == 0) out[(long)h * S_v + s2] = scale * (g_exp * sq + d * kqt);
 }
+
+// Prefill: the v2 step over every token of a chunk in ONE launch, with this
+// thread's slice of the state held in registers from the first token to the
+// last — the state is read once and written once per chunk, not per token.
+// xc is [n][conv_dim] post-conv/L2 (q at 0, k at key_dim, v at 2*key_dim);
+// g/beta are [n][H_v]; out is [n][H_v*S_v].
+extern "C" __global__ void __launch_bounds__(256) gdn_scan_qwen35_v2(
+    float* __restrict__ state, float* __restrict__ out,
+    const float* __restrict__ xc, int conv_dim, int key_dim,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    float scale, int S_v, int H_v, int H_k, int n
+) {
+    __shared__ float ks[256], qs[256];
+    __shared__ float red_k[8][32], red_q[8][32], kq_part[8];
+    const int tid = threadIdx.x, lane = tid & 31, grp = tid >> 5;
+    const int h = blockIdx.x, s2 = blockIdx.y * 32 + lane;
+    const int hk = h % H_k;
+    const int rows = S_v / 8, r0 = grp * rows;
+
+    float* sh = state + (long)h * S_v * S_v;
+    float sreg[32];
+    #pragma unroll
+    for (int j = 0; j < 32; j++) if (j < rows) sreg[j] = sh[(long)(r0 + j) * S_v + s2];
+
+    for (int t = 0; t < n; t++) {
+        const float* col = xc + (long long)t * conv_dim;
+        __syncthreads();                       // previous token's readers of ks/qs/red are done
+        float kq = 0.0f;
+        for (int i = tid; i < S_v; i += 256) {
+            float kv = col[key_dim + (long)hk * S_v + i], qv = col[(long)hk * S_v + i];
+            ks[i] = kv; qs[i] = qv; kq += kv * qv;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) kq += __shfl_xor_sync(0xffffffff, kq, off);
+        if (lane == 0) kq_part[grp] = kq;
+        __syncthreads();
+        float pk = 0.0f, pq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; j++) {
+            if (j < rows) { int s1 = r0 + j; pk += sreg[j] * ks[s1]; pq += sreg[j] * qs[s1]; }
+        }
+        red_k[grp][lane] = pk; red_q[grp][lane] = pq;
+        __syncthreads();
+        float sk = 0.0f, sq = 0.0f, kqt = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) { sk += red_k[w][lane]; sq += red_q[w][lane]; kqt += kq_part[w]; }
+        const float g_exp = __expf(g[(long long)t * H_v + h]);
+        sk *= g_exp;
+        const float d = (col[2 * key_dim + (long)h * S_v + s2] - sk) * beta[(long long)t * H_v + h];
+        #pragma unroll
+        for (int j = 0; j < 32; j++) if (j < rows) sreg[j] = g_exp * sreg[j] + ks[r0 + j] * d;
+        if (grp == 0) out[(long long)t * H_v * S_v + (long)h * S_v + s2] = scale * (g_exp * sq + d * kqt);
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; j++) if (j < rows) sh[(long)(r0 + j) * S_v + s2] = sreg[j];
+}
 "#;
 
 /// **Per-head L2 normalization** — used by Gated DeltaNet to replace softmax.
@@ -2503,6 +2642,33 @@ extern "C" __global__ void l2_norm_per_head_f32(
     for (int d = tid; d < head_dim; d += blockDim.x) {
         xh[d] *= inv_norm;
     }
+}
+
+// Per-head L2 norm of the q and k regions of every column of a [n][conv_dim]
+// buffer: q heads at offset 0, k heads at key_dim. Block b handles column
+// b / (2*n_heads), region (b / n_heads) % 2, head b % n_heads.
+extern "C" __global__ void l2_norm_qk_batch_f32(
+    float* __restrict__ x, int conv_dim, int key_dim, int head_dim, int n_heads, float eps
+) {
+    const int b = blockIdx.x;
+    const int t = b / (2 * n_heads), r = (b / n_heads) % 2, h = b % n_heads;
+    float* xh = x + (long long)t * conv_dim + (r ? key_dim : 0) + (long long)h * head_dim;
+    const int tid = threadIdx.x;
+    float sumsq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) { float v = xh[d]; sumsq += v * v; }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sumsq += __shfl_xor_sync(0xffffffff, sumsq, o);
+    __shared__ float s_warp[32];
+    __shared__ float s_inv;
+    if ((tid & 31) == 0) s_warp[tid >> 5] = sumsq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (int)((blockDim.x + 31) >> 5); ++w) tot += s_warp[w];
+        s_inv = rsqrtf(tot + eps);
+    }
+    __syncthreads();
+    for (int d = tid; d < head_dim; d += blockDim.x) xh[d] *= s_inv;
 }
 "#;
 
@@ -5326,6 +5492,22 @@ extern "C" __global__ void qwen35_split_qg_f32(
     int h = idx / head_dim;
     int d = idx % head_dim;
     int src = h * 2 * head_dim + d;
+    q[idx]    = qg[src];
+    gate[idx] = qg[src + head_dim];
+}
+
+// All columns of a [n][2*head_dim*n_head] interleaved Q+gate buffer at once.
+extern "C" __global__ void qwen35_split_qg_n_f32(
+    const float* __restrict__ qg, float* __restrict__ q, float* __restrict__ gate,
+    int head_dim, int n_head, int n
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long per = (long long)head_dim * n_head;
+    if (idx >= per * n) return;
+    const long long t = idx / per;
+    const int r = (int)(idx % per);
+    const int h = r / head_dim, d = r % head_dim;
+    const long long src = t * 2 * per + (long long)h * 2 * head_dim + d;
     q[idx]    = qg[src];
     gate[idx] = qg[src + head_dim];
 }
