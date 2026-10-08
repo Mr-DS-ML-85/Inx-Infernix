@@ -2434,6 +2434,9 @@ async fn main() -> Result<()> {
                                             };
                                             tokens.push(t);
                                             took += 1;
+                                            if debug {
+                                                eprintln!("  [DEBUG] pos={} next={} (mtp)", pos + took, t);
+                                            }
                                             if use_spec {
                                                 ngram1.insert(prev_tok, t);
                                                 if let Some(pp) = pp {
