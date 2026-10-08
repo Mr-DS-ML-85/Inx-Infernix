@@ -91,7 +91,7 @@ useful.
 | **OLMoE-1B-7B** | Sparse MoE (8/64) | **191.7** | ~480 | 40% |
 | **Ornith-1.5-35B** | Sparse MoE (8/256) hybrid | **60.3** | ~133 | 45% |
 
-All numbers measured on a stock RTX 4060 (272 GB/s BW, 24 SMs, sm_89). Bit-identical greedy output to the reference (`infernix run … --temp 0` matches `llama-cli --temp 0` token-for-token where validated).
+All numbers measured on a stock RTX 4060 (272 GB/s BW, 24 SMs, sm_89). Greedy correctness is checked against an independent reference forward: llama-arch (TinyStories-656K, f16 and Q8_0, with and without `rope_freqs`/linear scaling) matches a numpy reference token-for-token; Qwen2.5 / Qwen3.5 produce correct greedy answers.
 
 **Ornith-1.5-35B (Q4_K_M, 21.7 GB)** runs on the VRAM hot-expert cache —
 `INX_GPUEXPERT=1 INX_PROF=1 ./inx bench <model> -p 64 -n 4 -c 8192`:
@@ -159,18 +159,34 @@ infernix-py        ←  optional Python bindings (feature-gated)
 [![Mistral](https://img.shields.io/badge/Mistral%2FTinyLlama%2FVicuna-✓-success)](#)
 [![OLMoE](https://img.shields.io/badge/OLMoE_MoE-✓-success)](#)
 [![Falcon-H1](https://img.shields.io/badge/Falcon--H1_Mamba2_hybrid-✓-success)](#)
-[![Phi3](https://img.shields.io/badge/Phi3%2FPhi3.5-detected-yellow)](#)
-[![Gemma2](https://img.shields.io/badge/Gemma2%2FGemma3-detected-yellow)](#)
+[![Phi3](https://img.shields.io/badge/Phi3_(4k)-routed;_LongRoPE_refused-yellow)](#)
+[![Gemma2](https://img.shields.io/badge/Gemma1%2F2%2F3-refused_(GEGLU%2Fvalidation)-lightgrey)](#)
 [![DeepSeek-V2/V3](https://img.shields.io/badge/DeepSeek--V2%2FV3-Phase_9-lightgrey)](#)
 [![Mamba1/RWKV](https://img.shields.io/badge/Mamba1%2FRWKV%2FJamba-Phase_9-lightgrey)](#)
 [![Vision/Multimodal](https://img.shields.io/badge/Vision%2FMultimodal-Phase_10-lightgrey)](#)
 
-ArchVariant detector wires:
-- **MoE flavor** (Mixtral vs OLMoE renormalization, DeepSeek expert-weights-scale, shared experts)
-- **Q/K-norm shape** (per-head Qwen3 vs full-vec OLMoE) — both wired into `forward()`
-- **Sandwich norms + softcap + sliding window** (Gemma2/3) — detected, partial wiring
-- **Longrope** (Phi3) — detected
-- **Hybrid recurrent** (Falcon-H1 Mamba2 — fully working)
+**Coverage report:** [`docs/arch_coverage.md`](docs/arch_coverage.md) — every
+text-generation and embedding architecture in [`model_arches.json`](model_arches.json)
+(184 HF `model_type`s, 895k Hub models) mapped to its GGUF arch and its status here.
+Regenerate with `python3 scripts/arch_coverage.py`.
+
+**No silent wrong output.** Before building the generic dense graph, the loader
+checks what the GGUF itself declares — RoPE pairing, norm kind, ALiBi, partial
+rotary, RoPE scaling, FFN activation, embedding/residual/logit scales — and that
+**every tensor in the file is consumed**. Anything the forward does not implement
+is refused at load with the missing feature named, instead of decoding garbage.
+
+- **RoPE pairing per arch** — NORM (adjacent-pair: llama, mistral, mixtral, granite,
+  internlm2, …) vs NEOX (split-half: qwen, gemma, phi, …). NORM arches get their Q/K
+  rows de-interleaved once at load, so every RoPE kernel stays NEOX at zero runtime cost.
+- **Llama-3.1+ `rope_freqs`** and linear RoPE scaling — applied on every KV path
+  (f16, f32, paged, int8/int4).
+- **MoE flavor** (Mixtral vs OLMoE renormalization, DeepSeek expert-weights-scale)
+- **Q/K-norm shape** (per-head Qwen3 vs full-vec OLMoE)
+- **Hybrid recurrent** (Falcon-H1 Mamba2; Qwen3.5 / Qwen3-Next Gated DeltaNet)
+- Refused at load until implemented: GEGLU (Gemma 1/2), LayerNorm decoders
+  (GPT-NeoX, Falcon, Phi-2, StableLM, Command-R), ALiBi (BLOOM, MPT), shared-expert
+  MoE in the dense path (Qwen2-MoE, GLM-4-MoE), LongRoPE (Phi-3 128k), YaRN.
 
 ## 🎨 Quantization Support
 

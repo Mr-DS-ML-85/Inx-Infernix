@@ -1689,13 +1689,18 @@ async fn main() -> Result<()> {
                 // tag, since the chat template injects the opener) that must not
                 // reach the terminal. Reset per turn below.
                 let mut rfilter = crate::parsers::ReasoningFilter::new();
+                // Incremental detokenizer — decodes each token against the ones
+                // already printed, so SPM word spaces and multi-token UTF-8
+                // characters come out exactly as a whole-sequence decode would.
+                // Reset per turn alongside `rfilter`.
+                let mut sdec = tokenizer.stream_decoder();
 
                 // Print only the part of a streamed chunk that is known not to be
                 // reasoning; the filter holds text back until the opening/closing
                 // tag tells it which side of the boundary it is on.
                 macro_rules! emit {
                     ($tid:expr) => {{
-                        let piece = tokenizer.decode(&[$tid]).unwrap_or_default();
+                        let piece = sdec.push($tid);
                         if !piece.is_empty() {
                             let safe = rfilter.push(&piece);
                             if !safe.is_empty() {
@@ -1790,6 +1795,7 @@ async fn main() -> Result<()> {
                     }
 
                     rfilter = crate::parsers::ReasoningFilter::new();
+                    sdec = tokenizer.stream_decoder();
                     // Generate tokens — proper prefill + autoregressive decode
                     let mut tokens = token_ids.clone();
                     // Prefer the GGUF's own EOS (e.g. Qwen2.5 <|im_end|>=151645);
@@ -2546,7 +2552,12 @@ async fn main() -> Result<()> {
                             }
                         );
                     }
-                    // Flush anything the filter was still holding at EOS.
+                    // Flush anything the detokenizer and filter were still holding at EOS.
+                    let held = sdec.flush();
+                    if !held.is_empty() {
+                        let safe = rfilter.push(&held);
+                        if !safe.is_empty() { print!("{safe}"); }
+                    }
                     let tail = rfilter.finish();
                     if !tail.is_empty() {
                         print!("{tail}");

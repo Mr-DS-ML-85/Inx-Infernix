@@ -1941,6 +1941,10 @@ pub struct LlamaGpuModel {
     /// PagedAttention state. `None` = contiguous KV (the historical layout).
     /// See `PagedKv`.
     paged_kv: Option<PagedKv>,
+    /// Per-frequency RoPE divisors (`rope_freqs.weight`, [n_rot/2]) — Llama-3.1+
+    /// context-extension factors baked into the GGUF. When set, every RoPE
+    /// helper dispatches to the factor-scaled kernels in `rope_longrope`.
+    rope_freq_factors: Option<CudaSlice<f32>>,
     /// INT8 KV cache. Halves KV bytes against f16, which on a model whose
     /// context ceiling is set by a few attention layers is the difference
     /// between a context that fits and one that does not. Mutually exclusive
@@ -2044,6 +2048,233 @@ pub struct LlamaGpuModel {
     // CUDA Graphs — capture decode forward pass, replay with single CPU call
     decode_graph: Option<CudaGraph>,
     pub graph_captured: bool,
+}
+
+/// How an arch pairs head dimensions for RoPE, as the GGUF weights expect it.
+///
+/// Every RoPE kernel in this engine rotates NEOX pairs `(i, i + n_rot/2)`.
+/// GGUF `Norm` arches (llama, mistral, mixtral, granite, internlm2, …) store
+/// Q/K rows so that ADJACENT pairs `(2i, 2i+1)` rotate together — running a
+/// NEOX kernel on them is silently wrong output. Rather than fork every RoPE
+/// kernel, a `Norm` arch's Q/K rows are de-interleaved per head at load
+/// ([`norm_rope_row_perm`]): NORM-rope on the stored layout equals NEOX-rope
+/// on the de-interleaved layout, and q·k is invariant under a permutation
+/// applied to both. Zero runtime cost; every RoPE path stays as is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeType {
+    /// No rotary embedding (absolute positions, ALiBi, or no attention).
+    None,
+    /// Adjacent-pair rotation — needs the load-time Q/K row remap.
+    Norm,
+    /// Split-half rotation — what the kernels compute natively.
+    Neox,
+    /// Multi-section (mRoPE / IM-RoPE) — owned by the qwen35/VL paths.
+    Multi,
+}
+
+impl RopeType {
+    /// Pairing the GGUF weights of `arch` expect. Membership mirrors the
+    /// reference engine's per-arch rope-type table (metadata, not code).
+    /// Unknown arches return `None` so callers can refuse rather than guess.
+    pub fn for_arch(arch: &str) -> Option<Self> {
+        // Strings are the GGUF `general.architecture` values exactly as the
+        // reference converter writes them (e.g. `seed_oss`, `granitemoe`,
+        // `ernie4_5`) — a near-miss spelling silently never matches.
+        Some(match arch {
+            "gpt2" | "gptj" | "mpt" | "refact" | "bloom" | "mamba" | "mamba2"
+            | "jamba" | "jina-bert-v2" | "t5" | "t5encoder" | "jais" | "rwkv6"
+            | "rwkv6qwen2" | "rwkv7" | "arwkv7" | "nemotron_h" | "nemotron_h_moe"
+            | "kimi-linear" | "kimi-k3" => RopeType::None,
+            "llama" | "llada" | "llama4" | "deci" | "baichuan" | "starcoder"
+            | "internlm2" | "minicpm" | "xverse" | "command-r" | "cohere2"
+            | "cohere2moe" | "olmo" | "arctic" | "deepseek" | "deepseek2"
+            | "deepseek2-ocr" | "deepseek32" | "deepseek4" | "plm" | "chatglm"
+            | "granite" | "granitemoe" | "granitehybrid" | "graniteswitch" | "granite_swa"
+            | "chameleon" | "bailingmoe" | "bailingmoe3" | "neo-bert" | "smollm3"
+            | "arcee" | "ernie4_5" | "ernie4_5-moe" | "mistral3" | "mistral4" | "eagle3"
+            | "llama-embed" | "maincoder" | "glm-dsa" | "dots3note" | "nanbeige"
+            | "hy_v4" | "glm4" => RopeType::Norm,
+            "falcon" | "falcon-h1" | "grok" | "dbrx" | "bert" | "jina-bert-v3"
+            | "modern-bert" | "nomic-bert" | "nomic-bert-moe" | "eurobert"
+            | "stablelm" | "bitnet" | "qwen" | "qwen2" | "dream" | "qwen2moe"
+            | "qwen3" | "qwen3moe" | "llada-moe" | "rnd1" | "olmo2" | "olmoe"
+            | "phi2" | "phi3" | "phimoe" | "plamo" | "plamo2" | "plamo3" | "gemma"
+            | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4-assistant"
+            | "gemma-embedding" | "starcoder2" | "openelm" | "gptneox"
+            | "codeshell" | "orion" | "nemotron" | "exaone" | "exaone4"
+            | "exaone-moe" | "minicpm3" | "bailingmoe2" | "dots1" | "hunyuan-moe"
+            | "jais2" | "gpt-oss" | "hunyuan-dense" | "hy_v3" | "lfm2" | "lfm2moe"
+            | "smallthinker" | "seed_oss" | "grovemoe" | "apertus" | "minimax-01"
+            | "minimax-m2" | "minimax-m3" | "cogvlm" | "pangu-embedded" | "afmoe"
+            | "laguna" | "qwen3next" | "mimo2" | "step35" | "spark2_5" | "talkie"
+            | "mellum" | "maple" | "glm4moe" => RopeType::Neox,
+            "qwen2vl" | "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"
+            | "qwen4exp" | "paddleocr" => RopeType::Multi,
+            _ => return None,
+        })
+    }
+}
+
+/// Source row for each destination row that turns NORM-paired Q/K rows into
+/// NEOX-paired ones: within every head, destination `i` takes source `2i` and
+/// destination `half + i` takes source `2i + 1`.
+pub(crate) fn norm_rope_row_perm(n_heads: usize, head_dim: usize) -> Vec<usize> {
+    let half = head_dim / 2;
+    let mut perm = Vec::with_capacity(n_heads * head_dim);
+    for h in 0..n_heads {
+        let base = h * head_dim;
+        for i in 0..half { perm.push(base + 2 * i); }
+        for i in 0..half { perm.push(base + 2 * i + 1); }
+    }
+    perm
+}
+
+/// Reorder the rows of a row-major tensor: output row `r` = input row `perm[r]`.
+/// Works on raw GGUF bytes of any format because GGML quant blocks never span
+/// two rows.
+pub(crate) fn permute_rows<T: Copy>(data: &[T], rows: usize, perm: &[usize]) -> Result<Vec<T>> {
+    if rows == 0 || data.len() % rows != 0 || perm.len() != rows {
+        return Err(InfernixError::ModelLoadError(format!(
+            "row permutation: {} elems / {rows} rows / perm {}", data.len(), perm.len())));
+    }
+    let row = data.len() / rows;
+    let mut out = Vec::with_capacity(data.len());
+    for &src in perm {
+        out.extend_from_slice(&data[src * row..(src + 1) * row]);
+    }
+    Ok(out)
+}
+
+/// Everything the generic dense forward would silently get wrong on this GGUF.
+///
+/// The arch-name tables (`ArchVariant::from_arch` and the `unsupported` match)
+/// decide what an arch *should* look like; this checks what the file actually
+/// *declares* — hparam keys and tensor inventory — against what the dense
+/// loader and forward implement. Each entry is a human-readable blocker; an
+/// empty list means every tensor is consumed and every declared behaviour is
+/// implemented. It is the backstop for unknown arches (which fall through to
+/// llama defaults) and for arches whose name-table entry is optimistic.
+pub(crate) fn dense_graph_blockers(
+    arch: &str, gguf: &infernix_model::GgufReader, av: &ArchVariant, head_dim: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let key = |k: &str| format!("{arch}.{k}");
+    let has_attn = gguf.tensors.contains_key("blk.0.attn_q.weight")
+        || gguf.tensors.contains_key("blk.0.attn_qkv.weight");
+
+    // ── Positional encoding ──
+    match av.rope_type {
+        None => out.push(format!(
+            "'{arch}' is not in the RoPE pairing table — rotating with the wrong \
+             pairing is silently wrong output")),
+        Some(RopeType::None) if av.use_rope && has_attn => out.push(
+            "positions without RoPE (ALiBi or learned/none) are not implemented for this arch".into()),
+        Some(RopeType::Multi) => out.push(
+            "multi-section RoPE belongs to the qwen35 / VL forward, not the dense one".into()),
+        _ => {}
+    }
+    if gguf.get_f32(&key("attention.max_alibi_bias")).map_or(false, |b| b > 0.0)
+        || (arch == "baichuan" && gguf.get_usize(&key("block_count")).unwrap_or(32) != 32)
+    {
+        out.push("ALiBi attention bias is not implemented".into());
+    }
+    if av.use_rope && has_attn {
+        if let Some(n_rot) = gguf.get_usize(&key("rope.dimension_count")) {
+            if n_rot != head_dim {
+                out.push(format!(
+                    "partial rotary (rope.dimension_count {n_rot} < head_dim {head_dim}) \
+                     — the RoPE kernels rotate the whole head"));
+            }
+        }
+        if let Some(t) = gguf.get_str(&key("rope.scaling.type")) {
+            let factor = gguf.get_f32(&key("rope.scaling.factor")).unwrap_or(1.0);
+            // Linear scaling is a uniform frequency divisor, folded into the
+            // freq-factor path at load; YaRN & co. need ramps + attn factors.
+            if t != "none" && t != "linear" && factor != 1.0 {
+                out.push(format!("RoPE scaling '{t}' (factor {factor}) is not implemented"));
+            }
+        }
+        if gguf.tensors.contains_key("rope_factors_long.weight")
+            || gguf.tensors.contains_key("blk.0.rope_factors_long.weight")
+        {
+            out.push("LongRoPE (long/short factors + attention factor) is not implemented".into());
+        }
+    }
+    match arch {
+        "smollm3" | "exaone4" | "llama4" => out.push(
+            "per-layer NoPE (no-RoPE) layers are not implemented".into()),
+        _ => {}
+    }
+
+    // ── Normalisation / activation / scales ──
+    if gguf.get_f32(&key("attention.layer_norm_epsilon")).is_some() && !av.use_layer_norm {
+        out.push("the GGUF declares LayerNorm; the dense forward would run RMSNorm".into());
+    }
+    match arch {
+        "gemma" | "gemma2" => out.push("GEGLU (gelu-gated) FFN is not implemented".into()),
+        "arcee" | "nemotron" | "jais2" | "apertus" => out.push(
+            "squared-ReLU FFN is not implemented".into()),
+        _ => {}
+    }
+    let has_gate = gguf.tensors.contains_key("blk.0.ffn_gate.weight")
+        || gguf.tensors.contains_key("blk.0.ffn_gate_exps.weight");
+    let has_up = gguf.tensors.contains_key("blk.0.ffn_up.weight");
+    if has_up && !has_gate && !av.ffn_gelu {
+        let fused = gguf.tensors.get("blk.0.ffn_up.weight").map_or(false, |t| {
+            let n_ff = gguf.get_usize(&key("feed_forward_length")).unwrap_or(0);
+            t.shape.len() >= 2 && n_ff > 0 && t.shape[1] == 2 * n_ff
+        });
+        if !fused {
+            out.push("non-gated FFN (no ffn_gate) is only implemented as GPT-2 GELU".into());
+        }
+    }
+    for k in ["embedding_scale", "residual_scale", "logit_scale"] {
+        if gguf.get_f32(&key(k)).map_or(false, |v| v != 1.0 && v != 0.0) {
+            out.push(format!("'{k}' is not applied by the dense forward"));
+        }
+    }
+
+    // ── Tensor inventory: every tensor must be read by the loader ──
+    let affine = av.use_layer_norm || av.ffn_gelu;
+    let mut unread: std::collections::BTreeSet<String> = Default::default();
+    for name in gguf.tensors.keys() {
+        let ok = if let Some(rest) = name.strip_prefix("blk.") {
+            let suffix = rest.split_once('.').map_or("", |(_, s)| s);
+            matches!(suffix,
+                "attn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                | "attn_qkv.weight" | "attn_qkv.bias" | "attn_q.bias" | "attn_k.bias"
+                | "attn_v.bias" | "attn_output.weight" | "attn_q_norm.weight"
+                | "attn_k_norm.weight" | "post_attention_norm.weight" | "attn_post_norm.weight"
+                | "post_ffw_norm.weight" | "ffn_post_norm.weight" | "ffn_norm.weight"
+                | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"
+                | "ffn_gate_inp.weight" | "ffn_gate_exps.weight" | "ffn_up_exps.weight"
+                | "ffn_down_exps.weight" | "ssm_in.weight" | "ssm_out.weight"
+                | "ssm_x.weight" | "ssm_dt.weight" | "ssm_dt.bias" | "ssm_conv1d.weight"
+                | "ssm_conv1d.bias" | "ssm_a" | "ssm_d" | "ssm_norm.weight")
+            || (affine && matches!(suffix,
+                "attn_norm.bias" | "ffn_norm.bias" | "attn_output.bias"
+                | "ffn_up.bias" | "ffn_down.bias"))
+            // MTP / NextN draft blocks are not part of the main decode graph.
+            || suffix.starts_with("nextn.")
+        } else {
+            matches!(name.as_str(), "token_embd.weight" | "output.weight" | "output_norm.weight")
+            || (name == "rope_freqs.weight" && av.use_rope)
+            || (name == "position_embd.weight" && av.use_abs_pos_embd)
+            || (name == "output_norm.bias" && av.use_layer_norm)
+        };
+        if !ok {
+            let generic = match name.strip_prefix("blk.") {
+                Some(rest) => format!("blk.*.{}", rest.split_once('.').map_or(rest, |(_, s)| s)),
+                None => name.clone(),
+            };
+            unread.insert(generic);
+        }
+    }
+    if !unread.is_empty() {
+        let list: Vec<_> = unread.into_iter().collect();
+        out.push(format!("tensors the dense forward never reads: {}", list.join(", ")));
+    }
+    out
 }
 
 /// Per-arch behavior flags — covers the differences across llama.cpp's
@@ -2188,6 +2419,9 @@ pub struct ArchVariant {
     /// (so layers 0,1,2 linear; layer 3 standard; …). GGUF:
     /// `<arch>.full_attention_interval`. Ref qwen35moe.cpp:25-29.
     pub full_attn_interval: u32,
+    /// RoPE pairing the GGUF Q/K rows expect. `None` here means the arch is
+    /// not in the table — the dense loader refuses to guess for it.
+    pub rope_type: Option<RopeType>,
     /// Per-layer is-recurrent (linear attention) mask. Populated either from
     /// the explicit GGUF array `<arch>.attention.recurrent_layers` OR
     /// computed from `full_attn_interval` (every `interval`-th layer is
@@ -2227,6 +2461,7 @@ impl Default for ArchVariant {
             n_layer_nextn: 0,
             full_attn_interval: 4,
             is_recr_per_layer: Vec::new(),
+            rope_type: Some(RopeType::Neox),
             use_post_attn_norm: false,
             use_post_ffn_norm: false,
             use_layer_norm: false,
@@ -2244,6 +2479,7 @@ impl ArchVariant {
     /// (per-arch `load_arch_hparams` + `build_arch_graph`).
     pub fn from_arch(arch: &str, gguf: &infernix_model::GgufReader) -> Self {
         let mut v = Self::default();
+        v.rope_type = RopeType::for_arch(arch);
         let n_expert = gguf.get_usize(&format!("{}.expert_count", arch)).unwrap_or(0);
         match arch {
             // OLMoE: softmax → top-k, raw probs (norm_w=false). Q/K norm = full vec.
@@ -2432,10 +2668,10 @@ impl ArchVariant {
             | "exaone" | "exaone4"
             | "jais" | "jais2"
             | "command-r" | "cohere2"
-            | "smollm3" | "smallthinker" | "seed-oss"
+            | "smollm3" | "smallthinker" | "seed-oss" | "seed_oss"
             | "arcee" | "maincoder" | "mellum" | "mimo2"
             | "nemotron"
-            | "ernie4-5"
+            | "ernie4-5" | "ernie4_5"
             | "falcon"                  // Falcon-1 dense (NOT falcon-h1)
             | "gemma"                   // Gemma v1 (NOT gemma2/3/4)
             | "chatglm"
@@ -2450,13 +2686,13 @@ impl ArchVariant {
             // `moe_normalize_weights = true` matches Mixtral routing.
             "arctic" | "bailingmoe" | "bailingmoe2"
             | "cohere2moe" | "dbrx" | "dots1"
-            | "ernie4-5-moe" | "exaone-moe"
+            | "ernie4-5-moe" | "ernie4_5-moe" | "exaone-moe"
             // glm4-moe / glm4moe moved to their own arm below (sigmoid + sandwich + shared)
             // granite-moe moved to its own arm below for `rope_long_factors`
             | "grok"                    // Grok adds embed-scale + softcap; partial support
             | "grovemoe"
             | "hunyuan-moe"
-            | "nemotron-h-moe"
+            | "nemotron-h-moe" | "nemotron_h_moe"
             | "phimoe"                  // Phi-MoE adds SWA + longrope; partial support
             | "openai-moe"              // gpt-oss adds SWA + sinks; partial support
                 => {
@@ -2519,7 +2755,7 @@ impl ArchVariant {
             // `f_attention_scale` is now loaded universally by the hoisted
             // metadata pass; here we flip the longrope kernel gate so the
             // longrope PTX module gets NVRTC-compiled at load.
-            "granite" | "granite-moe" => {
+            "granite" | "granite-moe" | "granitemoe" => {
                 if n_expert > 0 { v.moe_normalize_weights = true; }
                 v.rope_long_factors = true;
             }
@@ -2879,7 +3115,10 @@ impl ArchVariant {
         let output_head: Option<QWeight> =
             if gguf.tensors.contains_key("output.weight") {
                 Some(load_q("output.weight")?)
-            } else { None };
+            } else {
+                // Tied embeddings — same rule as `from_gguf_qwen35moe`.
+                Some(load_q("token_embd.weight")?)
+            };
 
         // Key namespace comes from the GGUF's own arch string — this family
         // ships as both `qwen35` (dense 9B) and `qwen35moe` (35B), and a
@@ -3859,7 +4098,7 @@ impl LlamaGpuModel {
             | "plamo2" | "lfm2" | "lfm2moe"
                 => Some(("Phase 9 / SSM",
                 "hybrid SSM (jamba needs dt/B/C RMS norms; lfm2 uses shortconv+GLU blocks, not SSM) — pending.")),
-            "granite-hybrid" | "nemotron-h"
+            "granite-hybrid" | "nemotron-h" | "granitehybrid" | "nemotron_h" | "nemotron_h_moe"
                 => Some(("Phase 9 / SSM",
                 "hybrid SSM with Mamba2 mixers — ssm_only layers pending full wiring.")),
             "mamba2" => Some(("Phase 9 / SSM",
@@ -3904,7 +4143,7 @@ impl LlamaGpuModel {
             //   gemma-embedding, llama-embed, pangu-embed}.cpp
             "bert" | "modern-bert" | "nomic-bert" | "nomic-bert-moe" | "neo-bert"
             | "jina-bert-v2" | "jina-bert-v3" | "eurobert"
-            | "gemma-embedding" | "llama-embed" | "pangu-embed"
+            | "gemma-embedding" | "llama-embed" | "pangu-embed" | "pangu-embedded"
                 => Some(("Phase 9 / Encoder",
                 "encoder-only / embedding model — needs bidirectional attention + pooling layer")),
 
@@ -4101,7 +4340,7 @@ impl LlamaGpuModel {
                                      {} MTP layers, tied_lm_head={}",
                                     data.n_layer_trunk, n_linear, n_std,
                                     data.n_layer_nextn,
-                                    data.output_head.is_none(),
+                                    !gguf.tensors.contains_key("output.weight"),
                                 );
                                 // Also dump the compute plan if requested. Shows
                                 // exactly what kernel sequence each layer type runs.
@@ -4153,6 +4392,27 @@ impl LlamaGpuModel {
         // Build per-arch behavior flags — mirrors llama.cpp's per-arch hparams +
         // build_arch_graph dispatch. One forward() handles all arches via this.
         let arch_variant = ArchVariant::from_arch(&arch, gguf);
+        // Structural guard: refuse what the dense forward would compute wrong,
+        // judged from what the GGUF itself declares (see `dense_graph_blockers`).
+        {
+            let n_head = gguf.get_usize(&format!("{arch}.attention.head_count")).unwrap_or(0);
+            let hidden = gguf.get_usize(&format!("{arch}.embedding_length")).unwrap_or(0);
+            let head_dim = gguf.get_usize(&format!("{arch}.attention.key_length"))
+                .unwrap_or(if n_head > 0 { hidden / n_head } else { 0 });
+            let blockers = dense_graph_blockers(&arch, gguf, &arch_variant, head_dim);
+            if !blockers.is_empty() {
+                let list = blockers.iter().map(|b| format!("  - {b}")).collect::<Vec<_>>().join("\n");
+                if std::env::var("INFERNIX_ALLOW_EXPERIMENTAL_ARCH").is_ok() {
+                    eprintln!("[stability-gate] '{arch}' has structure the dense forward does not \
+                               implement — output WILL be wrong:\n{list}");
+                } else {
+                    return Err(InfernixError::BackendError(format!(
+                        "arch '{arch}': this model needs features the GPU forward does not \
+                         implement yet, so it would produce wrong output:\n{list}\n\
+                         To bypass for development: set INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1.")));
+                }
+            }
+        }
         // One idempotent NVRTC pass, and ONLY for arches that actually need
         // these kernels — every other model pays nothing for their existence.
         if arch_variant.use_layer_norm || arch_variant.ffn_gelu || arch_variant.use_abs_pos_embd {
@@ -4548,11 +4808,66 @@ impl LlamaGpuModel {
         // Refusing to load beats emitting silently-wrong logits: without the
         // bias every logit is shifted by a constant the model was trained to
         // compensate for.
+        // Llama-3.1+ (and exaone/mistral3/…) ship the context-extension
+        // frequency divisors as a tensor, one per rotation pair. Ignoring it
+        // is invisible on short prompts and wrong everywhere the low
+        // frequencies matter. Pair index d survives the NORM row remap, so the
+        // factors apply unchanged.
+        // Linear RoPE scaling (`rope.scaling.type = linear`) divides every
+        // frequency by the same factor, so it composes with the per-pair
+        // factors as a plain multiply.
+        let linear_rope = match gguf.get_str(&format!("{arch}.rope.scaling.type")) {
+            Some("linear") => gguf.get_f32(&format!("{arch}.rope.scaling.factor"))
+                .filter(|&f| f > 0.0 && f != 1.0),
+            _ => None,
+        };
+        let has_rope_freqs = gguf.tensors.contains_key("rope_freqs.weight");
+        let rope_freq_factors = if arch_variant.use_rope && (has_rope_freqs || linear_rope.is_some()) {
+            let mut data = if has_rope_freqs {
+                gguf.load_tensor_f32("rope_freqs.weight")?
+            } else {
+                vec![1.0f32; head_dim / 2]
+            };
+            if data.len() != head_dim / 2 {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "rope_freqs.weight has {} entries, expected head_dim/2 = {}",
+                    data.len(), head_dim / 2)));
+            }
+            if let Some(f) = linear_rope {
+                for x in data.iter_mut() { *x *= f; }
+            }
+            if !ctx.has_module("rope_longrope") {
+                ctx.load_ptx("rope_longrope", infernix_tensor::cuda::ROPE_LONGROPE_KERNEL)
+                    .map_err(|e| InfernixError::BackendError(format!("rope_longrope: {e}")))?;
+            }
+            Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?)
+        } else { None };
         let output_norm_bias = if arch_variant.use_layer_norm {
             let data = gguf.load_tensor_f32("output_norm.bias").map_err(|e| InfernixError::BackendError(
                 format!("{arch}: declares LayerNorm but `output_norm.bias` is missing: {e}")))?;
             Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?)
         } else { None };
+
+        // NORM-RoPE arches: de-interleave Q/K rows once at load so the NEOX
+        // kernels compute the arch's adjacent-pair rotation exactly. See
+        // `RopeType`. `None` = no remap (NEOX/no-rope arches).
+        let rope_perm: Option<(Vec<usize>, Vec<usize>, Vec<usize>)> =
+            if arch_variant.use_rope && arch_variant.rope_type == Some(RopeType::Norm) {
+                if head_dim % 2 != 0 {
+                    return Err(InfernixError::ModelLoadError(format!(
+                        "{arch}: NORM RoPE needs an even head_dim, got {head_dim}")));
+                }
+                Some((norm_rope_row_perm(num_heads, head_dim),
+                      norm_rope_row_perm(num_kv_heads, head_dim),
+                      norm_rope_row_perm(1, head_dim)))
+            } else { None };
+        if rope_perm.is_some() && std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            eprintln!("[rope] {arch}: NORM (adjacent-pair) RoPE — Q/K rows de-interleaved at load");
+        }
+        let (q_perm, k_perm, head_perm) = match &rope_perm {
+            Some((q, k, h)) => (Some(q.as_slice()), Some(k.as_slice()), Some(h.as_slice())),
+            None => (None, None, None),
+        };
 
         // ── Load per-layer weights ──
         let mut layers = Vec::with_capacity(num_layers);
@@ -4601,9 +4916,15 @@ impl LlamaGpuModel {
                             "{fused_qkv_name}: {rows} rows, expected a [q; k; v] equal split")));
                     }
                     let third = rows / 3;
+                    if rope_perm.is_some() && third != num_kv_heads * head_dim {
+                        return Err(InfernixError::ModelLoadError(format!(
+                            "{fused_qkv_name}: NORM RoPE with a GQA-fused qkv \
+                             ({rows} rows) is not wired — refusing rather than \
+                             mis-rotating K")));
+                    }
                     Some([
-                        Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, 0, third)?,
-                        Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, third, third)?,
+                        Self::load_f32_rows_perm(gguf, &ctx, &fused_qkv_name, 0, third, q_perm)?,
+                        Self::load_f32_rows_perm(gguf, &ctx, &fused_qkv_name, third, third, k_perm)?,
                         Self::load_f32_rows(gguf, &ctx, &fused_qkv_name, 2 * third, third)?,
                     ])
                 } else { None };
@@ -4617,8 +4938,8 @@ impl LlamaGpuModel {
             } else if let Some([q, k, v]) = fused_qkv {
                 (q, k, v)
             } else {
-                (Self::load_weight(gguf, &ctx, &format!("{}.attn_q.weight", p), f32w)?,
-                 Self::load_weight(gguf, &ctx, &format!("{}.attn_k.weight", p), f32w)?,
+                (Self::load_weight_perm(gguf, &ctx, &format!("{}.attn_q.weight", p), f32w, q_perm)?,
+                 Self::load_weight_perm(gguf, &ctx, &format!("{}.attn_k.weight", p), f32w, k_perm)?,
                  Self::load_weight(gguf, &ctx, &format!("{}.attn_v.weight", p), f32w)?)
             };
             let (o_proj, o_rows, o_cols, o_blocks, o_fmt) = if ssm_only {
@@ -4654,13 +4975,35 @@ impl LlamaGpuModel {
                     Self::load_f32_slice(gguf, &ctx, &fused_qkv_bias_name, 2 * third, third)?,
                 ])
             } else { None };
+            // Q/K-side vectors ride along with the Q/K row remap: a bias is one
+            // entry per output row, and a q/k norm gamma is either per-head
+            // ([head_dim], broadcast) or full ([n_heads*head_dim]).
+            let load_vec_perm = |suffix: &str, full: Option<&[usize]>| -> Result<Option<CudaSlice<f32>>> {
+                let name = format!("{}.{}", p, suffix);
+                if !gguf.tensors.contains_key(&name) { return Ok(None); }
+                let data = gguf.load_tensor_f32(&name)?;
+                let data = match (full, head_perm) {
+                    (Some(fp), _) if data.len() == fp.len() => permute_rows(&data, data.len(), fp)?,
+                    (Some(_), Some(hp)) if data.len() == hp.len() => permute_rows(&data, data.len(), hp)?,
+                    (Some(fp), _) => return Err(InfernixError::ModelLoadError(format!(
+                        "{name}: {} elems fits neither {} rows nor head_dim {head_dim} \
+                         for the NORM RoPE remap", data.len(), fp.len()))),
+                    (None, _) => data,
+                };
+                Ok(Some(ctx.host_to_device(&data).map_err(|e| InfernixError::BackendError(e))?))
+            };
+            if rope_perm.is_some() && qkv_bias.is_some() {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{p}: fused attn_qkv.bias under NORM RoPE is not wired")));
+            }
             let (q_bias, k_bias, v_bias) = if let Some([q, k, v]) = qkv_bias {
                 (Some(q), Some(k), Some(v))
             } else {
-                (load_bias("attn_q.bias")?, load_bias("attn_k.bias")?, load_bias("attn_v.bias")?)
+                (load_vec_perm("attn_q.bias", q_perm)?, load_vec_perm("attn_k.bias", k_perm)?,
+                 load_bias("attn_v.bias")?)
             };
-            let q_norm = load_bias("attn_q_norm.weight")?;
-            let k_norm = load_bias("attn_k_norm.weight")?;
+            let q_norm = load_vec_perm("attn_q_norm.weight", q_perm)?;
+            let k_norm = load_vec_perm("attn_k_norm.weight", k_perm)?;
             // Gemma2/3 sandwich norms — try both tensor-name conventions.
             // Gemma2 uses `post_attention_norm` / `post_ffw_norm`; Gemma3
             // moved to `attn_post_norm` / `ffn_post_norm`. We accept either.
@@ -5319,15 +5662,27 @@ impl LlamaGpuModel {
         // model with any Q4_K tensor turns these back on. Q8_1 pre-quant is
         // exclusively an mmvq input, so it shares the same gate.
         let need_q4k_mmvq = needed_formats.contains(&QuantFormat::Q4_K);
+        // Q8_1 activation pre-quant feeds EVERY dp4a GEMV, not just Q4_K: the
+        // batched-prefill / ncols path quantizes activations for Q8_0, Q5_0 and
+        // Q6_K weights too. Gating it on Q4_K alone made every Q4_K-free dense
+        // model (a plain Q8_0 GGUF) fail on its first prompt with
+        // "quantize_q8_1 not loaded".
+        let need_q8_1 = need_q4k_mmvq
+            || needed_formats.contains(&QuantFormat::Q8_0)
+            || needed_formats.contains(&QuantFormat::Q5_0)
+            || needed_formats.contains(&QuantFormat::Q6_K);
+        if need_q8_1 && !ctx.has_module("quantize_q8_1") {
+            ctx.load_ptx("quantize_q8_1", infernix_tensor::cuda::QUANTIZE_Q8_1_KERNEL)
+                .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1 module: {e}")))?;
+        }
+        // Despite its name, `gemv_q4k_mmvq` is the multi-format dp4a module: it
+        // also carries the Q5_0 / Q8_0 / Q6_K single- and N-column kernels the
+        // batched prefill dispatches to, so it shares the Q8_1 gate.
+        if need_q8_1 && !need_q4k_mmvq && !ctx.has_module("gemv_q4k_mmvq") {
+            ctx.load_ptx("gemv_q4k_mmvq", infernix_tensor::cuda::GEMV_Q4K_MMVQ_KERNEL)
+                .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq module: {e}")))?;
+        }
         if need_q4k_mmvq {
-            // Q8_1 pre-quant activation scratch — 36 bytes per 32-weight block.
-            // Sized for the LARGEST projection input (FFN intermediate ≥ hidden,
-            // include MoE intermediate too). Rounded up to a multiple of 32 so
-            // every GEMV path can use it without checking length.
-            if !ctx.has_module("quantize_q8_1") {
-                ctx.load_ptx("quantize_q8_1", infernix_tensor::cuda::QUANTIZE_Q8_1_KERNEL)
-                    .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1 module: {e}")))?;
-            }
             // Q4_K mmvq kernel — the fast-path used when the model's FFN is Q4_K.
             // This module bundles BOTH the standard mmvq (dense QKV/FFN — every
             // model uses this on the Q4_K fast-path) AND the mmvq_id per-expert
@@ -5348,7 +5703,7 @@ impl LlamaGpuModel {
                 eprintln!("[kernel] Q4_K mmvq fast-path: enabled {}", id_note);
             }
         } else if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
-            eprintln!("[kernel] Q4_K mmvq fast-path: skipped (no Q4_K tensors — saves 2 NVRTC compiles)");
+            eprintln!("[kernel] Q4_K mmvq fast-path: skipped (no Q4_K tensors)");
         }
         let q8_1_cols = ((hidden_dim.max(max_inter) + 31) / 32) * 32;
         let q8_1_row_bytes = (q8_1_cols / 32) * 36;
@@ -5603,6 +5958,7 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            rope_freq_factors,
             kv_q8, kv_q4, k_cache_q4, v_cache_q4,
             k_cache_q8, v_cache_q8,
             k_scale_q8, v_scale_q8,
@@ -5710,9 +6066,16 @@ impl LlamaGpuModel {
         let tok_fmt = detect_ffn_format(gguf, "token_embd.weight");
         let tok_row_bytes = if dims.vocab > 0 { tok_host.len() / dims.vocab } else { 0 };
         let output_norm = load_f("output_norm.weight")?;
+        // Tied embeddings (Qwen3.5 0.8B/2B/4B and most sub-7B checkpoints ship
+        // no `output.weight`): the LM head IS `token_embd`. The embedding table
+        // lives on the host here, so uploading it once as the quantized head
+        // duplicates nothing in VRAM, and every head consumer (decode, batched
+        // verify, MTP draft) keeps reading `output_head` unchanged.
         let output_head = if gguf.tensors.contains_key("output.weight") {
             Some(load_q("output.weight")?)
-        } else { None };
+        } else {
+            Some(load_q("token_embd.weight")?)
+        };
 
         let n_layer_nextn = arch_variant.n_layer_nextn as usize;
         let n_layer_trunk = dims.n_layer.saturating_sub(n_layer_nextn);
@@ -6299,6 +6662,7 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            rope_freq_factors: None,
             kv_q8,
             kv_q4, k_cache_q4, v_cache_q4,
             k_cache_q8, v_cache_q8, k_scale_q8, v_scale_q8,
@@ -8274,6 +8638,14 @@ impl LlamaGpuModel {
     fn load_f32_weight(
         gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
     ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        Self::load_f32_weight_perm(gguf, ctx, name, None)
+    }
+
+    /// [`Self::load_f32_weight`] with an optional output-row reorder (see
+    /// [`permute_rows`]).
+    fn load_f32_weight_perm(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str, perm: Option<&[usize]>,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         if shape.len() < 2 {
             return Err(InfernixError::ModelLoadError(format!(
@@ -8286,6 +8658,7 @@ impl LlamaGpuModel {
                 "{name}: {} elems, shape {rows}x{cols} implies {}",
                 data.len(), rows * cols)));
         }
+        let data = match perm { Some(p) => permute_rows(&data, rows, p)?, None => data };
         let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
         Ok((dev, rows, cols, 1, FfnFormat::F32))
@@ -8303,6 +8676,15 @@ impl LlamaGpuModel {
         gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
         row_start: usize, row_count: usize,
     ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        Self::load_f32_rows_perm(gguf, ctx, name, row_start, row_count, None)
+    }
+
+    /// [`Self::load_f32_rows`] with an optional reorder of the sliced rows
+    /// (`perm` indexes within the slice).
+    fn load_f32_rows_perm(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str,
+        row_start: usize, row_count: usize, perm: Option<&[usize]>,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         if shape.len() < 2 {
             return Err(InfernixError::ModelLoadError(format!(
@@ -8317,7 +8699,11 @@ impl LlamaGpuModel {
         let data = gguf.load_tensor_f32(name)?;
         let lo = row_start * cols;
         let hi = lo + row_count * cols;
-        let raw: Vec<u8> = data[lo..hi].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let slice = match perm {
+            Some(p) => permute_rows(&data[lo..hi], row_count, p)?,
+            None => data[lo..hi].to_vec(),
+        };
+        let raw: Vec<u8> = slice.iter().flat_map(|v| v.to_le_bytes()).collect();
         let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
         Ok((dev, row_count, cols, 1, FfnFormat::F32))
     }
@@ -8346,18 +8732,34 @@ impl LlamaGpuModel {
     fn load_weight(
         gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str, force_f32: bool,
     ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
-        if force_f32 { Self::load_f32_weight(gguf, ctx, name) }
-        else { Self::load_quant(gguf, ctx, name) }
+        Self::load_weight_perm(gguf, ctx, name, force_f32, None)
+    }
+
+    /// [`Self::load_weight`] with an optional output-row reorder applied to the
+    /// raw GGUF bytes before any dequant/requant (see [`permute_rows`]).
+    fn load_weight_perm(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str, force_f32: bool,
+        perm: Option<&[usize]>,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        if force_f32 { Self::load_f32_weight_perm(gguf, ctx, name, perm) }
+        else { Self::load_quant_perm(gguf, ctx, name, perm) }
     }
 
     /// Load a quantized weight tensor with format detection and re-quantization if needed.
     fn load_quant(gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        Self::load_quant_perm(gguf, ctx, name, None)
+    }
+
+    fn load_quant_perm(
+        gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str, perm: Option<&[usize]>,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
         use infernix_core::DType;
         let raw_dtype = gguf.tensors.get(name).map(|t| t.dtype);
         let fmt = detect_ffn_format(gguf, name);
         let bytes = gguf.tensor_bytes(name)?.to_vec();
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         let (rows, cols) = if shape.len() >= 2 { (shape[1], shape[0]) } else { (1, bytes.len()) };
+        let bytes = match perm { Some(p) => permute_rows(&bytes, rows, p)?, None => bytes };
         let n_elements = rows * cols;
 
         // F16 / BF16 tensors: `detect_ffn_format` maps them to F32 (the `_ =>`
@@ -12231,6 +12633,19 @@ impl LlamaGpuModel {
     fn gpu_rope_v(&self, data: &mut CudaViewMut<'_, f32>, pos: &CudaView<'_, i32>,
                   num_heads: usize, head_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_heads * (head_dim / 2);
+        if let Some(ff) = self.rope_freq_factors.as_ref() {
+            let module = self.ctx.get_module("rope_longrope")
+                .ok_or_else(|| InfernixError::BackendError("rope_longrope not loaded".into()))?;
+            let func = module.load_function("rope_longrope_f32")
+                .map_err(|e| InfernixError::BackendError(format!("rope_longrope_f32: {e}")))?;
+            let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(data).arg(pos).arg(ff)
+                    .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&freq_base)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_ff: {e}")));
+        }
         let module = self.ctx.get_module("rope")
             .ok_or_else(|| InfernixError::BackendError("rope not loaded".into()))?;
         let func = module.load_function("rope_f32")
@@ -12258,6 +12673,19 @@ impl LlamaGpuModel {
                             pos: &CudaView<'_, i32>,
                             num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_kv_heads * (head_dim / 2);
+        if let Some(ff) = self.rope_freq_factors.as_ref() {
+            let module = self.ctx.get_module("rope_longrope")
+                .ok_or_else(|| InfernixError::BackendError("rope_longrope not loaded".into()))?;
+            let func = module.load_function("rope_longrope_and_store_cache_f32")
+                .map_err(|e| InfernixError::BackendError(format!("rope_ff_and_store: {e}")))?;
+            let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(cache).arg(src).arg(pos).arg(ff)
+                    .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_ff_and_store: {e}")));
+        }
         let module = self.ctx.get_module("fused_rope_store")
             .ok_or_else(|| InfernixError::BackendError("fused_rope_store not loaded".into()))?;
         let func = module.load_function("rope_and_store_cache_f32")
@@ -13922,9 +14350,33 @@ impl LlamaGpuModel {
                                 pos: &CudaView<'_, i32>,
                                 num_kv_heads: usize, head_dim: usize, kv_dim: usize, freq_base: f32) -> Result<()> {
         let total = num_kv_heads * (head_dim / 2);
+        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        if let Some(ff) = self.rope_freq_factors.as_ref() {
+            let module = self.ctx.get_module("rope_longrope")
+                .ok_or_else(|| InfernixError::BackendError("rope_longrope not loaded".into()))?;
+            if let Some(pk) = self.paged_kv.as_ref() {
+                let func = module.load_function("rope_longrope_and_store_cache_paged_f16")
+                    .map_err(|e| InfernixError::BackendError(format!("rope_ff_store_paged_f16: {e}")))?;
+                return unsafe {
+                    self.ctx.stream.launch_builder(&func)
+                        .arg(cache).arg(src).arg(pos).arg(ff).arg(&pk.block_table)
+                        .arg(&(pk.block_size as i32))
+                        .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32))
+                        .arg(&(kv_dim as i32)).arg(&freq_base)
+                        .launch(cfg)
+                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_ff_store_paged_f16: {e}")));
+            }
+            let func = module.load_function("rope_longrope_and_store_cache_f16")
+                .map_err(|e| InfernixError::BackendError(format!("rope_ff_store_f16: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(cache).arg(src).arg(pos).arg(ff)
+                    .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32)).arg(&(kv_dim as i32)).arg(&freq_base)
+                    .launch(cfg)
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_ff_store_f16: {e}")));
+        }
         let module = self.ctx.get_module("fused_rope_store_f16")
             .ok_or_else(|| InfernixError::BackendError("fused_rope_store_f16 not loaded".into()))?;
-        let cfg = LaunchConfig { grid_dim: ((total as u32 + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         if let Some(pk) = self.paged_kv.as_ref() {
             let func = module.load_function("rope_and_store_cache_paged_f16")
                 .map_err(|e| InfernixError::BackendError(
@@ -19233,5 +19685,68 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         self.mtp_slot_h = Some((base + n - 1, last_row.clone()));
         self.mtp_warm_prev_row = Some(last_row);
         tracing::info!("MTP module cache warmed over {n} prompt positions (pos0={base})");
+    }
+}
+#[cfg(test)]
+mod rope_layout_tests {
+    use super::{norm_rope_row_perm, permute_rows, RopeType};
+
+    /// Rotate pairs of `x` (one head) at `pos`. `neox` = split halves,
+    /// otherwise adjacent pairs. `ff` divides each pair's frequency.
+    fn rope(x: &[f64], pos: f64, neox: bool, ff: &[f64]) -> Vec<f64> {
+        let hd = x.len();
+        let half = hd / 2;
+        let mut out = x.to_vec();
+        for i in 0..half {
+            let theta = pos * 10000f64.powf(-2.0 * i as f64 / hd as f64) / ff[i];
+            let (s, c) = theta.sin_cos();
+            let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
+            out[a] = x[a] * c - x[b] * s;
+            out[b] = x[a] * s + x[b] * c;
+        }
+        out
+    }
+
+    /// NORM RoPE on the stored rows must score every (q, k) pair exactly like
+    /// NEOX RoPE on the de-interleaved rows — the identity the loader relies on.
+    #[test]
+    fn norm_rope_equals_neox_on_deinterleaved_rows() {
+        let (n_heads, hd) = (3usize, 8usize);
+        let perm = norm_rope_row_perm(n_heads, hd);
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                           (seed % 2000) as f64 / 1000.0 - 1.0 };
+        let q: Vec<f64> = (0..n_heads * hd).map(|_| rnd()).collect();
+        let k: Vec<f64> = (0..n_heads * hd).map(|_| rnd()).collect();
+        let ff: Vec<f64> = (0..hd / 2).map(|i| 1.0 + 3.0 * i as f64).collect();
+        let qp = permute_rows(&q, q.len(), &perm).unwrap();
+        let kp = permute_rows(&k, k.len(), &perm).unwrap();
+        for h in 0..n_heads {
+            let r = h * hd..(h + 1) * hd;
+            for (pq, pk) in [(0.0, 0.0), (5.0, 2.0), (37.0, 11.0)] {
+                let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+                let want = dot(&rope(&q[r.clone()], pq, false, &ff), &rope(&k[r.clone()], pk, false, &ff));
+                let got = dot(&rope(&qp[r.clone()], pq, true, &ff), &rope(&kp[r.clone()], pk, true, &ff));
+                assert!((want - got).abs() < 1e-12, "head {h} pos ({pq},{pk}): {want} vs {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn permute_rows_moves_whole_rows() {
+        // 4 rows x 3 bytes — rows are opaque byte runs (any GGML block format).
+        let data: Vec<u8> = (0..12).collect();
+        let out = permute_rows(&data, 4, &[2, 0, 3, 1]).unwrap();
+        assert_eq!(out, vec![6, 7, 8, 0, 1, 2, 9, 10, 11, 3, 4, 5]);
+        assert!(permute_rows(&data, 5, &[0, 1, 2, 3, 4]).is_err());
+    }
+
+    #[test]
+    fn rope_type_table() {
+        assert_eq!(RopeType::for_arch("llama"), Some(RopeType::Norm));
+        assert_eq!(RopeType::for_arch("qwen2"), Some(RopeType::Neox));
+        assert_eq!(RopeType::for_arch("gpt2"), Some(RopeType::None));
+        assert_eq!(RopeType::for_arch("qwen35moe"), Some(RopeType::Multi));
+        assert_eq!(RopeType::for_arch("not-an-arch"), None);
     }
 }
