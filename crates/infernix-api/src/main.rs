@@ -490,6 +490,7 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
     "moe-threads" => moe_threads = "INX_MOE_THREADS" : usize => "Rayon threads for the host MoE GEMV; 0 = all cores.";
+    "cpu-isa" => cpu_isa = "INX_CPU_ISA" : String => "Instruction set for the host MoE kernels: auto (default, best this CPU has) | scalar | avx2 | avx512 (AVX-512BW, no VNNI) | avx512-vnni. A tier the CPU lacks falls back to the best one below it.";
     "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
 });
 #[derive(Args, Clone, Debug, Default)]
