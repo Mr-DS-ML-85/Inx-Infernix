@@ -1805,10 +1805,32 @@ struct PrefillBatch {
     /// widest projection input), shared by every int8-GEMM projection that
     /// reads that input.
     xq: CudaSlice<u8>,
+    /// Routed-MoE prefill scratch (grouped expert GEMM); None for dense models.
+    moe: Option<PrefillMoe>,
     /// Identity block table (block size 1) so the paged attention entry point
     /// can serve the contiguous cache: every column of the chunk reads the
     /// same sequence at its own position in ONE launch. Empty unless `gemm`.
     bt_identity: CudaSlice<i32>,
+}
+
+/// Scratch for one MoE layer over a prefill chunk: router logits and top-k,
+/// the (token, slot) pairs grouped by expert, and the per-pair activations.
+#[cfg(feature = "cuda")]
+struct PrefillMoe {
+    k: usize,
+    logits: CudaSlice<f32>,     // [n × n_expert]
+    ids: CudaSlice<i32>,        // [n × k]
+    w: CudaSlice<f32>,          // [n × k]
+    pair_tok: CudaSlice<i32>,   // [n·k] token of each pair, pairs sorted by expert
+    tok_pairs: CudaSlice<i32>,  // [n·k] pair index of (t, kx)
+    tile_slot: CudaSlice<i32>,  // [max tiles] expert (pool index) per 64-pair tile
+    tile_p0: CudaSlice<i32>,
+    tile_np: CudaSlice<i32>,
+    g: CudaSlice<f32>,          // [n·k × ff]
+    u: CudaSlice<f32>,          // [n·k × ff]
+    gq: CudaSlice<u8>,          // Q8_1 of g
+    d: CudaSlice<f32>,          // [n·k × hidden]
+    ids_host: Vec<i32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2034,6 +2056,10 @@ pub struct LlamaGpuModel {
     moe_w_buf: Option<CudaSlice<f32>>,      // [n_expert_used] routing weights
     moe_eout_buf: Option<CudaSlice<f32>>,   // [hidden] one expert's down output
     moe_acc_buf: Option<CudaSlice<f32>>,    // [hidden] weighted expert sum
+    /// All-experts-per-launch decode scratch for VRAM-resident MoE (OLMoE,
+    /// Mixtral, …): `n_used * n_ff` SwiGLU intermediates and their Q8_1 bytes.
+    /// `moe_eout_buf` is sized `n_used * hidden` to hold every expert's output.
+    moe_mx: std::cell::UnsafeCell<Option<(CudaSlice<f32>, CudaSlice<u8>)>>,
     /// GPU expert cache (`INX_GPUEXPERT=1`): VRAM-resident hot subset of the
     /// host-routed experts, shared by every MoE arch's forward through
     /// `gpu_moe_cached`. None = off → CPU-MoE fallback.
@@ -4119,8 +4145,10 @@ impl LlamaGpuModel {
         // at load, so the first request's time-to-first-token does not pay
         // for it. Paging must already be decided: the batch picks its block
         // table from it.
-        if m.prefill_batched_eligible() {
-            m.ensure_prefill_batch()?;
+        // MoE layers only become eligible once the grouped-expert scratch
+        // exists, so build it whenever the tensor-core path can serve the model.
+        if m.prefill_batched_eligible() || (m.prefill_gemm_capable() && m.qwen35moe.is_none()) {
+            let _ = m.ensure_prefill_batch();
         }
         Ok(m)
     }
@@ -5902,11 +5930,20 @@ impl LlamaGpuModel {
                 Some(ctx.alloc_f32(n_expert).map_err(|e| InfernixError::BackendError(e))?),
                 Some(ctx.alloc_i32(n_expert_used).map_err(|e| InfernixError::BackendError(e))?),
                 Some(ctx.alloc_f32(n_expert_used).map_err(|e| InfernixError::BackendError(e))?),
-                Some(ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?),
+                Some(ctx.alloc_f32(n_expert_used.max(1) * hidden_dim).map_err(|e| InfernixError::BackendError(e))?),
                 Some(ctx.alloc_f32(hidden_dim).map_err(|e| InfernixError::BackendError(e))?),
             )
         } else {
             (None, None, None, None, None)
+        };
+        let moe_mx = {
+            let ff = layers.iter().filter_map(|l| match &l.ffn {
+                FfnKind::Moe(m) => Some(m.gate.rows), _ => None }).max().unwrap_or(0);
+            if ff > 0 {
+                let nu = n_expert_used.max(1);
+                Some((ctx.alloc_f32(nu * ff).map_err(InfernixError::BackendError)?,
+                      ctx.alloc_u8(nu * (ff / 32 + 1) * 36).map_err(InfernixError::BackendError)?))
+            } else { None }
         };
 
         // Mamba2 recurrent state + scratch (only for SSM/hybrid models).
@@ -6136,6 +6173,7 @@ impl LlamaGpuModel {
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
+            moe_mx: std::cell::UnsafeCell::new(moe_mx),
             gpu_expert_cache: None,
             gpuxpert_snap: None,
             conv_state, ssm_state,
@@ -6854,6 +6892,7 @@ impl LlamaGpuModel {
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
             moe_logits_buf, moe_ids_buf, moe_w_buf, moe_eout_buf, moe_acc_buf,
+            moe_mx: std::cell::UnsafeCell::new(None),
             conv_state, ssm_state,
             mamba_xin_buf: None, mamba_zx_buf: None, mamba_xc_buf: None,
             mamba_y_buf: None, mamba_o_buf: None, mamba_xdb_buf: None,
@@ -10924,6 +10963,26 @@ impl LlamaGpuModel {
         // [2] softmax + top-k → ids/weights, all on device
         self.gpu_moe_topk(logits, ids, w, m.n_expert, m.n_expert_used)?;
 
+        // [3'] All selected experts per launch (expert id = pool index): 4
+        // launches per layer instead of 5 per expert, dp4a instead of the f32
+        // bigrows path. Same kernels as the VRAM expert cache.
+        let mx = unsafe { &mut *self.moe_mx.get() };
+        if let Some((inter, q8)) = mx.as_mut() {
+            if m.gate.fmt == FfnFormat::Q4_K && m.up.fmt == FfnFormat::Q4_K
+                && matches!(m.down.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
+                && m.gate.cols % 256 == 0 && m.down.cols % 256 == 0
+                && m.down.cols == m.gate.rows && eout.len() >= m.n_expert_used * m.down.rows
+                && inter.len() >= m.n_expert_used * m.gate.rows
+                && self.ctx.has_module("quantize_q8_1") && self.ctx.has_module("gemv_q4k_mmvq")
+            {
+                self.gpu_quantize_q8_1(x, m.gate.cols)?;
+                return self.gpu_moe_experts_fused_raw(&m.gate.buf, &m.up.buf, &m.down.buf,
+                    m.gate.expert_stride, m.up.expert_stride, m.down.expert_stride,
+                    ids, inter, q8, eout, m.gate.rows, m.gate.cols, m.down.rows, m.down.fmt,
+                    m.n_expert_used, w, hidden);
+            }
+        }
+
         // [3] Per selected expert: silu(gate_e·x) ⊙ (up_e·x) → down_e → w_k·(...)
         for kx in 0..m.n_expert_used {
             self.gpu_gemv_bigrows_id(x, &m.gate, gate, ids, kx)?;
@@ -11386,6 +11445,26 @@ impl LlamaGpuModel {
     fn gpu_moe_experts_fused(&self, cache: &mut GpuExpertCache, n_ff: usize, cols: usize,
                              hidden_dim: usize, down_fmt: FfnFormat, n_used: usize,
                              w: &CudaSlice<f32>, hidden: &mut CudaSlice<f32>) -> Result<()> {
+        let (gs, us, ds) = (cache.g_stride as u64, cache.u_stride as u64, cache.d_stride as u64);
+        let c = cache as *mut GpuExpertCache;
+        unsafe {
+            self.gpu_moe_experts_fused_raw(&(*c).gate.buf, &(*c).up.buf, &(*c).down.buf, gs, us, ds,
+                &(*c).slot_ids, &mut (*c).mx_inter, &mut (*c).mx_q8, &mut (*c).mx_out,
+                n_ff, cols, hidden_dim, down_fmt, n_used, w, hidden)
+        }
+    }
+
+    /// Core of the all-experts-per-launch chain: expert `kx` reads its slab at
+    /// `pool + slots[kx] * stride` (a VRAM-cache slot, or the expert id itself
+    /// when the whole 3D expert tensor is resident).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_experts_fused_raw(&self, gate_pool: &CudaSlice<u8>, up_pool: &CudaSlice<u8>,
+                                 down_pool: &CudaSlice<u8>, gs: u64, us: u64, ds: u64,
+                                 slots: &CudaSlice<i32>, inter: &mut CudaSlice<f32>,
+                                 q8: &mut CudaSlice<u8>, out: &mut CudaSlice<f32>,
+                                 n_ff: usize, cols: usize, hidden_dim: usize, down_fmt: FfnFormat,
+                                 n_used: usize, w: &CudaSlice<f32>,
+                                 hidden: &mut CudaSlice<f32>) -> Result<()> {
         let module = self.ctx.get_module("gemv_q4k_mmvq")
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let qmod = self.ctx.get_module("quantize_q8_1")
@@ -11393,14 +11472,13 @@ impl LlamaGpuModel {
         let be = |n: &'static str| move |e: cudarc::driver::DriverError|
             InfernixError::BackendError(format!("{n}: {e}"));
         let act = unsafe { &*self.q8_1_act_buf.get() };
-        let (gs, us, ds) = (cache.g_stride as u64, cache.u_stride as u64, cache.d_stride as u64);
 
         let f = module.load_function("moe_gate_up_silu_q4k_ids")
             .map_err(|e| InfernixError::BackendError(format!("moe_gate_up_silu_q4k_ids: {e}")))?;
         unsafe {
             self.ctx.stream.launch_builder(&f)
-                .arg(&cache.gate.buf).arg(&cache.up.buf).arg(act).arg(&cache.slot_ids)
-                .arg(&gs).arg(&us).arg(&mut cache.mx_inter)
+                .arg(gate_pool).arg(up_pool).arg(act).arg(slots)
+                .arg(&gs).arg(&us).arg(&mut *inter)
                 .arg(&(n_ff as i32)).arg(&((cols / 256) as i32))
                 .launch(LaunchConfig { grid_dim: (n_ff as u32, n_used as u32, 1),
                                        block_dim: (32, 2, 1), shared_mem_bytes: 0 })
@@ -11411,7 +11489,7 @@ impl LlamaGpuModel {
         let total = n_used * n_ff;
         unsafe {
             self.ctx.stream.launch_builder(&f)
-                .arg(&cache.mx_inter).arg(&mut cache.mx_q8)
+                .arg(&*inter).arg(&mut *q8)
                 .arg(&(total as i32)).arg(&0u64)
                 .launch(LaunchConfig { grid_dim: ((total / 32) as u32, 1, 1),
                                        block_dim: (32, 1, 1), shared_mem_bytes: 0 })
@@ -11423,8 +11501,8 @@ impl LlamaGpuModel {
         let vy_stride = ((n_ff / 32) * 36) as i32;
         unsafe {
             self.ctx.stream.launch_builder(&f)
-                .arg(&cache.down.buf).arg(&cache.mx_q8).arg(&cache.slot_ids)
-                .arg(&ds).arg(&mut cache.mx_out)
+                .arg(down_pool).arg(&*q8).arg(slots)
+                .arg(&ds).arg(&mut *out)
                 .arg(&(hidden_dim as i32)).arg(&((n_ff / 256) as i32)).arg(&vy_stride)
                 .launch(LaunchConfig { grid_dim: (hidden_dim as u32, n_used as u32, 1),
                                        block_dim: (32, 2, 1), shared_mem_bytes: 0 })
@@ -11434,7 +11512,7 @@ impl LlamaGpuModel {
             .map_err(|e| InfernixError::BackendError(format!("moe_weighted_sum_add_f32: {e}")))?;
         unsafe {
             self.ctx.stream.launch_builder(&f)
-                .arg(hidden).arg(&cache.mx_out).arg(w).arg(&cache.slot_ids)
+                .arg(hidden).arg(&*out).arg(w).arg(slots)
                 .arg(&(n_used as i32)).arg(&(hidden_dim as i32))
                 .launch(LaunchConfig { grid_dim: (((hidden_dim + 255) / 256) as u32, 1, 1),
                                        block_dim: (256, 1, 1), shared_mem_bytes: 0 })
@@ -16811,7 +16889,11 @@ impl LlamaGpuModel {
 
             let d = match &layer.ffn {
                 FfnKind::Dense(d) => d,
-                // MoE (GPU or CPU-offloaded) routes per token; no batched form yet.
+                // VRAM-resident MoE: grouped-expert tensor-core prefill, when
+                // that path is built (its projections then never touch the
+                // dp4a N-column kernels checked below).
+                FfnKind::Moe(m) if Self::prefill_moe_ok(m)
+                    && self.prefill_batch.as_ref().map_or(false, |pb| pb.gemm && pb.moe.is_some()) => continue,
                 _ => return Some(format!("layer {li}: MoE FFN")),
             };
             if d.gate.rows != d.up.rows || d.gate.cols != hidden || d.up.cols != hidden
@@ -16862,6 +16944,7 @@ impl LlamaGpuModel {
                 && match &l.ffn {
                     FfnKind::Dense(d) => ok(d.gate.fmt, d.gate.cols) && ok(d.up.fmt, d.up.cols)
                         && ok(d.down.fmt, d.down.cols),
+                    FfnKind::Moe(m) => Self::prefill_moe_ok(m),
                     _ => false,
                 }
         })
@@ -16893,6 +16976,117 @@ impl LlamaGpuModel {
                 .arg(&(accumulate as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill gemm {what}: {e}")))
+    }
+
+    /// A VRAM-resident MoE layer the grouped-expert prefill can run.
+    fn prefill_moe_ok(m: &MoeFfn) -> bool {
+        Self::prefill_q8_ok(m.gate.fmt, m.gate.cols) && Self::prefill_q8_ok(m.up.fmt, m.up.cols)
+            && Self::prefill_q8_ok(m.down.fmt, m.down.cols)
+            && m.gate.rows == m.up.rows && m.down.cols == m.gate.rows
+            && m.n_expert_used > 0 && m.n_expert_used <= 16 && m.n_expert <= 1024
+    }
+
+    /// Grouped int8 GEMM over expert tiles (see `prefill_gemm_q8mma_grouped`).
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_gemm_q8_grouped(&self, w: &QWeight3D, xq: &CudaSlice<u8>, x_index: Option<&CudaSlice<i32>>,
+                               mo: &PrefillMoe, n_tiles: usize, y: &mut CudaSlice<f32>,
+                               what: &str) -> Result<()> {
+        let code = prefill_gemm_fmt(w.fmt).ok_or_else(|| InfernixError::BackendError(
+            format!("grouped gemm {what}: {:?}", w.fmt)))?;
+        let row_bytes = (w.cols / weights_per_block(w.fmt)) * ffn_block_bytes(w.fmt);
+        let module = self.ctx.get_module("prefill")
+            .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+        let f = module.load_function("prefill_gemm_q8mma_grouped")
+            .map_err(|e| InfernixError::BackendError(format!("prefill_gemm_q8mma_grouped: {e}")))?;
+        let null = 0u64;
+        unsafe {
+            let mut b = self.ctx.stream.launch_builder(&f);
+            b.arg(y).arg(xq).arg(&w.buf);
+            match x_index { Some(ix) => { b.arg(ix); } None => { b.arg(&null); } }
+            b.arg(&mo.tile_slot).arg(&mo.tile_p0).arg(&mo.tile_np).arg(&w.expert_stride)
+                .arg(&(w.rows as i32)).arg(&(w.cols as i32)).arg(&(row_bytes as i32))
+                .arg(&code).arg(&(w.rows as i32)).arg(&0i32)
+                .launch(LaunchConfig { grid_dim: (((w.rows + 63) / 64) as u32, n_tiles as u32, 1),
+                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("grouped gemm {what}: {e}")))
+    }
+
+    /// Routed-MoE FFN for a prefill chunk: router GEMM + batched top-k, the
+    /// (token, slot) pairs grouped by expert on the host (one small readback
+    /// per layer), grouped gate/up GEMMs, SwiGLU, grouped down GEMM, and a
+    /// deterministic weighted combine into the residual. Every expert's
+    /// weights are read once per chunk instead of once per token that uses it.
+    fn prefill_moe(&self, m: &MoeFfn, pb: &mut PrefillBatch, n: usize) -> Result<()> {
+        let hidden = pb.hidden_dim;
+        let mo = pb.moe.as_mut().ok_or_else(|| InfernixError::BackendError(
+            "prefill moe scratch missing".into()))?;
+        let k = m.n_expert_used;
+        let (e, ff) = (m.n_expert, m.gate.rows);
+        // [1] Router logits for every column (f32 weights → f16 tensor-core GEMM).
+        let gi: &CudaSlice<u8> = unsafe { &*(&m.gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        self.prefill_gemm(gi, e, hidden, FfnFormat::F32, &pb.ffn, &mut mo.logits, n, e, false, "router")?;
+        // [2] Top-k per column, on device.
+        self.gpu_moe_topk_batch(&mo.logits, &mut mo.ids, &mut mo.w, e, k, n)?;
+        // [3] Group (token, slot) pairs by expert on the host.
+        self.ctx.memcpy_dtoh_i32(&mo.ids, &mut mo.ids_host).map_err(InfernixError::BackendError)?;
+        let ids = &mo.ids_host[..n * k];
+        let mut count = vec![0usize; e];
+        for &x in ids { if x >= 0 && (x as usize) < e { count[x as usize] += 1; } else {
+            return Err(InfernixError::BackendError(format!("prefill moe: expert id {x} out of range"))); } }
+        let mut start = vec![0usize; e + 1];
+        for i in 0..e { start[i + 1] = start[i] + count[i]; }
+        let mut fill = start.clone();
+        let mut pair_tok = vec![0i32; n * k];
+        let mut tok_pairs = vec![0i32; mo.ids_host.len()];
+        for (j, &x) in ids.iter().enumerate() {
+            let p = fill[x as usize]; fill[x as usize] += 1;
+            pair_tok[p] = (j / k) as i32;
+            tok_pairs[j] = p as i32;
+        }
+        let (mut ts, mut tp, mut tn) = (Vec::new(), Vec::new(), Vec::new());
+        for ex in 0..e {
+            let mut p = start[ex];
+            while p < start[ex + 1] {
+                let c = (start[ex + 1] - p).min(64);
+                ts.push(ex as i32); tp.push(p as i32); tn.push(c as i32);
+                p += c;
+            }
+        }
+        let nt = ts.len();
+        let up = |dst: &mut CudaSlice<i32>, src: &[i32]| -> Result<()> {
+            let mut v = vec![0i32; dst.len()];
+            v[..src.len()].copy_from_slice(src);
+            self.ctx.memcpy_htod_i32(&v, dst).map_err(InfernixError::BackendError)
+        };
+        up(&mut mo.pair_tok, &pair_tok)?;
+        up(&mut mo.tok_pairs, &tok_pairs[..n * k])?;
+        up(&mut mo.tile_slot, &ts)?; up(&mut mo.tile_p0, &tp)?; up(&mut mo.tile_np, &tn)?;
+        // [4] gate / up over pairs (token rows gathered from the Q8_1 input).
+        self.prefill_quantize(&pb.ffn, &mut pb.xq, n, hidden)?;
+        let mo_ptr = mo as *mut PrefillMoe;
+        unsafe {
+            let mo = &mut *mo_ptr;
+            self.prefill_gemm_q8_grouped(&m.gate, &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.g, "moe_gate")?;
+            self.prefill_gemm_q8_grouped(&m.up, &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.u, "moe_up")?;
+            let p = n * k;
+            self.gpu_silu_mul_n(&mut mo.g, &*(&mo.u as *const CudaSlice<f32>), p * ff)?;
+            // [5] down over pairs (each pair's own intermediate row).
+            self.prefill_quantize(&*(&mo.g as *const CudaSlice<f32>), &mut mo.gq, p, ff)?;
+            self.prefill_gemm_q8_grouped(&m.down, &*(&mo.gq as *const CudaSlice<u8>), None, &*mo_ptr, nt,
+                                         &mut mo.d, "moe_down")?;
+            // [6] hidden[t] += sum_kx w[t,kx] * d[pair(t,kx)].
+            let module = self.ctx.get_module("prefill")
+                .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+            let f = module.load_function("moe_combine_pairs_f32")
+                .map_err(|e| InfernixError::BackendError(format!("moe_combine_pairs_f32: {e}")))?;
+            let tot = (n * hidden) as u32;
+            self.ctx.stream.launch_builder(&f)
+                .arg(&mut pb.hidden).arg(&mo.d).arg(&mo.w).arg(&mo.tok_pairs)
+                .arg(&(k as i32)).arg(&(hidden as i32)).arg(&(n as i32))
+                .launch(LaunchConfig { grid_dim: ((tot + 255) / 256, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("moe_combine_pairs: {e}")))?;
+        }
+        Ok(())
     }
 
     /// The int8 tensor-core GEMM handles this weight (needs a whole number of
@@ -17078,12 +17272,35 @@ impl LlamaGpuModel {
         let q_rows = self.spec.num_heads * self.spec.head_dim;
         let kv_rows = self.kv_dim;
         let inter = self.max_dense_inter();
-        if inter == 0 {
+        let moe_dims = self.layers.iter().filter_map(|l| match &l.ffn {
+            FfnKind::Moe(m) => Some((m.n_expert, m.n_expert_used, m.gate.rows)), _ => None })
+            .fold(None, |acc: Option<(usize, usize, usize)>, (e, k, f)| Some(match acc {
+                None => (e, k, f), Some((a, b, c)) => (a.max(e), b.max(k), c.max(f)) }));
+        if inter == 0 && moe_dims.is_none() {
             return Err(InfernixError::BackendError(
-                "prefill batch: model has no dense FFN layer".into()));
+                "prefill batch: model has no dense or MoE FFN layer".into()));
         }
+        let inter = inter.max(1);
         let ctx = &self.ctx;
         let a = |len: usize| ctx.alloc_f32(len).map_err(InfernixError::BackendError);
+        let moe = match moe_dims {
+            Some((e, k, ff)) if gemm => {
+                let p = n * k;
+                let ai = |len: usize| ctx.alloc_i32(len).map_err(InfernixError::BackendError);
+                let tiles = p / 64 + e + 1;
+                Some(PrefillMoe {
+                    k,
+                    logits: a(n * e)?, ids: ai(n * k)?, w: a(n * k)?,
+                    pair_tok: ai(p)?, tok_pairs: ai(p)?,
+                    tile_slot: ai(tiles)?, tile_p0: ai(tiles)?, tile_np: ai(tiles)?,
+                    g: a(p * ff)?, u: a(p * ff)?,
+                    gq: ctx.alloc_u8(p * (ff / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
+                    d: a(p * hidden_dim)?,
+                    ids_host: vec![0i32; n * k],
+                })
+            }
+            _ => None,
+        };
         let pb = PrefillBatch {
             max_n: n, hidden_dim, q_rows, kv_rows, inter,
             hidden: a(n * hidden_dim)?,
@@ -17100,6 +17317,7 @@ impl LlamaGpuModel {
             pos:    ctx.alloc_i32(n).map_err(InfernixError::BackendError)?,
             xq: ctx.alloc_u8(if gemm { n * (hidden_dim.max(q_rows).max(inter) / 32 + 1) * 36 } else { 1 })
                 .map_err(InfernixError::BackendError)?,
+            moe,
             gemm,
             bt_identity: if gemm {
                 let ident: Vec<i32> = (0..self.max_seq_len as i32).collect();
@@ -17380,6 +17598,10 @@ impl LlamaGpuModel {
 
                 let d = match &layer.ffn {
                     FfnKind::Dense(d) => d,
+                    FfnKind::Moe(m) if gemm => {
+                        self.prefill_moe(m, pb, n)?;
+                        continue;
+                    }
                     _ => return Err(InfernixError::BackendError(format!(
                         "layer {layer_idx}: non-dense FFN reached the batched prefill path \
                          (prefill_batched_eligible should have rejected this model)"))),

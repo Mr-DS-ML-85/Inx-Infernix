@@ -1547,6 +1547,224 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
             }
 }
 
+extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
+    float* __restrict__ Y, const unsigned char* __restrict__ Xq,
+    const unsigned char* __restrict__ pool, const int* __restrict__ x_index,
+    const int* __restrict__ tile_slot, const int* __restrict__ tile_p0,
+    const int* __restrict__ tile_np, unsigned long long expert_stride,
+    int rows, int cols, int row_bytes, int fmt, int y_stride, int accumulate
+) {
+    __shared__ __align__(16) signed char Wq[64 * MQ_LD];
+    __shared__ __align__(16) signed char Xs[64 * MQ_LD];
+    __shared__ float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
+    __shared__ float Xd[64][MQ_SB], Xsum[64][MQ_SB];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    // Grouped (MoE prefill): tile blockIdx.y is one expert's run of n <= 64
+    // (token, slot) pairs starting at pair p0. Activation row r of the tile is
+    // Xq row x_index[p0 + r] (identity when x_index is null); output rows are
+    // pair-major. The weights are that expert's slab: pool + slot * stride.
+    const int m_blk = blockIdx.x * 64, n_blk = 0;
+    const int p0 = tile_p0[blockIdx.y], n = tile_np[blockIdx.y];
+    const unsigned char* __restrict__ W = pool + (size_t)tile_slot[blockIdx.y] * expert_stride;
+    const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const int xrow_bytes = (cols / 32) * 36;
+    const bool q6 = (fmt == 4);
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f;
+
+    for (int k0 = 0; k0 < cols; k0 += MQ_BK) {
+        // Activations: 64 tokens x MQ_SB Q8_1 blocks.
+        for (int i = tid; i < 64 * MQ_SB; i += 128) {
+            int r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
+            unsigned int* dst = (unsigned int*)&Xs[r * MQ_LD + sb * 32];
+            if (tok < n) {
+                const unsigned char* blk = Xq + (size_t)(x_index ? x_index[p0 + tok] : p0 + tok) * xrow_bytes + (size_t)(k0 / 32 + sb) * 36;
+                const unsigned int* src = (const unsigned int*)blk;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) dst[j] = src[j];
+                Xd[r][sb] = pg_ld_h(blk + 32);
+                Xsum[r][sb] = pg_ld_h(blk + 34);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) dst[j] = 0u;
+                Xd[r][sb] = 0.0f; Xsum[r][sb] = 0.0f;
+            }
+        }
+        // Weights: 64 rows x MQ_SB sub-blocks, unpacked to int8 + scales.
+        if (fmt == 3) {
+          // Q4_K fast path: one task = (row, sub-block pair). The pair shares
+          // 32 contiguous, 16-byte-aligned quant bytes (low nibbles = first
+          // sub-block, high = second): two 16-byte loads, and the int8 lanes
+          // fall out four at a time as w & 0x0F0F0F0F / (w >> 4) & 0x0F0F0F0F.
+          for (int i = tid; i < 64 * (MQ_SB / 2); i += 128) {
+            int r = i / (MQ_SB / 2), pr = i % (MQ_SB / 2), row = m_blk + r;
+            int k = k0 + pr * 64;
+            unsigned int* dlo = (unsigned int*)&Wq[r * MQ_LD + pr * 64];
+            unsigned int* dhi = dlo + 8;
+            if (row < rows) {
+                const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(k / 256) * 144;
+                int sub = (k % 256) / 32;                      // even
+                const uint4* qv = (const uint4*)(b + 16 + 32 * (sub / 2));
+                uint4 v0 = qv[0], v1 = qv[1];
+                unsigned int w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    dlo[j] = w[j] & 0x0F0F0F0Fu;
+                    dhi[j] = (w[j] >> 4) & 0x0F0F0F0Fu;
+                }
+                float d = pg_ld_h(b), dmin = pg_ld_h(b + 2);
+                const unsigned char* scb = b + 4;
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    int sb2 = sub + h, s, m;
+                    if (sb2 < 4) { s = scb[sb2] & 63; m = scb[sb2 + 4] & 63; }
+                    else {
+                        s = (scb[sb2 + 4] & 0xF) | ((scb[sb2 - 4] >> 6) << 4);
+                        m = (scb[sb2 + 4] >> 4)  | ((scb[sb2]     >> 6) << 4);
+                    }
+                    Ws[r][2 * pr + h][0] = d * (float)s;
+                    Ws[r][2 * pr + h][1] = d * (float)s;
+                    Wm[r][2 * pr + h] = dmin * (float)m;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) { dlo[j] = 0u; dhi[j] = 0u; }
+                Ws[r][2 * pr][0] = Ws[r][2 * pr][1] = Ws[r][2 * pr + 1][0] = Ws[r][2 * pr + 1][1] = 0.0f;
+                Wm[r][2 * pr] = Wm[r][2 * pr + 1] = 0.0f;
+            }
+          }
+        } else
+        for (int i = tid; i < 64 * MQ_SB; i += 128) {
+            int r = i / MQ_SB, sb = i % MQ_SB, row = m_blk + r;
+            signed char q[32]; float sc[2] = {0.0f, 0.0f}, mn = 0.0f;
+            if (row < rows) {
+                mq_unpack32(fmt, W + (size_t)row * row_bytes, k0 + sb * 32, q, sc, &mn);
+                if (!q6) sc[1] = sc[0];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 32; j++) q[j] = 0;
+            }
+            unsigned int* dst = (unsigned int*)&Wq[r * MQ_LD + sb * 32];
+            #pragma unroll
+            for (int j = 0; j < 8; j++)
+                dst[j] = (unsigned int)(unsigned char)q[4 * j]
+                       | ((unsigned int)(unsigned char)q[4 * j + 1] << 8)
+                       | ((unsigned int)(unsigned char)q[4 * j + 2] << 16)
+                       | ((unsigned int)(unsigned char)q[4 * j + 3] << 24);
+            Ws[r][sb][0] = sc[0]; Ws[r][sb][1] = sc[1]; Wm[r][sb] = mn;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int sb = 0; sb < MQ_SB; sb++) {
+            const int kk = sb * 32;
+            unsigned int a[2][4], b[4][2];
+            // This lane's scales for the sub-block: 4 rows (2 m-tiles x g/g+8)
+            // and 8 tokens (4 n-tiles x 2t/2t+1), hoisted out of the MAC loop.
+            float ws0[2][2], ws1[2][2], wmn[2][2], xd[4][2], xs[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int hh = 0; hh < 2; hh++) {
+                    int row = wm + mi * 16 + g + hh * 8;
+                    ws0[mi][hh] = Ws[row][sb][0]; ws1[mi][hh] = Ws[row][sb][1]; wmn[mi][hh] = Wm[row][sb];
+                }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    int tok = wn + ni * 8 + 2 * t + e;
+                    xd[ni][e] = Xd[tok][sb]; xs[ni][e] = Xsum[tok][sb];
+                }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                int r0 = wm + mi * 16 + g;
+                a[mi][0] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 4 * t];
+                a[mi][1] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 4 * t];
+                a[mi][2] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 16 + 4 * t];
+                a[mi][3] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 16 + 4 * t];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++) {
+                int c0 = wn + ni * 8 + g;
+                b[ni][0] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 4 * t];
+                b[ni][1] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 16 + 4 * t];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) {
+                    if (!q6) {
+                        int c[4] = {0, 0, 0, 0};
+                        mq_mma(c, a[mi], b[ni]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1, e = r & 1;
+                            acc[mi][ni][r] += ws0[mi][hh] * xd[ni][e] * (float)c[r]
+                                            - wmn[mi][hh] * xs[ni][e];
+                        }
+                    } else {
+                        // Two k16 halves with separate weight scales: zero the
+                        // other half of A so one k32 mma yields each half's dot.
+                        unsigned int alo[4] = {a[mi][0], a[mi][1], 0u, 0u};
+                        unsigned int ahi[4] = {0u, 0u, a[mi][2], a[mi][3]};
+                        int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
+                        mq_mma(cl, alo, b[ni]);
+                        mq_mma(ch, ahi, b[ni]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1, e = r & 1;
+                            acc[mi][ni][r] += xd[ni][e] *
+                                (ws0[mi][hh] * (float)cl[r] + ws1[mi][hh] * (float)ch[r]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ni++)
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int row = m_blk + wm + mi * 16 + g + (r >> 1) * 8;
+                int tok = n_blk + wn + ni * 8 + 2 * t + (r & 1);
+                if (row < rows && tok < n) {
+                    float* o = Y + (size_t)(p0 + tok) * y_stride + row;
+                    *o = accumulate ? (*o + acc[mi][ni][r]) : acc[mi][ni][r];
+                }
+            }
+}
+
+// MoE prefill combine: hidden[t][i] += sum_k w[t*k+kx] * eout[pair(t,kx)][i],
+// pair(t,kx) = tok_pairs[t*k+kx]. Deterministic (fixed kx order, no atomics);
+// a non-finite contribution is dropped, as in moe_scale_accum_f32.
+extern "C" __global__ void moe_combine_pairs_f32(
+    float* __restrict__ hidden, const float* __restrict__ eout, const float* __restrict__ w,
+    const int* __restrict__ tok_pairs, int k, int dim, int n
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)n * dim) return;
+    const int t = (int)(idx / dim), i = (int)(idx % dim);
+    float acc = 0.0f;
+    for (int kx = 0; kx < k; kx++) {
+        const float a = w[t * k + kx] * eout[(long long)tok_pairs[t * k + kx] * dim + i];
+        acc += isfinite(a) ? a : 0.0f;
+    }
+    hidden[idx] += acc;
+}
+
 // ── Column-batched position-dependent ops (grid.y = column) ──
 // Same arithmetic as the single-token rope / rope_longrope / store kernels;
 // `has_ff` selects the per-pair frequency divisors, `has_bt` the paged map.
