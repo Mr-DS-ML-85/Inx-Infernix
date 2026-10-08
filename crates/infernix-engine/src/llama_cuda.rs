@@ -1791,6 +1791,10 @@ struct PrefillBatch {
     /// Tensor-core GEMM + column-batched attention chain is live. Off: the
     /// dp4a N-column projections and per-column attention loop.
     gemm: bool,
+    /// Q8_1 encoding of the current GEMM input (`max_n` rows of up to the
+    /// widest projection input), shared by every int8-GEMM projection that
+    /// reads that input.
+    xq: CudaSlice<u8>,
     /// Identity block table (block size 1) so the paged attention entry point
     /// can serve the contiguous cache: every column of the chunk reads the
     /// same sequence at its own position in ONE launch. Empty unless `gemm`.
@@ -4090,6 +4094,13 @@ impl LlamaGpuModel {
     pub fn from_gguf(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
         let mut m = Self::from_gguf_inner(gguf, device_ordinal)?;
         m.maybe_enable_paged_kv();
+        // Build the prefill scratch (and NVRTC-compile the prefill kernels)
+        // at load, so the first request's time-to-first-token does not pay
+        // for it. Paging must already be decided: the batch picks its block
+        // table from it.
+        if m.prefill_batched_eligible() {
+            m.ensure_prefill_batch()?;
+        }
         Ok(m)
     }
 
@@ -16579,6 +16590,70 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill gemm {what}: {e}")))
     }
 
+    /// The int8 tensor-core GEMM handles this weight (needs a whole number of
+    /// 128-wide K tiles).
+    fn prefill_q8_ok(fmt: FfnFormat, cols: usize) -> bool {
+        matches!(fmt, FfnFormat::Q8_0 | FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q6_K)
+            && cols % 128 == 0
+    }
+
+    /// Quantize `n` rows of `dim` f32 activations into `xq` as Q8_1 (row r at
+    /// byte r*(dim/32)*36) — the input of `prefill_gemm_q8`.
+    fn prefill_quantize(&self, x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, n: usize, dim: usize) -> Result<()> {
+        let module = self.ctx.get_module("quantize_q8_1")
+            .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
+        let f = module.load_function("quantize_q8_1_f32_blocks")
+            .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_f32_blocks: {e}")))?;
+        let total = n * dim;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(x).arg(xq).arg(&(total as i32)).arg(&0u64)
+                .launch(LaunchConfig { grid_dim: ((total / 32) as u32, 1, 1),
+                                       block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill quantize: {e}")))
+    }
+
+    /// int8 tensor-core GEMM over a Q8_1 input (see `prefill_gemm_q8mma`).
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_gemm_q8(&self, w: &CudaSlice<u8>, rows: usize, cols: usize, fmt: FfnFormat,
+                       xq: &CudaSlice<u8>, y: &mut CudaSlice<f32>, n: usize,
+                       y_stride: usize, accumulate: bool, what: &str) -> Result<()> {
+        let code = prefill_gemm_fmt(fmt).ok_or_else(|| InfernixError::BackendError(
+            format!("prefill q8 gemm {what}: no unpacker for {fmt:?}")))?;
+        let row_bytes = (cols / weights_per_block(fmt)) * ffn_block_bytes(fmt);
+        let module = self.ctx.get_module("prefill")
+            .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+        let func = module.load_function("prefill_gemm_q8mma")
+            .map_err(|e| InfernixError::BackendError(format!("prefill_gemm_q8mma: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(y).arg(xq).arg(w)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
+                .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
+                .arg(&(accumulate as i32))
+                .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, ((n + 63) / 64) as u32, 1),
+                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
+    }
+
+    /// Projection for the prefill chunk: int8 tensor cores when the weight
+    /// format allows (input quantized once per `xq_ready` epoch), else f16.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_proj(&self, w: &CudaSlice<u8>, rows: usize, cols: usize, fmt: FfnFormat,
+                    x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, xq_ready: &mut bool,
+                    y: &mut CudaSlice<f32>, n: usize, y_stride: usize, accumulate: bool,
+                    what: &str) -> Result<()> {
+        if Self::prefill_q8_ok(fmt, cols) {
+            if !*xq_ready {
+                self.prefill_quantize(x, xq, n, cols)?;
+                *xq_ready = true;
+            }
+            self.prefill_gemm_q8(w, rows, cols, fmt, xq, y, n, y_stride, accumulate, what)
+        } else {
+            self.prefill_gemm(w, rows, cols, fmt, x, y, n, y_stride, accumulate, what)
+        }
+    }
+
     /// `x[c*len + i] += b[i]` over `n` columns in one launch.
     fn prefill_add_bias_n(&self, x: &mut CudaSlice<f32>, b: &CudaSlice<f32>,
                           len: usize, n: usize) -> Result<()> {
@@ -16718,6 +16793,8 @@ impl LlamaGpuModel {
             up:     a(n * inter)?,
             down:   a(n * hidden_dim)?,
             pos:    ctx.alloc_i32(n).map_err(InfernixError::BackendError)?,
+            xq: ctx.alloc_u8(if gemm { n * (hidden_dim.max(q_rows).max(inter) / 32 + 1) * 36 } else { 1 })
+                .map_err(InfernixError::BackendError)?,
             gemm,
             bt_identity: if gemm {
                 let ident: Vec<i32> = (0..self.max_seq_len as i32).collect();
@@ -16854,12 +16931,14 @@ impl LlamaGpuModel {
                 // [2] Quantize the n norm columns ONCE; all three projections
                 // read the same Q8_1 scratch at stride (hidden/32)*36.
                 if gemm {
-                    self.prefill_gemm(&layer.q_proj, layer.q_rows, layer.q_cols, layer.q_fmt,
-                                      &pb.norm, &mut pb.q, n, layer.q_rows, false, "q_proj")?;
-                    self.prefill_gemm(&layer.k_proj, layer.k_rows, layer.k_cols, layer.k_fmt,
-                                      &pb.norm, &mut pb.k, n, layer.k_rows, false, "k_proj")?;
-                    self.prefill_gemm(&layer.v_proj, layer.v_rows, layer.v_cols, layer.v_fmt,
-                                      &pb.norm, &mut pb.v, n, layer.v_rows, false, "v_proj")?;
+                    // One Q8_1 encoding of the norm columns feeds all three.
+                    let mut rdy = false;
+                    self.prefill_proj(&layer.q_proj, layer.q_rows, layer.q_cols, layer.q_fmt,
+                                      &pb.norm, &mut pb.xq, &mut rdy, &mut pb.q, n, layer.q_rows, false, "q_proj")?;
+                    self.prefill_proj(&layer.k_proj, layer.k_rows, layer.k_cols, layer.k_fmt,
+                                      &pb.norm, &mut pb.xq, &mut rdy, &mut pb.k, n, layer.k_rows, false, "k_proj")?;
+                    self.prefill_proj(&layer.v_proj, layer.v_rows, layer.v_cols, layer.v_fmt,
+                                      &pb.norm, &mut pb.xq, &mut rdy, &mut pb.v, n, layer.v_rows, false, "v_proj")?;
                 } else {
                 self.gpu_quantize_q8_1(&pb.norm, n * hidden_dim)?;
                 let stride_h = ((hidden_dim / 32) * 36) as u64;
@@ -16970,8 +17049,9 @@ impl LlamaGpuModel {
 
                 // [7] O-projection, batched again.
                 if gemm {
-                    self.prefill_gemm(&layer.o_proj, layer.o_rows, layer.o_cols, layer.o_fmt,
-                                      &pb.attn, &mut pb.o, n, layer.o_rows, false, "o_proj")?;
+                    let mut rdy = false;
+                    self.prefill_proj(&layer.o_proj, layer.o_rows, layer.o_cols, layer.o_fmt,
+                                      &pb.attn, &mut pb.xq, &mut rdy, &mut pb.o, n, layer.o_rows, false, "o_proj")?;
                 } else {
                 self.gpu_quantize_q8_1(&pb.attn, n * layer.o_cols)?;
                 let stride_o = ((layer.o_cols / 32) * 36) as u64;
@@ -17003,14 +17083,16 @@ impl LlamaGpuModel {
 
                 if gemm {
                     // [9] gate + up on tensor cores, then silu*mul.
-                    self.prefill_gemm(&d.gate.buf, d.gate.rows, d.gate.cols, d.gate.fmt,
-                                      &pb.ffn, &mut pb.gate, n, inter, false, "gate_proj")?;
-                    self.prefill_gemm(&d.up.buf, d.up.rows, d.up.cols, d.up.fmt,
-                                      &pb.ffn, &mut pb.up, n, inter, false, "up_proj")?;
+                    let mut rdy = false;
+                    self.prefill_proj(&d.gate.buf, d.gate.rows, d.gate.cols, d.gate.fmt,
+                                      &pb.ffn, &mut pb.xq, &mut rdy, &mut pb.gate, n, inter, false, "gate_proj")?;
+                    self.prefill_proj(&d.up.buf, d.up.rows, d.up.cols, d.up.fmt,
+                                      &pb.ffn, &mut pb.xq, &mut rdy, &mut pb.up, n, inter, false, "up_proj")?;
                     self.gpu_silu_mul_n(&mut pb.gate, &pb.up, n * inter)?;
                     // [10] down projection accumulated straight into the residual.
-                    self.prefill_gemm(&d.down.buf, d.down.rows, d.down.cols, d.down.fmt,
-                                      &pb.gate, &mut pb.hidden, n, hidden_dim, true, "down_proj")?;
+                    let mut rdy = false;
+                    self.prefill_proj(&d.down.buf, d.down.rows, d.down.cols, d.down.fmt,
+                                      &pb.gate, &mut pb.xq, &mut rdy, &mut pb.hidden, n, hidden_dim, true, "down_proj")?;
                 } else {
                 // [9] gate + up + silu*mul. One quantize feeds both GEMMs.
                 self.gpu_quantize_q8_1(&pb.ffn, n * hidden_dim)?;
