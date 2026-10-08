@@ -1085,6 +1085,517 @@ extern "C" __global__ void rope_f32(
 }
 "#;
 
+/// **Prefill kernels** — tensor-core GEMM over quantized weights plus the
+/// column-batched RoPE / KV-store / bias launches that let a whole prompt chunk
+/// move through a layer in a fixed number of launches.
+///
+/// `prefill_gemm_f16mma`: `Y[n][rows] (+)= X[n][cols] · W[rows][cols]ᵀ` with W in
+/// its GGUF block format. Each 64×64 weight tile is dequantized ONCE into
+/// shared memory (f16) and reused by 64 prompt tokens through
+/// `mma.sync.m16n8k16` (f16 in, f32 accumulate) — the same idea as llama.cpp's
+/// MMQ / vLLM's Marlin (weight tile reuse across the token dimension), written
+/// independently. Decode keeps its dp4a GEMVs: at one token the weight read is
+/// the whole cost and a tile has nothing to be reused by.
+///
+/// Format codes: 0=F32, 1=Q8_0, 2=Q5_0, 3=Q4_K, 4=Q6_K. Requires sm_80+
+/// (m16n8k16); on older parts the module fails to compile and prefill keeps
+/// the dp4a N-column path.
+#[cfg(feature = "cuda")]
+pub const PREFILL_KERNEL: &str = r#"
+#define PG_BM 64
+#define PG_BN 64
+#define PG_BK 64
+#define PG_LDS (PG_BK + 8)
+
+__device__ __forceinline__ float pg_h2f(unsigned short h) {
+    float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f;
+}
+__device__ __forceinline__ unsigned short pg_f2h(float f) {
+    unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h;
+}
+__device__ __forceinline__ unsigned int pg_pack(float a, float b) {
+    return (unsigned int)pg_f2h(a) | ((unsigned int)pg_f2h(b) << 16);
+}
+__device__ __forceinline__ float pg_ld_h(const unsigned char* p) {
+    return pg_h2f((unsigned short)p[0] | ((unsigned short)p[1] << 8));
+}
+
+// Dequantize the 32 consecutive weights starting at column k0 (k0 % 32 == 0)
+// of one row. Block layouts follow the GGUF format definitions.
+__device__ __forceinline__ void pg_deq32(int fmt, const unsigned char* row, int k0, float* y) {
+    if (fmt == 0) {
+        const float* r = (const float*)row + k0;
+        #pragma unroll
+        for (int j = 0; j < 32; j++) y[j] = r[j];
+    } else if (fmt == 1) {                       // Q8_0: d(f16) + 32 x int8
+        const unsigned char* b = row + (k0 / 32) * 34;
+        float d = pg_ld_h(b);
+        #pragma unroll
+        for (int j = 0; j < 32; j++) y[j] = d * (float)(signed char)b[2 + j];
+    } else if (fmt == 2) {                       // Q5_0: d + qh(u32) + 16 nibble bytes
+        const unsigned char* b = row + (k0 / 32) * 22;
+        float d = pg_ld_h(b);
+        unsigned int qh = (unsigned int)b[2] | ((unsigned int)b[3] << 8)
+                        | ((unsigned int)b[4] << 16) | ((unsigned int)b[5] << 24);
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int q = b[6 + j];
+            int x0 = (q & 0xF) | (((qh >> j) & 1) << 4);
+            int x1 = (q >> 4)  | (((qh >> (j + 16)) & 1) << 4);
+            y[j]      = d * (float)(x0 - 16);
+            y[j + 16] = d * (float)(x1 - 16);
+        }
+    } else if (fmt == 3) {                       // Q4_K: 144-byte superblock of 256
+        const unsigned char* b = row + (k0 / 256) * 144;
+        int sub = (k0 % 256) / 32;
+        float d = pg_ld_h(b), dmin = pg_ld_h(b + 2);
+        const unsigned char* sc = b + 4;
+        int s, m;
+        if (sub < 4) { s = sc[sub] & 63; m = sc[sub + 4] & 63; }
+        else {
+            s = (sc[sub + 4] & 0xF) | ((sc[sub - 4] >> 6) << 4);
+            m = (sc[sub + 4] >> 4)  | ((sc[sub]     >> 6) << 4);
+        }
+        float ds = d * (float)s, dm = dmin * (float)m;
+        const unsigned char* qs = b + 16 + 32 * (sub / 2);
+        int shift = (sub & 1) * 4;
+        #pragma unroll
+        for (int j = 0; j < 32; j++) y[j] = ds * (float)((qs[j] >> shift) & 0xF) - dm;
+    } else {                                     // Q6_K: 210-byte superblock of 256
+        const unsigned char* b = row + (k0 / 256) * 210;
+        int e = k0 % 256, h = e / 128, qq = (e % 128) / 32;
+        const unsigned char* ql = b + 64 * h;
+        const unsigned char* qh = b + 128 + 32 * h;
+        const signed char* sc = (const signed char*)(b + 192) + 8 * h;
+        float d = pg_ld_h(b + 208);
+        int lo_off = (qq & 1) * 32, lo_shift = (qq >> 1) * 4, hi_shift = qq * 2;
+        #pragma unroll
+        for (int l = 0; l < 32; l++) {
+            int q = ((ql[l + lo_off] >> lo_shift) & 0xF) | (((qh[l] >> hi_shift) & 3) << 4);
+            y[l] = d * (float)sc[l / 16 + 2 * qq] * (float)(q - 32);
+        }
+    }
+}
+
+__device__ __forceinline__ void pg_mma(float* c, const unsigned int* a, const unsigned int* b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Grid (ceil(rows/64), ceil(n/64)), block 128 (2x2 warps, 32x32 warp tiles).
+// Preconditions: cols % 64 == 0; X rows 16-byte aligned (cols % 4 == 0).
+extern "C" __global__ void __launch_bounds__(128) prefill_gemm_f16mma(
+    float* __restrict__ Y, const float* __restrict__ X,
+    const unsigned char* __restrict__ W,
+    int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate
+) {
+    __shared__ __align__(16) unsigned short Ws[PG_BM * PG_LDS];
+    __shared__ __align__(16) unsigned short Xs[PG_BN * PG_LDS];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int m_blk = blockIdx.x * PG_BM, n_blk = blockIdx.y * PG_BN;
+    const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int q = 0; q < 4; q++) acc[i][j][q] = 0.0f;
+
+    for (int k0 = 0; k0 < cols; k0 += PG_BK) {
+        // Activations: 64 tokens x 64 k, f32 -> f16.
+        for (int i = tid; i < PG_BN * (PG_BK / 4); i += 128) {
+            int r = i / (PG_BK / 4), c4 = (i % (PG_BK / 4)) * 4;
+            int tok = n_blk + r;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tok < n) v = *(const float4*)(X + (size_t)tok * cols + k0 + c4);
+            unsigned int* dst = (unsigned int*)&Xs[r * PG_LDS + c4];
+            dst[0] = pg_pack(v.x, v.y);
+            dst[1] = pg_pack(v.z, v.w);
+        }
+        // Weights: 64 rows x 64 k, one 32-wide group per thread.
+        {
+            int r = tid >> 1, half = tid & 1, row = m_blk + r;
+            float y[32];
+            if (row < rows) pg_deq32(fmt, W + (size_t)row * row_bytes, k0 + half * 32, y);
+            else {
+                #pragma unroll
+                for (int j = 0; j < 32; j++) y[j] = 0.0f;
+            }
+            unsigned int* dst = (unsigned int*)&Ws[r * PG_LDS + half * 32];
+            #pragma unroll
+            for (int j = 0; j < 16; j++) dst[j] = pg_pack(y[2 * j], y[2 * j + 1]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < PG_BK; kk += 16) {
+            unsigned int a[2][4], b[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                int r0 = wm + mi * 16 + g;
+                a[mi][0] = *(const unsigned int*)&Ws[r0 * PG_LDS + kk + 2 * t];
+                a[mi][1] = *(const unsigned int*)&Ws[(r0 + 8) * PG_LDS + kk + 2 * t];
+                a[mi][2] = *(const unsigned int*)&Ws[r0 * PG_LDS + kk + 8 + 2 * t];
+                a[mi][3] = *(const unsigned int*)&Ws[(r0 + 8) * PG_LDS + kk + 8 + 2 * t];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++) {
+                int c0 = wn + ni * 8 + g;
+                b[ni][0] = *(const unsigned int*)&Xs[c0 * PG_LDS + kk + 2 * t];
+                b[ni][1] = *(const unsigned int*)&Xs[c0 * PG_LDS + kk + 8 + 2 * t];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) pg_mma(acc[mi][ni], a[mi], b[ni]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ni++) {
+            int row0 = m_blk + wm + mi * 16 + g;
+            int col0 = n_blk + wn + ni * 8 + 2 * t;
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                int row = row0 + (q >> 1) * 8, tok = col0 + (q & 1);
+                if (row < rows && tok < n) {
+                    float* o = Y + (size_t)tok * y_stride + row;
+                    *o = accumulate ? (*o + acc[mi][ni][q]) : acc[mi][ni][q];
+                }
+            }
+        }
+    }
+}
+
+// ── Column-batched position-dependent ops (grid.y = column) ──
+// Same arithmetic as the single-token rope / rope_longrope / store kernels;
+// `has_ff` selects the per-pair frequency divisors, `has_bt` the paged map.
+
+__device__ __forceinline__ float pg_theta(int pos, int d, int head_dim, float freq_base,
+                                          const float* ff, int has_ff) {
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float th = (float)pos * powf(theta_scale, (float)d);
+    if (has_ff) { float f = ff[d]; if (f > 0.0f) th = th / f; }
+    return th;
+}
+
+extern "C" __global__ void prefill_rope_n_f32(
+    float* __restrict__ data, const int* __restrict__ pos, const float* __restrict__ ff,
+    int has_ff, int num_heads, int head_dim, float freq_base, int stride
+) {
+    int c = blockIdx.y, half = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_heads * half) return;
+    int d = idx % half, h = idx / half;
+    float s, co; sincosf(pg_theta(pos[c], d, head_dim, freq_base, ff, has_ff), &s, &co);
+    float* x = data + (size_t)c * stride + h * head_dim + d;
+    float x0 = x[0], x1 = x[half];
+    x[0]    = x0 * co - x1 * s;
+    x[half] = x0 * s + x1 * co;
+}
+
+__device__ __forceinline__ size_t pg_slot(const int* bt, int has_bt, int bs, int p, int kv_dim) {
+    if (!has_bt) return (size_t)p * (size_t)kv_dim;
+    return ((size_t)bt[p / bs] * bs + (p % bs)) * (size_t)kv_dim;
+}
+
+extern "C" __global__ void prefill_rope_store_n_f16(
+    unsigned short* __restrict__ cache, const float* __restrict__ src,
+    const int* __restrict__ pos, const float* __restrict__ ff, int has_ff,
+    const int* __restrict__ bt, int has_bt, int bs,
+    int num_heads, int head_dim, int kv_dim, float freq_base
+) {
+    int c = blockIdx.y, half = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_heads * half) return;
+    int d = idx % half, h = idx / half, p = pos[c];
+    float s, co; sincosf(pg_theta(p, d, head_dim, freq_base, ff, has_ff), &s, &co);
+    const float* x = src + (size_t)c * kv_dim + h * head_dim + d;
+    float x0 = x[0], x1 = x[half];
+    unsigned short* o = cache + pg_slot(bt, has_bt, bs, p, kv_dim) + h * head_dim + d;
+    o[0]    = pg_f2h(x0 * co - x1 * s);
+    o[half] = pg_f2h(x0 * s + x1 * co);
+}
+
+extern "C" __global__ void prefill_store_n_f16(
+    unsigned short* __restrict__ cache, const float* __restrict__ src,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs, int kv_dim
+) {
+    int c = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    cache[pg_slot(bt, has_bt, bs, pos[c], kv_dim) + i] = pg_f2h(src[(size_t)c * kv_dim + i]);
+}
+
+// ── Causal flash attention for a prefill chunk (f16 KV cache) ──
+// Grid (ceil(n/FA_QT), num_heads), block 128. A block owns FA_QT consecutive
+// query columns of one head and streams the K/V history through shared memory
+// in FA_KT-key tiles, so each tile is read once per FA_QT queries instead of
+// once per query (what reusing the decode kernel costs: O(n^2) cache reads).
+// Online softmax; key j is visible to query c iff j <= pos[c].
+// Thread map: query qi = tid / 8, lane-in-row r = tid % 8 (8 lanes per query,
+// all inside one warp, so row reductions are 3 shuffles).
+#define FA_QT 16
+#define FA_KT 16
+#define FA_MAXD 256
+
+extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ k_cache, const unsigned short* __restrict__ v_cache,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale
+) {
+    __shared__ float Qs[FA_QT][FA_MAXD];
+    // +2 halves per row: keys r and r+8 of one query land in different banks.
+    __shared__ unsigned short Ks[FA_KT][FA_MAXD + 2];
+    __shared__ unsigned short Vs[FA_KT][FA_MAXD + 2];
+    __shared__ float Ps[FA_QT][FA_KT];
+
+    const int tid = threadIdx.x, qi = tid >> 3, r = tid & 7;
+    const int c0 = blockIdx.x * FA_QT, h = blockIdx.y;
+    const int kvh = h / (num_heads / num_kv_heads);
+    const int q_rows = num_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+    const int c = c0 + qi;
+    const bool live = c < n;
+    const int my_pos = live ? pos[c] : -1;
+    const int last = min(c0 + FA_QT, n) - 1;
+    const int max_pos = pos[last];
+
+    for (int i = tid; i < FA_QT * head_dim; i += 128) {
+        int qq = i / head_dim, d = i % head_dim;
+        Qs[qq][d] = (c0 + qq < n) ? q[(size_t)(c0 + qq) * q_rows + h * head_dim + d] * scale : 0.0f;
+    }
+
+    float m = -1e30f, l = 0.0f;
+    float o[FA_MAXD / 8];
+    const int nd = (head_dim + 7) / 8;
+    for (int i = 0; i < nd; i++) o[i] = 0.0f;
+
+    for (int j0 = 0; j0 <= max_pos; j0 += FA_KT) {
+        __syncthreads();
+        for (int i = tid; i < FA_KT * head_dim; i += 128) {
+            int kk = i / head_dim, d = i % head_dim, j = j0 + kk;
+            unsigned short kv = 0, vv = 0;
+            if (j <= max_pos) {
+                size_t slot = has_bt ? ((size_t)bt[j / bs] * bs + (j % bs)) : (size_t)j;
+                size_t off = slot * kv_dim + kvh * head_dim + d;
+                kv = k_cache[off]; vv = v_cache[off];
+            }
+            Ks[kk][d] = kv; Vs[kk][d] = vv;
+        }
+        __syncthreads();
+
+        // Scores for keys r and r+8 of this tile.
+        float sc[2];
+        float tmax = -1e30f;
+        #pragma unroll
+        for (int t = 0; t < 2; t++) {
+            int kk = r + 8 * t, j = j0 + kk;
+            float acc = 0.0f;
+            for (int d = 0; d < head_dim; d++) acc += Qs[qi][d] * pg_h2f(Ks[kk][d]);
+            sc[t] = (live && j <= my_pos) ? acc : -1e30f;
+            tmax = fmaxf(tmax, sc[t]);
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, off));
+        float m_new = fmaxf(m, tmax);
+        float alpha = __expf(m - m_new);
+        float psum = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 2; t++) {
+            float pv = (sc[t] <= -1e29f) ? 0.0f : __expf(sc[t] - m_new);
+            Ps[qi][r + 8 * t] = pv;
+            psum += pv;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffff, psum, off);
+        l = l * alpha + psum;
+        m = m_new;
+        __syncwarp();
+        for (int i = 0; i < nd; i++) {
+            int d = r + 8 * i;
+            if (d < head_dim) {
+                float acc = o[i] * alpha;
+                for (int kk = 0; kk < FA_KT; kk++) acc += Ps[qi][kk] * pg_h2f(Vs[kk][d]);
+                o[i] = acc;
+            }
+        }
+    }
+    if (live) {
+        float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        for (int i = 0; i < nd; i++) {
+            int d = r + 8 * i;
+            if (d < head_dim) out[(size_t)c * q_rows + h * head_dim + d] = o[i] * inv;
+        }
+    }
+}
+
+// ── Tensor-core causal flash attention (FlashAttention-2 shape) ──
+// Grid (ceil(n/64), num_heads), block 128: warp w owns query rows
+// c0+16w .. c0+16w+15 of head h. Q lives in registers as m16n8k16 A fragments
+// (pre-scaled, f16); K/V tiles of FA2_KT keys are shared by all 64 queries.
+// S = Q·Kᵀ and O += P·V both run on mma; P never leaves registers (the C
+// fragment of S is laid out exactly as the A fragment P needs). head_dim must
+// be a multiple of 16 and <= 128 (O + Q fragments stay in registers).
+#define FA2_KT 32
+#define FA2_MAXD 128
+
+extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ k_cache, const unsigned short* __restrict__ v_cache,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale
+) {
+    __shared__ __align__(16) unsigned short Ks[FA2_KT][FA2_MAXD + 8];   // [key][d]
+    __shared__ __align__(16) unsigned short Vt[FA2_MAXD][FA2_KT + 8];   // [d][key]
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int c0 = blockIdx.x * 64, h = blockIdx.y;
+    const int kvh = h / (num_heads / num_kv_heads);
+    const int q_rows = num_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+    const int ksteps = head_dim / 16, dtiles = head_dim / 8;
+
+    const int rowA = c0 + warp * 16 + g, rowB = rowA + 8;   // this lane's two query rows
+    const int posA = rowA < n ? pos[rowA] : -1;
+    const int posB = rowB < n ? pos[rowB] : -1;
+    const int last = min(c0 + 64, n) - 1;
+    const int max_pos = pos[last];
+
+    // Q fragments (scale folded in).
+    unsigned int qa[FA2_MAXD / 16][4];
+    for (int ks = 0; ks < ksteps; ks++) {
+        int d0 = ks * 16 + 2 * t;
+        const float* qA = q + (size_t)rowA * q_rows + h * head_dim;
+        const float* qB = q + (size_t)rowB * q_rows + h * head_dim;
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (rowA < n) { a0 = qA[d0]; a1 = qA[d0 + 1]; a2 = qA[d0 + 8]; a3 = qA[d0 + 9]; }
+        if (rowB < n) { b0 = qB[d0]; b1 = qB[d0 + 1]; b2 = qB[d0 + 8]; b3 = qB[d0 + 9]; }
+        qa[ks][0] = pg_pack(a0 * scale, a1 * scale);
+        qa[ks][1] = pg_pack(b0 * scale, b1 * scale);
+        qa[ks][2] = pg_pack(a2 * scale, a3 * scale);
+        qa[ks][3] = pg_pack(b2 * scale, b3 * scale);
+    }
+
+    float o[FA2_MAXD / 8][4];
+    for (int i = 0; i < dtiles; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float mA = -1e30f, mB = -1e30f, lA = 0.0f, lB = 0.0f;
+
+    for (int j0 = 0; j0 <= max_pos; j0 += FA2_KT) {
+        __syncthreads();
+        // K tile as [key][d] (pairs of halves), V tile transposed to [d][key].
+        for (int i = tid; i < FA2_KT * (head_dim / 2); i += 128) {
+            int kk = i / (head_dim / 2), d = (i % (head_dim / 2)) * 2, j = j0 + kk;
+            unsigned int kv = 0, vv = 0;
+            if (j <= max_pos) {
+                size_t slot = has_bt ? ((size_t)bt[j / bs] * bs + (j % bs)) : (size_t)j;
+                size_t off = slot * kv_dim + kvh * head_dim + d;
+                kv = *(const unsigned int*)(k_cache + off);
+                vv = *(const unsigned int*)(v_cache + off);
+            }
+            *(unsigned int*)&Ks[kk][d] = kv;
+            Vt[d][kk] = (unsigned short)(vv & 0xFFFF);
+            Vt[d + 1][kk] = (unsigned short)(vv >> 16);
+        }
+        __syncthreads();
+
+        // S = Q·Kᵀ: 16 rows x FA2_KT keys = FA2_KT/8 n-tiles.
+        float sc[FA2_KT / 8][4];
+        #pragma unroll
+        for (int nt = 0; nt < FA2_KT / 8; nt++) {
+            sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
+            for (int ks = 0; ks < ksteps; ks++) {
+                unsigned int b[2];
+                b[0] = *(const unsigned int*)&Ks[nt * 8 + g][ks * 16 + 2 * t];
+                b[1] = *(const unsigned int*)&Ks[nt * 8 + g][ks * 16 + 8 + 2 * t];
+                pg_mma(sc[nt], qa[ks], b);
+            }
+        }
+        // Causal mask + online softmax (rows A = g, B = g+8; 4 lanes per row).
+        float tmA = -1e30f, tmB = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < FA2_KT / 8; nt++) {
+            int j = j0 + nt * 8 + 2 * t;
+            if (j     > posA) sc[nt][0] = -1e30f;
+            if (j + 1 > posA) sc[nt][1] = -1e30f;
+            if (j     > posB) sc[nt][2] = -1e30f;
+            if (j + 1 > posB) sc[nt][3] = -1e30f;
+            tmA = fmaxf(tmA, fmaxf(sc[nt][0], sc[nt][1]));
+            tmB = fmaxf(tmB, fmaxf(sc[nt][2], sc[nt][3]));
+        }
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 1));
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 2));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 1));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 2));
+        float mnA = fmaxf(mA, tmA), mnB = fmaxf(mB, tmB);
+        float alA = __expf(mA - mnA), alB = __expf(mB - mnB);
+        float psA = 0.0f, psB = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < FA2_KT / 8; nt++) {
+            sc[nt][0] = sc[nt][0] <= -1e29f ? 0.0f : __expf(sc[nt][0] - mnA);
+            sc[nt][1] = sc[nt][1] <= -1e29f ? 0.0f : __expf(sc[nt][1] - mnA);
+            sc[nt][2] = sc[nt][2] <= -1e29f ? 0.0f : __expf(sc[nt][2] - mnB);
+            sc[nt][3] = sc[nt][3] <= -1e29f ? 0.0f : __expf(sc[nt][3] - mnB);
+            psA += sc[nt][0] + sc[nt][1];
+            psB += sc[nt][2] + sc[nt][3];
+        }
+        psA += __shfl_xor_sync(0xffffffff, psA, 1);
+        psA += __shfl_xor_sync(0xffffffff, psA, 2);
+        psB += __shfl_xor_sync(0xffffffff, psB, 1);
+        psB += __shfl_xor_sync(0xffffffff, psB, 2);
+        lA = lA * alA + psA; lB = lB * alB + psB;
+        mA = mnA; mB = mnB;
+        for (int i = 0; i < dtiles; i++) {
+            o[i][0] *= alA; o[i][1] *= alA; o[i][2] *= alB; o[i][3] *= alB;
+        }
+        // O += P·V: P's S-fragments become A fragments, 16 keys per k-step.
+        #pragma unroll
+        for (int kk = 0; kk < FA2_KT / 16; kk++) {
+            unsigned int pa[4];
+            pa[0] = pg_pack(sc[2 * kk][0], sc[2 * kk][1]);
+            pa[1] = pg_pack(sc[2 * kk][2], sc[2 * kk][3]);
+            pa[2] = pg_pack(sc[2 * kk + 1][0], sc[2 * kk + 1][1]);
+            pa[3] = pg_pack(sc[2 * kk + 1][2], sc[2 * kk + 1][3]);
+            for (int dt = 0; dt < dtiles; dt++) {
+                unsigned int b[2];
+                b[0] = *(const unsigned int*)&Vt[dt * 8 + g][kk * 16 + 2 * t];
+                b[1] = *(const unsigned int*)&Vt[dt * 8 + g][kk * 16 + 8 + 2 * t];
+                pg_mma(o[dt], pa, b);
+            }
+        }
+    }
+    float iA = lA > 0.0f ? 1.0f / lA : 0.0f, iB = lB > 0.0f ? 1.0f / lB : 0.0f;
+    for (int dt = 0; dt < dtiles; dt++) {
+        int d = dt * 8 + 2 * t;
+        if (rowA < n) {
+            float* oA = out + (size_t)rowA * q_rows + h * head_dim + d;
+            oA[0] = o[dt][0] * iA; oA[1] = o[dt][1] * iA;
+        }
+        if (rowB < n) {
+            float* oB = out + (size_t)rowB * q_rows + h * head_dim + d;
+            oB[0] = o[dt][2] * iB; oB[1] = o[dt][3] * iB;
+        }
+    }
+}
+
+// x[c*len + i] += b[i] for every column c.
+extern "C" __global__ void prefill_add_bias_n(float* __restrict__ x, const float* __restrict__ b,
+                                              int len, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len * n) return;
+    x[i] += b[i % len];
+}
+"#;
+
 /// **Phi-3/3.5/4 longrope** — separate PTX module so we only NVRTC-compile
 /// it for models that have `rope_factors_long`/`rope_factors_short`
 /// tensors (Phi family). Standard llama/qwen models skip this entirely.
@@ -1587,6 +2098,74 @@ extern "C" __global__ void gdn_step_gda_qwen35_f32(
     }
 
     out[(long)h * S_v + s2] = o;
+}
+
+// v2: same math, state read once and written once, 8x the threads.
+//
+// Algebra: with S' = g*S + k*d,
+//   sk = g * sum_s1 S[s1,s2] k[s1]        sq = sum_s1 S[s1,s2] q[s1]
+//   d  = (v - sk) * beta                  o  = scale * (g*sq + d*(k.q))
+// so both reductions come from ONE read of the column and the update needs no
+// re-read. Grid (H_v, S_v/32), block 256: lane = column within a 32-wide
+// tile (coalesced rows), warp = one of 8 row groups of S_v/8 rows, held in
+// registers between the reduction and the write-back. v1 ran one serial
+// thread per column (S_v*H_v threads, two dependent passes): latency-bound,
+// not bandwidth-bound. Requires S_v % 32 == 0 and S_v <= 256.
+extern "C" __global__ void __launch_bounds__(256) gdn_step_gda_qwen35_v2(
+    float* __restrict__ state, float* __restrict__ out,
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    float scale, int S_v, int H_v, int H_k
+) {
+    __shared__ float ks[256], qs[256];
+    __shared__ float red_k[8][32], red_q[8][32], kq_part[8];
+    const int tid = threadIdx.x, lane = tid & 31, grp = tid >> 5;
+    const int h = blockIdx.x, s2 = blockIdx.y * 32 + lane;
+    const int hk = h % H_k;
+    const int rows = S_v / 8, r0 = grp * rows;
+
+    float kq = 0.0f;
+    for (int i = tid; i < S_v; i += 256) {
+        float kv = k[(long)hk * S_v + i], qv = q[(long)hk * S_v + i];
+        ks[i] = kv; qs[i] = qv; kq += kv * qv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) kq += __shfl_xor_sync(0xffffffff, kq, off);
+    if (lane == 0) kq_part[grp] = kq;
+    __syncthreads();
+
+    float* sh = state + (long)h * S_v * S_v;
+    float sreg[32];
+    float pk = 0.0f, pq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 32; j++) {
+        if (j < rows) {
+            int s1 = r0 + j;
+            float sv = sh[(long)s1 * S_v + s2];
+            sreg[j] = sv;
+            pk += sv * ks[s1];
+            pq += sv * qs[s1];
+        }
+    }
+    red_k[grp][lane] = pk;
+    red_q[grp][lane] = pq;
+    __syncthreads();
+
+    float sk = 0.0f, sq = 0.0f, kqt = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) { sk += red_k[w][lane]; sq += red_q[w][lane]; kqt += kq_part[w]; }
+    const float g_exp = __expf(g[h]);
+    sk *= g_exp;
+    const float d = (v[(long)h * S_v + s2] - sk) * beta[h];
+
+    #pragma unroll
+    for (int j = 0; j < 32; j++) {
+        if (j < rows) {
+            int s1 = r0 + j;
+            sh[(long)s1 * S_v + s2] = g_exp * sreg[j] + ks[s1] * d;
+        }
+    }
+    if (grp == 0) out[(long)h * S_v + s2] = scale * (g_exp * sq + d * kqt);
 }
 "#;
 
@@ -7169,6 +7748,112 @@ extern "C" __global__ void gemv_q6k_mmvq_ncols_f32(
         for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
     if (threadIdx.x==0)
         for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+// ─── Decode MoE: all routed experts of a layer per launch ───────────────
+// grid.y = expert slot index kx (0..n_used); slots[kx] < 0 = not on GPU
+// (host-deferred) and is skipped. Same per-row dot products as
+// gemv_q4k_mmvq_id_q8_1_f32 / gemv_q6k_mmvq_q8_1_f32; one launch replaces
+// n_used of them, so a 512-row expert GEMV no longer leaves most SMs idle.
+
+// inter[kx*rows + r] = silu(gate_r . x) * (up_r . x) for every selected expert.
+extern "C" __global__ void moe_gate_up_silu_q4k_ids(
+    const char* __restrict__ gate_pool, const char* __restrict__ up_pool,
+    const char* __restrict__ vy, const int* __restrict__ slots,
+    unsigned long long g_stride, unsigned long long u_stride,
+    float* __restrict__ inter, int rows, int num_blocks
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    const int slot = slots[kx];
+    if (slot < 0 || row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 16, kqs = 2 * (tid % 16);
+    const char* gr = gate_pool + (unsigned long long)slot * g_stride + (long long)row0 * num_blocks * 144;
+    const char* ur = up_pool   + (unsigned long long)slot * u_stride + (long long)row0 * num_blocks * 144;
+    float tg = 0.0f, tu = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 4) {
+        const char* a = vy + (long long)(kbx * 8) * 36;
+        tg += vec_dot_q4_K_q8_1_lane(gr, kbx, a, kqs);
+        tu += vec_dot_q4_K_q8_1_lane(ur, kbx, a, kqs);
+    }
+    __shared__ float sg[32], su[32];
+    if (threadIdx.y > 0) { sg[threadIdx.x] = tg; su[threadIdx.x] = tu; }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tg += sg[threadIdx.x]; tu += su[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tg += __shfl_down_sync(0xffffffff, tg, o);
+        tu += __shfl_down_sync(0xffffffff, tu, o);
+    }
+    if (threadIdx.x == 0) inter[(long long)kx * rows + row0] = tg / (1.0f + __expf(-tg)) * tu;
+}
+
+// out[kx*rows + r] = down_r . inter_kx  (Q4_K experts; vy row kx at kx*vy_stride bytes).
+extern "C" __global__ void moe_down_q4k_ids(
+    const char* __restrict__ pool, const char* __restrict__ vy_all, const int* __restrict__ slots,
+    unsigned long long stride, float* __restrict__ out, int rows, int num_blocks, int vy_stride
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    const int slot = slots[kx];
+    if (slot < 0 || row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 16, kqs = 2 * (tid % 16);
+    const char* vr = pool + (unsigned long long)slot * stride + (long long)row0 * num_blocks * 144;
+    const char* vy = vy_all + (long long)kx * vy_stride;
+    float t = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 4)
+        t += vec_dot_q4_K_q8_1_lane(vr, kbx, vy + (long long)(kbx * 8) * 36, kqs);
+    __shared__ float sm[32];
+    if (threadIdx.y > 0) sm[threadIdx.x] = t;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    t += sm[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
+    if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
+}
+
+// Same for Q6_K experts (210-byte superblocks, vdr=1 lane split).
+extern "C" __global__ void moe_down_q6k_ids(
+    const char* __restrict__ pool, const char* __restrict__ vy_all, const int* __restrict__ slots,
+    unsigned long long stride, float* __restrict__ out, int rows, int num_blocks, int vy_stride
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    const int slot = slots[kx];
+    if (slot < 0 || row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 32, kqs = tid % 32;
+    const char* vr = pool + (unsigned long long)slot * stride + (long long)row0 * num_blocks * 210;
+    const char* vy = vy_all + (long long)kx * vy_stride;
+    float t = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 2)
+        t += vec_dot_q6_K_q8_1_lane(vr, kbx, vy + (long long)(kbx * 8) * 36, kqs);
+    __shared__ float sm[32];
+    if (threadIdx.y > 0) sm[threadIdx.x] = t;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    t += sm[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
+    if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
+}
+
+// hidden[i] += sum_kx w[kx] * eout[kx*n + i] over GPU-resident experts, with
+// moe_scale_accum_f32's rule: a non-finite contribution is dropped.
+extern "C" __global__ void moe_weighted_sum_add_f32(
+    float* __restrict__ hidden, const float* __restrict__ eout, const float* __restrict__ w,
+    const int* __restrict__ slots, int n_used, int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.0f;
+    for (int kx = 0; kx < n_used; kx++) {
+        if (slots[kx] < 0) continue;
+        const float a = w[kx] * eout[(long long)kx * n + i];
+        s += isfinite(a) ? a : 0.0f;
+    }
+    hidden[i] += s;
 }
 "#;
 

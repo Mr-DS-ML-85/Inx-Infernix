@@ -1445,3 +1445,82 @@ extern "C" __global__ void gemv_q5_0_lmhead(
         if (lane_id == 0) output[row] = sum;
     }
 }
+
+// ─── Router top-k in ONE warp (no block barriers) ──────────────────────
+// Same contract as moe_topk_softmax_f32 / moe_topk_sigmoid_f32: weights are
+// the gate probabilities of the selected experts, ties go to the lower index,
+// then optional renormalisation and scale. Those kernels spend ~80
+// __syncthreads per call on block-wide tree reductions (2 + k of them); here
+// lane L owns experts L, L+32, ... (n_expert <= 512) and every reduction is a
+// 5-step shuffle. Launch: grid 1, block 32, no shared memory.
+extern "C" __global__ void moe_topk_warp_f32(
+    const float * __restrict__ logits,
+    int   * __restrict__ ids,
+    float * __restrict__ weights,
+    int n_expert, int k, int norm_w, float expert_weights_scale, int sigmoid_gate
+) {
+    const int lane = threadIdx.x;
+    float p[16];
+    const int per = (n_expert + 31) / 32;
+
+    if (sigmoid_gate) {
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int i = lane + 32 * j;
+            p[j] = (j < per && i < n_expert) ? 1.0f / (1.0f + __expf(-logits[i])) : -1.0f;
+        }
+    } else {
+        float m = __int_as_float(0xff800000);
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int i = lane + 32 * j;
+            if (j < per && i < n_expert) m = fmaxf(m, logits[i]);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int i = lane + 32 * j;
+            float e = (j < per && i < n_expert) ? __expf(logits[i] - m) : 0.0f;
+            p[j] = e; s += e;
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        const float inv = 1.0f / s;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int i = lane + 32 * j;
+            p[j] = (j < per && i < n_expert) ? p[j] * inv : -1.0f;
+        }
+    }
+
+    float wsum = 0.0f;
+    for (int sel = 0; sel < k; sel++) {
+        float best = -2.0f; int bi = 0x7fffffff;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int i = lane + 32 * j;
+            if (p[j] > best || (p[j] == best && i < bi)) { best = p[j]; bi = i; }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ob = __shfl_xor_sync(0xffffffff, best, o);
+            int   oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+        }
+        if (lane == 0) { ids[sel] = bi; weights[sel] = best; }
+        wsum += best;
+        if (bi >= 0 && bi < n_expert && (bi & 31) == lane) {
+            #pragma unroll
+            for (int j = 0; j < 16; j++) if (j == (bi >> 5)) p[j] = -1.0f;
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        float mul = expert_weights_scale;
+        if (norm_w == 1) mul = (wsum > 0.0f) ? (expert_weights_scale / wsum) : 0.0f;
+        if (norm_w == 1 || expert_weights_scale != 1.0f)
+            for (int j = 0; j < k; j++) weights[j] *= mul;
+    }
+}

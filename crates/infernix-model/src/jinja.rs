@@ -194,6 +194,31 @@ fn to_json(v: &Value) -> serde_json::Value {
     }
 }
 
+/// Python `seq[start:stop:step]`: negative indices count from the end,
+/// out-of-range bounds clamp, omitted bounds default by the sign of `step`.
+/// `step == 0` (a ValueError in Python) yields an empty sequence.
+fn py_slice<T: Clone>(v: &[T], start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<T> {
+    let n = v.len() as i64;
+    if step == 0 { return Vec::new(); }
+    let norm = |i: i64, lo: i64, hi: i64| -> i64 {
+        let i = if i < 0 { i + n } else { i };
+        i.clamp(lo, hi)
+    };
+    let mut out = Vec::new();
+    if step > 0 {
+        let a = start.map_or(0, |i| norm(i, 0, n));
+        let z = stop.map_or(n, |i| norm(i, 0, n));
+        let mut i = a;
+        while i < z { out.push(v[i as usize].clone()); i += step; }
+    } else {
+        let a = start.map_or(n - 1, |i| norm(i, -1, n - 1));
+        let z = stop.map_or(-1, |i| norm(i, -1, n - 1));
+        let mut i = a;
+        while i > z { out.push(v[i as usize].clone()); i += step; }
+    }
+    out
+}
+
 // ───────────────────────────── AST ─────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -205,6 +230,8 @@ enum Expr {
     Var(String),
     Attr(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    /// `x[start:stop:step]`, Python semantics; `None` = omitted bound.
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),
     List(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
     Neg(Box<Expr>),
@@ -559,9 +586,23 @@ impl EParser {
                     e = Expr::Attr(Box::new(e), name);
                 }
             } else if self.eat_op("[") {
-                let idx = self.ternary();
-                self.eat_op("]");
-                e = Expr::Index(Box::new(e), Box::new(idx));
+                // `x[i]` or a slice `x[a:b:c]` with any part omitted
+                // (`messages[1:]`, `messages[::-1]` — both in stock chat
+                // templates; Llama-3 drops its system turn with the first,
+                // Qwen3 scans for the last user turn with the second).
+                let start = if self.is_op(":") { None } else { Some(Box::new(self.ternary())) };
+                if self.eat_op(":") {
+                    let stop = if self.is_op(":") || self.is_op("]") { None }
+                               else { Some(Box::new(self.ternary())) };
+                    let step = if self.eat_op(":") && !self.is_op("]") {
+                        Some(Box::new(self.ternary()))
+                    } else { None };
+                    self.eat_op("]");
+                    e = Expr::Slice(Box::new(e), start, stop, step);
+                } else {
+                    self.eat_op("]");
+                    e = Expr::Index(Box::new(e), start.unwrap_or_else(|| Box::new(Expr::Const(Value::Undefined))));
+                }
             } else if self.eat_op("(") {
                 let args = self.call_args();
                 e = Expr::Call(Box::new(e), args);
@@ -1052,6 +1093,21 @@ impl State {
                 let k = self.eval(key);
                 b.get(&k)
             }
+            Expr::Slice(base, start, stop, step) => {
+                let b = self.eval(base);
+                let mut num = |x: &Option<Box<Expr>>| -> Option<i64> {
+                    x.as_ref().and_then(|e| self.eval(e).as_f64()).map(|f| f as i64)
+                };
+                let (a, z, st) = (num(start), num(stop), num(step).unwrap_or(1));
+                match b {
+                    Value::List(l) => Value::List(py_slice(&l, a, z, st)),
+                    Value::Str(s) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        Value::Str(py_slice(&chars, a, z, st).into_iter().collect())
+                    }
+                    _ => Value::Undefined,
+                }
+            }
             Expr::List(items) => Value::List(items.iter().map(|i| self.eval(i)).collect()),
             Expr::Dict(pairs) => {
                 let mut m = BTreeMap::new();
@@ -1426,6 +1482,56 @@ pub fn render_template(src: &str, vars: BTreeMap<String, Value>) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    fn r(src: &str, vars: &[(&str, super::Value)]) -> String {
+        let ctx: BTreeMap<String, super::Value> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        super::render_template(src, ctx).unwrap()
+    }
+
+    /// Slicing follows Python exactly (expected values from CPython). Before
+    /// slices existed, `messages[1:]` produced a list of empty items, so the
+    /// Llama-3 template rendered every turn as an empty header — the model
+    /// never saw the user's question.
+    #[test]
+    fn slices_match_python() {
+        let l = super::Value::List((0..5).map(super::Value::Int).collect());
+        let s = super::Value::Str("hello".into());
+        for (src, want) in [
+            ("{{ l[1:] | join(',') }}", "1,2,3,4"),
+            ("{{ l[::-1] | join(',') }}", "4,3,2,1,0"),
+            ("{{ l[:-1] | join(',') }}", "0,1,2,3"),
+            ("{{ l[-2:] | join(',') }}", "3,4"),
+            ("{{ l[::2] | join(',') }}", "0,2,4"),
+            ("{{ l[3:0:-1] | join(',') }}", "3,2,1"),
+            ("{{ l[10:] | length }}", "0"),
+            ("{{ l[-10:2] | join(',') }}", "0,1"),
+            ("{{ s[1:] }}", "ello"),
+            ("{{ s[::-1] }}", "olleh"),
+            ("{{ s[1:-1] }}", "ell"),
+            ("{{ l[2] }}", "2"),
+        ] {
+            assert_eq!(r(src, &[("l", l.clone()), ("s", s.clone())]), want, "{src}");
+        }
+    }
+
+    /// The Llama-3 idiom: pull out the system turn, slice it off, loop the rest.
+    #[test]
+    fn system_turn_split_keeps_user_turn() {
+        let m = |role: &str, content: &str| {
+            let mut b = BTreeMap::new();
+            b.insert("role".to_string(), super::Value::Str(role.into()));
+            b.insert("content".to_string(), super::Value::Str(content.into()));
+            super::Value::Map(b)
+        };
+        let msgs = super::Value::List(vec![m("system", "SYS"), m("user", "Q?")]);
+        let src = "{%- if messages[0]['role'] == 'system' %}{%- set messages = messages[1:] %}{%- endif %}\
+                   {%- for message in messages %}<{{ message['role'] }}>{{ message['content'] }}{%- endfor %}\
+                   {%- for message in messages[::-1] %}{{ message.role }}{%- endfor %}";
+        assert_eq!(r(src, &[("messages", msgs)]), "<user>Q?user");
+    }
+
     use super::*;
 
     fn msgs(pairs: &[(&str, &str)]) -> Value {
