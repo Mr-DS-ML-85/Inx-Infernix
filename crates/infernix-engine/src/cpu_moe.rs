@@ -710,6 +710,55 @@ pub fn cpu_gemv_multi(
     }
 }
 
+/// Gate and up projections of several experts in ONE parallel pass.
+///
+/// `gate_y[kx*rows + r] = <G_e[r,:], a_kx>` and the same for `up_y`, for
+/// `e = experts[kx]`. `act_stride == 0` means every entry reads `act`;
+/// otherwise entry `kx` reads `act[act_idx[kx]*act_stride ..][..act_stride]`
+/// (several tokens' activations, as in a multi-token verify). Equivalent to two [`cpu_gemv_multi`] calls with the
+/// shared activation, but a single fork-join: on the per-layer decode path
+/// (a handful of experts per layer, 40 layers per token) the thread-pool
+/// wake-up per call is a real fraction of the work, so halving the number
+/// of joins matters as much as the dot products themselves.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gate_up_multi(
+    fmt_gate: CpuQuantFormat, gate: &[u8], gate_stride: usize,
+    fmt_up: CpuQuantFormat, up: &[u8], up_stride: usize,
+    experts: &[usize], act: &[u8], act_stride: usize, act_idx: &[usize],
+    cols: usize, rows: usize,
+    gate_y: &mut [f32], up_y: &mut [f32],
+) {
+    let rb = |f: CpuQuantFormat| (cols / QK_K) * match f {
+        CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
+    let total = experts.len() * rows;
+    debug_assert!(gate_y.len() >= total && up_y.len() >= total);
+    use rayon::prelude::*;
+    const CHUNK: usize = 32;
+    let n_tiles = total.div_ceil(CHUNK);
+    let (ga, ua) = (gate_y.as_mut_ptr() as usize, up_y.as_mut_ptr() as usize);
+    // Tiles [0, n_tiles) are gate rows, [n_tiles, 2*n_tiles) up rows.
+    (0..2 * n_tiles).into_par_iter().for_each(|t| {
+        let is_up = t >= n_tiles;
+        let ti = if is_up { t - n_tiles } else { t };
+        let (fmt, data, stride, rbytes, out) = if is_up {
+            (fmt_up, up, up_stride, rbu, ua as *mut f32)
+        } else {
+            (fmt_gate, gate, gate_stride, rbg, ga as *mut f32)
+        };
+        let end = ((ti + 1) * CHUNK).min(total);
+        for flat in ti * CHUNK..end {
+            let (kx, r) = (flat / rows, flat % rows);
+            let base = experts[kx] * stride + r * rbytes;
+            let a = if act_stride == 0 { act }
+                    else { &act[act_idx[kx] * act_stride..(act_idx[kx] + 1) * act_stride] };
+            let v = dot_product(fmt, cols, &data[base..base + rbytes], a);
+            // SAFETY: every `flat` belongs to exactly one tile → disjoint writes.
+            unsafe { *out.add(flat) = v; }
+        }
+    });
+}
+
 // ============================================================================
 // Q4_K 8x8 interleaved repack + GEMV (the llama.cpp CPU throughput lever)
 // ----------------------------------------------------------------------------
@@ -1686,6 +1735,128 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cpu_gate_up_multi` must equal two `cpu_gemv_multi` calls, in both the
+    /// shared-activation (decode) and per-entry-activation (verify) forms.
+    #[test]
+    fn gate_up_multi_matches_gemv_multi() {
+        let (cols, rows, n_exp) = (512usize, 64usize, 6usize);
+        let row_bytes = cols / QK_K * Q4_K_BYTES;
+        let stride = rows * row_bytes;
+        let mut w = vec![0u8; 2 * n_exp * stride];
+        let mut st = 0x9e3779b9u32;
+        for b in w.iter_mut() { st ^= st << 13; st ^= st >> 17; st ^= st << 5; *b = st as u8; }
+        for blk in w.chunks_mut(Q4_K_BYTES) {
+            blk[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_bits().to_le_bytes());
+        }
+        let (gw, uw) = w.split_at(n_exp * stride);
+        let xs = cols / QK_K * Q8_K_BYTES;
+        let mut acts = vec![0u8; 2 * xs];
+        for c in 0..2 {
+            let x: Vec<f32> = (0..cols).map(|i| ((i * 31 + c * 7) % 97) as f32 / 48.0 - 1.0).collect();
+            quantize_row_q8_k(&x, &mut acts[c * xs..(c + 1) * xs]);
+        }
+        let ex = [4usize, 1, 4, 0];
+        let col = [0usize, 1, 1, 0];
+        // Per-entry activations.
+        let (mut g, mut u) = (vec![0f32; ex.len() * rows], vec![0f32; ex.len() * rows]);
+        cpu_gate_up_multi(CpuQuantFormat::Q4K, gw, stride, CpuQuantFormat::Q4K, uw, stride,
+                          &ex, &acts, xs, &col, cols, rows, &mut g, &mut u);
+        for (i, (&e, &c)) in ex.iter().zip(&col).enumerate() {
+            let (mut gr, mut ur) = (vec![0f32; rows], vec![0f32; rows]);
+            cpu_gemv_multi(CpuQuantFormat::Q4K, gw, stride, &[e], &acts[c * xs..(c + 1) * xs], 0, cols, rows, &mut gr);
+            cpu_gemv_multi(CpuQuantFormat::Q4K, uw, stride, &[e], &acts[c * xs..(c + 1) * xs], 0, cols, rows, &mut ur);
+            assert_eq!(&g[i * rows..(i + 1) * rows], &gr[..]);
+            assert_eq!(&u[i * rows..(i + 1) * rows], &ur[..]);
+        }
+        // Shared activation.
+        cpu_gate_up_multi(CpuQuantFormat::Q4K, gw, stride, CpuQuantFormat::Q4K, uw, stride,
+                          &ex, &acts[..xs], 0, &[], cols, rows, &mut g, &mut u);
+        let mut gr = vec![0f32; ex.len() * rows];
+        cpu_gemv_multi(CpuQuantFormat::Q4K, gw, stride, &ex, &acts[..xs], 0, cols, rows, &mut gr);
+        assert_eq!(g, gr);
+    }
+
+    /// Throughput probe for the host expert GEMVs (decode-shaped: a few
+    /// experts of 512x2048 gate/up). `cargo test --release -p infernix-engine
+    /// cpu_moe_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cpu_moe_throughput() {
+        let (cols, rows, n_exp) = (2048usize, 512usize, 64usize);
+        let row_bytes = cols / QK_K * Q4_K_BYTES;
+        let stride = rows * row_bytes;
+        let mut wv = vec![0u8; n_exp * stride];
+        let mut st = 0x12345678u32;
+        for b in wv.iter_mut() { st ^= st << 13; st ^= st >> 17; st ^= st << 5; *b = st as u8; }
+        for blk in wv.chunks_mut(Q4_K_BYTES) {
+            blk[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.001).to_bits().to_le_bytes());
+        }
+        let w: &[u8] = &wv;
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0).collect();
+        let mut xq = vec![0u8; cols / QK_K * Q8_K_BYTES];
+        quantize_row_q8_k(&x, &mut xq);
+        // single thread
+        let mut y = vec![0f32; rows];
+        let t = std::time::Instant::now();
+        let reps = 200;
+        for r in 0..reps {
+            let e = r % n_exp;
+            for (i, yv) in y.iter_mut().enumerate() {
+                let o = e * stride + i * row_bytes;
+                *yv = dot_product(CpuQuantFormat::Q4K, cols, &w[o..o + row_bytes], &xq);
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!("1 thread : {:.2} GB/s", (reps * stride) as f64 / dt / 1e9);
+        for k in [3usize, 6, 12] {
+            let mut g = vec![0f32; k * rows];
+            let mut u = vec![0f32; k * rows];
+            let reps = 400;
+            let t = std::time::Instant::now();
+            for r in 0..reps {
+                let ex: Vec<usize> = (0..k).map(|j| (r * k + j) % (n_exp / 2)).collect();
+                cpu_gate_up_multi(CpuQuantFormat::Q4K, &w[..n_exp / 2 * stride], stride,
+                                  CpuQuantFormat::Q4K, &w[n_exp / 2 * stride..], stride,
+                                  &ex, &xq, 0, &[], cols, rows, &mut g, &mut u);
+            }
+            let dt = t.elapsed().as_secs_f64();
+            eprintln!("gate+up k={k:2}: {:.1} us/call, {:.2} GB/s", dt / reps as f64 * 1e6,
+                      (reps * k * 2 * stride) as f64 / dt / 1e9);
+        }
+        // Down projection: hidden=2048 rows x ffn=512 cols, per-expert activation.
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+            let bb = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+            let (dr, dc) = (2048usize, 512usize);
+            let dstride = dr * (dc / QK_K) * bb;
+            let nd = (w.len() / dstride).min(32);
+            let mut dw = w[..nd * dstride].to_vec();
+            if matches!(fmt, CpuQuantFormat::Q6K) {
+                for blk in dw.chunks_mut(Q6_K_BYTES) {
+                    if blk.len() == Q6_K_BYTES {
+                        blk[208..210].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+                    }
+                }
+            }
+            let gx: Vec<f32> = (0..dc).map(|i| (i % 13) as f32 / 7.0 - 0.9).collect();
+            let gq_stride = dc / QK_K * Q8_K_BYTES;
+            let k = 3usize;
+            let mut gq = vec![0u8; k * gq_stride];
+            for j in 0..k { quantize_row_q8_k(&gx, &mut gq[j * gq_stride..(j + 1) * gq_stride]); }
+            let mut y = vec![0f32; k * dr];
+            let reps = 400;
+            let t = std::time::Instant::now();
+            for r in 0..reps {
+                let ex: Vec<usize> = (0..k).map(|j| (r * k + j) % nd).collect();
+                cpu_gemv_multi(fmt, &dw, dstride, &ex, &gq, gq_stride, dc, dr, &mut y);
+            }
+            let dt = t.elapsed().as_secs_f64();
+            eprintln!("down {:?} k=3: {:.1} us/call, {:.2} GB/s", fmt as u8, dt / reps as f64 * 1e6,
+                      (reps * k * dstride) as f64 / dt / 1e9);
+        }
+    }
 
     /// Build a Q4_K block by quantizing a known f32 row, then dot it with the
     /// same row quantized to Q8_K. The expected value is (row · row) which we

@@ -96,7 +96,7 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 | Mistral-7B-Instruct-v0.3 | Q4_K_M | 52 | 87% | 1,114 | 1,025 |
 | Qwen3.5-2B (DeltaNet hybrid) | Q4_K_M | 155 | 82% | 3,690 | 3,290 |
 | OLMoE-1B-7B (MoE 8/64) | Q4_K_M | 283 | 92% | 4,190 | 3,815 |
-| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 44–49 | — | 235 | 430 |
+| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 49 / 52¹ | — | 235 | 430 |
 
 - **Prefill** runs on int8 tensor cores (`mma.m16n8k32`, MMQ-style: Q8_1 activations ×
   int8-unpacked GGUF weights, scales applied per 32 MACs) with FlashAttention-2-shaped
@@ -108,8 +108,23 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 - **Correctness**: Llama-3.2-1B and TinyStories match an independent numpy reference
   token for token (`scripts/llama_numpy_ref.py`); batched-vs-per-token prefill logits
   stay inside the kernel noise floor (`INFERNIX_PREFILL_VERIFY=1`).
-- **Ornith on 8 GB** is bound by expert-cache misses (PCIe) and per-layer host
-  synchronization, not kernels: kernels are ~9.4 ms of a ~21–23 ms token.
+- **Ornith on 8 GB** decode is bound by expert-cache misses. Two mechanisms attack
+  them (measured as the mean over 4 chat prompts × 200 generated tokens, since the
+  synthetic `inx bench` decode is a degenerate repeat loop whose hit rate swings with
+  any numeric change):
+  - *Next-layer prefetch* (always on, bit-exact): the next layer's router applied to
+    this layer's FFN input predicts its top-8 with 81% overlap; up to 2 predicted
+    experts per layer are staged through a pinned ring and DMA'd on a background
+    thread while the current layer computes. Hit rate 77% → 87%, 45.1 → ~49 tok/s.
+  - ¹ *Shared CPU/GPU experts* (`--defer-misses`): misses the admission filter does
+    not want in VRAM are computed on the host from RAM while the GPU runs the
+    resident experts; admitted ones are promoted over PCIe at the same time.
+    ~52 tok/s. Host experts use Q8_K activations, so output is close to but not
+    bit-identical with the all-GPU path.
+  - *MTP* (`--spec-type draft-mtp`) is correct (75% acceptance) but does not pay on
+    this card: two verified tokens route to ~2× the distinct experts, so a verify
+    costs ~1.9× a decode step; the adaptive gate pauses it. It pays where the
+    experts fit in VRAM.
 
 ## 🎯 Goals
 
