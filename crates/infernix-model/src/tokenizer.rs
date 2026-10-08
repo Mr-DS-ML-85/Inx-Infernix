@@ -313,7 +313,7 @@ impl TokenizerWrapper {
 
     /// Incremental detokenizer for streaming output. See [`StreamDecoder`].
     pub fn stream_decoder(&self) -> StreamDecoder<'_> {
-        StreamDecoder { tk: self, pending: Vec::new() }
+        StreamDecoder { tk: self, pending: Vec::new(), prev: Vec::new() }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -807,6 +807,27 @@ mod spm_tests {
         let s = tk.decode(&[259, 3 + 0x6D, 264]);
         assert_eq!(s, " themT");
     }
+
+    /// Streaming must reproduce a whole-sequence decode: the leading-space
+    /// trim applies to the first token of the stream only. Per-token decoding
+    /// trimmed every word token's `▁` ("▁the ▁the" streamed as "thethe").
+    #[test]
+    fn stream_decode_keeps_word_spaces() {
+        let tk = TokenizerWrapper {
+            backend: Backend::Spm(toy()),
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+            auto_add_bos: false,
+            vocab_text: Default::default(),
+        };
+        let ids = [259u32, 259, 263, 264, 259];
+        let whole = tk.decode(&ids).unwrap();
+        let mut sd = tk.stream_decoder();
+        let mut streamed: String = ids.iter().map(|&id| sd.push(id)).collect();
+        streamed.push_str(&sd.flush());
+        assert_eq!(whole, "the the T the");
+        assert_eq!(streamed, whole);
+    }
 }
 
 /// Byte-level BPE pre-tokenizer split behaviour.
@@ -937,9 +958,19 @@ mod pretokenizer_tests {
 /// stream: a scalar value needs at most 4 bytes, and byte-fallback tokens carry
 /// one byte each, so 8 pending ids is already far past any legitimate sequence;
 /// and `flush` empties whatever remains at end of turn.
+///
+/// Each chunk is also decoded *in context*: the last few already-emitted ids
+/// are decoded with it and only the new suffix is returned. Decoders that trim
+/// a leading space at the start of a sequence (SPM's phantom space, HF
+/// Metaspace) would otherwise trim it from every token — on a Llama-2/Mistral
+/// vocab, where nearly every word token starts with `▁`, that printed
+/// "Thecapitalof…". With context, only the first token of the stream is
+/// trimmed, exactly as a whole-sequence `decode` would do.
 pub struct StreamDecoder<'a> {
     tk: &'a TokenizerWrapper,
     pending: Vec<u32>,
+    /// Tail of already-emitted ids, used as decode context.
+    prev: Vec<u32>,
 }
 
 impl<'a> StreamDecoder<'a> {
@@ -947,17 +978,44 @@ impl<'a> StreamDecoder<'a> {
     /// scalar is at most 4 bytes; 8 leaves generous headroom for a tokenizer
     /// that emits one byte per token while still bounding the stall.
     const MAX_PENDING: usize = 8;
+    /// Emitted ids kept as context. Enough for any leading-space or byte
+    /// decision a decoder makes from its left neighbour.
+    const CONTEXT: usize = 4;
+
+    /// Decode `pending` against `prev` and return only the new text.
+    fn decode_new(&self) -> Result<String> {
+        if self.prev.is_empty() {
+            return self.tk.decode(&self.pending);
+        }
+        let mut all = self.prev.clone();
+        all.extend_from_slice(&self.pending);
+        let full = self.tk.decode(&all)?;
+        let base = self.tk.decode(&self.prev)?;
+        Ok(match full.strip_prefix(base.as_str()) {
+            Some(rest) => rest.to_string(),
+            // A decoder that rewrites its left context (rare) — fall back to
+            // the context-free decode rather than emit a garbled diff.
+            None => self.tk.decode(&self.pending)?,
+        })
+    }
+
+    /// Move `pending` into the context window after it has been emitted.
+    fn commit(&mut self) {
+        self.prev.append(&mut self.pending);
+        let n = self.prev.len();
+        if n > Self::CONTEXT { self.prev.drain(..n - Self::CONTEXT); }
+    }
 
     /// Feed one token id. Returns the text that is now safe to emit, which is
     /// empty while a multi-byte character is still being assembled.
     pub fn push(&mut self, id: u32) -> String {
         self.pending.push(id);
-        match self.tk.decode(&self.pending) {
+        match self.decode_new() {
             // U+FFFD means the run is still incomplete — keep buffering. A
             // model that genuinely emits U+FFFD is indistinguishable here, but
             // MAX_PENDING bounds the cost of guessing wrong.
-            Ok(s) if !s.contains('\u{FFFD}') => { self.pending.clear(); s }
-            Ok(s) if self.pending.len() >= Self::MAX_PENDING => { self.pending.clear(); s }
+            Ok(s) if !s.contains('\u{FFFD}') => { self.commit(); s }
+            Ok(s) if self.pending.len() >= Self::MAX_PENDING => { self.commit(); s }
             Ok(_) => String::new(),
             Err(_) if self.pending.len() >= Self::MAX_PENDING => {
                 self.pending.clear();
@@ -971,8 +1029,8 @@ impl<'a> StreamDecoder<'a> {
     /// final character is surfaced rather than silently dropped.
     pub fn flush(&mut self) -> String {
         if self.pending.is_empty() { return String::new(); }
-        let s = self.tk.decode(&self.pending).unwrap_or_default();
-        self.pending.clear();
+        let s = self.decode_new().unwrap_or_default();
+        self.commit();
         s
     }
 }

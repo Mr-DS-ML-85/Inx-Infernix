@@ -1165,6 +1165,81 @@ extern "C" __global__ void rope_longrope_and_store_cache_f32(
     cache[offset + kbase]            = x0 * cos_val - x1 * sin_val;
     cache[offset + kbase + half_dim] = x0 * sin_val + x1 * cos_val;
 }
+
+// f16-cache variants of the factor-scaled RoPE + K store — the CLI's default
+// KV dtype, so a model carrying `rope_freqs` (Llama-3.1+) needs these on the
+// main decode path, not just the f32 fallback. `block_table == nullptr` keeps
+// the contiguous cache map; non-null resolves through the PagedAttention map.
+__device__ __forceinline__ unsigned short ff_f32_to_f16(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ void rope_ff_store_f16_body(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const float*    __restrict__ freq_factors,
+    const int*      __restrict__ block_table,
+    int block_size,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    if (idx >= num_heads * half_dim) return;
+
+    int d = idx % half_dim;
+    int head_idx = idx / half_dim;
+    int pos = pos_buf[0];
+
+    float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    float base_theta = (float)pos * powf(theta_scale, (float)d);
+    float ff = freq_factors[d];
+    float theta = (ff > 0.0f) ? (base_theta / ff) : base_theta;
+    float cos_val, sin_val;
+    sincosf(theta, &sin_val, &cos_val);
+
+    int kbase = head_idx * head_dim + d;
+    float x0 = src[kbase];
+    float x1 = src[kbase + half_dim];
+    size_t offset;
+    if (block_table == nullptr) {
+        offset = (size_t)pos * (size_t)kv_dim;
+    } else {
+        int slot = block_table[pos / block_size] * block_size + (pos % block_size);
+        offset = (size_t)slot * (size_t)kv_dim;
+    }
+    cache[offset + kbase]            = ff_f32_to_f16(x0 * cos_val - x1 * sin_val);
+    cache[offset + kbase + half_dim] = ff_f32_to_f16(x0 * sin_val + x1 * cos_val);
+}
+
+extern "C" __global__ void rope_longrope_and_store_cache_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const float*    __restrict__ freq_factors,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    rope_ff_store_f16_body(cache, src, pos_buf, freq_factors, nullptr, 0,
+                           num_heads, head_dim, kv_dim, freq_base);
+}
+
+extern "C" __global__ void rope_longrope_and_store_cache_paged_f16(
+    unsigned short* __restrict__ cache,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const float*    __restrict__ freq_factors,
+    const int*      __restrict__ block_table,
+    int block_size,
+    int num_heads, int head_dim, int kv_dim,
+    float freq_base
+) {
+    rope_ff_store_f16_body(cache, src, pos_buf, freq_factors, block_table, block_size,
+                           num_heads, head_dim, kv_dim, freq_base);
+}
 "#;
 
 /// **Multi-section / IM-RoPE** — used by Qwen 2-VL / Qwen 3-VL / Qwen 3.5 /

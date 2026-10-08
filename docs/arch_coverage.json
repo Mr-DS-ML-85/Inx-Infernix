@@ -1,0 +1,1474 @@
+[
+ {
+  "model_type": "llama",
+  "hub_models": 199489,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "verified",
+  "note": "TinyStories-656K f16/Q8_0: greedy tokens match an independent numpy reference"
+ },
+ {
+  "model_type": "qwen2",
+  "hub_models": 99179,
+  "task": "text-generation",
+  "gguf_arch": "qwen2",
+  "status": "verified",
+  "note": "Qwen2.5-0.5B-Instruct Q4_K_M: coherent greedy output, 499 tok/s"
+ },
+ {
+  "model_type": "bert",
+  "hub_models": 95252,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "qwen3",
+  "hub_models": 61491,
+  "task": "text-generation",
+  "gguf_arch": "qwen3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "mistral",
+  "hub_models": 48049,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "gpt2",
+  "hub_models": 44080,
+  "task": "text-generation",
+  "gguf_arch": "gpt2",
+  "status": "supported",
+  "note": "GPT-2 path (LayerNorm + GELU + learned positions)"
+ },
+ {
+  "model_type": "distilbert",
+  "hub_models": 41404,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "roberta",
+  "hub_models": 34855,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "t5",
+  "hub_models": 33161,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": "t5",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / EncDec)"
+ },
+ {
+  "model_type": "xlm-roberta",
+  "hub_models": 23600,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "qwen3_5",
+  "hub_models": 15848,
+  "task": "text-generation",
+  "gguf_arch": "qwen35",
+  "status": "verified",
+  "note": "Qwen3.5-2B Q4_K_M: correct greedy answer, 139 tok/s"
+ },
+ {
+  "model_type": "gpt_neox",
+  "hub_models": 12228,
+  "task": "text-generation",
+  "gguf_arch": "gptneox",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "marian",
+  "hub_models": 11289,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "gemma2",
+  "hub_models": 11000,
+  "task": "text-generation",
+  "gguf_arch": "gemma2",
+  "status": "guarded",
+  "note": "load-time guard refuses: GEGLU FFN"
+ },
+ {
+  "model_type": "qwen3_5_moe",
+  "hub_models": 10436,
+  "task": "text-generation",
+  "gguf_arch": "qwen35moe",
+  "status": "verified",
+  "note": "Ornith-1.5-35B Q4_K_M: this repo's production model (agent_handover.md)"
+ },
+ {
+  "model_type": "gemma3_text",
+  "hub_models": 9299,
+  "task": "text-generation",
+  "gguf_arch": "gemma3",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "gemma",
+  "hub_models": 9137,
+  "task": "text-generation",
+  "gguf_arch": "gemma",
+  "status": "guarded",
+  "note": "load-time guard refuses: GEGLU FFN"
+ },
+ {
+  "model_type": "bart",
+  "hub_models": 7847,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "gemma3",
+  "hub_models": 7391,
+  "task": "text-generation",
+  "gguf_arch": "gemma3",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "stablelm",
+  "hub_models": 7123,
+  "task": "text-generation",
+  "gguf_arch": "stablelm",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "deberta-v2",
+  "hub_models": 6922,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "phi3",
+  "hub_models": 6811,
+  "task": "text-generation",
+  "gguf_arch": "phi3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "modernbert",
+  "hub_models": 6802,
+  "task": "embedding",
+  "gguf_arch": "modern-bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "gemma4",
+  "hub_models": 6793,
+  "task": "text-generation",
+  "gguf_arch": "gemma4",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "mt5",
+  "hub_models": 6025,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": "t5",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / EncDec)"
+ },
+ {
+  "model_type": "opt",
+  "hub_models": 4097,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mixtral",
+  "hub_models": 3978,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "qwen3_moe",
+  "hub_models": 3737,
+  "task": "text-generation",
+  "gguf_arch": "qwen3moe",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "mbart",
+  "hub_models": 3630,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "albert",
+  "hub_models": 3260,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "electra",
+  "hub_models": 3157,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "gpt_oss",
+  "hub_models": 3134,
+  "task": "text-generation",
+  "gguf_arch": "gpt-oss",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-SwigluOAI)"
+ },
+ {
+  "model_type": "phi",
+  "hub_models": 3097,
+  "task": "text-generation",
+  "gguf_arch": "phi2",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "camembert",
+  "hub_models": 3087,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "m2m_100",
+  "hub_models": 2908,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "step1",
+  "hub_models": 2894,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mpnet",
+  "hub_models": 2861,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "qwen3_5_text",
+  "hub_models": 2495,
+  "task": "text-generation",
+  "gguf_arch": "qwen35",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "lfm2",
+  "hub_models": 2332,
+  "task": "text-generation",
+  "gguf_arch": "lfm2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "falcon",
+  "hub_models": 2052,
+  "task": "text-generation",
+  "gguf_arch": "falcon",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "bloom",
+  "hub_models": 1991,
+  "task": "text-generation",
+  "gguf_arch": "bloom",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm, ALiBi"
+ },
+ {
+  "model_type": "xlnet",
+  "hub_models": 1711,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "pegasus",
+  "hub_models": 1451,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "deepseek_v3",
+  "hub_models": 1368,
+  "task": "text-generation",
+  "gguf_arch": "deepseek2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "new",
+  "hub_models": 1289,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "longformer",
+  "hub_models": 962,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "cohere",
+  "hub_models": 944,
+  "task": "text-generation",
+  "gguf_arch": "command-r",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "gptj",
+  "hub_models": 916,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "deberta",
+  "hub_models": 896,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "granite",
+  "hub_models": 882,
+  "task": "text-generation",
+  "gguf_arch": "granite",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load; checkpoints declaring embedding/residual/logit scales are refused at load"
+ },
+ {
+  "model_type": "glm_moe_dsa",
+  "hub_models": 775,
+  "task": "text-generation",
+  "gguf_arch": "glm-dsa",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "deepseek_v4",
+  "hub_models": 771,
+  "task": "text-generation",
+  "gguf_arch": "deepseek4",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "encoder-decoder",
+  "hub_models": 764,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "nemotron_h",
+  "hub_models": 742,
+  "task": "text-generation",
+  "gguf_arch": "nemotron_h",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "granitemoehybrid",
+  "hub_models": 613,
+  "task": "text-generation",
+  "gguf_arch": "granitehybrid",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "gemma3n",
+  "hub_models": 577,
+  "task": "text-generation",
+  "gguf_arch": "gemma3n",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "internlm2",
+  "hub_models": 577,
+  "task": "text-generation",
+  "gguf_arch": "internlm2",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "led",
+  "hub_models": 558,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "qwen3_next",
+  "hub_models": 525,
+  "task": "text-generation",
+  "gguf_arch": "qwen3next",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "qwen2_moe",
+  "hub_models": 521,
+  "task": "text-generation",
+  "gguf_arch": "qwen2moe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "mobilebert",
+  "hub_models": 514,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "eurobert",
+  "hub_models": 468,
+  "task": "embedding",
+  "gguf_arch": "eurobert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "qwen4_exp",
+  "hub_models": 459,
+  "task": "text-generation",
+  "gguf_arch": "qwen4exp",
+  "status": "guarded",
+  "note": "load-time guard refuses: ALiBi"
+ },
+ {
+  "model_type": "glm4_moe",
+  "hub_models": 452,
+  "task": "text-generation",
+  "gguf_arch": "glm4moe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts, router score bias"
+ },
+ {
+  "model_type": "chatglm",
+  "hub_models": 446,
+  "task": "text-generation",
+  "gguf_arch": "chatglm",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "big_bird",
+  "hub_models": 432,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "deepseek_v2",
+  "hub_models": 421,
+  "task": "text-generation",
+  "gguf_arch": "deepseek2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "qwen3_5_moe_text",
+  "hub_models": 409,
+  "task": "text-generation",
+  "gguf_arch": "qwen35moe",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "longt5",
+  "hub_models": 398,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "minimax_m2",
+  "hub_models": 364,
+  "task": "text-generation",
+  "gguf_arch": "minimax-m2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-GateVariable)"
+ },
+ {
+  "model_type": "gemma4_text",
+  "hub_models": 354,
+  "task": "text-generation",
+  "gguf_arch": "gemma4",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "mamba",
+  "hub_models": 345,
+  "task": "text-generation",
+  "gguf_arch": "mamba",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "lfm2_moe",
+  "hub_models": 339,
+  "task": "text-generation",
+  "gguf_arch": "lfm2moe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "olmoe",
+  "hub_models": 338,
+  "task": "text-generation",
+  "gguf_arch": "olmoe",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "seed_oss",
+  "hub_models": 334,
+  "task": "text-generation",
+  "gguf_arch": "seed_oss",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "glm4",
+  "hub_models": 330,
+  "task": "text-generation",
+  "gguf_arch": "glm4",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "glm4_moe_lite",
+  "hub_models": 281,
+  "task": "text-generation",
+  "gguf_arch": "deepseek2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "muse_glimmer",
+  "hub_models": 280,
+  "task": "text-generation",
+  "gguf_arch": "muse-glimmer",
+  "status": "refused",
+  "note": "not in the RoPE pairing table (guard refuses at load)"
+ },
+ {
+  "model_type": "exaone",
+  "hub_models": 278,
+  "task": "text-generation",
+  "gguf_arch": "exaone",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "glm5_next",
+  "hub_models": 277,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "cohere2",
+  "hub_models": 274,
+  "task": "text-generation",
+  "gguf_arch": "cohere2",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "apertus",
+  "hub_models": 271,
+  "task": "text-generation",
+  "gguf_arch": "apertus",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Activation)"
+ },
+ {
+  "model_type": "falcon_h1",
+  "hub_models": 256,
+  "task": "text-generation",
+  "gguf_arch": "falcon-h1",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "model2vec",
+  "hub_models": 252,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "dbrx",
+  "hub_models": 246,
+  "task": "text-generation",
+  "gguf_arch": "dbrx",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / NormKind)"
+ },
+ {
+  "model_type": "ltgbert",
+  "hub_models": 235,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "laguna",
+  "hub_models": 220,
+  "task": "text-generation",
+  "gguf_arch": "laguna",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "jamba",
+  "hub_models": 208,
+  "task": "text-generation",
+  "gguf_arch": "jamba",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "umt5",
+  "hub_models": 199,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": "t5",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / EncDec)"
+ },
+ {
+  "model_type": "plbart",
+  "hub_models": 193,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "nomic_bert",
+  "hub_models": 189,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "canine",
+  "hub_models": 170,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mimo_v2",
+  "hub_models": 165,
+  "task": "text-generation",
+  "gguf_arch": "mimo2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-SWA)"
+ },
+ {
+  "model_type": "IndicTrans",
+  "hub_models": 158,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "llama4_text",
+  "hub_models": 158,
+  "task": "text-generation",
+  "gguf_arch": "llama4",
+  "status": "guarded",
+  "note": "load-time guard refuses: NoPE layers"
+ },
+ {
+  "model_type": "exaone4",
+  "hub_models": 156,
+  "task": "text-generation",
+  "gguf_arch": "exaone4",
+  "status": "guarded",
+  "note": "load-time guard refuses: NoPE layers"
+ },
+ {
+  "model_type": "llama4",
+  "hub_models": 154,
+  "task": "text-generation",
+  "gguf_arch": "llama4",
+  "status": "guarded",
+  "note": "load-time guard refuses: NoPE layers"
+ },
+ {
+  "model_type": "hy_v3",
+  "hub_models": 154,
+  "task": "text-generation",
+  "gguf_arch": "hy_v3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "blenderbot",
+  "hub_models": 150,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "luke",
+  "hub_models": 142,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "deepseek_v32",
+  "hub_models": 129,
+  "task": "text-generation",
+  "gguf_arch": "deepseek32",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "k2_horizon",
+  "hub_models": 119,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "minicpm",
+  "hub_models": 118,
+  "task": "text-generation",
+  "gguf_arch": "minicpm",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load; checkpoints declaring embedding/residual/logit scales are refused at load"
+ },
+ {
+  "model_type": "ministral3",
+  "hub_models": 116,
+  "task": "text-generation",
+  "gguf_arch": "mistral3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "nemotron",
+  "hub_models": 108,
+  "task": "text-generation",
+  "gguf_arch": "nemotron",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm, squared-ReLU FFN"
+ },
+ {
+  "model_type": "afmoe",
+  "hub_models": 99,
+  "task": "text-generation",
+  "gguf_arch": "afmoe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Complex)"
+ },
+ {
+  "model_type": "neobert",
+  "hub_models": 97,
+  "task": "embedding",
+  "gguf_arch": "neo-bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "ernie4_5_moe",
+  "hub_models": 91,
+  "task": "text-generation",
+  "gguf_arch": "ernie4_5-moe",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "granitemoe",
+  "hub_models": 86,
+  "task": "text-generation",
+  "gguf_arch": "granitemoe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "glm",
+  "hub_models": 86,
+  "task": "text-generation",
+  "gguf_arch": "chatglm",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "iquestcoder",
+  "hub_models": 84,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "sarvam_moe",
+  "hub_models": 72,
+  "task": "text-generation",
+  "gguf_arch": "bailingmoe2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-GateVariable)"
+ },
+ {
+  "model_type": "bailing_moe",
+  "hub_models": 67,
+  "task": "text-generation",
+  "gguf_arch": "bailingmoe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "deepseek",
+  "hub_models": 63,
+  "task": "text-generation",
+  "gguf_arch": "deepseek",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "kimi_linear",
+  "hub_models": 56,
+  "task": "text-generation",
+  "gguf_arch": "kimi-linear",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "phimoe",
+  "hub_models": 56,
+  "task": "text-generation",
+  "gguf_arch": "phimoe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-SWA)"
+ },
+ {
+  "model_type": "hrm_text",
+  "hub_models": 55,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mellum",
+  "hub_models": 51,
+  "task": "text-generation",
+  "gguf_arch": "mellum",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "gte",
+  "hub_models": 51,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "falcon_mamba",
+  "hub_models": 44,
+  "task": "text-generation",
+  "gguf_arch": "mamba",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "internlm3",
+  "hub_models": 44,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "hyperclovax",
+  "hub_models": 43,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mamba2",
+  "hub_models": 42,
+  "task": "text-generation",
+  "gguf_arch": "mamba2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "orion",
+  "hub_models": 41,
+  "task": "text-generation",
+  "gguf_arch": "orion",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "ernie4_5",
+  "hub_models": 41,
+  "task": "text-generation",
+  "gguf_arch": "ernie4_5",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "cohere2_moe",
+  "hub_models": 40,
+  "task": "text-generation",
+  "gguf_arch": "cohere2moe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-Sigmoid)"
+ },
+ {
+  "model_type": "step3p5",
+  "hub_models": 39,
+  "task": "text-generation",
+  "gguf_arch": "step35",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Complex)"
+ },
+ {
+  "model_type": "exaone_moe",
+  "hub_models": 32,
+  "task": "text-generation",
+  "gguf_arch": "exaone-moe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-SWA)"
+ },
+ {
+  "model_type": "PanguEmbedded",
+  "hub_models": 28,
+  "task": "text-generation",
+  "gguf_arch": "pangu-embedded",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "mimo",
+  "hub_models": 27,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mimo_v2_flash",
+  "hub_models": 26,
+  "task": "text-generation",
+  "gguf_arch": "mimo2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-SWA)"
+ },
+ {
+  "model_type": "minicpm3",
+  "hub_models": 26,
+  "task": "text-generation",
+  "gguf_arch": "minicpm3",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "zamba2",
+  "hub_models": 25,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "arcee",
+  "hub_models": 25,
+  "task": "text-generation",
+  "gguf_arch": "arcee",
+  "status": "guarded",
+  "note": "load-time guard refuses: squared-ReLU FFN"
+ },
+ {
+  "model_type": "solar",
+  "hub_models": 24,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "qwen4_exp_text",
+  "hub_models": 19,
+  "task": "text-generation",
+  "gguf_arch": "qwen4exp",
+  "status": "guarded",
+  "note": "load-time guard refuses: ALiBi"
+ },
+ {
+  "model_type": "hy_v4",
+  "hub_models": 18,
+  "task": "text-generation",
+  "gguf_arch": "hy_v4",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "jais2",
+  "hub_models": 18,
+  "task": "text-generation",
+  "gguf_arch": "jais2",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm, squared-ReLU FFN"
+ },
+ {
+  "model_type": "sarvam_mla",
+  "hub_models": 17,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "longcat_flash",
+  "hub_models": 14,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "longcat_flash_ngram",
+  "hub_models": 14,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "iquestloopcoder",
+  "hub_models": 11,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "plamo3",
+  "hub_models": 9,
+  "task": "text-generation",
+  "gguf_arch": "plamo3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "olmo_hybrid",
+  "hub_models": 9,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "LLaMa",
+  "hub_models": 8,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "gpt-neox",
+  "hub_models": 7,
+  "task": "text-generation",
+  "gguf_arch": "gptneox",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "cwm",
+  "hub_models": 7,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "telechat3",
+  "hub_models": 7,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "nemotron_h_puzzle",
+  "hub_models": 6,
+  "task": "text-generation",
+  "gguf_arch": "nemotron_h_moe",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / SSM)"
+ },
+ {
+  "model_type": "gemma3n_text",
+  "hub_models": 6,
+  "task": "text-generation",
+  "gguf_arch": "gemma3n",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "pangu_ultra_moe",
+  "hub_models": 6,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "axk1",
+  "hub_models": 5,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "deci_lm",
+  "hub_models": 4,
+  "task": "text-generation",
+  "gguf_arch": "deci",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "TeleFLM",
+  "hub_models": 4,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "qwen35",
+  "hub_models": 4,
+  "task": "text-generation",
+  "gguf_arch": "qwen35",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "granitemoe_swa",
+  "hub_models": 4,
+  "task": "text-generation",
+  "gguf_arch": "granite_swa",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load; checkpoints declaring embedding/residual/logit scales are refused at load"
+ },
+ {
+  "model_type": "qwen35_moe",
+  "hub_models": 4,
+  "task": "text-generation",
+  "gguf_arch": "qwen35moe",
+  "status": "supported",
+  "note": "dedicated hybrid DeltaNet path"
+ },
+ {
+  "model_type": "jina_embeddings_v5",
+  "hub_models": 3,
+  "task": "embedding",
+  "gguf_arch": "eurobert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "qwen2moe",
+  "hub_models": 3,
+  "task": "text-generation",
+  "gguf_arch": "qwen2moe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "granitemoeshared",
+  "hub_models": 3,
+  "task": "text-generation",
+  "gguf_arch": "granitemoe",
+  "status": "guarded",
+  "note": "load-time guard refuses: shared experts"
+ },
+ {
+  "model_type": "granite_swa",
+  "hub_models": 3,
+  "task": "text-generation",
+  "gguf_arch": "granite_swa",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load; checkpoints declaring embedding/residual/logit scales are refused at load"
+ },
+ {
+  "model_type": "param2moe",
+  "hub_models": 2,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "nllb_moe",
+  "hub_models": 2,
+  "task": "text-generation (seq2seq)",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "Llama",
+  "hub_models": 2,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "llama_",
+  "hub_models": 2,
+  "task": "text-generation",
+  "gguf_arch": "llama",
+  "status": "routed",
+  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+ },
+ {
+  "model_type": "bailing_moe_v2",
+  "hub_models": 2,
+  "task": "text-generation",
+  "gguf_arch": "bailingmoe2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MoE-GateVariable)"
+ },
+ {
+  "model_type": "muse_glimmer_text",
+  "hub_models": 2,
+  "task": "text-generation",
+  "gguf_arch": "muse-glimmer",
+  "status": "refused",
+  "note": "not in the RoPE pairing table (guard refuses at load)"
+ },
+ {
+  "model_type": "BERT",
+  "hub_models": 1,
+  "task": "embedding",
+  "gguf_arch": "bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "gptneox",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "gptneox",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "SOLAR",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "bge-m3",
+  "hub_models": 1,
+  "task": "embedding",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "encoder / seq2seq graph not implemented; no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "phi-3",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "phi3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "gpt-2",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "gpt2",
+  "status": "supported",
+  "note": "GPT-2 path (LayerNorm + GELU + learned positions)"
+ },
+ {
+  "model_type": "Phi-3",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "phi3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "deepseekv2",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "deepseek2",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / MLA)"
+ },
+ {
+  "model_type": "qwen3moe",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "qwen3moe",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "Qwen3",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "qwen3",
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
+ },
+ {
+  "model_type": "Gemma3",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "gemma3",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Validation)"
+ },
+ {
+  "model_type": "Falcon",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": "falcon",
+  "status": "guarded",
+  "note": "load-time guard refuses: LayerNorm"
+ },
+ {
+  "model_type": "AXK1",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "modern_bert",
+  "hub_models": 1,
+  "task": "embedding",
+  "gguf_arch": "modern-bert",
+  "status": "refused",
+  "note": "refused by name (Phase 9 / Encoder)"
+ },
+ {
+  "model_type": "inkling",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "inkling_text",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ },
+ {
+  "model_type": "mistral_large3",
+  "hub_models": 1,
+  "task": "text-generation",
+  "gguf_arch": null,
+  "status": "missing",
+  "note": "no GGUF arch in the reference converter"
+ }
+]
