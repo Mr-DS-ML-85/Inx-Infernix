@@ -1043,6 +1043,93 @@ pub(crate) struct HostQWeight3D {
     /// True once `data` has been transformed into the interleaved 8x8 layout
     /// (`block_q4_Kx8`) for the fast repacked GEMV. Q6_K stays per-row for now.
     repacked: bool,
+    /// Repacked view of the same slab from the `--repack` sidecar file
+    /// (`x8_cache`), while `data` keeps GGUF order for the GPU expert cache.
+    x8: Option<HostBytes>,
+}
+
+#[cfg(feature = "cuda")]
+impl HostQWeight3D {
+    /// The slab in `block_q4_Kx8` layout, if there is one: `data` itself after
+    /// an in-place repack, or the mapped sidecar view.
+    fn x8(&self) -> Option<&[u8]> {
+        if self.repacked { Some(&self.data) } else { self.x8.as_deref() }
+    }
+
+    /// `y[kx*rows + r] = <W_{experts[kx]}[r, :], a_kx>` on the best host kernel
+    /// for this slab: the 8-row repacked GEMV when a repacked view exists, else
+    /// the per-row one. `act_stride == 0` shares one activation; otherwise
+    /// entry kx reads `act[kx*act_stride..]`. Shared by every CPU MoE path.
+    fn host_gemv_multi(&self, experts: &[usize], act: &[u8], act_stride: usize,
+                       y: &mut [f32]) -> Result<()> {
+        let stride = self.expert_stride as usize;
+        if let Some(x8) = self.x8() {
+            crate::cpu_moe::cpu_gemv_multi_repacked_q4k(
+                x8, stride, experts, act, act_stride, self.cols, self.rows, y);
+        } else if crate::cpu_moe::spinpool_enabled() {
+            crate::cpu_moe::cpu_gemv_multi_pool(
+                host_fmt(self.fmt)?, &self.data, stride, experts, act, act_stride, self.cols, self.rows, y);
+        } else {
+            crate::cpu_moe::cpu_gemv_multi(
+                host_fmt(self.fmt)?, &self.data, stride, experts, act, act_stride, self.cols, self.rows, y);
+        }
+        Ok(())
+    }
+
+    /// Expert-grouped form of [`Self::host_gemv_multi`] (prefill host tier).
+    #[allow(clippy::too_many_arguments)]
+    fn host_gemv_grouped(&self, experts: &[u32], offsets: &[u32], act_idx: &[u32],
+                         act: &[u8], act_stride: usize, y: &mut [f32]) -> Result<()> {
+        let stride = self.expert_stride as usize;
+        if let Some(x8) = self.x8() {
+            crate::cpu_moe::cpu_gemv_grouped_repacked_q4k(
+                x8, stride, experts, offsets, act_idx, act, act_stride, self.cols, self.rows, y);
+        } else {
+            crate::cpu_moe::cpu_gemv_grouped(
+                host_fmt(self.fmt)?, &self.data, stride, experts, offsets, act_idx,
+                act, act_stride, self.cols, self.rows, y);
+        }
+        Ok(())
+    }
+}
+
+/// `--repack`: serve Q4_K expert slabs to the host kernels from the repacked
+/// sidecar file. Explicit opt-in — it writes a one-time file about the size of
+/// the model's Q4_K expert weights next to the GGUF.
+#[cfg(feature = "cuda")]
+fn x8_sidecar_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("INX_REPACK").as_deref(),
+                                Ok("1") | Ok("true") | Ok("on") | Ok("yes")))
+}
+
+/// The repack sidecar for `gguf`, built on first use. Covers every Q4_K expert
+/// tensor in the file (`*_exps.weight`, 3-D, 8-row groups) — discovered from
+/// GGUF conventions, so any MoE architecture gets it.
+#[cfg(feature = "cuda")]
+fn x8_cache_for(gguf: &GgufReader) -> Option<std::sync::Arc<crate::x8_cache::X8Cache>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static REG: OnceLock<Mutex<HashMap<String, Option<Arc<crate::x8_cache::X8Cache>>>>> = OnceLock::new();
+    let mut reg = REG.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    reg.entry(gguf.path.clone()).or_insert_with(|| {
+        let mut slabs: Vec<crate::x8_cache::X8Slab> = gguf.tensors.iter()
+            .filter(|(name, t)| name.ends_with("_exps.weight") && t.shape.len() == 3
+                    && matches!(detect_ffn_format(gguf, name), FfnFormat::Q4_K)
+                    && t.shape[0] % 256 == 0 && t.shape[1] % 8 == 0)
+            .map(|(name, t)| crate::x8_cache::X8Slab {
+                name: name.clone(), n_expert: t.shape[2],
+                expert_stride: t.shape[1] * (t.shape[0] / 256) * 144,
+                rows: t.shape[1], cols: t.shape[0],
+            })
+            .collect();
+        if slabs.is_empty() { return None; }
+        slabs.sort_by(|a, b| a.name.cmp(&b.name));
+        match crate::x8_cache::X8Cache::open_or_build(gguf, &slabs) {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => { eprintln!("[repack] sidecar unavailable ({e}) — per-row host kernels"); None }
+        }
+    }).clone()
 }
 
 /// Host-side 2D quantized weight (one expert's slab, used in the per-expert
@@ -1959,9 +2046,24 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
     let gq_stride = (ffn / QK_K) * Q8_K_BYTES;
     let mut g = vec![0f32; nd * ffn];
     let mut u = vec![0f32; nd * ffn];
-    crate::cpu_moe::cpu_gate_up_multi(gf, &gate.data[..], gate.expert_stride as usize,
-                                      uf, &up.data[..], up.expert_stride as usize,
-                                      exps, xq, xq_stride, acol, cols, ffn, &mut g, &mut u);
+    if gate.x8().is_some() || up.x8().is_some() {
+        // Repacked kernels index activations by entry, so give each entry its
+        // row (one shared row when every entry is the same column).
+        let one_col = acol.iter().all(|&c| c == acol[0]);
+        let expanded: Vec<u8>;
+        let (act, stride) = if one_col {
+            (&xq[acol[0] * xq_stride..(acol[0] + 1) * xq_stride], 0)
+        } else {
+            expanded = acol.iter().flat_map(|&c| xq[c * xq_stride..(c + 1) * xq_stride].iter().copied()).collect();
+            (&expanded[..], xq_stride)
+        };
+        gate.host_gemv_multi(exps, act, stride, &mut g)?;
+        up.host_gemv_multi(exps, act, stride, &mut u)?;
+    } else {
+        crate::cpu_moe::cpu_gate_up_multi(gf, &gate.data[..], gate.expert_stride as usize,
+                                          uf, &up.data[..], up.expert_stride as usize,
+                                          exps, xq, xq_stride, acol, cols, ffn, &mut g, &mut u);
+    }
     let mut gq = vec![0u8; nd * gq_stride];
     for i in 0..nd {
         crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut g[i * ffn..(i + 1) * ffn],
@@ -1969,8 +2071,8 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
                                                    &mut gq[i * gq_stride..(i + 1) * gq_stride]);
     }
     let mut dout = vec![0f32; nd * hd];
-    crate::cpu_moe::cpu_gemv_multi(df, &down.data[..], down.expert_stride as usize, exps,
-                                   &gq, gq_stride, ffn, hd, &mut dout);
+    let _ = df;
+    down.host_gemv_multi(exps, &gq, gq_stride, &mut dout)?;
     for i in 0..nd {
         let (c, wk) = (acol[i], wts[i]);
         for (a, &v) in acc[c * hd..(c + 1) * hd].iter_mut().zip(&dout[i * hd..(i + 1) * hd]) {
@@ -6785,7 +6887,7 @@ impl LlamaGpuModel {
             // here anyway, so this costs nothing in the default mmap mode).
             if cpu_moe_repack_enabled() {
                 for w in [&mut gate, &mut up] {
-                    let is_q4k = matches!(w.fmt, FfnFormat::Q4_K);
+                    let is_q4k = matches!(w.fmt, FfnFormat::Q4_K) && w.x8.is_none();
                     let (rows_w, cols_w, stride_w) = (w.rows, w.cols, w.expert_stride as usize);
                     let ok = is_q4k && match w.data.as_mut_slice() {
                         Some(buf) => crate::cpu_moe::repack_q4k_slab_inplace(
@@ -9871,10 +9973,15 @@ impl LlamaGpuModel {
             // transiently holding both the file cache and the owned Vec.
             HostBytes::owned(gguf.tensor_bytes_owned_release(name)?)
         };
+        let x8 = if matches!(fmt, FfnFormat::Q4_K) && x8_sidecar_enabled() {
+            x8_cache_for(gguf).and_then(|c| c.range(name)
+                .map(|(off, len)| HostBytes::mapped(c.map.clone(), off, len)))
+        } else { None };
         Ok(HostQWeight3D {
             data, rows, cols, blocks, fmt, expert_stride,
             pinned: false,   // Session K will page-lock these
             repacked: false,
+            x8,
         })
     }
 
@@ -11613,20 +11720,21 @@ impl LlamaGpuModel {
         }
 
         use rayon::prelude::*;
-        let down_outs: Vec<Vec<f32>> = (0..n_used).into_par_iter().map(|kx| {
-            let e = ids_host[kx] as usize;
-            let gate_slab = &m.gate.data[e * gate_stride..(e + 1) * gate_stride];
-            let up_slab   = &m.up.data  [e * up_stride  ..(e + 1) * up_stride];
-            let down_slab = &m.down.data[e * down_stride..(e + 1) * down_stride];
-            let mut down_out = vec![0f32; hidden_dim];
-            crate::cpu_moe::cpu_expert_chain(
-                fmt_gate, fmt_up, fmt_down,
-                gate_slab, up_slab, down_slab,
-                &x_q8k, cols, inter, hidden_dim,
-                &mut down_out,
-            );
-            down_out
-        }).collect();
+        // Same shared host kernels as every other CPU MoE path: flat
+        // (expert, row) parallelism, repacked 8-row GEMV when available.
+        let _ = (gate_stride, up_stride, down_stride, fmt_gate, fmt_up, fmt_down);
+        let experts: Vec<usize> = (0..n_used).map(|kx| ids_host[kx] as usize).collect();
+        let g_stride = (inter / crate::cpu_moe::QK_K) * crate::cpu_moe::Q8_K_BYTES;
+        let mut g_all = vec![0f32; n_used * inter];
+        let mut u_all = vec![0f32; n_used * inter];
+        m.gate.host_gemv_multi(&experts, &x_q8k, 0, &mut g_all)?;
+        m.up.host_gemv_multi(&experts, &x_q8k, 0, &mut u_all)?;
+        let mut gq_all = vec![0u8; n_used * g_stride];
+        g_all.par_chunks_mut(inter).zip(u_all.par_chunks(inter)).zip(gq_all.par_chunks_mut(g_stride))
+            .for_each(|((g, u), q)| crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q));
+        let mut d_all = vec![0f32; n_used * hidden_dim];
+        m.down.host_gemv_multi(&experts, &gq_all, g_stride, &mut d_all)?;
+        let down_outs: Vec<&[f32]> = d_all.chunks(hidden_dim).collect();
 
         // Sequential weighted accumulation — cheap (8 × 2048 mul-adds).
         let mut acc_host = vec![0f32; hidden_dim];
@@ -12891,116 +12999,40 @@ impl LlamaGpuModel {
         let mut up_all   = vec![0f32; n_used * inter];
         let mut g_q8k_all = vec![0u8; n_used * g_q8k_stride];
         let mut down_all = vec![0f32; n_used * hidden_dim];
-        if routed.gate.repacked || routed.up.repacked {
-            // Fast path: interleaved 8x8 repacked Q4_K GEMV for gate/up. Down is
-            // Q6_K and stays on the per-row AVX2 path. Same flat parallelism.
-            let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
-            if routed.gate.repacked {
-                crate::cpu_moe::cpu_gemv_multi_repacked_q4k(
-                    &routed.gate.data, gate_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut gate_all);
-            } else {
-                crate::cpu_moe::cpu_gemv_multi(
-                    fmt_gate, &routed.gate.data, gate_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut gate_all);
-            }
-            let tg1 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
-            if routed.up.repacked {
-                crate::cpu_moe::cpu_gemv_multi_repacked_q4k(
-                    &routed.up.data, up_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut up_all);
-            } else {
-                crate::cpu_moe::cpu_gemv_multi(
-                    fmt_up, &routed.up.data, up_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut up_all);
-            }
-            let tg2 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
+        // Kernel choice (repacked 8-row vs per-row, spin pool vs rayon) lives in
+        // `HostQWeight3D::host_gemv_multi`, shared by every CPU MoE path.
+        let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
+        routed.gate.host_gemv_multi(&experts, &x_q8k, 0, &mut gate_all)?;
+        let tg1 = if prof {
+            let t = std::time::Instant::now();
+            PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            Some(t)
+        } else { None };
+        routed.up.host_gemv_multi(&experts, &x_q8k, 0, &mut up_all)?;
+        let tg2 = if prof {
+            let t = std::time::Instant::now();
+            PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            Some(t)
+        } else { None };
+        if use_pool {
+            crate::cpu_moe::swiglu_quantize_all_pool(
+                &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
+        } else {
             gate_all.par_chunks_mut(inter)
                 .zip(up_all.par_chunks(inter))
                 .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
                 .for_each(|((g, u), q)| {
                     crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
                 });
-            let tg3 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
-            crate::cpu_moe::cpu_gemv_multi(
-                fmt_down, &routed.down.data, down_stride, &experts,
-                &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
-            if prof {
-                PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-        } else {
-            // Phase timers run on every dispatch backend (repacked / spin-pool
-            // / plain rayon) so `INX_PROF` always prints the gate/up/swiglu/down
-            // split — the 18 ms CPU-expert bucket is opaque without them.
-            let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
-            if use_pool {
-                crate::cpu_moe::cpu_gemv_multi_pool(
-                    fmt_gate, &routed.gate.data, gate_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut gate_all);
-            } else {
-                crate::cpu_moe::cpu_gemv_multi(
-                    fmt_gate, &routed.gate.data, gate_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut gate_all);
-            }
-            let tg1 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
-            if use_pool {
-                crate::cpu_moe::cpu_gemv_multi_pool(
-                    fmt_up, &routed.up.data, up_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut up_all);
-            } else {
-                crate::cpu_moe::cpu_gemv_multi(
-                    fmt_up, &routed.up.data, up_stride, &experts,
-                    &x_q8k, 0, cols, inter, &mut up_all);
-            }
-            let tg2 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
-            if use_pool {
-                crate::cpu_moe::swiglu_quantize_all_pool(
-                    &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
-            } else {
-                gate_all.par_chunks_mut(inter)
-                    .zip(up_all.par_chunks(inter))
-                    .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
-                    .for_each(|((g, u), q)| {
-                        crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
-                    });
-            }
-            let tg3 = if prof {
-                let t = std::time::Instant::now();
-                PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-                Some(t)
-            } else { None };
-            if use_pool {
-                crate::cpu_moe::cpu_gemv_multi_pool(
-                    fmt_down, &routed.down.data, down_stride, &experts,
-                    &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
-            } else {
-                crate::cpu_moe::cpu_gemv_multi(
-                    fmt_down, &routed.down.data, down_stride, &experts,
-                    &g_q8k_all, g_q8k_stride, inter, hidden_dim, &mut down_all);
-            }
-            if prof {
-                PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
+        }
+        let tg3 = if prof {
+            let t = std::time::Instant::now();
+            PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            Some(t)
+        } else { None };
+        routed.down.host_gemv_multi(&experts, &g_q8k_all, g_q8k_stride, &mut down_all)?;
+        if prof {
+            PROF_MOE_DOWN_NS.fetch_add(tg3.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
 
         // Weighted accumulation (cheap: n_used x hidden_dim mul-adds).
@@ -13136,24 +13168,10 @@ impl LlamaGpuModel {
 
         gs.gate_all.clear(); gs.gate_all.resize(p * inter, 0.0);
         gs.up_all.clear();   gs.up_all.resize(p * inter, 0.0);
-        if routed.gate.repacked {
-            crate::cpu_moe::cpu_gemv_grouped_repacked_q4k(
-                &routed.gate.data, gate_stride, &gs.experts, &gs.offsets, &gs.act_idx,
-                &gs.x_q8k, x_stride, cols, inter, &mut gs.gate_all);
-        } else {
-            crate::cpu_moe::cpu_gemv_grouped(
-                fmt_gate, &routed.gate.data, gate_stride, &gs.experts, &gs.offsets,
-                &gs.act_idx, &gs.x_q8k, x_stride, cols, inter, &mut gs.gate_all);
-        }
-        if routed.up.repacked {
-            crate::cpu_moe::cpu_gemv_grouped_repacked_q4k(
-                &routed.up.data, up_stride, &gs.experts, &gs.offsets, &gs.act_idx,
-                &gs.x_q8k, x_stride, cols, inter, &mut gs.up_all);
-        } else {
-            crate::cpu_moe::cpu_gemv_grouped(
-                fmt_up, &routed.up.data, up_stride, &gs.experts, &gs.offsets,
-                &gs.act_idx, &gs.x_q8k, x_stride, cols, inter, &mut gs.up_all);
-        }
+        routed.gate.host_gemv_grouped(&gs.experts, &gs.offsets, &gs.act_idx,
+                                      &gs.x_q8k, x_stride, &mut gs.gate_all)?;
+        routed.up.host_gemv_grouped(&gs.experts, &gs.offsets, &gs.act_idx,
+                                    &gs.x_q8k, x_stride, &mut gs.up_all)?;
 
         // ── [4] SwiGLU + re-quantize, per pair ──
         let nb_g = inter / crate::cpu_moe::QK_K;
@@ -13173,9 +13191,8 @@ impl LlamaGpuModel {
             gs.ident.extend(0..p as u32);
         }
         gs.down_all.clear(); gs.down_all.resize(p * hidden_dim, 0.0);
-        crate::cpu_moe::cpu_gemv_grouped(
-            fmt_down, &routed.down.data, down_stride, &gs.experts, &gs.offsets,
-            &gs.ident, &gs.g_q8k, g_stride, inter, hidden_dim, &mut gs.down_all);
+        routed.down.host_gemv_grouped(&gs.experts, &gs.offsets, &gs.ident,
+                                      &gs.g_q8k, g_stride, &mut gs.down_all)?;
 
         // ── [6] Weighted sum, back in the ORIGINAL slot order per column ──
         let down_all = &gs.down_all;
@@ -15275,6 +15292,18 @@ impl LlamaGpuModel {
     }
 
     /// Sync GPU — force all queued kernels to complete.
+    /// One-line summary of the active KV retention policy (`--kv-cache
+    /// opusedge`), for `inx perplexity` / bench reports. `None` when off.
+    pub fn kv_policy_report(&self) -> Option<String> { None }
+
+    /// The last forward's logits on the host (`vocab` floats). Synchronizes.
+    pub fn logits_host(&self) -> Result<Vec<f32>> {
+        self.ctx.sync().map_err(InfernixError::BackendError)?;
+        let mut v = self.ctx.device_to_host(&self.logits_buf).map_err(InfernixError::BackendError)?;
+        v.truncate(self.spec.vocab_size);
+        Ok(v)
+    }
+
     pub fn sync_gpu(&self) -> Result<()> {
         self.ctx.sync().map_err(|e| InfernixError::BackendError(e))
     }
