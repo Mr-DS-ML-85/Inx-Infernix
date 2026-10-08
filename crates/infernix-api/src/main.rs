@@ -1866,7 +1866,7 @@ async fn main() -> Result<()> {
                             tokens.len(),
                             eos_id
                         );
-                        eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(10)]);
+                        eprintln!("  [DEBUG] Token IDs: {:?}", &tokens[..tokens.len().min(256)]);
                     }
 
                     // MITM correctness: populate CPU-oracle refs BEFORE the GPU

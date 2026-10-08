@@ -82,6 +82,10 @@ def rope(x, pos, kind):
 # enough for plain-ASCII prompts on a 2k vocab; printed so it can be checked.
 vocab = {t: i for i, t in enumerate(tokens)}
 def tokenize(text):
+    # "ids:1,2,3" passes engine token ids straight through (for BPE vocabs this
+    # script cannot tokenize, e.g. Llama-3).
+    if text.startswith("ids:"):
+        return [int(x) for x in text[4:].split(",") if x.strip()]
     s = "▁" + text.replace(" ", "▁")
     ids, i = [bos], 0
     while i < len(s):
