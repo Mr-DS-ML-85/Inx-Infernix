@@ -163,7 +163,17 @@ pub fn render_messages(
     // to consume, and degrades gracefully on every other template.
     let flat = flatten_tool_messages(messages);
     if let Some(t) = template {
-        match t.render(&flat, add_generation_prompt) {
+        let first = t.render(&flat, add_generation_prompt);
+        // Templates without a system role (Mistral v0.3, Gemma) raise on one.
+        // Fold the system text into the first user turn and try again — the
+        // model's own format with the instruction kept beats a foreign format.
+        let rendered = match first {
+            Err(_) if flat.iter().any(|m| m.role == "system") => {
+                t.render(&fold_system_into_user(&flat), add_generation_prompt).or(first)
+            }
+            other => other,
+        };
+        match rendered {
             Ok(s) => return s,
             Err(e) => {
                 // Warn ONCE per process, not once per turn.
@@ -175,15 +185,41 @@ pub fn render_messages(
                 // nothing after the first. The fallback produces a correct
                 // prompt, so this is informational rather than an error.
                 static TEMPLATE_WARNED: std::sync::Once = std::sync::Once::new();
+                let family = template_family(&t.source).unwrap_or(arch);
                 TEMPLATE_WARNED.call_once(|| {
                     tracing::warn!(
-                        "chat template render failed ({e}); using the built-in {arch} \
+                        "chat template render failed ({e}); using the built-in {family} \
                          template for this session (further occurrences suppressed)");
                 });
+                return render_for_arch(family, &flat);
             }
         }
     }
     render_for_arch(arch, &flat)
+}
+
+/// Which built-in format a Jinja template is written for, from the turn
+/// markers it emits. The GGUF arch string cannot answer this: Mistral and
+/// Llama-2 checkpoints ship as `llama`, so an arch-keyed fallback rendered
+/// them with Llama-3 header tokens their vocabulary does not contain.
+fn template_family(source: &str) -> Option<&'static str> {
+    if source.contains("<|start_header_id|>") { Some("llama3") }
+    else if source.contains("[INST]") { Some("mistral") }
+    else if source.contains("<start_of_turn>") { Some("gemma") }
+    else if source.contains("<|im_start|>") { Some("qwen2") }
+    else { None }
+}
+
+/// Merge leading system content into the first user message (and drop the
+/// system turns), for templates that only accept alternating user/assistant.
+fn fold_system_into_user(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let sys: Vec<&str> = messages.iter().filter(|m| m.role == "system")
+        .map(|m| m.content.as_str()).collect();
+    let mut out: Vec<ChatMessage> = messages.iter().filter(|m| m.role != "system").cloned().collect();
+    if let Some(u) = out.iter_mut().find(|m| m.role == "user") {
+        u.content = format!("{}\n\n{}", sys.join("\n\n"), u.content);
+    }
+    out
 }
 
 /// Convert OpenAI assistant `tool_calls` and `role: "tool"` result messages
@@ -337,10 +373,53 @@ pub fn render_mistral(messages: &[ChatMessage]) -> String {
 pub fn render_for_arch(arch: &str, messages: &[ChatMessage]) -> String {
     match arch {
         "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "yi" => render_chatml(messages),
-        "llama" | "llama3" => render_llama3_instruct(messages),
+        "llama3" => render_llama3_instruct(messages),
+        // `llama` covers Llama-2 / Mistral / Llama-3 checkpoints alike; only a
+        // template (see `template_family`) can tell them apart, so without one
+        // keep the historical Llama-3 default.
+        "llama" => render_llama3_instruct(messages),
         "gemma" | "gemma2" | "gemma3" => render_gemma(messages),
         "mistral" | "mixtral" => render_mistral(messages),
         "phi3" | "phi2" => render_chatml(messages),
         _ => render_chatml(messages),
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage { role: role.into(), content: content.into(), name: None,
+                      tool_calls: None, tool_call_id: None }
+    }
+
+    /// A template that, like Mistral v0.3, only accepts alternating
+    /// user/assistant turns must still get the system instruction — folded into
+    /// the first user turn — and keep its own `[INST]` format rather than fall
+    /// back to a foreign one.
+    #[test]
+    fn system_turn_is_folded_for_alternating_templates() {
+        let t = ChatTemplate {
+            source: "{{ bos_token }}{% for message in messages %}\
+                     {% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}\
+                     {{ raise_exception('Conversation roles must alternate') }}{% endif %}\
+                     {% if message['role'] == 'user' %}{{ '[INST] ' + message['content'] + ' [/INST]' }}\
+                     {% else %}{{ message['content'] + eos_token }}{% endif %}{% endfor %}".into(),
+            bos: "<s>".into(),
+            eos: "</s>".into(),
+        };
+        let out = render_messages(Some(&t), "llama",
+            &[msg("system", "Be brief."), msg("user", "Hi?")], true);
+        assert_eq!(out, "<s>[INST] Be brief.\n\nHi? [/INST]");
+    }
+
+    #[test]
+    fn fallback_family_comes_from_template_markers() {
+        assert_eq!(template_family("x [INST] y"), Some("mistral"));
+        assert_eq!(template_family("<|start_header_id|>"), Some("llama3"));
+        assert_eq!(template_family("<|im_start|>"), Some("qwen2"));
+        assert_eq!(template_family("<start_of_turn>"), Some("gemma"));
+        assert_eq!(template_family("plain"), None);
     }
 }

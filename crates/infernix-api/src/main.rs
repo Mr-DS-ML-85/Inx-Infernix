@@ -1748,15 +1748,20 @@ async fn main() -> Result<()> {
 
                     // Apply chat template: system prompt + accumulated history +
                     // the new user turn.
-                    let mut messages = vec![infernix_core::ChatMessage {
-                        role: "system".into(),
-                        content: system
-                            .clone()
-                            .unwrap_or_else(|| "You are a helpful assistant.".into()),
-                        name: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    }];
+                    // A system turn only when the user asked for one (`--system`),
+                    // as llama.cpp does. Injecting a default one changed what the
+                    // model was trained to see and made templates that forbid a
+                    // system role (Mistral v0.3: "roles must alternate") fail.
+                    let mut messages: Vec<infernix_core::ChatMessage> = system.clone()
+                        .map(|content| infernix_core::ChatMessage {
+                            role: "system".into(),
+                            content,
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        })
+                        .into_iter()
+                        .collect();
                     messages.extend(history.iter().cloned());
                     messages.push(infernix_core::ChatMessage {
                         role: "user".into(),

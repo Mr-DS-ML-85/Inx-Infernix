@@ -1276,6 +1276,277 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_f16mma(
     }
 }
 
+// ── int8 tensor-core GEMM (MMQ-style) ──
+// Y[n][rows] (+)= X·Wᵀ with X pre-quantized to Q8_1 (32 int8 + f16 d + f16 sum
+// per 32 values, per token row) and W in its GGUF format. Every 32-wide
+// weight sub-block is unpacked to int8 q plus an f32 scale s and offset m with
+// w = s*q - m (Q4_K: s=d*sc, m=dmin*min; Q6_K: s=d*sc, q-32; Q5_0: s=d, q-16;
+// Q8_0: s=d). One mma.m16n8k32.s8 yields the integer dot of a sub-block, so
+//   acc += s_w * d_x * dot(q_w, q_x) - m_w * sum_x
+// — the scales are applied once per 32 MACs in f32, never dequantized. int8
+// tensor throughput is ~4x f16-with-f32-accumulate on GeForce parts.
+// Grid (ceil(rows/64), ceil(n/64)), block 128 (2x2 warps of 32x32).
+// Preconditions: cols % 128 == 0; fmt in {1 Q8_0, 2 Q5_0, 3 Q4_K, 4 Q6_K}.
+#define MQ_BK 128
+#define MQ_SB (MQ_BK / 32)
+#define MQ_LD (MQ_BK + 16)
+
+__device__ __forceinline__ void mq_unpack32(int fmt, const unsigned char* row, int k0,
+                                            signed char* q, float* sc, float* mn) {
+    if (fmt == 1) {
+        const unsigned char* b = row + (k0 / 32) * 34;
+        *sc = pg_ld_h(b); *mn = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; j++) q[j] = (signed char)b[2 + j];
+    } else if (fmt == 2) {
+        const unsigned char* b = row + (k0 / 32) * 22;
+        *sc = pg_ld_h(b); *mn = 0.0f;
+        unsigned int qh = (unsigned int)b[2] | ((unsigned int)b[3] << 8)
+                        | ((unsigned int)b[4] << 16) | ((unsigned int)b[5] << 24);
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            int v = b[6 + j];
+            q[j]      = (signed char)(((v & 0xF) | (((qh >> j) & 1) << 4)) - 16);
+            q[j + 16] = (signed char)(((v >> 4)  | (((qh >> (j + 16)) & 1) << 4)) - 16);
+        }
+    } else if (fmt == 3) {
+        const unsigned char* b = row + (k0 / 256) * 144;
+        int sub = (k0 % 256) / 32;
+        float d = pg_ld_h(b), dmin = pg_ld_h(b + 2);
+        const unsigned char* scb = b + 4;
+        int s, m;
+        if (sub < 4) { s = scb[sub] & 63; m = scb[sub + 4] & 63; }
+        else {
+            s = (scb[sub + 4] & 0xF) | ((scb[sub - 4] >> 6) << 4);
+            m = (scb[sub + 4] >> 4)  | ((scb[sub]     >> 6) << 4);
+        }
+        *sc = d * (float)s; *mn = dmin * (float)m;
+        const unsigned char* qs = b + 16 + 32 * (sub / 2);
+        int shift = (sub & 1) * 4;
+        #pragma unroll
+        for (int j = 0; j < 32; j++) q[j] = (signed char)((qs[j] >> shift) & 0xF);
+    } else {
+        // Q6_K: a 32-wide group spans two 16-element scale groups, so this
+        // returns both scales (sc[0] for elements 0..15, sc[1] for 16..31);
+        // the GEMM computes the two halves' dots separately.
+        const unsigned char* b = row + (k0 / 256) * 210;
+        int e = k0 % 256, h = e / 128, qq = (e % 128) / 32;
+        const unsigned char* ql = b + 64 * h;
+        const unsigned char* qh = b + 128 + 32 * h;
+        const signed char* scs = (const signed char*)(b + 192) + 8 * h;
+        float d = pg_ld_h(b + 208);
+        int lo_off = (qq & 1) * 32, lo_shift = (qq >> 1) * 4, hi_shift = qq * 2;
+        #pragma unroll
+        for (int l = 0; l < 32; l++) {
+            int v = ((ql[l + lo_off] >> lo_shift) & 0xF) | (((qh[l] >> hi_shift) & 3) << 4);
+            q[l] = (signed char)(v - 32);
+        }
+        sc[0] = d * (float)scs[2 * qq];        // elements 0..15
+        sc[1] = d * (float)scs[1 + 2 * qq];    // elements 16..31
+        *mn = 0.0f;
+    }
+}
+
+__device__ __forceinline__ void mq_mma(int* c, const unsigned int* a, const unsigned int* b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
+    float* __restrict__ Y, const unsigned char* __restrict__ Xq,
+    const unsigned char* __restrict__ W,
+    int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate
+) {
+    __shared__ __align__(16) signed char Wq[64 * MQ_LD];
+    __shared__ __align__(16) signed char Xs[64 * MQ_LD];
+    __shared__ float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
+    __shared__ float Xd[64][MQ_SB], Xsum[64][MQ_SB];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int m_blk = blockIdx.x * 64, n_blk = blockIdx.y * 64;
+    const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const int xrow_bytes = (cols / 32) * 36;
+    const bool q6 = (fmt == 4);
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f;
+
+    for (int k0 = 0; k0 < cols; k0 += MQ_BK) {
+        // Activations: 64 tokens x MQ_SB Q8_1 blocks.
+        for (int i = tid; i < 64 * MQ_SB; i += 128) {
+            int r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
+            unsigned int* dst = (unsigned int*)&Xs[r * MQ_LD + sb * 32];
+            if (tok < n) {
+                const unsigned char* blk = Xq + (size_t)tok * xrow_bytes + (size_t)(k0 / 32 + sb) * 36;
+                const unsigned int* src = (const unsigned int*)blk;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) dst[j] = src[j];
+                Xd[r][sb] = pg_ld_h(blk + 32);
+                Xsum[r][sb] = pg_ld_h(blk + 34);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) dst[j] = 0u;
+                Xd[r][sb] = 0.0f; Xsum[r][sb] = 0.0f;
+            }
+        }
+        // Weights: 64 rows x MQ_SB sub-blocks, unpacked to int8 + scales.
+        if (fmt == 3) {
+          // Q4_K fast path: one task = (row, sub-block pair). The pair shares
+          // 32 contiguous, 16-byte-aligned quant bytes (low nibbles = first
+          // sub-block, high = second): two 16-byte loads, and the int8 lanes
+          // fall out four at a time as w & 0x0F0F0F0F / (w >> 4) & 0x0F0F0F0F.
+          for (int i = tid; i < 64 * (MQ_SB / 2); i += 128) {
+            int r = i / (MQ_SB / 2), pr = i % (MQ_SB / 2), row = m_blk + r;
+            int k = k0 + pr * 64;
+            unsigned int* dlo = (unsigned int*)&Wq[r * MQ_LD + pr * 64];
+            unsigned int* dhi = dlo + 8;
+            if (row < rows) {
+                const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(k / 256) * 144;
+                int sub = (k % 256) / 32;                      // even
+                const uint4* qv = (const uint4*)(b + 16 + 32 * (sub / 2));
+                uint4 v0 = qv[0], v1 = qv[1];
+                unsigned int w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    dlo[j] = w[j] & 0x0F0F0F0Fu;
+                    dhi[j] = (w[j] >> 4) & 0x0F0F0F0Fu;
+                }
+                float d = pg_ld_h(b), dmin = pg_ld_h(b + 2);
+                const unsigned char* scb = b + 4;
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    int sb2 = sub + h, s, m;
+                    if (sb2 < 4) { s = scb[sb2] & 63; m = scb[sb2 + 4] & 63; }
+                    else {
+                        s = (scb[sb2 + 4] & 0xF) | ((scb[sb2 - 4] >> 6) << 4);
+                        m = (scb[sb2 + 4] >> 4)  | ((scb[sb2]     >> 6) << 4);
+                    }
+                    Ws[r][2 * pr + h][0] = d * (float)s;
+                    Ws[r][2 * pr + h][1] = d * (float)s;
+                    Wm[r][2 * pr + h] = dmin * (float)m;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) { dlo[j] = 0u; dhi[j] = 0u; }
+                Ws[r][2 * pr][0] = Ws[r][2 * pr][1] = Ws[r][2 * pr + 1][0] = Ws[r][2 * pr + 1][1] = 0.0f;
+                Wm[r][2 * pr] = Wm[r][2 * pr + 1] = 0.0f;
+            }
+          }
+        } else
+        for (int i = tid; i < 64 * MQ_SB; i += 128) {
+            int r = i / MQ_SB, sb = i % MQ_SB, row = m_blk + r;
+            signed char q[32]; float sc[2] = {0.0f, 0.0f}, mn = 0.0f;
+            if (row < rows) {
+                mq_unpack32(fmt, W + (size_t)row * row_bytes, k0 + sb * 32, q, sc, &mn);
+                if (!q6) sc[1] = sc[0];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 32; j++) q[j] = 0;
+            }
+            unsigned int* dst = (unsigned int*)&Wq[r * MQ_LD + sb * 32];
+            #pragma unroll
+            for (int j = 0; j < 8; j++)
+                dst[j] = (unsigned int)(unsigned char)q[4 * j]
+                       | ((unsigned int)(unsigned char)q[4 * j + 1] << 8)
+                       | ((unsigned int)(unsigned char)q[4 * j + 2] << 16)
+                       | ((unsigned int)(unsigned char)q[4 * j + 3] << 24);
+            Ws[r][sb][0] = sc[0]; Ws[r][sb][1] = sc[1]; Wm[r][sb] = mn;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int sb = 0; sb < MQ_SB; sb++) {
+            const int kk = sb * 32;
+            unsigned int a[2][4], b[4][2];
+            // This lane's scales for the sub-block: 4 rows (2 m-tiles x g/g+8)
+            // and 8 tokens (4 n-tiles x 2t/2t+1), hoisted out of the MAC loop.
+            float ws0[2][2], ws1[2][2], wmn[2][2], xd[4][2], xs[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int hh = 0; hh < 2; hh++) {
+                    int row = wm + mi * 16 + g + hh * 8;
+                    ws0[mi][hh] = Ws[row][sb][0]; ws1[mi][hh] = Ws[row][sb][1]; wmn[mi][hh] = Wm[row][sb];
+                }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    int tok = wn + ni * 8 + 2 * t + e;
+                    xd[ni][e] = Xd[tok][sb]; xs[ni][e] = Xsum[tok][sb];
+                }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                int r0 = wm + mi * 16 + g;
+                a[mi][0] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 4 * t];
+                a[mi][1] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 4 * t];
+                a[mi][2] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 16 + 4 * t];
+                a[mi][3] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 16 + 4 * t];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++) {
+                int c0 = wn + ni * 8 + g;
+                b[ni][0] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 4 * t];
+                b[ni][1] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 16 + 4 * t];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) {
+                    if (!q6) {
+                        int c[4] = {0, 0, 0, 0};
+                        mq_mma(c, a[mi], b[ni]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1, e = r & 1;
+                            acc[mi][ni][r] += ws0[mi][hh] * xd[ni][e] * (float)c[r]
+                                            - wmn[mi][hh] * xs[ni][e];
+                        }
+                    } else {
+                        // Two k16 halves with separate weight scales: zero the
+                        // other half of A so one k32 mma yields each half's dot.
+                        unsigned int alo[4] = {a[mi][0], a[mi][1], 0u, 0u};
+                        unsigned int ahi[4] = {0u, 0u, a[mi][2], a[mi][3]};
+                        int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
+                        mq_mma(cl, alo, b[ni]);
+                        mq_mma(ch, ahi, b[ni]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1, e = r & 1;
+                            acc[mi][ni][r] += xd[ni][e] *
+                                (ws0[mi][hh] * (float)cl[r] + ws1[mi][hh] * (float)ch[r]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ni++)
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int row = m_blk + wm + mi * 16 + g + (r >> 1) * 8;
+                int tok = n_blk + wn + ni * 8 + 2 * t + (r & 1);
+                if (row < rows && tok < n) {
+                    float* o = Y + (size_t)tok * y_stride + row;
+                    *o = accumulate ? (*o + acc[mi][ni][r]) : acc[mi][ni][r];
+                }
+            }
+}
+
 // ── Column-batched position-dependent ops (grid.y = column) ──
 // Same arithmetic as the single-token rope / rope_longrope / store kernels;
 // `has_ff` selects the per-pair frequency divisors, `has_bt` the paged map.
