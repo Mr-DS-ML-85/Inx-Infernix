@@ -28,16 +28,16 @@
   "hub_models": 61491,
   "task": "text-generation",
   "gguf_arch": "qwen3",
-  "status": "routed",
-  "note": "generic dense path; structural check at load"
+  "status": "verified",
+  "note": "Qwen3-1.7B Q8_0: correct chat answer, 123 tok/s decode"
  },
  {
   "model_type": "mistral",
   "hub_models": 48049,
   "task": "text-generation",
   "gguf_arch": "llama",
-  "status": "routed",
-  "note": "generic dense path; structural check at load; MoE checkpoints with shared experts / router bias are refused at load"
+  "status": "verified",
+  "note": "Mistral-7B-Instruct-v0.3 Q4_K_M: correct chat answer, 52 tok/s decode, ~1,100 tok/s prefill"
  },
  {
   "model_type": "gpt2",
@@ -108,8 +108,8 @@
   "hub_models": 11000,
   "task": "text-generation",
   "gguf_arch": "gemma2",
-  "status": "guarded",
-  "note": "load-time guard refuses: GEGLU FFN"
+  "status": "verified",
+  "note": "gemma-2-2b-it Q4_K_M: correct chat answer and completion (GEGLU + softcaps + SWA)"
  },
  {
   "model_type": "qwen3_5_moe",
@@ -132,8 +132,8 @@
   "hub_models": 9137,
   "task": "text-generation",
   "gguf_arch": "gemma",
-  "status": "guarded",
-  "note": "load-time guard refuses: GEGLU FFN"
+  "status": "routed",
+  "note": "generic dense path; structural check at load"
  },
  {
   "model_type": "bart",
@@ -588,8 +588,8 @@
   "hub_models": 338,
   "task": "text-generation",
   "gguf_arch": "olmoe",
-  "status": "routed",
-  "note": "generic dense path; structural check at load"
+  "status": "verified",
+  "note": "OLMoE-1B-7B Q4_K_M: correct chat answer, 184 tok/s decode"
  },
  {
   "model_type": "seed_oss",

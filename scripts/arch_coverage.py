@@ -33,6 +33,10 @@ VERIFIED = {
     "qwen2": "Qwen2.5-0.5B-Instruct Q4_K_M: coherent greedy output, 499 tok/s",
     "qwen3_5": "Qwen3.5-2B Q4_K_M: correct greedy answer, 139 tok/s",
     "qwen3_5_moe": "Ornith-1.5-35B Q4_K_M: this repo's production model (agent_handover.md)",
+    "gemma2": "gemma-2-2b-it Q4_K_M: correct chat answer and completion (GEGLU + softcaps + SWA)",
+    "mistral": "Mistral-7B-Instruct-v0.3 Q4_K_M: correct chat answer, 52 tok/s decode, ~1,100 tok/s prefill",
+    "qwen3": "Qwen3-1.7B Q8_0: correct chat answer, 123 tok/s decode",
+    "olmoe": "OLMoE-1B-7B Q4_K_M: correct chat answer, 184 tok/s decode",
 }
 # Projector / vision-tower arches the converter also registers for
 # multimodal wrappers; the text arch is the one the engine loads.
@@ -197,8 +201,6 @@ def engine_status(gguf_arch, rope, refused, dedicated):
         why.append("ALiBi")
     if feat.get("relu_sqr"):
         why.append("squared-ReLU FFN")
-    if gguf_arch in ("gemma", "gemma2"):
-        why.append("GEGLU FFN")
     moe_arch = "moe" in gguf_arch or gguf_arch in ("deepseek", "arctic", "dbrx", "grok")
     if feat.get("shexp") and moe_arch:
         why.append("shared experts")
