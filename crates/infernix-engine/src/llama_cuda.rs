@@ -867,6 +867,15 @@ pub struct Qwen35Batch {
 #[cfg(feature = "cuda")]
 pub const PREFILL_SUPER_M: usize = 1024;
 
+/// Super-chunk width when the routed experts run on the GPU tier. There the
+/// cost that falls with width is PCIe: each chunk streams every expert of
+/// every layer it routes to through the VRAM pool once (~20 GB on a 35B-A3B
+/// whose experts do not fit), so doubling the chunk halves that per token.
+/// No host scratch is involved; the device scratch is ~140 MB per 1024
+/// columns, and if it does not fit the chunk drops to the host tier.
+#[cfg(feature = "cuda")]
+pub const PREFILL_SUPER_M_GPU: usize = 2048;
+
 /// Super-chunk residual stream and staging for the routed-MoE prefill path.
 ///
 /// `hidden` and `norm` hold ALL `m` columns of the chunk so the expert FFN can
@@ -883,6 +892,10 @@ pub struct Qwen35Super {
     pub ids:    CudaSlice<i32>,  // [max_m × n_expert_used]
     pub w:      CudaSlice<f32>,  // [max_m × n_expert_used]
     /// Host mirrors, reused across layers so a super-chunk allocates once.
+    /// GPU grouped-expert prefill scratch (VRAM expert cache models), with
+    /// the Q8_1 encoding of `norm`. None → the host-grouped expert FFN.
+    pf: Option<PrefillMoe>,
+    pf_xq: Option<CudaSlice<u8>>,
     pub norm_host: Vec<f32>,
     pub ids_host:  Vec<i32>,
     pub w_host:    Vec<f32>,
@@ -7163,9 +7176,9 @@ impl LlamaGpuModel {
     fn forward_qwen35_prefill_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         let m = tokens.len();
         if m == 0 { return Ok(()); }
-        if m > PREFILL_SUPER_M {
+        if m > PREFILL_SUPER_M.max(PREFILL_SUPER_M_GPU) {
             return Err(InfernixError::BackendError(format!(
-                "forward_qwen35_prefill_chunk: {m} tokens > PREFILL_SUPER_M {PREFILL_SUPER_M}")));
+                "forward_qwen35_prefill_chunk: {m} tokens > PREFILL_SUPER_M_GPU {PREFILL_SUPER_M_GPU}")));
         }
         if pos0 + m > self.max_seq_len {
             return Err(InfernixError::BackendError(format!(
@@ -7614,7 +7627,20 @@ impl LlamaGpuModel {
         }
         let cap = m;
         let af = |k: usize| self.ctx.alloc_f32(k).map_err(InfernixError::BackendError);
+        // GPU grouped-expert prefill needs the VRAM expert pool and the
+        // tensor-core prefill kernels; otherwise the experts stay on the host.
+        let (pf, pf_xq) = if self.gpu_expert_cache.is_some() && self.ctx.has_module("prefill")
+            && data.dims.n_expert > 0
+        {
+            let (e, k, ff) = (data.dims.n_expert, n_used, data.dims.n_ff_exp.max(1));
+            match Self::alloc_prefill_moe(&self.ctx, cap, e, k, ff, n_embd) {
+                Ok(mo) => (Some(mo), Some(self.ctx.alloc_u8(cap * (n_embd / 32 + 1) * 36)
+                                .map_err(InfernixError::BackendError)?)),
+                Err(e) => { tracing::warn!("GPU MoE prefill scratch unavailable ({e}); host experts"); (None, None) }
+            }
+        } else { (None, None) };
         data.super_buf = Some(Box::new(Qwen35Super {
+            pf, pf_xq,
             max_m: cap,
             hidden: af(cap * n_embd)?,
             norm:   af(cap * n_embd)?,
@@ -8266,6 +8292,69 @@ impl LlamaGpuModel {
                                 .map_err(|e| InfernixError::BackendError(
                                     format!("verify moe row cp back: {e}")))?;
                         }
+                    } else if !cache_ptr.is_null() && m > PREFILL_MAX_N
+                        && (*sup_ptr).pf.is_some() && (*sup_ptr).max_m >= m
+                        && {
+                            let r = &(&(*dptr).routed)[il];
+                            Self::prefill_q8_ok(r.gate.fmt, r.gate.cols)
+                                && Self::prefill_q8_ok(r.up.fmt, r.up.cols)
+                                && Self::prefill_q8_ok(r.down.fmt, r.down.cols)
+                                && r.down.cols == r.gate.rows && r.gate.rows == r.up.rows
+                        }
+                    {
+                        // [G-GPU] Grouped experts on tensor cores. Every expert the
+                        // chunk routes to is made resident in the VRAM pool once
+                        // (`slot_for`: hits are free, misses promote over PCIe on
+                        // this stream ahead of the GEMMs), then gate/up/down run as
+                        // grouped int8 GEMMs and the weighted sum lands straight in
+                        // the residual — routed before shared, as the host tier does.
+                        let routed = &(&(*dptr).routed)[il];
+                        let cache = &mut *cache_ptr;
+                        let sup = &mut *sup_ptr;
+                        let mo = sup.pf.as_mut().unwrap() as *mut PrefillMoe;
+                        let xq = sup.pf_xq.as_mut().unwrap() as *mut CudaSlice<u8>;
+                        let normv = &*(&sup.norm as *const CudaSlice<f32>);
+                        let gi = &*(ffn_gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>);
+                        self.prefill_gemm(gi, n_expert, n_embd, FfnFormat::F32, normv,
+                                          &mut (*mo).logits, m, n_expert, false, "router")?;
+                        self.gpu_moe_topk_batch(&*(&(*mo).logits as *const CudaSlice<f32>),
+                                                &mut (*mo).ids, &mut (*mo).w, n_expert, n_used, m)?;
+                        let key_base = routed.gate.data.as_ptr() as usize;
+                        let ctx = &self.ctx;
+                        let nt = self.moe_group_pairs(&mut *mo, m, n_used, n_expert, |ex| {
+                            cache.slot_for(ctx, (key_base, ex as u32), ex,
+                                           &routed.gate, &routed.up, &routed.down, il)
+                        })?;
+                        cache.flush_table(&self.ctx)?;
+                        self.prefill_quantize(normv, &mut *xq, m, n_embd)?;
+                        let gv = WtView { buf: &cache.gate.buf, rows: routed.gate.rows, cols: routed.gate.cols,
+                                          blocks: routed.gate.blocks, fmt: routed.gate.fmt,
+                                          expert_stride: cache.g_stride as u64 };
+                        let uv = WtView { buf: &cache.up.buf, rows: routed.up.rows, cols: routed.up.cols,
+                                          blocks: routed.up.blocks, fmt: routed.up.fmt,
+                                          expert_stride: cache.u_stride as u64 };
+                        let dv = WtView { buf: &cache.down.buf, rows: routed.down.rows, cols: routed.down.cols,
+                                          blocks: routed.down.blocks, fmt: routed.down.fmt,
+                                          expert_stride: cache.d_stride as u64 };
+                        let ff = routed.gate.rows;
+                        self.prefill_gemm_q8_grouped(&gv, &*xq, Some(&(*mo).pair_tok), &*mo, nt, &mut (*mo).g, "moe_gate")?;
+                        self.prefill_gemm_q8_grouped(&uv, &*xq, Some(&(*mo).pair_tok), &*mo, nt, &mut (*mo).u, "moe_up")?;
+                        let p = m * n_used;
+                        self.gpu_silu_mul_n(&mut (*mo).g, &*(&(*mo).u as *const CudaSlice<f32>), p * ff)?;
+                        self.prefill_quantize(&*(&(*mo).g as *const CudaSlice<f32>), &mut (*mo).gq, p, ff)?;
+                        self.prefill_gemm_q8_grouped(&dv, &*(&(*mo).gq as *const CudaSlice<u8>), None, &*mo, nt,
+                                                     &mut (*mo).d, "moe_down")?;
+                        let module = self.ctx.get_module("prefill")
+                            .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+                        let f = module.load_function("moe_combine_pairs_f32")
+                            .map_err(|e| InfernixError::BackendError(format!("moe_combine_pairs_f32: {e}")))?;
+                        let tot = (m * n_embd) as u32;
+                        self.ctx.stream.launch_builder(&f)
+                            .arg(&mut sup.hidden).arg(&(*mo).d).arg(&(*mo).w).arg(&(*mo).tok_pairs)
+                            .arg(&(n_used as i32)).arg(&(n_embd as i32)).arg(&(m as i32))
+                            .launch(LaunchConfig { grid_dim: ((tot + 255) / 256, 1, 1),
+                                                   block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                            .map_err(|e| InfernixError::BackendError(format!("moe_combine_pairs: {e}")))?;
                     } else {
 
                     // [G1] Router + top-k per column, all staged on device. The
@@ -16978,6 +17067,25 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill gemm {what}: {e}")))
     }
 
+    /// Scratch for grouped-expert prefill over `n` tokens.
+    fn alloc_prefill_moe(ctx: &CudaContextWrapper, n: usize, e: usize, k: usize, ff: usize,
+                         hidden: usize) -> Result<PrefillMoe> {
+        let a = |len: usize| ctx.alloc_f32(len).map_err(InfernixError::BackendError);
+        let ai = |len: usize| ctx.alloc_i32(len).map_err(InfernixError::BackendError);
+        let p = n * k;
+        let tiles = p / 64 + e + 1;
+        Ok(PrefillMoe {
+            k,
+            logits: a(n * e)?, ids: ai(n * k)?, w: a(n * k)?,
+            pair_tok: ai(p)?, tok_pairs: ai(p)?,
+            tile_slot: ai(tiles)?, tile_p0: ai(tiles)?, tile_np: ai(tiles)?,
+            g: a(p * ff)?, u: a(p * ff)?,
+            gq: ctx.alloc_u8(p * (ff / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
+            d: a(p * hidden)?,
+            ids_host: vec![0i32; n * k],
+        })
+    }
+
     /// A VRAM-resident MoE layer the grouped-expert prefill can run.
     fn prefill_moe_ok(m: &MoeFfn) -> bool {
         Self::prefill_q8_ok(m.gate.fmt, m.gate.cols) && Self::prefill_q8_ok(m.up.fmt, m.up.cols)
@@ -16988,7 +17096,7 @@ impl LlamaGpuModel {
 
     /// Grouped int8 GEMM over expert tiles (see `prefill_gemm_q8mma_grouped`).
     #[allow(clippy::too_many_arguments)]
-    fn prefill_gemm_q8_grouped(&self, w: &QWeight3D, xq: &CudaSlice<u8>, x_index: Option<&CudaSlice<i32>>,
+    fn prefill_gemm_q8_grouped(&self, w: &WtView<'_>, xq: &CudaSlice<u8>, x_index: Option<&CudaSlice<i32>>,
                                mo: &PrefillMoe, n_tiles: usize, y: &mut CudaSlice<f32>,
                                what: &str) -> Result<()> {
         let code = prefill_gemm_fmt(w.fmt).ok_or_else(|| InfernixError::BackendError(
@@ -17001,7 +17109,7 @@ impl LlamaGpuModel {
         let null = 0u64;
         unsafe {
             let mut b = self.ctx.stream.launch_builder(&f);
-            b.arg(y).arg(xq).arg(&w.buf);
+            b.arg(y).arg(xq).arg(w.buf);
             match x_index { Some(ix) => { b.arg(ix); } None => { b.arg(&null); } }
             b.arg(&mo.tile_slot).arg(&mo.tile_p0).arg(&mo.tile_np).arg(&w.expert_stride)
                 .arg(&(w.rows as i32)).arg(&(w.cols as i32)).arg(&(row_bytes as i32))
@@ -17009,6 +17117,52 @@ impl LlamaGpuModel {
                 .launch(LaunchConfig { grid_dim: (((w.rows + 63) / 64) as u32, n_tiles as u32, 1),
                                        block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("grouped gemm {what}: {e}")))
+    }
+
+    /// Read back `mo.ids` (n × k), sort the (token, slot) pairs by expert, cut
+    /// each expert's run into ≤64-pair tiles whose weight slab is
+    /// `slot_of(expert)`, and upload pair/tile tables. Returns the tile count.
+    fn moe_group_pairs(&self, mo: &mut PrefillMoe, n: usize, k: usize, e: usize,
+                       mut slot_of: impl FnMut(usize) -> Result<i32>) -> Result<usize> {
+        self.ctx.memcpy_dtoh_i32(&mo.ids, &mut mo.ids_host).map_err(InfernixError::BackendError)?;
+        let ids = &mo.ids_host[..n * k];
+        let mut count = vec![0usize; e];
+        for &x in ids {
+            if x < 0 || x as usize >= e {
+                return Err(InfernixError::BackendError(format!("prefill moe: expert id {x} out of range")));
+            }
+            count[x as usize] += 1;
+        }
+        let mut start = vec![0usize; e + 1];
+        for i in 0..e { start[i + 1] = start[i] + count[i]; }
+        let mut fill = start.clone();
+        let mut pair_tok = vec![0i32; n * k];
+        let mut tok_pairs = vec![0i32; n * k];
+        for (j, &x) in ids.iter().enumerate() {
+            let p = fill[x as usize]; fill[x as usize] += 1;
+            pair_tok[p] = (j / k) as i32;
+            tok_pairs[j] = p as i32;
+        }
+        let (mut ts, mut tp, mut tn) = (Vec::new(), Vec::new(), Vec::new());
+        for ex in 0..e {
+            if count[ex] == 0 { continue; }
+            let slot = slot_of(ex)?;
+            let mut p = start[ex];
+            while p < start[ex + 1] {
+                let c = (start[ex + 1] - p).min(64);
+                ts.push(slot); tp.push(p as i32); tn.push(c as i32);
+                p += c;
+            }
+        }
+        let up = |dst: &mut CudaSlice<i32>, src: &[i32]| -> Result<()> {
+            let mut v = vec![0i32; dst.len()];
+            v[..src.len()].copy_from_slice(src);
+            self.ctx.memcpy_htod_i32(&v, dst).map_err(InfernixError::BackendError)
+        };
+        up(&mut mo.pair_tok, &pair_tok)?;
+        up(&mut mo.tok_pairs, &tok_pairs)?;
+        up(&mut mo.tile_slot, &ts)?; up(&mut mo.tile_p0, &tp)?; up(&mut mo.tile_np, &tn)?;
+        Ok(ts.len())
     }
 
     /// Routed-MoE FFN for a prefill chunk: router GEMM + batched top-k, the
@@ -17027,52 +17181,21 @@ impl LlamaGpuModel {
         self.prefill_gemm(gi, e, hidden, FfnFormat::F32, &pb.ffn, &mut mo.logits, n, e, false, "router")?;
         // [2] Top-k per column, on device.
         self.gpu_moe_topk_batch(&mo.logits, &mut mo.ids, &mut mo.w, e, k, n)?;
-        // [3] Group (token, slot) pairs by expert on the host.
-        self.ctx.memcpy_dtoh_i32(&mo.ids, &mut mo.ids_host).map_err(InfernixError::BackendError)?;
-        let ids = &mo.ids_host[..n * k];
-        let mut count = vec![0usize; e];
-        for &x in ids { if x >= 0 && (x as usize) < e { count[x as usize] += 1; } else {
-            return Err(InfernixError::BackendError(format!("prefill moe: expert id {x} out of range"))); } }
-        let mut start = vec![0usize; e + 1];
-        for i in 0..e { start[i + 1] = start[i] + count[i]; }
-        let mut fill = start.clone();
-        let mut pair_tok = vec![0i32; n * k];
-        let mut tok_pairs = vec![0i32; mo.ids_host.len()];
-        for (j, &x) in ids.iter().enumerate() {
-            let p = fill[x as usize]; fill[x as usize] += 1;
-            pair_tok[p] = (j / k) as i32;
-            tok_pairs[j] = p as i32;
-        }
-        let (mut ts, mut tp, mut tn) = (Vec::new(), Vec::new(), Vec::new());
-        for ex in 0..e {
-            let mut p = start[ex];
-            while p < start[ex + 1] {
-                let c = (start[ex + 1] - p).min(64);
-                ts.push(ex as i32); tp.push(p as i32); tn.push(c as i32);
-                p += c;
-            }
-        }
-        let nt = ts.len();
-        let up = |dst: &mut CudaSlice<i32>, src: &[i32]| -> Result<()> {
-            let mut v = vec![0i32; dst.len()];
-            v[..src.len()].copy_from_slice(src);
-            self.ctx.memcpy_htod_i32(&v, dst).map_err(InfernixError::BackendError)
-        };
-        up(&mut mo.pair_tok, &pair_tok)?;
-        up(&mut mo.tok_pairs, &tok_pairs[..n * k])?;
-        up(&mut mo.tile_slot, &ts)?; up(&mut mo.tile_p0, &tp)?; up(&mut mo.tile_np, &tn)?;
+        // [3] Group (token, slot) pairs by expert; the expert's pool index is
+        // its id (the whole 3D expert tensor is resident).
+        let nt = self.moe_group_pairs(mo, n, k, e, |ex| Ok(ex as i32))?;
         // [4] gate / up over pairs (token rows gathered from the Q8_1 input).
         self.prefill_quantize(&pb.ffn, &mut pb.xq, n, hidden)?;
         let mo_ptr = mo as *mut PrefillMoe;
         unsafe {
             let mo = &mut *mo_ptr;
-            self.prefill_gemm_q8_grouped(&m.gate, &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.g, "moe_gate")?;
-            self.prefill_gemm_q8_grouped(&m.up, &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.u, "moe_up")?;
+            self.prefill_gemm_q8_grouped(&WtView::of(&m.gate), &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.g, "moe_gate")?;
+            self.prefill_gemm_q8_grouped(&WtView::of(&m.up), &pb.xq, Some(&mo.pair_tok), &*mo_ptr, nt, &mut mo.u, "moe_up")?;
             let p = n * k;
             self.gpu_silu_mul_n(&mut mo.g, &*(&mo.u as *const CudaSlice<f32>), p * ff)?;
             // [5] down over pairs (each pair's own intermediate row).
             self.prefill_quantize(&*(&mo.g as *const CudaSlice<f32>), &mut mo.gq, p, ff)?;
-            self.prefill_gemm_q8_grouped(&m.down, &*(&mo.gq as *const CudaSlice<u8>), None, &*mo_ptr, nt,
+            self.prefill_gemm_q8_grouped(&WtView::of(&m.down), &*(&mo.gq as *const CudaSlice<u8>), None, &*mo_ptr, nt,
                                          &mut mo.d, "moe_down")?;
             // [6] hidden[t] += sum_kx w[t,kx] * d[pair(t,kx)].
             let module = self.ctx.get_module("prefill")
@@ -17284,21 +17407,7 @@ impl LlamaGpuModel {
         let ctx = &self.ctx;
         let a = |len: usize| ctx.alloc_f32(len).map_err(InfernixError::BackendError);
         let moe = match moe_dims {
-            Some((e, k, ff)) if gemm => {
-                let p = n * k;
-                let ai = |len: usize| ctx.alloc_i32(len).map_err(InfernixError::BackendError);
-                let tiles = p / 64 + e + 1;
-                Some(PrefillMoe {
-                    k,
-                    logits: a(n * e)?, ids: ai(n * k)?, w: a(n * k)?,
-                    pair_tok: ai(p)?, tok_pairs: ai(p)?,
-                    tile_slot: ai(tiles)?, tile_p0: ai(tiles)?, tile_np: ai(tiles)?,
-                    g: a(p * ff)?, u: a(p * ff)?,
-                    gq: ctx.alloc_u8(p * (ff / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
-                    d: a(p * hidden_dim)?,
-                    ids_host: vec![0i32; n * k],
-                })
-            }
+            Some((e, k, ff)) if gemm => Some(Self::alloc_prefill_moe(ctx, n, e, k, ff, hidden_dim)?),
             _ => None,
         };
         let pb = PrefillBatch {
@@ -17717,7 +17826,9 @@ impl LlamaGpuModel {
                 let gemm_w = self.qwen35moe.as_ref()
                     .and_then(|d| d.scratch.as_ref()).and_then(|sc| sc.batch.as_ref())
                     .filter(|b| b.xq.is_some()).map(|b| b.max_n);
-                let step = if dense { gemm_w.unwrap_or_else(prefill_width) } else { PREFILL_SUPER_M };
+                let gpu_tier = self.gpu_expert_cache.is_some() && self.ctx.has_module("prefill");
+                let step = if dense { gemm_w.unwrap_or_else(prefill_width) }
+                           else if gpu_tier { PREFILL_SUPER_M_GPU } else { PREFILL_SUPER_M };
                 let mut i = 0usize;
                 while i < tokens.len() {
                     let end = (i + step).min(tokens.len());

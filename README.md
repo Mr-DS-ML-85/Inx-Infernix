@@ -94,13 +94,17 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 | Llama-3.2-1B-Instruct | Q8_0 | 178 | 92% | 4,850 | 4,500 |
 | Qwen3-1.7B | Q8_0 | 123 | 91% | 3,380 | 3,150 |
 | Mistral-7B-Instruct-v0.3 | Q4_K_M | 52 | 87% | 1,114 | 1,025 |
-| Qwen3.5-2B (DeltaNet hybrid) | Q4_K_M | 155 | 82% | 470 | 435 |
-| OLMoE-1B-7B (MoE 8/64) | Q4_K_M | 184 | 59% | 155 | 136 |
-| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 44–49 | — | ~65 | — |
+| Qwen3.5-2B (DeltaNet hybrid) | Q4_K_M | 155 | 82% | 3,690 | 3,290 |
+| OLMoE-1B-7B (MoE 8/64) | Q4_K_M | 283 | 92% | 4,190 | 3,815 |
+| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 44–49 | — | 235 | 430 |
 
 - **Prefill** runs on int8 tensor cores (`mma.m16n8k32`, MMQ-style: Q8_1 activations ×
   int8-unpacked GGUF weights, scales applied per 32 MACs) with FlashAttention-2-shaped
-  causal attention. The Qwen3.5 / MoE prefill paths do not use it yet.
+  causal attention. Qwen3.5 runs the DeltaNet recurrence as a batched scan; MoE prefill
+  groups (token, expert) pairs per expert into 64-row tiles of one grouped GEMM.
+- **Ornith prefill** streams each layer's routed experts through the VRAM pool once per
+  2048-token chunk, so it is PCIe-bound (~20 GB of experts per chunk on an 8 GB card)
+  and gets faster per token as prompts get longer.
 - **Correctness**: Llama-3.2-1B and TinyStories match an independent numpy reference
   token for token (`scripts/llama_numpy_ref.py`); batched-vs-per-token prefill logits
   stay inside the kernel noise floor (`INFERNIX_PREFILL_VERIFY=1`).
