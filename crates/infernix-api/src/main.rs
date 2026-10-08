@@ -1086,6 +1086,32 @@ enum Commands {
         speculative: SpeculativeArgs,
     },
 
+    /// Perplexity of a model on a text file (llama-perplexity style).
+    ///
+    /// Teacher-forced: every token goes through the normal single-token decode
+    /// path, so anything that acts during decode — KV eviction (`--kv-cache
+    /// opusedge`), quantized KV, expert offload — is measured exactly as it runs
+    /// in generation. Reports PPL over all scored tokens and per window.
+    Perplexity {
+        model: String,
+        /// Text file to score.
+        #[arg(short = 'f', long = "file")]
+        file: String,
+        /// Tokens to evaluate (the text is truncated to this many).
+        #[arg(long = "ppl-tokens", default_value_t = 1024)]
+        n_tokens: usize,
+        /// Do not score the first N predictions (context warm-up).
+        #[arg(long = "ppl-skip", default_value_t = 0)]
+        skip: usize,
+        /// Window for the per-window PPL breakdown.
+        #[arg(long = "ppl-window", default_value_t = 256)]
+        window: usize,
+        #[command(flatten)]
+        load: ModelLoadArgs,
+        #[command(flatten)]
+        tune: Tunables,
+    },
+
     /// Write default config file
     Init,
 
@@ -1241,6 +1267,7 @@ async fn main() -> Result<()> {
         Commands::Serve { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         Commands::Run { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         Commands::Bench { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        Commands::Perplexity { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         _ => {}
     }
 
@@ -2624,6 +2651,43 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
+        Commands::Perplexity { model, file, n_tokens, skip, window, load, tune: _ } => {
+            load.export_env();
+            #[cfg(feature = "cuda")]
+            {
+                let path = resolve_model_path(&model);
+                let gguf = infernix_model::GgufReader::open(&path)?;
+                let tokenizer = infernix_model::TokenizerWrapper::load_auto(&gguf, None)?;
+                let text = std::fs::read_to_string(&file)?;
+                let mut toks = tokenizer.encode(&text, true)?;
+                toks.truncate(n_tokens.max(2));
+                let n = toks.len();
+                let mut model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?;
+                eprintln!("[ppl] {} tokens from {file}, scoring predictions {skip}..{}", n, n - 1);
+                let t0 = std::time::Instant::now();
+                let (mut nll_sum, mut cnt) = (0f64, 0usize);
+                let (mut w_sum, mut w_cnt) = (0f64, 0usize);
+                for t in 0..n - 1 {
+                    if t == 0 { model.embed_and_forward(toks[0], 0)?; }
+                    else { model.embed_and_forward_decode(toks[t], t)?; }
+                    if t < skip { continue; }
+                    let lg = model.logits_host()?;
+                    let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let lse = mx + lg.iter().map(|&x| ((x as f64) - mx).exp()).sum::<f64>().ln();
+                    let nll = lse - lg[toks[t + 1] as usize] as f64;
+                    nll_sum += nll; cnt += 1;
+                    w_sum += nll; w_cnt += 1;
+                    if w_cnt == window || t + 2 == n {
+                        eprintln!("[ppl]   window ending at {:>6}: PPL {:.4}", t + 1, (w_sum / w_cnt as f64).exp());
+                        w_sum = 0.0; w_cnt = 0;
+                    }
+                }
+                let ppl = (nll_sum / cnt.max(1) as f64).exp();
+                println!("PPL = {ppl:.4}  over {cnt} tokens  ({:.1} tok/s)",
+                         (n - 1) as f64 / t0.elapsed().as_secs_f64());
+                if let Some(r) = model.kv_policy_report() { println!("{r}"); }
+            }
+        }
         Commands::Bench {
             model,
             concurrency: _,
