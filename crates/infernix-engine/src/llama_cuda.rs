@@ -2511,6 +2511,25 @@ enum FfnKind {
 /// Per layer the buffer is `depth * len` elements; slot `c` lives at
 /// `c * len`. Only recurrent layers get real storage.
 #[cfg(feature = "cuda")]
+pub(crate) struct RadixKv {
+    tree: crate::radix_cache::RadixTree,
+    /// Recurrent-state checkpoints (hybrid models), indexed by checkpoint id.
+    ckpt: Vec<RecurrentSnapshot>,
+    ckpt_free: Vec<u32>,
+    ckpt_max: usize,
+    /// Node the running request pins (its matched/inserted prefix).
+    lock: Option<crate::radix_cache::NodeId>,
+    /// Leading entries of the active block table owned by the tree.
+    tree_owned: usize,
+}
+
+/// `--radix-cache`: SGLang-style multi-entry prefix cache (needs paged KV).
+#[cfg(feature = "cuda")]
+fn radix_cache_requested() -> bool {
+    matches!(std::env::var("INX_RADIX_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("on") | Ok("yes"))
+}
+
+#[cfg(feature = "cuda")]
 pub struct RecurrentSnapshot {
     pub depth: usize,
     pub conv: Vec<CudaSlice<f32>>,
@@ -2554,6 +2573,8 @@ pub struct LlamaGpuModel {
     cache_prompt_len: usize,
     /// Off switch for the prefix cache (`--no-prefix-cache`), for A/B only.
     pub prefix_cache_disabled: bool,
+    /// Multi-entry radix prefix cache over paged KV (`--radix-cache`).
+    radix: Option<Box<RadixKv>>,
 
     // Global weights
     embed_tokens: CudaSlice<half::f16>,  // F16: 272MB vs 544MB f32
@@ -6814,7 +6835,9 @@ impl LlamaGpuModel {
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0,
-            prefix_cache_disabled: false,
+            prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
+                Ok("1") | Ok("true") | Ok("on") | Ok("yes")),
+            radix: None,
             ctx, embed_tokens, lm_head, lm_head_q50, lm_head_rows: vocab, lm_head_cols: hidden_dim, lm_head_blocks,
             mtp: None,
             mtp_gpu: None,
@@ -7025,7 +7048,9 @@ impl LlamaGpuModel {
             // owned (`--no-mmap`) copies; mmap'd weights are read-only and stay
             // on the per-row GEMV path (the 8x8 repack gave no end-to-end gain
             // here anyway, so this costs nothing in the default mmap mode).
-            if cpu_moe_repack_enabled() {
+            // The GPU expert pool uploads slabs in GGUF order, so the CPU-only
+            // repack would switch it off: with --gpu-expert, keep GGUF order.
+            if cpu_moe_repack_enabled() && !gpu_expert_cache_enabled() {
                 for w in [&mut gate, &mut up] {
                     let is_q4k = matches!(w.fmt, FfnFormat::Q4_K) && w.x8.is_none();
                     let (rows_w, cols_w, stride_w) = (w.rows, w.cols, w.expert_stride as usize);
@@ -7193,6 +7218,7 @@ impl LlamaGpuModel {
             let kv_byte = if kv_f16 { 2usize } else { 4usize };
             n_std_layers.max(1) * dims.kv_dim * 2 * kv_byte
         };
+        let mut auto_expert_mb: Option<u64> = None;
         if bytes_per_pos > 0 {
             match ctx.mem_get_info() {
                 Ok((free, total)) => {
@@ -7224,15 +7250,28 @@ impl LlamaGpuModel {
                     //
                     // An explicit -c is still honored verbatim: the reserve only
                     // feeds the clamp that applies to an IMPLICIT context.
-                    let expert_reserve: usize = if gpu_expert_cache_enabled() {
-                        std::env::var("INX_GPUEXPERT_MB").ok()
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
-                            .unwrap_or(4096 * 1024 * 1024)
-                    } else {
+                    //
+                    // Without --n-hot-expert the pool and KV are sized together:
+                    // KV first gets the requested context (an implicit one is
+                    // capped at 32K), the pool everything left (>= 1 GB). A fixed
+                    // 4 GB reserve on an 8 GB card left ~0 for KV and clamped an
+                    // int4 context to 512 tokens.
+                    let available = free.saturating_sub(headroom);
+                    let explicit_pool = std::env::var("INX_GPUEXPERT_MB").ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
+                    let expert_reserve: usize = if !gpu_expert_cache_enabled() {
                         0
+                    } else if let Some(b) = explicit_pool {
+                        b
+                    } else {
+                        const MIN_POOL: usize = 1024 * 1024 * 1024;
+                        let ctx_goal = if ctx_explicit { max_seq_len } else { max_seq_len.min(32768) };
+                        let r = available.saturating_sub(ctx_goal.saturating_mul(bytes_per_pos)).max(MIN_POOL);
+                        auto_expert_mb = Some((r / (1024 * 1024)) as u64);
+                        r
                     };
-                    let usable = free.saturating_sub(headroom).saturating_sub(expert_reserve);
+                    let usable = available.saturating_sub(expert_reserve);
                     let max_fit_pos = (usable / bytes_per_pos).max(512);
                     if max_seq_len > max_fit_pos && !ctx_explicit {
                         // Auto-clamp ONLY when the user did NOT pin -c/-ctx-size.
@@ -7525,7 +7564,8 @@ impl LlamaGpuModel {
             maybe_init_gpu_expert_cache(&ctx, &mut triples, data.dims.n_expert_used,
                                         data.dims.n_expert,
                                         std::env::var("INX_GPUEXPERT_MB").ok()
-                                            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096),
+                                            .and_then(|v| v.parse::<u64>().ok())
+                                            .or(auto_expert_mb).unwrap_or(4096),
                                         "")?
         };
 
@@ -7534,7 +7574,9 @@ impl LlamaGpuModel {
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0,
-            prefix_cache_disabled: false,
+            prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
+                Ok("1") | Ok("true") | Ok("on") | Ok("yes")),
+            radix: None,
             ctx,
             gpu_expert_cache,
             gpuxpert_snap: None,
@@ -8065,6 +8107,138 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    // ── Radix prefix cache (SGLang RadixAttention over paged KV) ──────────────
+
+    /// A free checkpoint slot: reuse, grow up to the budget, else take the
+    /// least-recently-used one from an unlocked node.
+    fn radix_ckpt_alloc(&mut self) -> Result<Option<u32>> {
+        let r = self.radix.as_mut().unwrap();
+        if let Some(id) = r.ckpt_free.pop() { return Ok(Some(id)); }
+        if r.ckpt.len() < r.ckpt_max {
+            let (mut conv, mut ssm, mut cl, mut sl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for il in 0..self.conv_state.len() {
+                let (c, s2) = (self.conv_state[il].len(), self.ssm_state[il].len());
+                conv.push(self.ctx.alloc_f32(c).map_err(InfernixError::BackendError)?);
+                ssm.push(self.ctx.alloc_f32(s2).map_err(InfernixError::BackendError)?);
+                cl.push(c); sl.push(s2);
+            }
+            let r = self.radix.as_mut().unwrap();
+            r.ckpt.push(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl, ssm_len: sl });
+            return Ok(Some((r.ckpt.len() - 1) as u32));
+        }
+        Ok(r.tree.evict_ckpt())
+    }
+
+    /// Copy the live recurrent state into (`save`) or out of checkpoint `id`.
+    fn radix_ckpt_copy(&mut self, id: u32, save: bool) -> Result<()> {
+        let e = |x: cudarc::driver::DriverError| InfernixError::BackendError(format!("radix ckpt: {x}"));
+        let snap = &mut self.radix.as_mut().unwrap().ckpt[id as usize] as *mut RecurrentSnapshot;
+        for il in 0..self.conv_state.len() {
+            // SAFETY: the snapshot and the live state are disjoint allocations
+            // ordered on one stream.
+            let snap = unsafe { &mut *snap };
+            if save {
+                self.ctx.stream.memcpy_dtod(&self.conv_state[il], &mut snap.conv[il]).map_err(e)?;
+                self.ctx.stream.memcpy_dtod(&self.ssm_state[il], &mut snap.ssm[il]).map_err(e)?;
+            } else {
+                self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il]).map_err(e)?;
+                self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il]).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point the active block table at `blocks` for positions `0..blocks.len()`.
+    fn radix_set_table_prefix(&mut self, blocks: &[u32]) -> Result<()> {
+        let pk = self.paged_kv.as_mut().unwrap();
+        for (i, &b) in blocks.iter().enumerate() {
+            if i < pk.table.blocks.len() { pk.table.blocks[i] = b as usize; } else { pk.table.blocks.push(b as usize); }
+            pk.table_host[i] = b as i32;
+        }
+        pk.table.num_tokens = pk.table.num_tokens.max(blocks.len());
+        if !blocks.is_empty() {
+            self.ctx.stream.memcpy_htod(&pk.table_host[..blocks.len()], &mut pk.block_table.slice_mut(0..blocks.len()))
+                .map_err(|e| InfernixError::BackendError(format!("radix table h2d: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Insert `seq` (whose KV the active table holds) into the tree, hand the
+    /// tree ownership of it, re-point duplicates at the tree's copies, pin it
+    /// for the running request and checkpoint the state after it.
+    fn radix_insert_resident(&mut self, seq: &[u32], checkpoint: bool) -> Result<()> {
+        let blocks: Vec<u32> = {
+            let pk = self.paged_kv.as_ref().unwrap();
+            if pk.table.blocks.len() < seq.len() { return Ok(()); }
+            pk.table.blocks[..seq.len()].iter().map(|&b| b as u32).collect()
+        };
+        let r = self.radix.as_mut().unwrap();
+        let owned = r.tree_owned;
+        let (already, node) = r.tree.insert(seq, &blocks);
+        if already > owned {
+            // We recomputed [owned, already) though the tree had it: free our
+            // copies and read the tree's.
+            let m = r.tree.match_prefix(&seq[..already], false);
+            let dup: Vec<usize> = blocks[owned..already].iter().map(|&b| b as usize).collect();
+            self.paged_kv.as_mut().unwrap().allocator.free(&dup);
+            self.radix_set_table_prefix(&m.blocks)?;
+        }
+        let r = self.radix.as_mut().unwrap();
+        r.tree.lock(node);
+        if let Some(old) = r.lock.replace(node) { r.tree.unlock(old); }
+        r.tree_owned = seq.len();
+        if checkpoint && self.has_recurrent_state() {
+            if let Some(id) = self.radix_ckpt_alloc()? {
+                self.radix_ckpt_copy(id, true)?;
+                let r = self.radix.as_mut().unwrap();
+                if let Some(old) = r.tree.set_ckpt(node, id) { r.ckpt_free.push(old); }
+            }
+        }
+        Ok(())
+    }
+
+    /// `prefill_prompt_cached` with the radix tree: reuse the longest cached
+    /// prefix of any earlier request, prefill the rest.
+    fn radix_prefill(&mut self, tokens: &[u32]) -> Result<usize> {
+        self.paged_reset();
+        let rec = self.has_recurrent_state();
+        // At least the last prompt token must run so its logits exist.
+        let m = self.radix.as_mut().unwrap().tree.match_prefix(&tokens[..tokens.len() - 1], rec);
+        let reuse = m.len;
+        if reuse > 0 {
+            {
+                let r = self.radix.as_mut().unwrap();
+                r.tree.lock(m.node);
+                r.lock = Some(m.node);
+                r.tree_owned = reuse;
+            }
+            self.radix_set_table_prefix(&m.blocks)?;
+            if let Some(id) = m.ckpt.filter(|_| rec) { self.radix_ckpt_copy(id, false)?; }
+            self.rollback_to(reuse)?;
+            self.prefill_prompt(&tokens[reuse..], reuse)?;
+        } else {
+            self.rollback_to(0)?;
+            self.prefill_prompt(tokens, 0)?;
+        }
+        if DEBUG_TOKENS.load(Ordering::Relaxed) {
+            let r = self.radix.as_ref().unwrap();
+            eprintln!("  [RADIX] reused {reuse}/{} prompt tokens; tree holds {} tokens",
+                tokens.len(), r.tree.cached_blocks());
+        }
+        // Prompt-boundary entry: survives a client that does not echo the reply.
+        self.radix_insert_resident(tokens, true)?;
+        Ok(reuse)
+    }
+
+    /// End of a request: cache the resident sequence (prompt + reply minus the
+    /// never-forwarded last token) with a checkpoint at its end, then unpin.
+    fn radix_commit(&mut self, seq: &[u32]) -> Result<()> {
+        self.radix_insert_resident(seq, true)?;
+        let r = self.radix.as_mut().unwrap();
+        if let Some(n) = r.lock.take() { r.tree.unlock(n); }
+        Ok(())
+    }
+
     /// Drop the prefix cache. Call whenever the KV pool is reset or resized
     /// under it, so a stale resume point can never be trusted.
     pub fn prefix_cache_clear(&mut self) {
@@ -8094,6 +8268,7 @@ impl LlamaGpuModel {
     /// today.
     pub fn prefill_prompt_cached(&mut self, tokens: &[u32]) -> Result<usize> {
         if tokens.is_empty() { return Ok(0); }
+        if self.radix.is_some() && !self.prefix_cache_disabled { return self.radix_prefill(tokens); }
         let mut reuse = 0usize;
         let mut from_prompt_ckpt = false;
         if !self.prefix_cache_disabled && !self.cache_tokens.is_empty() {
@@ -8177,6 +8352,7 @@ impl LlamaGpuModel {
     /// token of context.
     pub fn prefix_cache_commit(&mut self, all_tokens: &[u32]) -> Result<()> {
         if self.prefix_cache_disabled || all_tokens.len() < 2 { return Ok(()); }
+        if self.radix.is_some() { return self.radix_commit(&all_tokens[..all_tokens.len() - 1]); }
         self.cache_tokens.clear();
         self.cache_tokens.extend_from_slice(&all_tokens[..all_tokens.len() - 1]);
         self.cache_state_save()
@@ -16748,6 +16924,16 @@ impl LlamaGpuModel {
         let extra = need - have;
         let evicted = false;
         let pk = self.paged_kv.as_mut().unwrap();
+        // Radix: make room by evicting least-recently-used cached prefixes.
+        if pk.allocator.free_blocks() < extra {
+            if let Some(r) = self.radix.as_mut() {
+                let want = extra - pk.allocator.free_blocks();
+                let (freed, ckpts) = r.tree.evict(want);
+                let freed: Vec<usize> = freed.into_iter().map(|b| b as usize).collect();
+                pk.allocator.free(&freed);
+                r.ckpt_free.extend(ckpts);
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -16778,10 +16964,18 @@ impl LlamaGpuModel {
         if self.oe.is_some() {
             if let Err(e) = self.oe_reset() { tracing::warn!("opusedge reset: {e}"); }
         }
+        // Radix: the leading tree-owned blocks are not this sequence's to free.
+        let keep = match self.radix.as_mut() {
+            Some(r) => {
+                if let Some(n) = r.lock.take() { r.tree.unlock(n); }
+                std::mem::take(&mut r.tree_owned)
+            }
+            None => 0,
+        };
         if let Some(pk) = self.paged_kv.as_mut() {
             if !pk.table.blocks.is_empty() {
                 let blocks = std::mem::take(&mut pk.table.blocks);
-                pk.allocator.free(&blocks);
+                if blocks.len() > keep { pk.allocator.free(&blocks[keep..]); }
             }
             pk.table.num_tokens = 0;
             pk.table.current_block_slots = 0;
@@ -16817,10 +17011,13 @@ impl LlamaGpuModel {
     fn maybe_enable_paged_kv(&mut self) {
         let oe_cfg = crate::opusedge::OeConfig::from_env(self.max_seq_len)
             .filter(|_| self.kv_f16 || self.kv_q8 || self.kv_q4);
-        if oe_cfg.is_none() && std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
-        // OpusEdge evicts single tokens: block size 1 makes the block table a
-        // per-token map, so an evicted token frees exactly its own slot.
-        let block_size = if oe_cfg.is_some() { 1 } else {
+        // The radix cache shares KV between requests; OpusEdge evicts it, so
+        // the two are exclusive (OpusEdge wins).
+        let radix = radix_cache_requested() && oe_cfg.is_none();
+        if oe_cfg.is_none() && !radix && std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
+        // OpusEdge evicts single tokens and the radix tree shares single
+        // tokens: block size 1 makes the block table a per-token map.
+        let block_size = if oe_cfg.is_some() || radix { 1 } else {
             std::env::var("INFERNIX_PAGED_BLOCK").ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(256)
@@ -16845,6 +17042,23 @@ impl LlamaGpuModel {
                 }
             }
             Err(e) => eprintln!("[paged-kv] NOT enabled: {e}"),
+        }
+        if radix && self.paged_kv.is_some() {
+            // Checkpoint budget: hybrid models keep one recurrent state per
+            // cached resume point. Default 512 MB worth (2..64).
+            let snap_bytes: usize = self.conv_state.iter().chain(self.ssm_state.iter())
+                .map(|b| b.len() * 4).sum::<usize>().max(1);
+            let ckpt_max = std::env::var("INX_RADIX_CKPTS").ok().and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or((512usize << 20) / snap_bytes).clamp(2, 64);
+            self.radix = Some(Box::new(RadixKv {
+                tree: crate::radix_cache::RadixTree::new(), ckpt: Vec::new(), ckpt_free: Vec::new(),
+                ckpt_max, lock: None, tree_owned: 0,
+            }));
+            eprintln!("[radix] prefix cache on — {} KV slots shared across requests{}",
+                self.paged_kv.as_ref().map(|p| p.num_blocks).unwrap_or(0),
+                if self.has_recurrent_state() {
+                    format!(", up to {ckpt_max} recurrent checkpoints ({:.1} MB each)", snap_bytes as f64 / 1048576.0)
+                } else { String::new() });
         }
         if let Some(cfg) = oe_cfg {
             if self.paged_kv.is_none() {
@@ -20676,11 +20890,41 @@ impl LlamaGpuModel {
         max_new_tokens: usize,
         eos_ids: &[u32],
         sampler: Option<&crate::sampler::Sampler>,
-        mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+        grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
         stop: &[String],
         tokenizer: Option<&infernix_model::TokenizerWrapper>,
     ) -> Result<Vec<u32>> {
+        self.generate_sampled_stream(tokens, max_new_tokens, eos_ids, sampler, grammar, stop, tokenizer, None)
+    }
+
+    /// `generate_sampled_stop` that hands every committed token to `on_token`
+    /// as soon as it is final (streaming). With stop strings active, tokens are
+    /// released one step late so the token that completes a stop string is
+    /// never emitted. `on_token` returning false (client gone) ends generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_stream(
+        &mut self,
+        tokens: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
+        mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+        stop: &[String],
+        tokenizer: Option<&infernix_model::TokenizerWrapper>,
+        mut on_token: Option<&mut dyn FnMut(u32) -> bool>,
+    ) -> Result<Vec<u32>> {
         let start = std::time::Instant::now();
+        let mut emitted = tokens.len();
+        let mut aborted = false;
+        // Release all_tokens[emitted..upto] to the stream callback.
+        let mut flush = |all: &[u32], upto: usize, emitted: &mut usize, aborted: &mut bool| {
+            if let Some(cb) = on_token.as_mut() {
+                while *emitted < upto && !*aborted {
+                    if !cb(all[*emitted]) { *aborted = true; }
+                    *emitted += 1;
+                }
+            }
+        };
         let hidden_dim = self.spec.hidden_size;
         let mut all_tokens = tokens.to_vec();
 
@@ -20737,6 +20981,7 @@ impl LlamaGpuModel {
             eprintln!("  [GEN] first_generated_token={} (from prefill)", first);
         }
         if eos_ids.contains(&first) {
+            flush(&all_tokens, all_tokens.len(), &mut emitted, &mut aborted);
             self.total_time_ms += start.elapsed().as_secs_f64() * 1000.0;
             return Ok(all_tokens);
         }
@@ -20767,7 +21012,10 @@ impl LlamaGpuModel {
         let decode_steps = max_new_tokens.saturating_sub(1);
         let mut pos = tokens.len();
         let end_pos = tokens.len() + decode_steps;
+        let holdback = usize::from(stop_active);
         while pos < end_pos {
+            flush(&all_tokens, all_tokens.len() - holdback, &mut emitted, &mut aborted);
+            if aborted { break; }
             let t0 = std::time::Instant::now();
             let tok = *all_tokens.last().unwrap();
             self.embed_and_forward_graph(tok, pos)?;
@@ -20850,6 +21098,8 @@ impl LlamaGpuModel {
                 }
             }
         }
+
+        flush(&all_tokens, all_tokens.len(), &mut emitted, &mut aborted);
 
         // Publish the resident prefix for the NEXT request. A decode step at
         // position p consumes index p and produces index p+1, so the final token

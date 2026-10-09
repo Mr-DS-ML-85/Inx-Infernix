@@ -377,6 +377,9 @@ pub struct StreamParser {
     emitted: usize,
     phase: Phase,
     tools: bool,
+    /// Leading whitespace of the content is dropped (the non-streaming
+    /// response trims it) until the first visible byte goes out.
+    content_started: bool,
 }
 
 impl StreamParser {
@@ -386,6 +389,7 @@ impl StreamParser {
             emitted: 0,
             phase: if reasoning { Phase::Detect } else { Phase::Content },
             tools,
+            content_started: false,
         }
     }
 
@@ -422,7 +426,10 @@ impl StreamParser {
                     if t.is_empty() || THINK_OPEN.starts_with(t) {
                         break;
                     }
-                    // Definitely no opener -> treat from here as content.
+                    // Definitely no opener -> treat from here as content. The
+                    // leading whitespace is dropped, as the non-streaming
+                    // response trims it, so both paths return the same text.
+                    self.emitted += lead_ws;
                     self.phase = Phase::Content;
                     continue;
                 }
@@ -444,6 +451,12 @@ impl StreamParser {
                     break;
                 }
                 Phase::Content => {
+                    if !self.content_started {
+                        let t = &self.buf[self.emitted..];
+                        self.emitted += t.len() - t.trim_start().len();
+                        if self.emitted == self.buf.len() { break; }
+                        self.content_started = true;
+                    }
                     let tail = &self.buf[self.emitted..];
                     if !self.tools {
                         // No tool parsing requested — nothing to hold back.
@@ -493,6 +506,7 @@ impl StreamParser {
                 }
             }
             Phase::Content | Phase::Detect => {
+                let tail = if self.content_started { tail } else { tail.trim_start().to_string() };
                 if !tail.is_empty() {
                     pieces.push(StreamPiece::Content(tail));
                 }
