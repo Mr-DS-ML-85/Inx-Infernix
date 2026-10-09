@@ -8836,8 +8836,13 @@ impl LlamaGpuModel {
                             && sc.s_ff_gate.len() >= dims.n_ff
                             && sc.s_ff_up.len() >= dims.n_ff
                             && sc.s_shexp.len() >= n_embd;
+                    // `--mtp-shared` routes every MTP verify here, whatever
+                    // --verify-moe says: the per-column GPU chain plus the host
+                    // split is the partition it is built on.
+                    let shared_verify = self.verify_all_logits && crate::mtp::mtp_shared();
                     if !cache_ptr.is_null() && m <= PREFILL_MAX_N && scratch_ok
-                        && std::env::var("INFERNIX_VERIFY_MOE").as_deref() == Ok("gpu")
+                        && (shared_verify
+                            || std::env::var("INFERNIX_VERIFY_MOE").as_deref() == Ok("gpu"))
                     {
                         let routed = &(&(*dptr).routed)[il];
                         // Every scratch buffer here is read/written through raw
@@ -8857,7 +8862,7 @@ impl LlamaGpuModel {
                             moe_bufs.3.unwrap(), moe_bufs.4.unwrap(),
                         );
                         let sup_mut = sup_ptr as *mut Qwen35Super;
-                        let batched = (*cache_ptr).defer_misses && (*sup_mut).pf.is_some()
+                        let batched = ((*cache_ptr).defer_misses || shared_verify) && (*sup_mut).pf.is_some()
                             && (*sup_mut).max_m >= m && self.ctx.has_module("prefill")
                             && matches!(routed.gate.fmt, FfnFormat::Q4_K)
                             && matches!(routed.up.fmt, FfnFormat::Q4_K)
@@ -8868,7 +8873,7 @@ impl LlamaGpuModel {
                         if batched {
                             self.gpu_moe_hybrid_cols(&mut *cache_ptr, il, ffn_gate_inp,
                                 &routed.gate, &routed.up, &routed.down, n_expert, n_used, m,
-                                sup_mut, &mut *p_x, &mut *p_w, &mut *p_row)?;
+                                sup_mut, &mut *p_x, &mut *p_w, &mut *p_row, shared_verify)?;
                         }
                         for c in 0..(if batched { 0 } else { m }) {
                             let (off, o2) = (c * n_embd, (c + 1) * n_embd);
@@ -12307,6 +12312,7 @@ impl LlamaGpuModel {
         n_expert: usize, n_used: usize, m: usize,
         sup: *mut Qwen35Super,
         x_col: &mut CudaSlice<f32>, w_col: &mut CudaSlice<f32>, row: &mut CudaSlice<f32>,
+        draft_misses_to_host: bool,
     ) -> Result<()> {
         use crate::cpu_moe::{QK_K, Q8_K_BYTES};
         let (cols, ffn, hd) = (gate.cols, gate.rows, down.rows);
@@ -12314,10 +12320,26 @@ impl LlamaGpuModel {
         let mo = (*sup).pf.as_mut().unwrap() as *mut PrefillMoe;
         let norm = &(*sup).norm as *const CudaSlice<f32>;
 
-        // [1] Router + top-k for every column.
+        // [1] Router + top-k for every column. A verify is a handful of
+        // columns: one f32 GEMV each (~7 µs) beats the tensor-core GEMM's
+        // fixed cost (~80 µs per layer, measured).
         let gi = &*(gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>);
-        self.prefill_gemm(gi, n_expert, cols, FfnFormat::F32, &*norm,
-                          &mut (*mo).logits, m, n_expert, false, "router")?;
+        {
+            let module = self.ctx.get_module("gemv_f32_base")
+                .or_else(|| self.ctx.get_module("gemv_f32"))
+                .ok_or_else(|| be("router", "gemv_f32 not loaded".into()))?;
+            let f = module.load_function("gemv_f32").map_err(|e| be("router", e.to_string()))?;
+            for c in 0..m {
+                let xin = (*norm).slice(c * cols..(c + 1) * cols);
+                let mut out = (*mo).logits.slice_mut(c * n_expert..(c + 1) * n_expert);
+                self.ctx.stream.launch_builder(&f)
+                    .arg(&mut out).arg(&xin).arg(gi)
+                    .arg(&(n_expert as i32)).arg(&(cols as i32))
+                    .launch(LaunchConfig { grid_dim: (n_expert as u32, 1, 1),
+                                           block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                    .map_err(|e| be("router", e.to_string()))?;
+            }
+        }
         self.gpu_moe_topk_batch(&*(&(*mo).logits as *const CudaSlice<f32>),
                                 &mut (*mo).ids, &mut (*mo).w, n_expert, n_used, m)?;
 
@@ -12330,10 +12352,18 @@ impl LlamaGpuModel {
         self.ctx.memcpy_dtoh_f32_view(&(*mo).w.slice(0..mk), &mut w_h).map_err(|e| be("w d2h", e))?;
 
         // [3] Classify every (column, slot): hit, promote, or host.
+        //
+        // Shared MTP (`draft_misses_to_host`): column 0 is the anchor token,
+        // which is always kept, so its misses follow the normal policy. The
+        // draft columns are speculative — a miss there is computed on the host
+        // from RAM (≈0.05 ms for a 2 MB expert) instead of being promoted over
+        // PCIe (≈0.15 ms) into a slot for a token that may be rejected. An
+        // expert the anchor column already promotes is shared, not duplicated.
         let key_base = gate.data.as_ptr() as usize;
         let mut slots = vec![0i32; mk];
         let mut host: Vec<(usize, usize, usize)> = Vec::new(); // (expert, column, kx)
         let mut promote: Vec<(usize, usize)> = Vec::new();     // (column*n_used + kx, expert)
+        let mut anchor_promoted: Vec<usize> = Vec::new();
         for c in 0..m {
             for kx in 0..n_used {
                 let i = c * n_used + kx;
@@ -12344,8 +12374,12 @@ impl LlamaGpuModel {
                 let (e, key) = (e as usize, (key_base, e as u32));
                 if cache.resident.contains_key(&key) {
                     slots[i] = cache.slot_for(&self.ctx, key, e, gate, up, down, layer_idx)?;
-                } else if cache.defer_miss(layer_idx, e) {
+                } else if draft_misses_to_host && c > 0 {
+                    if anchor_promoted.contains(&e) { promote.push((i, e)); }
+                    else { host.push((e, c, kx)); }
+                } else if !cache.defer_misses || cache.defer_miss(layer_idx, e) {
                     promote.push((i, e));
+                    if c == 0 { anchor_promoted.push(e); }
                 } else {
                     host.push((e, c, kx));
                 }
@@ -21175,7 +21209,7 @@ impl LlamaGpuModel {
         // Accept every spelling a boolean can arrive as: the CLI flag publishes
         // "true", the env var is traditionally "1". Gating on "1" alone made
         // `--mtp-gpu` silently do nothing.
-        if matches!(
+        if crate::mtp::mtp_shared() || matches!(
             std::env::var("INFERNIX_MTP_GPU").as_deref(),
             Ok("1") | Ok("true") | Ok("on") | Ok("yes")) {
             let arch = gguf.architecture().to_string();

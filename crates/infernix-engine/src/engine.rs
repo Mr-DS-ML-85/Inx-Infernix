@@ -238,7 +238,8 @@ impl InfernixEngine {
         // models without NextN weights simply don't get a drafter.
         if let Ok(gguf) = infernix_model::GgufReader::open(model_path) {
             let spec_type = std::env::var("INFERNIX_SPEC_TYPE").unwrap_or_default();
-            let wants_mtp = spec_type.split(',').any(|s| s.trim() == "draft-mtp");
+            let wants_mtp = spec_type.split(',').any(|s| s.trim() == "draft-mtp")
+                || crate::mtp::mtp_shared();
             // The turbo/CUDA backend loads NextN weights into the model itself
             // (dims derived from the GGUF tensors, which handles converters
             // whose MTP head differs from the trunk). Only fall back to this
