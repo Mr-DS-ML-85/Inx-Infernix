@@ -1,0 +1,715 @@
+//! Exact decoders for every GGML weight type, on the CPU and (as CUDA source)
+//! on the GPU.
+//!
+//! The unit of decoding is a 32-weight group: `decode32(fmt, row, k0)` returns
+//! weights `k0..k0+32` of one row (k0 % 32 == 0). Every GGML block size is a
+//! multiple of 32, so a GEMV/GEMM can walk any format at the same granularity
+//! and a weight never has to be re-quantized to reach a kernel. The CUDA twin
+//! (`cuda_source()`) must decode bit-identically; `gq_deq32` there and
+//! `decode32` here are kept in the same order, format by format. The `code`
+//! of each format is shared with that source and with `PREFILL_KERNEL`.
+
+use crate::ggml_grids::*;
+
+/// A GGML weight encoding, keyed by its GGUF type.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QFmt {
+    F32, Q8_0, Q5_0, Q4_K, Q6_K,
+    Q4_0, Q4_1, Q5_1, Q2_K, Q3_K, Q5_K,
+    IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, IQ4_NL, IQ4_XS,
+    TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0,
+}
+
+pub const ALL: [QFmt; 26] = [
+    QFmt::F32, QFmt::Q8_0, QFmt::Q5_0, QFmt::Q4_K, QFmt::Q6_K,
+    QFmt::Q4_0, QFmt::Q4_1, QFmt::Q5_1, QFmt::Q2_K, QFmt::Q3_K, QFmt::Q5_K,
+    QFmt::IQ2_XXS, QFmt::IQ2_XS, QFmt::IQ2_S, QFmt::IQ3_XXS, QFmt::IQ3_S, QFmt::IQ1_S,
+    QFmt::IQ1_M, QFmt::IQ4_NL, QFmt::IQ4_XS,
+    QFmt::TQ1_0, QFmt::TQ2_0, QFmt::MXFP4, QFmt::NVFP4, QFmt::Q1_0, QFmt::Q2_0,
+];
+
+impl QFmt {
+    /// Format id in the CUDA decoder; 0..=4 predate it and match `PREFILL_KERNEL`.
+    pub fn code(self) -> i32 {
+        ALL.iter().position(|&f| f == self).unwrap() as i32
+    }
+
+    /// GGUF `ggml_type` id.
+    pub fn ggml_type(self) -> u32 {
+        match self {
+            QFmt::F32 => 0, QFmt::Q4_0 => 2, QFmt::Q4_1 => 3, QFmt::Q5_0 => 6, QFmt::Q5_1 => 7,
+            QFmt::Q8_0 => 8, QFmt::Q2_K => 10, QFmt::Q3_K => 11, QFmt::Q4_K => 12,
+            QFmt::Q5_K => 13, QFmt::Q6_K => 14, QFmt::IQ2_XXS => 16, QFmt::IQ2_XS => 17,
+            QFmt::IQ3_XXS => 18, QFmt::IQ1_S => 19, QFmt::IQ4_NL => 20, QFmt::IQ3_S => 21,
+            QFmt::IQ2_S => 22, QFmt::IQ4_XS => 23, QFmt::IQ1_M => 29, QFmt::TQ1_0 => 34,
+            QFmt::TQ2_0 => 35, QFmt::MXFP4 => 39, QFmt::NVFP4 => 40, QFmt::Q1_0 => 41,
+            QFmt::Q2_0 => 42,
+        }
+    }
+
+    /// The block format of a loaded tensor's dtype, if it is one we decode.
+    pub fn from_dtype(d: infernix_core::DType) -> Option<Self> {
+        use infernix_core::DType as D;
+        Some(match d {
+            D::F32 => QFmt::F32, D::Q8_0 => QFmt::Q8_0, D::Q5_0 => QFmt::Q5_0,
+            D::Q4_K | D::Q4_K_M | D::Q4_K_S => QFmt::Q4_K, D::Q6_K => QFmt::Q6_K,
+            D::Q4_0 => QFmt::Q4_0, D::Q4_1 => QFmt::Q4_1, D::Q5_1 => QFmt::Q5_1,
+            D::Q2_K => QFmt::Q2_K, D::Q3_K => QFmt::Q3_K, D::Q5_K => QFmt::Q5_K,
+            D::IQ2_XXS => QFmt::IQ2_XXS, D::IQ2_XS => QFmt::IQ2_XS, D::IQ2_S => QFmt::IQ2_S,
+            D::IQ3_XXS => QFmt::IQ3_XXS, D::IQ3_S => QFmt::IQ3_S, D::IQ1_S => QFmt::IQ1_S,
+            D::IQ1_M => QFmt::IQ1_M, D::IQ4_NL => QFmt::IQ4_NL, D::IQ4_XS => QFmt::IQ4_XS,
+            D::TQ1_0 => QFmt::TQ1_0, D::TQ2_0 => QFmt::TQ2_0, D::MXFP4 => QFmt::MXFP4,
+            D::NVFP4 => QFmt::NVFP4, D::Q1_0 => QFmt::Q1_0, D::Q2_0 => QFmt::Q2_0,
+            _ => return None,
+        })
+    }
+
+    pub fn from_ggml_type(t: u32) -> Option<Self> {
+        ALL.iter().copied().find(|f| f.ggml_type() == t)
+    }
+
+    /// Weights per block.
+    pub fn block_weights(self) -> usize {
+        match self {
+            QFmt::F32 => 32,
+            QFmt::Q8_0 | QFmt::Q5_0 | QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_1
+            | QFmt::IQ4_NL | QFmt::MXFP4 => 32,
+            QFmt::NVFP4 | QFmt::Q2_0 => 64,
+            QFmt::Q1_0 => 128,
+            _ => 256,
+        }
+    }
+
+    /// Bytes per block (the `block_*` struct size in ggml-common.h).
+    pub fn block_bytes(self) -> usize {
+        match self {
+            QFmt::F32 => 128,
+            QFmt::Q4_0 => 18, QFmt::Q4_1 => 20, QFmt::Q5_0 => 22, QFmt::Q5_1 => 24,
+            QFmt::Q8_0 => 34, QFmt::Q2_K => 84, QFmt::Q3_K => 110, QFmt::Q4_K => 144,
+            QFmt::Q5_K => 176, QFmt::Q6_K => 210, QFmt::IQ2_XXS => 66, QFmt::IQ2_XS => 74,
+            QFmt::IQ2_S => 82, QFmt::IQ3_XXS => 98, QFmt::IQ3_S => 110, QFmt::IQ1_S => 50,
+            QFmt::IQ1_M => 56, QFmt::IQ4_NL => 18, QFmt::IQ4_XS => 136, QFmt::TQ1_0 => 54,
+            QFmt::TQ2_0 => 66, QFmt::MXFP4 => 17, QFmt::NVFP4 => 36, QFmt::Q1_0 => 18,
+            QFmt::Q2_0 => 18,
+        }
+    }
+
+    /// Bytes of one row of `cols` weights (`cols % block_weights == 0`).
+    pub fn row_bytes(self, cols: usize) -> usize {
+        cols / self.block_weights() * self.block_bytes()
+    }
+
+    pub fn bits_per_weight(self) -> f32 {
+        self.block_bytes() as f32 * 8.0 / self.block_weights() as f32
+    }
+}
+
+const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+/// E2M1 values doubled, shared by MXFP4 and NVFP4.
+const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+const IQ1_DELTA: f32 = 0.125;
+
+#[inline] fn h(b: &[u8], o: usize) -> f32 { half::f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32() }
+#[inline] fn u16le(b: &[u8], o: usize) -> u32 { u16::from_le_bytes([b[o], b[o + 1]]) as u32 }
+#[inline] fn u32le(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+#[inline] fn sgn(signs: u32, j: usize) -> f32 { if (signs >> j) & 1 != 0 { -1.0 } else { 1.0 } }
+#[inline] fn g8(grid: u64, j: usize) -> f32 { ((grid >> (8 * j)) & 0xFF) as f32 }
+#[inline] fn g4(grid: u32, j: usize) -> f32 { ((grid >> (8 * j)) & 0xFF) as f32 }
+
+/// Scale/min pair `j` of the 12-byte K-quant scale array (Q4_K / Q5_K).
+#[inline]
+fn scale_min_k4(j: usize, q: &[u8]) -> (f32, f32) {
+    if j < 4 {
+        ((q[j] & 63) as f32, (q[j + 4] & 63) as f32)
+    } else {
+        (((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)) as f32,
+         ((q[j + 4] >> 4) | ((q[j] >> 6) << 4)) as f32)
+    }
+}
+
+/// `x * 2^-128 * 2` for an E8M0 exponent, halved to match `KVALUES_FP4`.
+#[inline]
+fn e8m0_half(x: u8) -> f32 {
+    let bits = if x < 2 { 0x0020_0000u32 << x } else { (x as u32 - 1) << 23 };
+    f32::from_bits(bits)
+}
+
+/// UE4M3 scale (bias 7), halved to match `KVALUES_FP4`.
+#[inline]
+fn ue4m3_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7F { return 0.0; }
+    let e = ((x >> 3) & 0xF) as i32;
+    let m = (x & 7) as f32;
+    let raw = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+    raw * 0.5
+}
+
+/// Decode weights `k0..k0+32` of `row` (the whole row's bytes).
+pub fn decode32(fmt: QFmt, row: &[u8], k0: usize, y: &mut [f32; 32]) {
+    debug_assert_eq!(k0 % 32, 0);
+    let bw = fmt.block_weights();
+    let b = &row[(k0 / bw) * fmt.block_bytes()..];
+    let sub = (k0 % bw) / 32;
+    match fmt {
+        QFmt::F32 => {
+            for j in 0..32 {
+                let o = (k0 + j) * 4;
+                y[j] = f32::from_le_bytes([row[o], row[o + 1], row[o + 2], row[o + 3]]);
+            }
+        }
+        QFmt::Q8_0 => {
+            let d = h(b, 0);
+            for j in 0..32 { y[j] = d * (b[2 + j] as i8) as f32; }
+        }
+        QFmt::Q5_0 | QFmt::Q5_1 => {
+            let (d, m, qh, qs) = if fmt == QFmt::Q5_0 { (h(b, 0), -16.0 * h(b, 0), u32le(b, 2), 6) }
+                                 else { (h(b, 0), h(b, 2), u32le(b, 4), 8) };
+            for j in 0..16 {
+                let x0 = (b[qs + j] & 0xF) as u32 | (((qh >> j) & 1) << 4);
+                let x1 = (b[qs + j] >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4);
+                y[j] = d * x0 as f32 + m;
+                y[j + 16] = d * x1 as f32 + m;
+            }
+        }
+        QFmt::Q4_0 | QFmt::Q4_1 => {
+            let (d, m, qs) = if fmt == QFmt::Q4_0 { (h(b, 0), -8.0 * h(b, 0), 2) } else { (h(b, 0), h(b, 2), 4) };
+            for j in 0..16 {
+                y[j] = d * (b[qs + j] & 0xF) as f32 + m;
+                y[j + 16] = d * (b[qs + j] >> 4) as f32 + m;
+            }
+        }
+        QFmt::Q4_K => {
+            let (d, dmin) = (h(b, 0), h(b, 2));
+            let (sc, mn) = scale_min_k4(sub, &b[4..16]);
+            let (ds, dm) = (d * sc, dmin * mn);
+            let qs = &b[16 + 32 * (sub / 2)..];
+            let shift = (sub & 1) * 4;
+            for j in 0..32 { y[j] = ds * ((qs[j] >> shift) & 0xF) as f32 - dm; }
+        }
+        QFmt::Q5_K => {
+            let (d, dmin) = (h(b, 0), h(b, 2));
+            let (sc, mn) = scale_min_k4(sub, &b[4..16]);
+            let (ds, dm) = (d * sc, dmin * mn);
+            let (qh, ql) = (&b[16..48], &b[48 + 32 * (sub / 2)..]);
+            let (shift, u) = ((sub & 1) * 4, 1u8 << sub);
+            for j in 0..32 {
+                let q = ((ql[j] >> shift) & 0xF) + if qh[j] & u != 0 { 16 } else { 0 };
+                y[j] = ds * q as f32 - dm;
+            }
+        }
+        QFmt::Q6_K => {
+            let (hh, qq) = (sub / 4, sub % 4);
+            let ql = &b[64 * hh..];
+            let qh = &b[128 + 32 * hh..];
+            let sc = &b[192 + 8 * hh..];
+            let d = h(b, 208);
+            let (lo_off, lo_shift, hi_shift) = ((qq & 1) * 32, (qq >> 1) * 4, qq * 2);
+            for l in 0..32 {
+                let q = ((ql[l + lo_off] >> lo_shift) & 0xF) as i32 | ((((qh[l] >> hi_shift) & 3) as i32) << 4);
+                y[l] = d * (sc[l / 16 + 2 * qq] as i8) as f32 * (q - 32) as f32;
+            }
+        }
+        QFmt::Q2_K => {
+            let (d, dmin) = (h(b, 80), h(b, 82));
+            let (n, j) = (sub / 4, sub % 4);
+            let q = &b[16 + 32 * n..];
+            let shift = 2 * j;
+            for half in 0..2 {
+                let sc = b[8 * n + 2 * j + half];
+                let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
+                for l in 0..16 {
+                    y[16 * half + l] = dl * ((q[16 * half + l] >> shift) & 3) as f32 - ml;
+                }
+            }
+        }
+        QFmt::Q3_K => {
+            let d = h(b, 108);
+            let (hm, q0, s) = (&b[0..32], &b[32..96], &b[96..108]);
+            let (n, j) = (sub / 4, sub % 4);
+            let q = &q0[32 * n..];
+            let (shift, m) = (2 * j, 1u8 << (4 * n + j));
+            for half in 0..2 {
+                let is = 8 * n + 2 * j + half;
+                // 6-bit scale `is`: low 4 bits from s[is % 8] (nibble is / 8),
+                // high 2 bits from s[8 + is % 4] (pair is / 4).
+                let lo = (s[is % 8] >> (4 * (is / 8))) & 0xF;
+                let hi = (s[8 + is % 4] >> (2 * (is / 4))) & 3;
+                let dl = d * ((lo | (hi << 4)) as i32 - 32) as f32;
+                for l in 0..16 {
+                    let k = 16 * half + l;
+                    let v = ((q[k] >> shift) & 3) as i32 - if hm[k] & m != 0 { 0 } else { 4 };
+                    y[k] = dl * v as f32;
+                }
+            }
+        }
+        QFmt::IQ2_XXS => {
+            let d = h(b, 0);
+            let o = 2 + 8 * sub;
+            let aux1 = u32le(b, o + 4);
+            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[b[o + l] as usize];
+                let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize] as u32;
+                for j in 0..8 { y[8 * l + j] = db * g8(grid, j) * sgn(signs, j); }
+            }
+        }
+        QFmt::IQ2_XS => {
+            let d = h(b, 0);
+            let sc = b[66 + sub];
+            let db = [d * (0.5 + (sc & 0xF) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+            for l in 0..4 {
+                let q = u16le(b, 2 + 2 * (4 * sub + l));
+                let grid = IQ2XS_GRID[(q & 511) as usize];
+                let signs = KSIGNS_IQ2XS[(q >> 9) as usize] as u32;
+                for j in 0..8 { y[8 * l + j] = db[l / 2] * g8(grid, j) * sgn(signs, j); }
+            }
+        }
+        QFmt::IQ2_S => {
+            let d = h(b, 0);
+            let (qs, signs, qh, sc) = (&b[2 + 4 * sub..], &b[34 + 4 * sub..], b[66 + sub] as usize, b[74 + sub]);
+            let db = [d * (0.5 + (sc & 0xF) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+            for l in 0..4 {
+                let grid = IQ2S_GRID[qs[l] as usize | ((qh << (8 - 2 * l)) & 0x300)];
+                for j in 0..8 { y[8 * l + j] = db[l / 2] * g8(grid, j) * sgn(signs[l] as u32, j); }
+            }
+        }
+        QFmt::IQ3_XXS => {
+            let d = h(b, 0);
+            let qs = &b[2 + 8 * sub..];
+            let aux = u32le(b, 66 + 4 * sub);
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as u32;
+                let (g1, g2) = (IQ3XXS_GRID[qs[2 * l] as usize], IQ3XXS_GRID[qs[2 * l + 1] as usize]);
+                for j in 0..4 {
+                    y[8 * l + j] = db * g4(g1, j) * sgn(signs, j);
+                    y[8 * l + 4 + j] = db * g4(g2, j) * sgn(signs, j + 4);
+                }
+            }
+        }
+        QFmt::IQ3_S => {
+            let d = h(b, 0);
+            let qs = &b[2 + 8 * sub..];
+            let qh = b[66 + sub] as usize;
+            let signs = &b[74 + 4 * sub..];
+            let db = d * (1 + 2 * ((b[106 + sub / 2] >> (4 * (sub & 1))) & 0xF) as i32) as f32;
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[qs[2 * l] as usize | ((qh << (8 - 2 * l)) & 256)];
+                let g2 = IQ3S_GRID[qs[2 * l + 1] as usize | ((qh << (7 - 2 * l)) & 256)];
+                for j in 0..4 {
+                    y[8 * l + j] = db * g4(g1, j) * sgn(signs[l] as u32, j);
+                    y[8 * l + 4 + j] = db * g4(g2, j) * sgn(signs[l] as u32, j + 4);
+                }
+            }
+        }
+        QFmt::IQ1_S => {
+            let d = h(b, 0);
+            let qh = u16le(b, 34 + 2 * sub);
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if qh & 0x8000 != 0 { -IQ1_DELTA } else { IQ1_DELTA };
+            for l in 0..4 {
+                let idx = b[2 + 4 * sub + l] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx];
+                for j in 0..8 { y[8 * l + j] = dl * (((grid >> (8 * j)) as u8 as i8) as f32 + delta); }
+            }
+        }
+        QFmt::IQ1_M => {
+            let sc = [u16le(b, 48), u16le(b, 50), u16le(b, 52), u16le(b, 54)];
+            let s16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+            let d = half::f16::from_bits(s16 as u16).to_f32();
+            let s = sc[sub / 2];
+            let dl = [d * (2 * ((s >> (6 * (sub % 2))) & 7) + 1) as f32,
+                      d * (2 * ((s >> (6 * (sub % 2) + 3)) & 7) + 1) as f32];
+            let qs = &b[4 * sub..];
+            let (qh0, qh1) = (b[32 + 2 * sub] as usize, b[33 + 2 * sub] as usize);
+            let idx = [qs[0] as usize | ((qh0 << 8) & 0x700), qs[1] as usize | ((qh0 << 4) & 0x700),
+                       qs[2] as usize | ((qh1 << 8) & 0x700), qs[3] as usize | ((qh1 << 4) & 0x700)];
+            let dbit = [qh0 & 0x08, qh0 & 0x80, qh1 & 0x08, qh1 & 0x80];
+            for l in 0..4 {
+                let delta = if dbit[l] != 0 { -IQ1_DELTA } else { IQ1_DELTA };
+                let grid = IQ1S_GRID[idx[l]];
+                for j in 0..8 { y[8 * l + j] = dl[l / 2] * (((grid >> (8 * j)) as u8 as i8) as f32 + delta); }
+            }
+        }
+        QFmt::IQ4_NL | QFmt::IQ4_XS => {
+            let (dl, qs) = if fmt == QFmt::IQ4_NL { (h(b, 0), &b[2..18]) } else {
+                let sh = u16le(b, 2);
+                let ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 0xF) as u32 | (((sh >> (2 * sub)) & 3) << 4);
+                (h(b, 0) * (ls as i32 - 32) as f32, &b[8 + 16 * sub..])
+            };
+            for j in 0..16 {
+                y[j] = dl * KVALUES_IQ4NL[(qs[j] & 0xF) as usize] as f32;
+                y[j + 16] = dl * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+            }
+        }
+        QFmt::TQ1_0 => {
+            const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+            let d = h(b, 52);
+            for j in 0..32 {
+                let e = 32 * sub + j;
+                let (byte, n) = if e < 160 { (b[e % 32], e / 32) }
+                    else if e < 240 { (b[32 + (e - 160) % 16], (e - 160) / 16) }
+                    else { (b[48 + (e - 240) % 4], (e - 240) / 4) };
+                let q = byte.wrapping_mul(POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                y[j] = (xi - 1) as f32 * d;
+            }
+        }
+        QFmt::TQ2_0 => {
+            let d = h(b, 64);
+            let (chunk, l) = (sub / 4, sub % 4);
+            for m in 0..32 { y[m] = (((b[32 * chunk + m] >> (2 * l)) & 3) as i32 - 1) as f32 * d; }
+        }
+        QFmt::MXFP4 => {
+            let d = e8m0_half(b[0]);
+            for j in 0..16 {
+                y[j] = KVALUES_FP4[(b[1 + j] & 0xF) as usize] as f32 * d;
+                y[j + 16] = KVALUES_FP4[(b[1 + j] >> 4) as usize] as f32 * d;
+            }
+        }
+        QFmt::NVFP4 => {
+            for half in 0..2 {
+                let s = 2 * sub + half;
+                let ds = ue4m3_half(b[s]);
+                let qs = &b[4 + 8 * s..];
+                for j in 0..8 {
+                    y[16 * half + j] = KVALUES_FP4[(qs[j] & 0xF) as usize] as f32 * ds;
+                    y[16 * half + j + 8] = KVALUES_FP4[(qs[j] >> 4) as usize] as f32 * ds;
+                }
+            }
+        }
+        QFmt::Q1_0 => {
+            let d = h(b, 0);
+            for j in 0..32 {
+                let e = 32 * sub + j;
+                y[j] = if (b[2 + e / 8] >> (e % 8)) & 1 != 0 { d } else { -d };
+            }
+        }
+        QFmt::Q2_0 => {
+            let d = h(b, 0);
+            for j in 0..32 {
+                let e = 32 * sub + j;
+                y[j] = (((b[2 + e / 4] >> (2 * (e % 4))) & 3) as i32 - 1) as f32 * d;
+            }
+        }
+    }
+}
+
+/// Decode a whole tensor of `n` weights stored row-major in `fmt`.
+pub fn decode(fmt: QFmt, data: &[u8], n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n);
+    decode_into(fmt, data, n, &mut out);
+    out
+}
+
+/// `decode` into a reused buffer (cleared first).
+pub fn decode_into(fmt: QFmt, data: &[u8], n: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(n);
+    let mut y = [0f32; 32];
+    let mut k = 0;
+    while k + 32 <= n {
+        decode32(fmt, data, k, &mut y);
+        out.extend_from_slice(&y);
+        k += 32;
+    }
+    if k < n {
+        decode32(fmt, data, k, &mut y);
+        out.extend_from_slice(&y[..n - k]);
+    }
+}
+
+fn table_src(out: &mut String, ty: &str, name: &str, vals: impl Iterator<Item = u64>) {
+    use std::fmt::Write;
+    let _ = write!(out, "__device__ const {ty} {name}[] = {{");
+    for (i, v) in vals.enumerate() {
+        if i % 8 == 0 { out.push('\n'); }
+        let _ = write!(out, "{v}ull,");
+    }
+    out.push_str("\n};\n");
+}
+
+/// CUDA source of `gq_deq32`, the device twin of [`decode32`], with the IQ
+/// codebooks as `__device__` tables. Prepend it to any NVRTC kernel source.
+pub fn cuda_source() -> String {
+    let mut s = String::with_capacity(160 * 1024);
+    table_src(&mut s, "unsigned char", "gq_ksigns", KSIGNS_IQ2XS.iter().map(|&v| v as u64));
+    table_src(&mut s, "unsigned long long", "gq_iq2xxs", IQ2XXS_GRID.iter().copied());
+    table_src(&mut s, "unsigned long long", "gq_iq2xs", IQ2XS_GRID.iter().copied());
+    table_src(&mut s, "unsigned long long", "gq_iq2s", IQ2S_GRID.iter().copied());
+    table_src(&mut s, "unsigned int", "gq_iq3xxs", IQ3XXS_GRID.iter().map(|&v| v as u64));
+    table_src(&mut s, "unsigned int", "gq_iq3s", IQ3S_GRID.iter().map(|&v| v as u64));
+    table_src(&mut s, "unsigned long long", "gq_iq1s", IQ1S_GRID.iter().copied());
+    s.push_str(&CUDA_DEQ32.replace("@F32", &QFmt::F32.code().to_string()));
+    s
+}
+
+/// Format codes in `CUDA_DEQ32` follow `ALL` (F32=0 ... Q2_0=25).
+const CUDA_DEQ32: &str = r#"
+__device__ __forceinline__ float gq_h(const unsigned char* p) {
+    unsigned short u = (unsigned short)p[0] | ((unsigned short)p[1] << 8);
+    float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(u)); return f;
+}
+__device__ __forceinline__ unsigned int gq_u16(const unsigned char* p) { return (unsigned int)p[0] | ((unsigned int)p[1] << 8); }
+__device__ __forceinline__ unsigned int gq_u32(const unsigned char* p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+__device__ __forceinline__ float gq_sgn(unsigned int s, int j) { return ((s >> j) & 1) ? -1.0f : 1.0f; }
+__device__ __forceinline__ void gq_smk4(int j, const unsigned char* q, float& sc, float& mn) {
+    if (j < 4) { sc = (float)(q[j] & 63); mn = (float)(q[j + 4] & 63); }
+    else { sc = (float)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)); mn = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4)); }
+}
+__device__ __forceinline__ float gq_e8m0_half(unsigned int x) {
+    unsigned int bits = x < 2 ? (0x00200000u << x) : ((x - 1) << 23); return __int_as_float((int)bits);
+}
+__device__ __forceinline__ float gq_ue4m3_half(unsigned int x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    int e = (x >> 3) & 0xF; float m = (float)(x & 7);
+    float raw = e == 0 ? ldexpf(m, -9) : ldexpf(1.0f + m / 8.0f, e - 7);
+    return raw * 0.5f;
+}
+__device__ const signed char gq_kv_iq4nl[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+__device__ const signed char gq_kv_fp4[16] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+__device__ __forceinline__ int gq_iq4nl(int i) { return gq_kv_iq4nl[i]; }
+__device__ __forceinline__ int gq_fp4(int i) { return gq_kv_fp4[i]; }
+__device__ __forceinline__ int gq_bw(int f) {
+    switch (f) { case 0: case 1: case 2: case 5: case 6: case 7: case 18: case 22: return 32;
+                 case 23: case 25: return 64; case 24: return 128; default: return 256; }
+}
+__device__ __forceinline__ int gq_bb(int f) {
+    switch (f) {
+        case 0: return 128; case 1: return 34; case 2: return 22; case 3: return 144; case 4: return 210;
+        case 5: return 18; case 6: return 20; case 7: return 24; case 8: return 84; case 9: return 110;
+        case 10: return 176; case 11: return 66; case 12: return 74; case 13: return 82; case 14: return 98;
+        case 15: return 110; case 16: return 50; case 17: return 56; case 18: return 18; case 19: return 136;
+        case 20: return 54; case 21: return 66; case 22: return 17; case 23: return 36; default: return 18;
+    }
+}
+
+// Weights k0..k0+31 of one row (k0 % 32 == 0). Mirrors ggml_quant::decode32.
+__device__ __forceinline__ void gq_deq32(int fmt, const unsigned char* row, int k0, float* y) {
+    if (fmt == @F32) { const float* r = (const float*)row + k0; for (int j = 0; j < 32; j++) y[j] = r[j]; return; }
+    const int bw = gq_bw(fmt);
+    const unsigned char* b = row + (size_t)(k0 / bw) * gq_bb(fmt);
+    const int sub = (k0 % bw) / 32;
+    switch (fmt) {
+    case 1: { float d = gq_h(b); for (int j = 0; j < 32; j++) y[j] = d * (float)(signed char)b[2 + j]; } break;
+    case 2: case 7: {
+        float d = gq_h(b), m; unsigned int qh; int qs;
+        if (fmt == 2) { m = -16.0f * d; qh = gq_u32(b + 2); qs = 6; } else { m = gq_h(b + 2); qh = gq_u32(b + 4); qs = 8; }
+        for (int j = 0; j < 16; j++) {
+            unsigned int x0 = (b[qs + j] & 0xF) | (((qh >> j) & 1) << 4);
+            unsigned int x1 = (b[qs + j] >> 4) | (((qh >> (j + 16)) & 1) << 4);
+            y[j] = d * (float)x0 + m; y[j + 16] = d * (float)x1 + m;
+        }
+    } break;
+    case 5: case 6: {
+        float d = gq_h(b), m; int qs;
+        if (fmt == 5) { m = -8.0f * d; qs = 2; } else { m = gq_h(b + 2); qs = 4; }
+        for (int j = 0; j < 16; j++) { y[j] = d * (float)(b[qs + j] & 0xF) + m; y[j + 16] = d * (float)(b[qs + j] >> 4) + m; }
+    } break;
+    case 3: {
+        float d = gq_h(b), dmin = gq_h(b + 2), sc, mn; gq_smk4(sub, b + 4, sc, mn);
+        float ds = d * sc, dm = dmin * mn; const unsigned char* qs = b + 16 + 32 * (sub / 2); int sh = (sub & 1) * 4;
+        for (int j = 0; j < 32; j++) y[j] = ds * (float)((qs[j] >> sh) & 0xF) - dm;
+    } break;
+    case 10: {
+        float d = gq_h(b), dmin = gq_h(b + 2), sc, mn; gq_smk4(sub, b + 4, sc, mn);
+        float ds = d * sc, dm = dmin * mn; const unsigned char* qh = b + 16; const unsigned char* ql = b + 48 + 32 * (sub / 2);
+        int sh = (sub & 1) * 4; unsigned int u = 1u << sub;
+        for (int j = 0; j < 32; j++) y[j] = ds * (float)(((ql[j] >> sh) & 0xF) + ((qh[j] & u) ? 16 : 0)) - dm;
+    } break;
+    case 4: {
+        int hh = sub / 4, qq = sub % 4;
+        const unsigned char* ql = b + 64 * hh; const unsigned char* qh = b + 128 + 32 * hh;
+        const signed char* sc = (const signed char*)(b + 192) + 8 * hh; float d = gq_h(b + 208);
+        int lo_off = (qq & 1) * 32, lo_sh = (qq >> 1) * 4, hi_sh = qq * 2;
+        for (int l = 0; l < 32; l++) {
+            int q = ((ql[l + lo_off] >> lo_sh) & 0xF) | (((qh[l] >> hi_sh) & 3) << 4);
+            y[l] = d * (float)sc[l / 16 + 2 * qq] * (float)(q - 32);
+        }
+    } break;
+    case 8: {
+        float d = gq_h(b + 80), dmin = gq_h(b + 82); int n = sub / 4, j = sub % 4;
+        const unsigned char* q = b + 16 + 32 * n; int sh = 2 * j;
+        for (int hf = 0; hf < 2; hf++) {
+            unsigned int sc = b[8 * n + 2 * j + hf]; float dl = d * (float)(sc & 0xF), ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; l++) y[16 * hf + l] = dl * (float)((q[16 * hf + l] >> sh) & 3) - ml;
+        }
+    } break;
+    case 9: {
+        float d = gq_h(b + 108); const unsigned char* hm = b; const unsigned char* s = b + 96;
+        int n = sub / 4, j = sub % 4; const unsigned char* q = b + 32 + 32 * n; int sh = 2 * j; unsigned int m = 1u << (4 * n + j);
+        for (int hf = 0; hf < 2; hf++) {
+            int is = 8 * n + 2 * j + hf;
+            int lo = (s[is % 8] >> (4 * (is / 8))) & 0xF, hi = (s[8 + is % 4] >> (2 * (is / 4))) & 3;
+            float dl = d * (float)((lo | (hi << 4)) - 32);
+            for (int l = 0; l < 16; l++) { int k = 16 * hf + l; y[k] = dl * (float)((int)((q[k] >> sh) & 3) - ((hm[k] & m) ? 0 : 4)); }
+        }
+    } break;
+    case 11: {
+        float d = gq_h(b); const unsigned char* o = b + 2 + 8 * sub; unsigned int a1 = gq_u32(o + 4);
+        float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            unsigned long long g = __ldg(&gq_iq2xxs[o[l]]); unsigned int sg = __ldg(&gq_ksigns[(a1 >> (7 * l)) & 127]);
+            for (int j = 0; j < 8; j++) y[8 * l + j] = db * (float)((g >> (8 * j)) & 0xFF) * gq_sgn(sg, j);
+        }
+    } break;
+    case 12: {
+        float d = gq_h(b); unsigned int sc = b[66 + sub];
+        float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f, db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            unsigned int q = gq_u16(b + 2 + 2 * (4 * sub + l));
+            unsigned long long g = __ldg(&gq_iq2xs[q & 511]); unsigned int sg = __ldg(&gq_ksigns[q >> 9]); float db = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; j++) y[8 * l + j] = db * (float)((g >> (8 * j)) & 0xFF) * gq_sgn(sg, j);
+        }
+    } break;
+    case 13: {
+        float d = gq_h(b); const unsigned char* qs = b + 2 + 4 * sub; const unsigned char* sg = b + 34 + 4 * sub;
+        unsigned int qh = b[66 + sub], sc = b[74 + sub];
+        float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f, db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            unsigned long long g = __ldg(&gq_iq2s[qs[l] | ((qh << (8 - 2 * l)) & 0x300)]); float db = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; j++) y[8 * l + j] = db * (float)((g >> (8 * j)) & 0xFF) * gq_sgn(sg[l], j);
+        }
+    } break;
+    case 14: {
+        float d = gq_h(b); const unsigned char* qs = b + 2 + 8 * sub; unsigned int a = gq_u32(b + 66 + 4 * sub);
+        float db = d * (0.5f + (float)(a >> 28)) * 0.5f;
+        for (int l = 0; l < 4; l++) {
+            unsigned int sg = __ldg(&gq_ksigns[(a >> (7 * l)) & 127]);
+            unsigned int g1 = __ldg(&gq_iq3xxs[qs[2 * l]]), g2 = __ldg(&gq_iq3xxs[qs[2 * l + 1]]);
+            for (int j = 0; j < 4; j++) {
+                y[8 * l + j] = db * (float)((g1 >> (8 * j)) & 0xFF) * gq_sgn(sg, j);
+                y[8 * l + 4 + j] = db * (float)((g2 >> (8 * j)) & 0xFF) * gq_sgn(sg, j + 4);
+            }
+        }
+    } break;
+    case 15: {
+        float d = gq_h(b); const unsigned char* qs = b + 2 + 8 * sub; unsigned int qh = b[66 + sub];
+        const unsigned char* sg = b + 74 + 4 * sub;
+        float db = d * (float)(1 + 2 * ((b[106 + sub / 2] >> (4 * (sub & 1))) & 0xF));
+        for (int l = 0; l < 4; l++) {
+            unsigned int g1 = __ldg(&gq_iq3s[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)]);
+            unsigned int g2 = __ldg(&gq_iq3s[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)]);
+            for (int j = 0; j < 4; j++) {
+                y[8 * l + j] = db * (float)((g1 >> (8 * j)) & 0xFF) * gq_sgn(sg[l], j);
+                y[8 * l + 4 + j] = db * (float)((g2 >> (8 * j)) & 0xFF) * gq_sgn(sg[l], j + 4);
+            }
+        }
+    } break;
+    case 16: {
+        float d = gq_h(b); unsigned int qh = gq_u16(b + 34 + 2 * sub);
+        float dl = d * (float)(2 * ((qh >> 12) & 7) + 1), delta = (qh & 0x8000) ? -0.125f : 0.125f;
+        for (int l = 0; l < 4; l++) {
+            unsigned long long g = __ldg(&gq_iq1s[b[2 + 4 * sub + l] | (((qh >> (3 * l)) & 7) << 8)]);
+            for (int j = 0; j < 8; j++) y[8 * l + j] = dl * ((float)(signed char)((g >> (8 * j)) & 0xFF) + delta);
+        }
+    } break;
+    case 17: {
+        unsigned int sc0 = gq_u16(b + 48), sc1 = gq_u16(b + 50), sc2 = gq_u16(b + 52), sc3 = gq_u16(b + 54);
+        unsigned int s16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
+        float d; { unsigned short u = (unsigned short)s16; asm("cvt.f32.f16 %0, %1;" : "=f"(d) : "h"(u)); }
+        unsigned int s = gq_u16(b + 48 + 2 * (sub / 2));
+        float dl0 = d * (float)(2 * ((s >> (6 * (sub % 2))) & 7) + 1), dl1 = d * (float)(2 * ((s >> (6 * (sub % 2) + 3)) & 7) + 1);
+        const unsigned char* qs = b + 4 * sub; unsigned int qh0 = b[32 + 2 * sub], qh1 = b[33 + 2 * sub];
+        unsigned int idx[4] = { qs[0] | ((qh0 << 8) & 0x700), qs[1] | ((qh0 << 4) & 0x700),
+                                qs[2] | ((qh1 << 8) & 0x700), qs[3] | ((qh1 << 4) & 0x700) };
+        unsigned int db[4] = { qh0 & 0x08, qh0 & 0x80, qh1 & 0x08, qh1 & 0x80 };
+        for (int l = 0; l < 4; l++) {
+            float delta = db[l] ? -0.125f : 0.125f, dl = l < 2 ? dl0 : dl1; unsigned long long g = __ldg(&gq_iq1s[idx[l]]);
+            for (int j = 0; j < 8; j++) y[8 * l + j] = dl * ((float)(signed char)((g >> (8 * j)) & 0xFF) + delta);
+        }
+    } break;
+    case 18: case 19: {
+        float dl; const unsigned char* qs;
+        if (fmt == 18) { dl = gq_h(b); qs = b + 2; }
+        else {
+            unsigned int sh = gq_u16(b + 2);
+            int ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 0xF) | (((sh >> (2 * sub)) & 3) << 4);
+            dl = gq_h(b) * (float)(ls - 32); qs = b + 8 + 16 * sub;
+        }
+        for (int j = 0; j < 16; j++) { y[j] = dl * (float)gq_iq4nl(qs[j] & 0xF); y[j + 16] = dl * (float)gq_iq4nl(qs[j] >> 4); }
+    } break;
+    case 20: {
+        const unsigned char p3[5] = {1, 3, 9, 27, 81}; float d = gq_h(b + 52);
+        for (int j = 0; j < 32; j++) {
+            int e = 32 * sub + j; unsigned char byte; int n;
+            if (e < 160) { byte = b[e % 32]; n = e / 32; }
+            else if (e < 240) { byte = b[32 + (e - 160) % 16]; n = (e - 160) / 16; }
+            else { byte = b[48 + (e - 240) % 4]; n = (e - 240) / 4; }
+            unsigned char q = (unsigned char)(byte * p3[n]); int xi = ((unsigned int)q * 3) >> 8;
+            y[j] = (float)(xi - 1) * d;
+        }
+    } break;
+    case 21: {
+        float d = gq_h(b + 64); int ch = sub / 4, l = sub % 4;
+        for (int m = 0; m < 32; m++) y[m] = (float)((int)((b[32 * ch + m] >> (2 * l)) & 3) - 1) * d;
+    } break;
+    case 22: {
+        float d = gq_e8m0_half(b[0]);
+        for (int j = 0; j < 16; j++) { y[j] = (float)gq_fp4(b[1 + j] & 0xF) * d; y[j + 16] = (float)gq_fp4(b[1 + j] >> 4) * d; }
+    } break;
+    case 23: {
+        for (int hf = 0; hf < 2; hf++) {
+            int s = 2 * sub + hf; float ds = gq_ue4m3_half(b[s]); const unsigned char* qs = b + 4 + 8 * s;
+            for (int j = 0; j < 8; j++) { y[16 * hf + j] = (float)gq_fp4(qs[j] & 0xF) * ds; y[16 * hf + j + 8] = (float)gq_fp4(qs[j] >> 4) * ds; }
+        }
+    } break;
+    case 24: {
+        float d = gq_h(b);
+        for (int j = 0; j < 32; j++) { int e = 32 * sub + j; y[j] = ((b[2 + e / 8] >> (e % 8)) & 1) ? d : -d; }
+    } break;
+    default: {
+        float d = gq_h(b);
+        for (int j = 0; j < 32; j++) { int e = 32 * sub + j; y[j] = (float)((int)((b[2 + e / 4] >> (2 * (e % 4))) & 3) - 1) * d; }
+    } break;
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_follow_all_and_prefill_ids() {
+        assert_eq!(QFmt::F32.code(), 0);
+        assert_eq!(QFmt::Q8_0.code(), 1);
+        assert_eq!(QFmt::Q5_0.code(), 2);
+        assert_eq!(QFmt::Q4_K.code(), 3);
+        assert_eq!(QFmt::Q6_K.code(), 4);
+        assert_eq!(QFmt::Q2_0.code(), 25);
+        for f in ALL {
+            assert_eq!(QFmt::from_ggml_type(f.ggml_type()), Some(f));
+            assert_eq!(f.block_weights() % 32, 0, "{f:?}");
+        }
+    }
+
+    /// Reference vectors written by scripts/ggml_decode_ref.py (gguf-py's numpy
+    /// dequantizers on random blocks). Skipped when the file is absent.
+    #[test]
+    fn matches_gguf_py_reference() {
+        let path = std::env::var("INX_GGML_REF").unwrap_or_else(|_|
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ggml_decode_ref.bin").to_string());
+        let Ok(buf) = std::fs::read(&path) else { eprintln!("skip: {path} missing"); return; };
+        let mut o = 0;
+        let rd = |o: &mut usize| { let v = u32::from_le_bytes(buf[*o..*o + 4].try_into().unwrap()); *o += 4; v as usize };
+        let mut checked = 0;
+        while o < buf.len() {
+            let t = rd(&mut o) as u32; let n = rd(&mut o); let nb = rd(&mut o);
+            let data = &buf[o..o + nb]; o += nb;
+            let want: Vec<f32> = buf[o..o + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            o += 4 * n;
+            let fmt = QFmt::from_ggml_type(t).unwrap();
+            let got = decode(fmt, data, n);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0) || (g.is_nan() && w.is_nan()),
+                        "{fmt:?} weight {i}: got {g} want {w}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 25, "one record per GGML type");
+    }
+}

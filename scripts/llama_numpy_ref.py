@@ -110,9 +110,10 @@ def run(kind):
         for l in range(n_layer):
             p = f"blk.{l}."
             h = rms(x, W[p + "attn_norm.weight"])
-            q = (W[p + "attn_q.weight"] @ qa(h)).reshape(n_head, hd)
-            k = (W[p + "attn_k.weight"] @ qa(h)).reshape(n_kv, hd)
-            v = (W[p + "attn_v.weight"] @ qa(h)).reshape(n_kv, hd)
+            q = W[p + "attn_q.weight"] @ qa(h) + W.get(p + "attn_q.bias", 0)
+            k = W[p + "attn_k.weight"] @ qa(h) + W.get(p + "attn_k.bias", 0)
+            v = W[p + "attn_v.weight"] @ qa(h) + W.get(p + "attn_v.bias", 0)
+            q = q.reshape(n_head, hd); k = k.reshape(n_kv, hd); v = v.reshape(n_kv, hd)
             q = rope(q, pos, kind); k = rope(k, pos, kind)
             K[l].append(k); V[l].append(v)
             Ks = np.stack(K[l]); Vs = np.stack(V[l])  # [T, n_kv, hd]
@@ -129,6 +130,9 @@ def run(kind):
             up = W[p + "ffn_up.weight"] @ qa(h)
             x = x + W[p + "ffn_down.weight"] @ qa(gt / (1 + np.exp(-gt)) * up)
         logits = head @ rms(x, W["output_norm.weight"])
+        if os.environ.get("REF_STATS") and step == 0:
+            print(f"  ref pos0 final_norm rms={np.sqrt(np.mean(rms(x, W['output_norm.weight'])**2)):.5f} "
+                  f"logits rms={np.sqrt(np.mean(logits**2)):.5f} absmax={np.abs(logits).max():.5f}")
         if step >= len(ids) - 1:
             nxt = int(np.argmax(logits))
             if os.environ.get("REF_TOP") and len(out) == 1:
@@ -139,7 +143,7 @@ def run(kind):
             out.append(nxt); seq.append(nxt)
     return ids, out
 
-for kind in ("norm", "neox"):
+for kind in os.environ.get("REF_ROPE", "norm,neox").split(","):
     ids, out = run(kind)
     text = "".join(tokens[i] for i in out).replace("▁", " ")
     print(f"{kind}: prompt_ids={ids} gen_ids={out}")

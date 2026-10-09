@@ -1,184 +1,197 @@
 # Feature gap: infernix vs 12 engines, plus a combined design
 
-Date: 2026-10-09. Sources:
-- Engines: `research/inference-engines/*` (llama.cpp, vLLM, SGLang, mini-sglang, FlashInfer, LightLLM, Strata, HyperQwen, colibri, ds4, FreeToken, ik_llama.cpp). Their READMEs and design docs were read for algorithms only; no code was copied.
+Date: 2026-10-09 (updated after the third fix pass). Sources:
+- Engines: `research/inference-engines/*`: llama.cpp, the llama-cpp-fable fork,
+  vLLM, SGLang, mini-sglang, FlashInfer, LightLLM, Strata, HyperQwen, colibri,
+  ds4 and FreeToken. Read for algorithms only; no code was copied.
 - Formats: `research/compatbility_list.md`.
 - Architectures: `model_arches.json`, already reduced in `docs/arch_coverage.md`.
+- Spec: `UAIA_SPECIFICATION.md` (this repo is its reference implementation).
 
-Nothing in this file is a measured claim unless it names a run.
+Nothing here is a measured claim unless it names a run. PPL figures use
+`inx perplexity <model> -f ~/infernix-logs/ppl/corpus.txt -c 2048` (1,023 tokens),
+measured after the LM-head fix of 2026-10-09 (see `KNOWN_ISSUES.md` item 11).
 
 ---
 
 ## 1. What each engine is best at, and where it falls short
 
-| Engine | Strength worth taking | Weakness to avoid |
-|---|---|---|
-| llama.cpp | Widest hardware and quant coverage (every GGUF type, CPU/CUDA/Metal/Vulkan/ROCm). GBNF grammars, server slots, embeddings and rerank endpoints, multimodal, MTP. | Single-sequence-first design. Server batching is slot-based, not paged. Prefix reuse is per slot, not shared. |
-| vLLM | PagedAttention, continuous batching, chunked prefill, automatic prefix caching, CUDA graphs. Almost every HF quant (GPTQ/AWQ/compressed-tensors/FP8/NVFP4). Speculative decoding (n-gram, suffix, EAGLE, MTP, DFlash). Multi-LoRA, structured output, tool and reasoning parsers, P/D disaggregation. | Heavy Python stack with slow cold start. GGUF is second-class. Poor on a single 8–16 GB consumer card. No CPU expert offload. |
-| SGLang | RadixAttention (shared prefix tree), HiCache (GPU→host→disk KV tiers), a separate checkpoint pool for Mamba/linear-attention state, overlap scheduling, deterministic mode, piecewise CUDA graphs. | Same datacenter bias as vLLM. Complex. |
-| mini-sglang | The same core (radix + chunked prefill + overlap) in a small codebase. Best reference for porting the scheduler. | Few models and features. |
-| FlashInfer | Paged and ragged attention kernels, cascade attention (shared-prefix attention computed once), POD (prefill+decode in one kernel), sorting-free top-p/top-k sampling. | A kernel library, not an engine. |
-| LightLLM | Token-level KV (page = 1), Pre³ constrained decoding, a past–future scheduler that admits requests by predicted output length. | Narrow model set. |
-| Strata | VRAM expert cache plus CPU in-place experts. Resident-window KV streaming, K8V4/Hadamard q4 KV. Auto prefill chunking and expert streaming, conversation checkpoints, session files, an adaptive expert tier with a learned profile. Low-RAM mmap modes, elastic VRAM with idle unload. Prometheus metrics, Responses API, MCP. | Qwen-MoE centric. |
-| HyperQwen | int8 embed/lm_head, fp16 recurrent state, W4A8 int8 GEMMs. Draft vocab from model output, split-KV verify attention, sort-free top-k, context-lookup drafting with a long verify block, a prefix cache that handles hybrid layers. | Single model family. |
-| colibri | Disk-streamed experts, a cache that learns, router-lookahead prefetch, O_DIRECT reads across several SSDs. `plan`/`tune` with byte-drift gating, persistent KV, graceful degradation (DEGRADE_ZERO). | Throughput is bounded by the SSD. |
-| ds4 | Disk KV cache, batched sessions, MTP with adaptive depth, exact (distribution-preserving) sampling under speculation, tool-call replay, RDMA tensor parallelism. | DeepSeek-specific. |
-| FreeToken | Bandwidth-adaptive CPU/GPU MoE split (q* policy from a measured `bench bw`), live pool resizing, its own weight format, semantic-anchor checkpoints, double-buffered prefill. | Young; few models. |
-| ik_llama.cpp | Better low-bit quants (IQ2_K…IQ6_K, `_R4` row-interleaved), fused MoE kernels, strong CPU paths. | Forked GGUF types that upstream readers reject. |
+| Engine | Size, language | Strength worth taking | Weakness to avoid |
+|---|---|---|---|
+| llama.cpp | ~880k lines, C++/CUDA | Every GGUF type, every backend (CUDA/Metal/Vulkan/ROCm/CPU). GBNF, server slots, embeddings/rerank, multimodal, MTP. | Single-sequence first; slot batching, not paged; per-slot prefix reuse. |
+| llama-cpp-fable (thecodacus fork) | llama.cpp + ~30 commits | **TurboQuant KV** (turbo2/3/4: Walsh–Hadamard rotation + Lloyd–Max codebook, Q pre-rotated, output inverse-rotated) with a fused MMA FA decode; **MoE expert cache** (hot experts in VRAM, cold on CPU, computed concurrently); pinned mmap weights; overlapped expert uploads; qwen4exp MTP head. | Fork-only GGUF types; KV needs 128-aligned heads. |
+| vLLM | ~1.4M lines, Python | PagedAttention, continuous batching, chunked prefill, APC, CUDA graphs, every HF quant, many drafters (`v1/spec_decode/`: n-gram via KMP over the reversed context, suffix trees, EAGLE, Medusa, DFlash), structured output via xgrammar/outlines/guidance bitmasks with rollback. | Python stack, slow cold start, GGUF second-class, weak on 8–16 GB cards, no CPU expert offload. |
+| SGLang | ~1.9M lines, Python + Rust router | RadixAttention, HiCache (GPU → host → disk), Mamba/SWA state pools (`mem_cache/`), overlap scheduling, deterministic mode, piecewise CUDA graphs. | Datacenter bias, complexity. |
+| mini-sglang | ~8k lines, Python | The SGLang core, readable: prefill-first scheduler with a per-step token budget, chunked requests re-queued, worst-case output reservation (no preemption), radix match + lock at admission, overlap loop (schedule batch N+1 while N's tokens are processed). | Few models. |
+| FlashInfer | ~7.7M lines, CUDA/Python | Paged and ragged attention, cascade attention (shared prefix once), POD prefill+decode, sorting-free top-p/top-k sampling. | Kernel library, not an engine. |
+| LightLLM | ~120k lines, Python | Token-level KV; **past–future admission**: sort running requests by remaining output, peak = max_i(rem_i·i + Σ len[0..i]), remaining estimated from an EMA of real output lengths (max_tokens only when busy). Admits more than worst-case reservation, still no preemption. | Narrow model set. |
+| Strata | ~300k lines, C++/CUDA/SYCL | VRAM expert cache + CPU in-place experts; KV streaming with a resident window; **q4_0 KV with Hadamard rotation** and **K8V4** (int8 K + rotated int4 V; better than 4-bit KV on long documents); conversation checkpoints; Prometheus; Responses API; MCP. | Qwen-MoE centric. |
+| HyperQwen | ~13k lines, Python | int8 embed/lm_head, fp16 recurrent state, W4A8, model-output draft vocab, split-KV verify attention, context-lookup drafting with long verify blocks, hybrid-layer prefix cache. | Single family. |
+| colibri | ~220k lines, C/Python | Disk-streamed experts, learned cache, `PILOT` router-lookahead prefetch, **cache-aware routing** (`CACHE_ROUTE`, arXiv 2412.00099: keep true top-J, fill ranks J..K with resident experts inside top-M, report agreement/KL), `plan`/`tune` with byte-drift gating. | SSD-bound. |
+| ds4 | ~320k lines, C/CUDA | Disk KV store, batched sessions, MTP with adaptive depth, exact (distribution-preserving) speculative sampling, tool replay, RDMA TP, SSD streaming. | DeepSeek-specific. |
+| FreeToken | ~110k lines, Python/Triton | Bandwidth-adaptive hybrid MoE decode: GPU computes hits + ≤K freshly fetched experts while the CPU computes the overflow misses (`layers/moe.py::_decode_hybrid`, capture-safe), `ft bench bw` to choose the split; double-buffered layer streaming for prefill. | Young. |
 
 ## 2. Where infernix stands
 
-### Already at or ahead of the field
-- **MoE on a consumer card.** GPU expert cache, CPU experts, joint VRAM budgeting of KV against the expert pool, and `--mtp-shared` (GPU/CPU split MTP). Comparable to Strata and FreeToken.
-- **KV eviction.** OpusEdge: per-layer residency tables, an int4 ghost tier, a decayed heavy-hitter score, the MTP lookahead oracle, and layer profiles. No other engine here combines all four.
-- **Radix prefix cache with recurrent checkpoints** for hybrid models. Same idea as SGLang radix plus its mamba checkpoint pool, at page size 1.
-- **One shared flag pool** across run/serve/bench, and real token streaming.
+### At or ahead of the field
+- **MoE on a consumer card**: GPU expert cache, CPU experts, joint KV/expert
+  VRAM budget, router-lookahead prefetch, `--defer-misses`, `--mtp-shared`.
+- **KV eviction**: OpusEdge (per-layer residency, int4 ghost tier, heavy hitters,
+  MTP oracle, layer profiles). The ghost tier is now visible to prefill too.
+- **Radix prefix cache with recurrent checkpoints** for hybrid models.
+- **Weight formats**: every GGML type runs on the GPU in its own bits (new this pass).
+- **KV quantization**: int8, `k8v4` (new) and rotated, group-scaled int4.
+- **One shared flag pool** across run/serve/bench; real streaming.
 
-### Gaps, ranked by impact for homelab → datacenter use
+### Gaps, ranked by impact (status after this pass)
 
-| # | Gap | Who does it well | Why it matters |
+| # | Gap | Status | Who does it well |
 |---|---|---|---|
-| G1 | **Continuous batching / multi-sequence serve.** Serve runs one sequence at a time. | vLLM, SGLang, mini-sglang | The largest throughput gap. Every multi-user or agent setup queues. |
-| G2 | **Native GPU kernels for every GGUF type** (see §4). | llama.cpp, ik_llama.cpp | Today Q2_K/Q3_K/Q5_K/Q4_0/Q4_1/Q5_1/IQ2_XS get re-quantized to Q5_0 at load, and other IQ FFN types fall back to F32. A Q2_K or IQ file loses its size advantage. |
-| G3 | **Encoder / embedding models** (BERT family, ModernBERT, nomic, Qwen3-embedding pooling) and `/v1/embeddings` + rerank. | llama.cpp, vLLM | About 228k Hub models; essential for self-hosted RAG. |
-| G4 | **HF safetensors quant formats**: GPTQ, AWQ, compressed-tensors, FP8. | vLLM, SGLang | Most quantized checkpoints outside GGUF. |
-| G5 | **Structured output** (JSON schema / GBNF, constrained decoding). | llama.cpp, vLLM, LightLLM | Tool calling and agents depend on it. |
-| G6 | **Hierarchical KV** (host RAM and disk tier under radix), session save/restore. | SGLang HiCache, ds4, Strata, colibri | Long agent sessions survive restarts and VRAM pressure. |
-| G7 | **More speculative modes**: n-gram/prompt lookup, suffix trees, EAGLE heads, adaptive depth. | vLLM, HyperQwen, ds4 | Free speedup on code and RAG, where output copies input. |
-| G8 | **CUDA graphs for decode** across all paths, plus overlap scheduling. | vLLM, SGLang | Launch overhead dominates small models. |
-| G9 | **Operations**: Prometheus metrics, idle unload, elastic VRAM, multi-model routing. | Strata, llama.cpp | Required for a "finished product". |
-| G10 | **Multi-LoRA**, multimodal, tensor/pipeline parallelism. | vLLM, llama.cpp, ds4 | Later; datacenter tier. |
+| G1 | Continuous batching / multi-sequence serve | Open | vLLM, SGLang, mini-sglang, LightLLM |
+| G2 | GPU kernels for every GGUF type | **Done** for correctness; dp4a speed for IQ types open | llama.cpp |
+| G3 | Encoders / embeddings / rerank | Open | llama.cpp, vLLM |
+| G4 | HF safetensors quants (GPTQ/AWQ/FP8) | Open | vLLM, SGLang |
+| G5 | Structured output | Open (GBNF flags exist, no token-mask engine) | vLLM (xgrammar), LightLLM |
+| G6 | Host/disk KV tiers, sessions | Open | SGLang HiCache, ds4, Strata |
+| G7 | More drafters (n-gram, suffix, EAGLE) | Open | vLLM, HyperQwen, ds4 |
+| G8 | CUDA graphs on every path | Partial | vLLM, SGLang |
+| G9 | Metrics, idle unload, multi-model | Open | Strata, llama.cpp |
+| G10 | LoRA, multimodal, TP/PP | Open | vLLM, llama.cpp, ds4 |
+| G11 | 4-bit KV that survives Qwen keys | **Improved**: `k8v4` lossless-in-practice; 4-bit keys need KIVI | fork TurboQuant, Strata |
+| G12 | Looped layers (`num_loops`) | Open (refused at load) | llama.cpp |
 
 ## 3. The combined design ("apple approach")
 
-Rule: take each engine's best mechanism, then fix the weakness that engine has in our setting. Each subsection follows **take → problem → solution**.
+Rule: take each engine's best mechanism, then fix the weakness that engine has in
+our setting. Each subsection follows **take → problem → solution**.
 
-### 3.1 Two run modes, picked from the hardware: throughput vs constrained
-- **Take:** continuous batching, chunked prefill and overlap scheduling (SGLang); the past-future admission rule (LightLLM); the expert cache, CPU experts and bandwidth split (Strata, FreeToken, ours).
-- **Problem:** batching and expert offload pull against each other. A batch of B sequences routes to up to B x top-k distinct experts per layer, so on a card where experts live in RAM, a bigger batch multiplies PCIe traffic instead of amortising it.
-- **Solution (decided 2026-10-09):** keep them as separate modes rather than one compromise scheduler.
-  - **Throughput mode** (good hardware: the whole model, experts included, fits in VRAM). Continuous batching with chunked prefill. Dense and MoE models are both batched; experts run as grouped GEMMs.
-  - **Constrained mode** (experts do not fit). Single-sequence decode with every MoE expert optimisation we have: the GPU expert cache, CPU experts, `--mtp-shared`, the joint KV/expert VRAM budget and `--expert-q4k`.
-  - The mode is chosen automatically at load from the VRAM plan, and a shared-pool flag can override it.
-  - Constrained mode may still batch up to a small cap. That cap is applied only while measured tokens/s rises, which is the FreeToken q* rule.
-
-### 3.2 KV: prefix cache or OpusEdge, chosen by the user
-- **Take:** the radix tree we already have (SGLang); HiCache tiers (SGLang); disk KV (ds4/colibri); OpusEdge eviction (ours).
-- **Problem:** radix assumes KV is exact and immutable, while OpusEdge evicts tokens and demotes them to int4. Combined, a cached prefix could be reused after some of its tokens were dropped.
-- **Solution (decided 2026-10-09):** the two are **alternative user options**, not layered.
-  - **Prefix cache** (default for serving and agents) reuses shared prompts.
-  - **OpusEdge** (`--kv-cache opusedge`) gives long single contexts in little VRAM.
-  - Selecting one turns the other off for that model, so the conflict above cannot happen.
-  - HiCache-style host/disk tiers apply to the prefix-cache mode. OpusEdge keeps its own ghost tier.
-
-### 3.3 Weights: per-tensor format as the unit
-- **Take:** llama.cpp's full GGUF ladder, ik_llama.cpp's `_R4` interleaving, vLLM's HF quant loaders, HyperQwen's int8 embed/lm_head.
-- **Problem:** every engine decides support per file. Unsloth UD and mixed GGUFs put five types in one model, so "this file is IQ2_XS" is never true.
+### 3.1 Two run modes: throughput vs constrained (decided 2026-10-09)
+- **Take:** mini-sglang's prefill-first, token-budgeted scheduler with chunked
+  requests and the overlap loop; LightLLM's past–future admission; Strata,
+  FreeToken and fork expert caches for the constrained side.
+- **Problem:** a batch of B sequences routes to up to B×top-k distinct experts, so
+  batching multiplies PCIe traffic when experts live in RAM.
 - **Solution:**
-  - Every weight is a `(tensor, QuantFormat, layout)` triple.
-  - A **kernel dispatch registry** (the existing `KernelDispatch`) answers "native GEMV? native GEMM? fused MoE?" per format.
-  - The loader picks, per tensor, the cheapest path that keeps the bits:
-    1. a native kernel;
-    2. if none exists, a **lossless or upward** repack (for example IQ→Q4_K only when it is not larger and PPL is checked);
-    3. F16 only as a last resort.
-  - The loader logs one line per format with its count and chosen path, so silent F32 fallback cannot happen.
-  - HF GPTQ/AWQ/compressed-tensors map onto the same formats. GPTQ/AWQ int4 with group 128 is close to Q4_0/Q4_1 with zero points, so one W4 GEMV with group scale and zero point covers both.
+  - **Throughput mode** (the whole model fits in VRAM): continuous batching.
+    Admission uses LightLLM's peak formula over the paged pool, with EMA output
+    lengths, so no preemption is needed. Experts run as grouped GEMMs.
+  - **Constrained mode** (experts do not fit): single-sequence decode with the
+    expert cache, CPU experts, `--defer-misses`, `--mtp-shared`.
+  - The mode comes from the load-time VRAM plan; a flag can override it.
 
-### 3.4 MoE: Strata cache + colibri prefetch + FreeToken split
-- **Take:** Strata's VRAM expert cache with a learned profile; colibri's router-lookahead prefetch and SSD streaming; FreeToken's live CPU/GPU split.
-- **Problem:**
-  - Each engine tunes one tier (VRAM, RAM, or SSD) and assumes the model fits in the next tier down.
-  - Static splits go stale when context grows and KV takes VRAM.
-- **Solution:**
-  - A three-tier expert residency: VRAM, then RAM, then SSD (O_DIRECT, several disks).
-  - Promotion is driven by router-lookahead prefetch (layer L+1 router run on layer L's hidden state).
-  - The joint VRAM budgeter (already in place for KV vs experts) is re-solved when KV grows, shrinking the expert pool live rather than failing.
+### 3.2 KV: prefix cache or OpusEdge, chosen by the user (decided 2026-10-09)
+- **Done:** OpusEdge and the prefix/radix cache are exclusive; with
+  `--kv-cache opusedge` prefix reuse is off.
+- **Next:** HiCache-style host/disk tiers under the prefix cache; OpusEdge keeps
+  its own ghost tier.
 
-### 3.5 Speculation: one verifier, many drafters
-- **Take:** MTP (ours, ds4 adaptive depth); n-gram/prompt lookup (vLLM, HyperQwen); suffix trees (vLLM); EAGLE (vLLM/SGLang); exact sampling (ds4).
-- **Problem:** each engine hard-wires one drafter. The best drafter changes per request: prompt lookup wins on code edits, MTP wins on free text.
-- **Solution:**
-  - Drafters share one tree-verify path.
-  - A per-request bandit picks the drafter and the depth from the running acceptance rate.
-  - Verification uses exact rejection sampling, so output distribution is unchanged.
+### 3.3 KV precision: rotate, then quantize (new this pass)
+- **Take:** the fork's TurboQuant rotation, Strata's q4_0 groups and K8V4.
+- **Problem:** Qwen keys carry a large constant bias in a few channels; per-head
+  int4 either keeps the bias and loses everything else, or (rotated) smears it
+  into noise. Measured: Qwen2.5-0.5B int4 PPL 195.7 vs 32.96 f16.
+- **Solution:** int4 = 32-value groups + a randomized Hadamard rotation (inside
+  the store and attention kernels, Q rotated, output inverse-rotated); `k8v4` =
+  int8 keys + rotated int4 values for key-sensitive models (33.64 = int8).
+  Per-channel key quantization (KIVI) remains the route to 4-bit keys.
 
-### 3.6 API and operations: llama.cpp surface + Strata ops
-- Endpoints: OpenAI chat/completions/embeddings/rerank and Responses, Anthropic, Ollama.
-- GBNF and JSON-schema constrained decoding, using a token-mask cache in the style of Pre³ / xgrammar.
-- Prometheus `/metrics`, idle unload, `inx plan`/`inx tune` (colibri) that writes a validated flag set.
-- All of it lives in the shared flag pool.
+### 3.4 Weights: per-tensor format as the unit (implemented)
+- Every weight is a `(tensor, format)` pair; the loader logs one `[weights]` line
+  per GGUF type and path. Formats with a native mmvq kernel use it; every other
+  type stays in its GGUF bytes and is decoded in-kernel (`gemv_dq_f32_<fmt>` for
+  decode, the f16 tensor-core prefill GEMM for prompts). Correctness for all 25
+  types is pinned to gguf-py.
+- **Next:** dp4a decoders for the common IQ types (the generic path reaches
+  50–65% of DRAM bandwidth vs ~70% for native mmvq), then GPTQ/AWQ as one W4
+  group GEMV with zero points.
 
-## 4. Model format gap vs `research/compatbility_list.md`
+### 3.5 MoE: three tiers, cache-aware routing as an opt-in
+- **Take:** Strata VRAM cache, colibri PILOT prefetch and CACHE_ROUTE, FreeToken's
+  concurrent CPU/GPU split, the fork's hot/cold overlap.
+- **Problem:** Ornith on 8 GB still misses ~30% of experts.
+- **Solution:** VRAM → RAM → SSD residency with router-lookahead promotion;
+  `--defer-misses` already overlaps CPU misses with GPU hits. Add colibri's
+  cache-aware routing as an explicit, measured, off-by-default flag that
+  reports agreement and KL against true top-K.
 
-Legend:
-- **N** native GPU kernel
-- **R** loads, but is re-quantized at load (bits change)
-- **F** loads, but falls back to F32/F16 (VRAM blow-up)
-- **—** not readable
+### 3.6 Speculation: one verifier, many drafters
+- Drafters share one verify path: MTP (have), vLLM's KMP n-gram/prompt lookup
+  (a few dozen lines, no model), suffix trees, EAGLE. A per-request bandit picks
+  drafter and depth from acceptance; verification uses exact rejection sampling
+  (ds4) so the output distribution is unchanged.
+
+### 3.7 API and operations
+- OpenAI chat/completions/embeddings/rerank/Responses, Anthropic, Ollama.
+  Constrained decoding through a token bitmask with rollback (xgrammar model).
+  Prometheus `/metrics`, idle unload, `inx plan`/`inx tune`.
+
+## 4. Model format status vs `research/compatbility_list.md`
+
+Legend: **N** native kernel · **D** kept in its bits, decoded in-kernel (`ggml_quant`) · **—** not readable.
 
 ### GGUF types
 
-| Type | Reader | Dense GPU | MoE-expert GPU | List tier | Action |
-|---|---|---|---|---|---|
-| F32 / F16 / BF16 | ✓ | N | N | 0 | — |
-| Q8_0 | ✓ | N | N | 0 | — |
-| Q4_K | ✓ | N | N | 0 | — |
-| Q6_K | ✓ | N | N | 0 | — |
-| Q5_0 | ✓ | N | N | 0 | — |
-| Q5_K, Q4_0, Q4_1, Q5_1 | ✓ | R → Q5_0 | N | 0 | Native dense GEMV (same block math the expert path already has) |
-| Q2_K, Q3_K | ✓ | R → Q5_0 | N | 0 | Native dense GEMV. Today a 2.6 bpw file costs 5.5 bpw in VRAM. |
-| IQ2_XS | ✓ | R → Q5_0 | N | 0 | Native dense GEMV |
-| IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ4_NL, IQ4_XS | ✓ | dispatch-dependent | **F** | 0 | Native codebook GEMV for each. IQ4_XS/IQ4_NL first: they are the common UD types. |
-| IQ1_M | — | — | — | 0 | Add type 29 and its kernel |
-| TQ1_0 / TQ2_0 (ternary) | — | — | — | 2 | Add types; ternary GEMV |
-| MXFP4 | — | — | — | 1 | Add type. gpt-oss ships in it. |
-| NVFP4 | — | — | — | 1 | Add type; dequant kernel first, Blackwell FP4 MMA later |
-| ik types (IQ2_K…IQ6_K, `_R4`) | — | — | — | 2 | After upstream types |
+| Type | Reader | Dense GPU | MoE-expert GPU | List tier |
+|---|---|---|---|---|
+| F32 / F16 / BF16 | ✓ | N (F16/BF16 widened to F32) | — | 0 |
+| Q8_0, Q4_K, Q6_K, Q5_0 | ✓ | N (mmvq) | N (Q4_K, Q6_K) | 0 |
+| Q5_K, Q4_0, Q4_1, Q5_1, Q2_K, Q3_K | ✓ | D | via `--expert-q4k` | 0 |
+| IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S, IQ4_NL, IQ4_XS | ✓ | D | via `--expert-q4k` | 0 |
+| IQ1_M | ✓ (new) | D | — | 0 |
+| TQ1_0 / TQ2_0 | ✓ (new) | D | — | 2 |
+| MXFP4 | ✓ (new) | D | — | 1 |
+| NVFP4 | ✓ (new) | D (dequant; no FP4 MMA yet) | — | 1 |
+| Q1_0 / Q2_0 | ✓ (new) | D | — | — |
+| ik types (IQ2_K…IQ6_K, `_R4`) | — | — | — | 2 |
 
-Notes on the table:
-- "Dense GPU" is from `detect_ffn_format` and the compatibility check in `llama_cuda.rs`.
-- "dispatch-dependent" means the dense dispatcher maps these formats, but `KernelDispatch` decides at run time whether a native kernel exists. A per-format load log (§3.3) will settle each cell.
+Measured on Qwen2.5-0.5B re-encoded per format (PPL / decode path): Q8_0 32.97 N,
+Q5_1 33.37 D, IQ4_NL 38.35 D (38.67 when the same weights run as Q8_0), Q4_1
+38.97 D, Q4_0 41.92 D, MXFP4 54.56 D.
 
 ### Containers and HF quant schemes
 
-| Item | State | List tier | Action |
-|---|---|---|---|
-| safetensors F32/F16/BF16 | reader exists (`infernix-model/src/safetensors.rs`, `llama_safetensors.rs`) | 0 | Verify end to end on one llama-family model |
-| safetensors FP8 (E4M3, per-tensor/channel scale) | the reader's dtype enum has no F8 entry; the core `DType::F8E4M3` and `gemv_fp8.cu` exist | 0 | Wire F8 into the reader, then into dispatch |
-| GPTQ / AWQ / compressed-tensors (`quantization_config`) | not handled (no match in the source) | 1 | One W4 group GEMV with zero points (§3.3); read `g_idx` act-order |
-| bitsandbytes NF4 | — | 2 | NF4 is a 16-entry codebook, like IQ4_NL. Reuse that kernel. |
-| EXL2 / EXL3 | — | 2 | Later |
-| ONNX / TensorRT / CoreML / AQLM / QuIP# | — | 3 | Out of scope for now |
+| Item | State | List tier |
+|---|---|---|
+| safetensors F32/F16/BF16 | reader exists; end-to-end check pending | 0 |
+| safetensors FP8 | reader has no F8 dtype; core type + `gemv_fp8.cu` exist | 0 |
+| GPTQ / AWQ / compressed-tensors | not handled | 1 |
+| bitsandbytes NF4 | — (16-entry codebook like IQ4_NL; reuse that decoder) | 2 |
+| EXL2/EXL3, ONNX, TensorRT, CoreML, AQLM, QuIP# | — | 2–3 |
 
 ## 5. Architecture coverage plan
 
-`docs/arch_coverage.md` already maps every HF `model_type` to its GGUF arch and status: 184 text-gen/embedding architectures covering 894,925 Hub models. The largest unserved groups:
+`docs/arch_coverage.md` maps every HF `model_type` to its GGUF arch and status
+(184 text-gen/embedding architectures, 894,925 Hub models). Largest unserved
+groups, each one shared primitive in the generic path:
 
-| Group | Hub models (approx.) | Archs | Missing primitive | Port source (algorithm only) |
-|---|---:|---|---|---|
-| BERT-family encoders | ~200k | bert, distilbert, roberta, xlm-roberta, camembert, nomic_bert, modernbert, eurobert | Bidirectional attention, LayerNorm, absolute/ALiBi/RoPE positions, pooling (CLS/mean/last), `/v1/embeddings` | llama.cpp `bert`/`modern-bert` graphs; vLLM pooling models |
-| LayerNorm decoders | ~25k | gpt_neox, stablelm, phi, falcon, bloom (+ALiBi), cohere/cohere2, nemotron (squared ReLU) | LayerNorm and parallel attention/FFN in the dense path | llama.cpp `models/*.cpp` |
-| Gemma 3/4 family | ~24k | gemma3, gemma3_text, gemma4, gemma3n | Validation only: SWA pattern, dual RoPE bases, QK-norm | llama.cpp gemma3 |
-| MLA | ~3k | deepseek_v2/v3/v32, glm4_moe_lite, glm_moe_dsa | Latent KV attention, absorbed weights | vLLM/SGLang MLA; llama.cpp deepseek2 |
-| MoE variants | ~4.5k | qwen2_moe and glm4_moe (shared experts, router bias), gpt_oss (SwiGLU-OAI + sinks + MXFP4), minimax_m2, dbrx | Shared experts, score bias, attention sinks | llama.cpp |
-| SSM hybrids | ~4k | lfm2, lfm2_moe, nemotron_h, granitemoehybrid, jamba | Short conv / Mamba2 layers in the hybrid path we already run for Qwen3.5 | llama.cpp, SGLang mamba pool |
-| NoPE layers | ~0.5k | llama4, exaone4 | Per-layer RoPE skip | llama.cpp |
-| Seq2seq | ~70k | t5, mt5, bart, marian, … | Encoder-decoder with cross-attention | Phase 9; last |
+| Group | Hub models | Missing primitive | Port source (algorithm) |
+|---|---:|---|---|
+| BERT-family encoders | ~200k | bidirectional attention, LayerNorm, pooling, `/v1/embeddings` | llama.cpp bert/modern-bert; vLLM pooling |
+| LayerNorm decoders | ~25k | LayerNorm, parallel attn/FFN | llama.cpp models |
+| Gemma 3/4 | ~24k | SWA pattern, dual RoPE bases, QK-norm validation | llama.cpp gemma3 |
+| MLA | ~3k | latent KV, absorbed weights | vLLM/SGLang MLA |
+| MoE variants | ~4.5k | shared experts, router bias, attention sinks | llama.cpp |
+| SSM hybrids | ~4k | short conv / Mamba2 in the hybrid path | llama.cpp, SGLang mamba pool |
+| NoPE layers | ~0.5k | per-layer RoPE skip | llama.cpp |
+| Looped layers (Nanbeige 4.2) | — | logical→physical layer map, KV per logical layer, `output_norm` between loops | llama.cpp nanbeige |
+| Seq2seq | ~70k | encoder-decoder, cross-attention | last |
 
-Per the "universal, not arch-specific" rule, each row is one **shared primitive** added to the generic path. It is not a per-model file. LayerNorm, shared experts and NoPE unlock their whole row at once.
+## 6. UAIA conformance view
 
-## 6. Proposed order
+| Level | Requirement | State |
+|---|---|---|
+| CORE | Q4_K gemv, flash decode, rope, rms_norm, llama | ✅ |
+| STD | Q4_K/Q5_K/Q6_K/Q8_0/F16; llama, qwen2, qwen3, gemma2, mixtral, olmoe; n=2 spec; OpenAI frontend | ✅ formats (Q5_K now in-kernel), ✅ arches except a mixtral end-to-end check |
+| FULL | Falcon-H1 ✅, MLA ❌, continuous batching with preemption ❌, prefix cache ✅, LoRA ❌, SWA/softcap ✅, longrope ❌ | partial |
+| EXT | multi-GPU, multimodal, AWQ/GPTQ/FP8 | ❌ |
 
-Each step is verified before the next, against the numpy reference or a PPL run, with no unverified perf claims.
+## 7. Order of work
 
-1. **Format correctness first (G2):**
-   - Per-tensor format load log.
-   - Native dense GEMV for Q5_K/Q4_0/Q4_1/Q5_1/Q2_K/Q3_K (expert kernels already exist).
-   - Native IQ4_XS/IQ4_NL/IQ3_S/IQ2 codebook GEMV.
-   - Add IQ1_M/MXFP4/TQ types to the reader.
-2. **Generic-path primitives:** LayerNorm, shared experts + router bias, NoPE, attention sinks. This unlocks about 30k Hub models across 15+ archs.
-3. **Encoder + pooling + `/v1/embeddings` + rerank (G3).** About 200k models.
-4. **Throughput mode: continuous batching for hardware where the model fits (G1, §3.1).**
-5. **HF quant loaders: FP8 safetensors, then GPTQ/AWQ/compressed-tensors (G4).**
-6. **Constrained decoding (G5), drafter bandit with prompt lookup (G7), host/disk KV tiers (G6), metrics and ops (G9).**
-7. **MLA, SSM hybrids, MXFP4/NVFP4 kernels, then seq2seq.**
+1. ~~Format correctness (G2)~~ done; remaining: dp4a IQ decoders.
+2. Generic-path primitives: LayerNorm, shared experts + router bias, NoPE,
+   attention sinks, looped layers.
+3. Encoders + pooling + `/v1/embeddings` + rerank (G3).
+4. Throughput mode: continuous batching (G1, §3.1).
+5. HF quants: FP8 safetensors, then GPTQ/AWQ (G4).
+6. Constrained decoding (G5), n-gram/suffix drafters + bandit (G7), host/disk KV (G6), metrics (G9).
+7. MLA, SSM hybrids, FP4 MMA kernels, seq2seq.

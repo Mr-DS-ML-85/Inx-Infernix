@@ -126,6 +126,13 @@ pub enum DType {
     IQ3_S,
     IQ2_S,
     IQ4_XS,
+    IQ1_M,
+    TQ1_0,
+    TQ2_0,
+    MXFP4,
+    NVFP4,
+    Q1_0,
+    Q2_0,
     Q4_0X86,
     Q4KM,
     Q5KM,
@@ -143,6 +150,8 @@ impl DType {
             DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q8_K => 1,
             DType::IQ2_XXS | DType::IQ2_XS | DType::IQ3_XXS | DType::IQ1_S => 1,
             DType::IQ4_NL | DType::IQ3_S | DType::IQ2_S | DType::IQ4_XS => 1,
+            DType::IQ1_M | DType::TQ1_0 | DType::TQ2_0 | DType::MXFP4 | DType::NVFP4
+            | DType::Q1_0 | DType::Q2_0 => 1,
             DType::Q4_0X86 | DType::Q4KM | DType::Q5KM => 1,
             DType::Q4_K_M | DType::Q4_K_S => 1, // Same block format as Q4_K
         }
@@ -173,6 +182,13 @@ impl DType {
                 | DType::IQ3_S
                 | DType::IQ2_S
                 | DType::IQ4_XS
+                | DType::IQ1_M
+                | DType::TQ1_0
+                | DType::TQ2_0
+                | DType::MXFP4
+                | DType::NVFP4
+                | DType::Q1_0
+                | DType::Q2_0
                 | DType::Q4_0X86
                 | DType::Q4KM
                 | DType::Q5KM

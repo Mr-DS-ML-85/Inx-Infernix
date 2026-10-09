@@ -78,7 +78,7 @@ useful.
 [![llama.cpp parity](https://img.shields.io/badge/llama.cpp_port-mmvq%20%7C%20SPM%20%7C%20K--quants-informational)](#llamacpp--vllm-port-progress)
 [![vLLM parity](https://img.shields.io/badge/vLLM_port-PagedAttention%20%7C%20chunked%20prefill-informational)](#llamacpp--vllm-port-progress)
 [![Arches](https://img.shields.io/badge/architectures-Llama%20%7C%20Qwen%20%7C%20Mistral%20%7C%20OLMoE%20%7C%20Mamba2-purple)](#supported-architectures)
-[![Quants](https://img.shields.io/badge/quants-Q4__K%20%7C%20Q5__0%20%7C%20Q6__K%20%7C%20Q8__0%20%7C%20Q2__K%20%7C%20Q3__K%20%7C%20Q5__K-yellow)](#quantization-support)
+[![Quants](https://img.shields.io/badge/quants-all%2025%20GGML%20weight%20types-yellow)](#quantization-support)
 
 ---
 
@@ -145,24 +145,25 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 cargo build --release --features cuda -p infernix-api
 
 # Pull + run any HF GGUF (Ollama-style short names)
-./target/release/infernix run qwen2.5:0.5b
-./target/release/infernix run falcon-h1:0.5b
-./target/release/infernix run olmoe:1b
-./target/release/infernix run llama3.2:1b
-./target/release/infernix run smollm2:360m
-./target/release/infernix run tinyllama:1.1b
-./target/release/infernix run mistral:7b
-./target/release/infernix run gemma2:2b
+./target/release/inx run qwen2.5:0.5b
+./target/release/inx run falcon-h1:0.5b
+./target/release/inx run olmoe:1b
+./target/release/inx run llama3.2:1b
+./target/release/inx run smollm2:360m
+./target/release/inx run tinyllama:1.1b
+./target/release/inx run mistral:7b
+./target/release/inx run gemma2:2b
 
-# Or by direct path
-./target/release/infernix run /path/to/model.gguf --temp 0 -n 64
+# Or by direct path (one-shot with -p; in the REPL, paste multi-line text or wrap it in """ ... """)
+./target/release/inx run /path/to/model.gguf --temp 0 -n 64
 
-# OpenAI-compatible REST server
-./target/release/infernix serve --model qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf -b nvidia
-curl -fsS http://127.0.0.1:8000/v1/models | jq
+# OpenAI-compatible REST server (GPU picked automatically, same flags as run)
+./target/release/inx serve qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+curl -fsS http://127.0.0.1:8080/v1/models | jq
 
-# Benchmark (llama-bench compatible)
-./target/release/infernix bench falcon-h1-0.5b/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf -p 512 -n 128
+# Benchmark (llama-bench compatible) and perplexity
+./target/release/inx bench falcon-h1-0.5b/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf -p 512 -n 128
+./target/release/inx perplexity model.gguf -f text.txt -c 2048 --kv-type k8v4
 ```
 
 ## 🏗️ Architecture
@@ -214,23 +215,47 @@ is refused at load with the missing feature named, instead of decoding garbage.
 - GEGLU FFN (Gemma 1/2), with Gemma-2 softcaps and sliding-window attention.
 - Refused at load until implemented: LayerNorm decoders
   (GPT-NeoX, Falcon, Phi-2, StableLM, Command-R), ALiBi (BLOOM, MPT), shared-expert
-  MoE in the dense path (Qwen2-MoE, GLM-4-MoE), LongRoPE (Phi-3 128k), YaRN.
+  MoE in the dense path (Qwen2-MoE, GLM-4-MoE), LongRoPE (Phi-3 128k), YaRN,
+  looped layer stacks (`<arch>.num_loops`, Nanbeige 4.2).
 
 ## 🎨 Quantization Support
 
-[![Q4_K_M](https://img.shields.io/badge/Q4__K__M-native_mmvq-success)](#)
-[![Q5_0](https://img.shields.io/badge/Q5__0-native_mmvq-success)](#)
-[![Q6_K](https://img.shields.io/badge/Q6__K-native_mmvq-success)](#)
-[![Q8_0](https://img.shields.io/badge/Q8__0-native_mmvq-success)](#)
-[![Q2_K](https://img.shields.io/badge/Q2__K-dequant_fallback-yellow)](#)
-[![Q3_K](https://img.shields.io/badge/Q3__K-dequant_fallback-yellow)](#)
-[![Q5_K](https://img.shields.io/badge/Q5__K-dequant_fallback-yellow)](#)
-[![IQ*](https://img.shields.io/badge/IQ1%2F2%2F3%2F4-dequant_fallback-yellow)](#)
-[![F16/BF16](https://img.shields.io/badge/F16%2FBF16-✓-success)](#)
-[![GPTQ/AWQ](https://img.shields.io/badge/GPTQ%2FAWQ-planned-lightgrey)](#)
-[![NVFP4](https://img.shields.io/badge/NVFP4_(Blackwell)-planned-lightgrey)](#)
+**Weights.** Every GGML weight type runs on the GPU in its own bits — nothing is
+widened to F32 or re-quantized at load. Formats with a native dp4a (mmvq) kernel
+use it; every other type stays in its GGUF block format and is decoded inside the
+kernel (`gemv_dq_f32_<fmt>` for decode, the f16 tensor-core GEMM for prefill). The
+CPU decoder and both GPU paths are checked against gguf-py for all 25 types
+(`cargo test -p infernix-tensor --features cuda`). The load log prints one
+`[weights]` line per GGUF type and the path it takes.
 
-Native means a custom NVRTC kernel reads the GGUF block format directly via dp4a (no cuBLAS). Dequant fallback means the weights are decoded to F32 at load time and the F32 GEMV kernel runs on them.
+| Weight types | Decode path |
+|---|---|
+| Q4_K, Q6_K, Q8_0, Q5_0 | native mmvq (dp4a) |
+| Q2_K, Q3_K, Q5_K, Q4_0, Q4_1, Q5_1 | in-kernel decode |
+| IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS | in-kernel decode |
+| TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0 | in-kernel decode |
+| F32 / F16 / BF16 | F32 GEMV |
+| GPTQ / AWQ / FP8 safetensors | planned |
+
+Measured on Qwen2.5-0.5B re-encoded into each format (`inx perplexity`, 1,023
+tokens): Q8_0 32.97, Q5_1 33.37, IQ4_NL 38.35, Q4_1 38.97, Q4_0 41.92, MXFP4 54.56.
+
+**KV cache.** `--kv-type f16|int8|k8v4|int4` (also `--cache-type-k/-v`, so
+`-ctk q8_0 -ctv q4_0` selects `k8v4`). int4 uses 32-value groups with a randomized
+Hadamard rotation per head; `k8v4` keeps keys at int8 and stores values as rotated
+int4. PPL (f16 / int8 / k8v4 / int4):
+
+| Model | f16 | int8 | k8v4 | int4 |
+|---|---:|---:|---:|---:|
+| Qwen2.5-0.5B | 32.96 | 33.64 | 33.64 | 195.7 |
+| Llama-3.2-1B | 39.89 | 39.80 | 40.20 | 41.82 |
+| Qwen3-1.7B | 23.96 | 23.99 | 23.97 | 30.83 |
+| Mistral-7B | 12.97 | 12.97 | 12.93 | 13.06 |
+| Qwen3.5-2B | 22.43 | 22.47 | 22.63 | 22.73 |
+| OLMoE-1B-7B | 29.02 | 29.10 | 28.89 | 29.46 |
+
+Use `k8v4` for Qwen-family models: their keys carry outlier channels that 4-bit
+keys cannot hold.
 
 ## 🔧 llama.cpp + vLLM Port Progress
 
@@ -248,9 +273,7 @@ Each row is a port from upstream into this repo:
 | `ggml/src/ggml-cuda/mmvq.cu` (`has_fusion`, gate+up SwiGLU) | `gemv_q4k_mmvq_gate_up_silu_mul_f32` | ✅ |
 | `ggml/src/ggml-cuda/quantize.cu` (Q8_1 activation) | `tensor/src/cuda.rs` `QUANTIZE_Q8_1_KERNEL` | ✅ |
 | `ggml/src/ggml-cuda/ssm-conv.cu` + `ssm-scan.cu` (Mamba2) | `tensor/src/cuda.rs` `MAMBA_KERNEL` | ✅ |
-| `ggml/src/ggml-quants.c` `dequantize_row_q2_K` | `engine/src/llama_cuda.rs` `dequant_to_f32` Q2_K | ✅ |
-| `ggml/src/ggml-quants.c` `dequantize_row_q3_K` | same | ✅ |
-| `ggml/src/ggml-quants.c` `dequantize_row_q5_K` | same | ✅ |
+| `ggml/src/ggml-quants.c` `dequantize_row_*` (all 25 weight types) | `tensor/src/ggml_quant.rs` (CPU) + `gq_deq32` (CUDA) | ✅ checked vs gguf-py |
 | `ggml/src/ggml-cuda/vecdotq.cuh` `get_int_b2` (unaligned int read) | `tensor/src/cuda.rs` inline `get_int_b2` | ✅ |
 | `src/llama-vocab.cpp` `llm_tokenizer_spm` + session | `model/src/tokenizer.rs` `SpmTokenizer` | ✅ ported |
 | `src/llama-vocab.cpp` pre-tokenizer regex table | `model/src/tokenizer.rs` `pretokenizer_regex` | ✅ |
@@ -317,10 +340,11 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] **P2.4 Batched prefill** (T-PrefBatch) — real `pp{N}` parity with llama-bench
 - [x] **VRAM hot-expert cache** (`INX_GPUEXPERT=1`) — top-k routed experts in VRAM, LRU slots; Ornith-1.5-35B decode **33.5 → 60.3 tok/s** (1.8×, arch-agnostic)
 
-### Phase 3 — KV + attention (PENDING)
-- [ ] KV cache `q8_0` / `q4_0` quantization (`-ctk q8_0 -ctv q8_0`)
+### Phase 3 — KV + attention (IN PROGRESS)
+- [x] KV cache int8 / k8v4 / int4 (`--kv-type`, `-ctk/-ctv`), rotated int4
+- [x] PagedAttention block table (`--paged-kv`), radix prefix cache (`--radix-cache`)
+- [x] OpusEdge KV eviction with int4 ghost tier (`--kv-cache opusedge`)
 - [ ] FA-3 / WMMA tensor-core attention decode
-- [ ] PagedAttention block manager
 
 ### Phase 4 — Arch coverage (ONGOING)
 - [x] Gemma2 (GEGLU + sandwich norm + softcap + ISWA) — validated on gemma-2-2b-it

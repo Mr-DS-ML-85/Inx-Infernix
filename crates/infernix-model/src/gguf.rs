@@ -59,7 +59,14 @@ const GGML_TYPE_IQ4_NL: u32 = 20;
 const GGML_TYPE_IQ3_S: u32 = 21;
 const GGML_TYPE_IQ2_S: u32 = 22;
 const GGML_TYPE_IQ4_XS: u32 = 23;
+const GGML_TYPE_IQ1_M: u32 = 29;
 const GGML_TYPE_BF16: u32 = 30;
+const GGML_TYPE_TQ1_0: u32 = 34;
+const GGML_TYPE_TQ2_0: u32 = 35;
+const GGML_TYPE_MXFP4: u32 = 39;
+const GGML_TYPE_NVFP4: u32 = 40;
+const GGML_TYPE_Q1_0: u32 = 41;
+const GGML_TYPE_Q2_0: u32 = 42;
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -348,14 +355,28 @@ impl GgufReader {
         Arc::clone(&self.mmap)
     }
 
-    /// Owned copy of a tensor's raw bytes. Used by paths that need to release
-    /// the mmap back-pressure early (e.g. the CPU-MoE per-expert marshaller
-    /// wants to drop the mmap span after copying the expert weight slab into
-    /// a rayon-friendly heap allocation). Simple `to_vec()` — the "release"
-    /// in the name refers to the caller being free to drop the GgufReader
-    /// after this call.
+    /// Owned copy of a tensor's raw bytes (`--no-mmap`), after which the file
+    /// range is dropped from the page cache so RAM holds one copy, not two.
     pub fn tensor_bytes_owned_release(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(self.tensor_bytes(name)?.to_vec())
+        let bytes = self.tensor_bytes(name)?;
+        let owned = bytes.to_vec();
+        // The copy leaves the file's pages in the page cache next to the owned
+        // Vec. MemAvailable counts them as free, but under pressure the kernel
+        // swapped the fresh anonymous copies out instead (Ornith --no-mmap:
+        // 7.8 GB of swap gone at 14 GB MemAvailable). Drop them now.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let off = bytes.as_ptr() as usize - self.mmap.as_ptr() as usize;
+            if let Ok(f) = std::fs::File::open(&self.path) {
+                // SAFETY: advisory call on a valid fd over a range of this file.
+                unsafe {
+                    libc::posix_fadvise(f.as_raw_fd(), off as libc::off_t, bytes.len() as libc::off_t,
+                                        libc::POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+        Ok(owned)
     }
 
     /// Load a tensor as f32 (dequantized if needed).
@@ -403,23 +424,15 @@ impl GgufReader {
             }
             DType::F16 => CpuStorage::from_f16_bytes(raw),
             DType::Bf16 => CpuStorage::from_bf16_bytes(raw),
-            DType::Q4_0 => CpuStorage::from_q4_0(raw, info.n_elements),
-            DType::Q4_1 => CpuStorage::from_q4_1(raw, info.n_elements),
-            DType::Q5_0 => CpuStorage::from_q5_0(raw, info.n_elements),
-            DType::Q5_1 => CpuStorage::from_q5_1(raw, info.n_elements),
-            DType::Q8_0 => CpuStorage::from_q8_0(raw, info.n_elements),
             DType::Q8_1 => CpuStorage::from_q8_1(raw, info.n_elements),
-            DType::Q2_K => CpuStorage::from_q2_k(raw, info.n_elements),
-            DType::Q3_K => CpuStorage::from_q3_k(raw, info.n_elements),
-            DType::Q4_K | DType::Q4_K_M | DType::Q4_K_S => CpuStorage::from_q4_km(raw, info.n_elements),
-            DType::Q5_K => CpuStorage::from_q5_k(raw, info.n_elements),
-            DType::Q6_K => CpuStorage::from_q6_k(raw, info.n_elements),
             DType::Q8_K => CpuStorage::from_q8_k(raw, info.n_elements),
-            DType::IQ2_XXS | DType::IQ2_XS | DType::IQ2_S => CpuStorage::from_iq2(raw, info.n_elements),
-            DType::IQ3_XXS | DType::IQ3_S => CpuStorage::from_iq3(raw, info.n_elements),
-            DType::IQ1_S => CpuStorage::from_iq1(raw, info.n_elements),
-            DType::IQ4_NL => CpuStorage::from_iq4_nl(raw, info.n_elements),
-            DType::IQ4_XS => CpuStorage::from_iq4_xs(raw, info.n_elements),
+            // Every other block format goes through the exact per-format decoder
+            // (checked against gguf-py); IQ2_XXS/XS/S and IQ3_XXS/S used to share
+            // one approximate decoder per family.
+            d if infernix_tensor::ggml_quant::QFmt::from_dtype(d).is_some() => {
+                let fmt = infernix_tensor::ggml_quant::QFmt::from_dtype(d).unwrap();
+                return Ok(infernix_tensor::ggml_quant::decode(fmt, raw, info.n_elements));
+            }
             _ => {
                 return Err(InfernixError::GgufParseError(
                     format!("Unsupported dtype for tensor {name}: {:?}", info.dtype)
@@ -733,6 +746,13 @@ fn ggml_to_dtype(ggml_type: u32) -> Option<DType> {
         GGML_TYPE_IQ3_S => Some(DType::IQ3_S),
         GGML_TYPE_IQ2_S => Some(DType::IQ2_S),
         GGML_TYPE_IQ4_XS => Some(DType::IQ4_XS),
+        GGML_TYPE_IQ1_M => Some(DType::IQ1_M),
+        GGML_TYPE_TQ1_0 => Some(DType::TQ1_0),
+        GGML_TYPE_TQ2_0 => Some(DType::TQ2_0),
+        GGML_TYPE_MXFP4 => Some(DType::MXFP4),
+        GGML_TYPE_NVFP4 => Some(DType::NVFP4),
+        GGML_TYPE_Q1_0 => Some(DType::Q1_0),
+        GGML_TYPE_Q2_0 => Some(DType::Q2_0),
         _ => None,
     }
 }
@@ -777,7 +797,11 @@ fn tensor_byte_size(ggml_type: u32, n_elements: usize) -> Option<usize> {
         GGML_TYPE_IQ2_S => (256, 82),
         // IQ4_XS: 2 + 2 (scales_h u16) + 4 (scales_l QK_K/64) + 128 (qs QK_K/2) = 136
         GGML_TYPE_IQ4_XS => (256, 136),
-        _ => return None,
+        // Sizes for the remaining types come from the decoder's block table.
+        t => match infernix_tensor::ggml_quant::QFmt::from_ggml_type(t) {
+            Some(f) => (f.block_weights(), f.block_bytes()),
+            None => return None,
+        },
     };
 
     let n_blocks = (n_elements + block_elements - 1) / block_elements;

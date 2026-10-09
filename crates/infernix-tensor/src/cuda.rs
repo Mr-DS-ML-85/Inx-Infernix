@@ -1101,6 +1101,144 @@ extern "C" __global__ void rope_f32(
 /// (m16n8k16); on older parts the module fails to compile and prefill keeps
 /// the dp4a N-column path.
 #[cfg(feature = "cuda")]
+/// `PREFILL_KERNEL` with the generic GGML decoder it calls for formats past Q6_K.
+pub fn prefill_kernel_source() -> String {
+    crate::ggml_quant::cuda_source() + PREFILL_KERNEL
+}
+
+/// Decode-in-kernel GEMV for any GGML weight type (`ggml_quant` codes): one
+/// warp per output row walks the row in 32-weight groups, so no format is ever
+/// re-quantized or widened to reach a GPU kernel. `ncols` (1..=8) activation
+/// columns share each decoded group (speculative verify / batched decode).
+pub fn gemv_dq_source() -> String {
+    // One instantiation per format, `gemv_dq_f32_<code>`: with the format a
+    // compile-time constant the decoded group stays in registers (a runtime
+    // switch spilled it to local memory; every format ran at ~200 us).
+    let wrappers: String = crate::ggml_quant::ALL.iter().map(|f| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq_f32_{c}(\
+         float* __restrict__ y, const float* __restrict__ x, const unsigned char* __restrict__ W, \
+         int rows, int cols, int row_bytes, int ncols, int x_stride, int y_stride, int accumulate) \
+         {{ gemv_dq_body<{c}>(y, x, W, rows, cols, row_bytes, ncols, x_stride, y_stride, accumulate); }}\n",
+        c = f.code())).collect();
+    crate::ggml_quant::cuda_source() + GEMV_DQ_SMEM
+        + &GEMV_DQ_KERNEL.replace("@WRAPPERS@", &wrappers).replace("@F32", &crate::ggml_quant::QFmt::F32.code().to_string())
+}
+
+/// Kernel name of the `gemv_dq` instantiation for `fmt`.
+pub fn gemv_dq_kernel_name(fmt: crate::ggml_quant::QFmt) -> String {
+    format!("gemv_dq_f32_{}", fmt.code())
+}
+
+/// Shared-memory floats the launch provided (`%dynamic_smem_size`).
+const GEMV_DQ_SMEM: &str = r#"
+__device__ __forceinline__ int gq_smem_halves() {
+    unsigned int b; asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(b)); return (int)(b / 2);
+}
+"#;
+
+/// Dynamic shared memory for a `gemv_dq_f32` launch: the activation if it fits
+/// the default 48 KB, else 0 (the kernel then reads it from global memory).
+/// Any x_stride works when staged; unstaged needs 16-byte-aligned columns.
+pub fn gemv_dq_smem_bytes(ncols: usize, cols: usize) -> u32 {
+    // 48 KB per block minus the 8 x 1104 B static weight chunks.
+    let b = ncols * cols * 2;
+    if b <= 48 * 1024 - 8 * 1104 { b as u32 } else { 0 }
+}
+
+const GEMV_DQ_KERNEL: &str = r#"
+// Grid ceil(rows/8), block 256 (8 warps, one row each). Each warp walks its row
+// in 1024-weight chunks: the chunk's bytes are copied to shared memory with
+// coalesced loads (lanes reading their own 18-34 B block straight from global
+// memory was the bottleneck), then lane L decodes 32-group L of the chunk.
+// x: when dynamic smem holds ncols*cols halves it is staged once per block as
+// f16, element-major per 32-group (xs[c*cols + e*G + g]) so the 32 lanes read
+// consecutive words; otherwise lanes read f32 x from global memory (16-byte
+// aligned columns, x_stride floats apart). y columns are y_stride apart.
+#define GQ_CHUNK 1024
+#define GQ_CHUNK_BYTES 1104   /* Q8_0: 32 blocks x 34 B = 1088, rounded up */
+template <int FMT>
+__device__ __forceinline__ void gemv_dq_body(
+    float* __restrict__ y, const float* __restrict__ x, const unsigned char* __restrict__ W,
+    int rows, int cols, int row_bytes, int ncols, int x_stride, int y_stride, int accumulate
+) {
+    extern __shared__ float4 gq_xs4[];
+    __shared__ __align__(16) unsigned char wbuf[8][GQ_CHUNK_BYTES];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 8 + warp;
+    const int G = cols / 32;
+    const bool staged = ncols * cols <= gq_smem_halves();
+    unsigned short* xs = (unsigned short*)gq_xs4;
+    if (staged) {
+        for (int i = threadIdx.x; i < ncols * cols; i += blockDim.x) {
+            const int c = i / cols, r = i - c * cols;
+            float v = x[(size_t)c * x_stride + r];
+            unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+            xs[c * cols + (r & 31) * G + (r >> 5)] = h;
+        }
+        __syncthreads();
+    }
+    if (row >= rows) return;
+    const int bw = gq_bw(FMT), bb = (FMT == @F32) ? 128 : gq_bb(FMT);
+    const unsigned char* r = W + (size_t)row * row_bytes;
+    unsigned char* buf = wbuf[warp];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    float w[32];
+    for (int c0 = 0; c0 < cols; c0 += GQ_CHUNK) {
+        const int nw = min(GQ_CHUNK, cols - c0);
+        const int nbytes = nw / bw * bb;
+        const unsigned char* src = r + (size_t)(c0 / bw) * bb;
+        if ((((size_t)src) & 3) == 0 && (nbytes & 3) == 0) {
+            for (int i = lane; i < nbytes / 4; i += 32) ((int*)buf)[i] = __ldg((const int*)src + i);
+        } else {
+            for (int i = lane; i < nbytes; i += 32) buf[i] = __ldg(src + i);
+        }
+        __syncwarp();
+        if (lane * 32 < nw) {
+            gq_deq32(FMT, buf, lane * 32, w);
+            const int g = (c0 >> 5) + lane;
+            #pragma unroll
+            for (int c = 0; c < 8; c++) {
+                if (c < ncols) {
+                    float s = 0.0f;
+                    if (staged) {
+                        const unsigned short* xc = xs + c * cols + g;
+                        #pragma unroll
+                        for (int e = 0; e < 32; e++) {
+                            float xv; asm("cvt.f32.f16 %0, %1;" : "=f"(xv) : "h"(xc[e * G]));
+                            s += w[e] * xv;
+                        }
+                    } else {
+                        const float4* xp = (const float4*)(x + (size_t)c * x_stride + g * 32);
+                        #pragma unroll
+                        for (int q = 0; q < 8; q++) {
+                            float4 v = xp[q];
+                            s += w[4*q] * v.x + w[4*q+1] * v.y + w[4*q+2] * v.z + w[4*q+3] * v.w;
+                        }
+                    }
+                    acc[c] += s;
+                }
+            }
+        }
+        __syncwarp();
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        if (c < ncols) {
+            float v = acc[c];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+            if (lane == 0) {
+                float* dst = y + (size_t)c * y_stride + row;
+                *dst = accumulate ? *dst + v : v;
+            }
+        }
+    }
+}
+@WRAPPERS@
+"#;
+
 pub const PREFILL_KERNEL: &str = r#"
 #define PG_BM 64
 #define PG_BN 64
@@ -1161,7 +1299,7 @@ __device__ __forceinline__ void pg_deq32(int fmt, const unsigned char* row, int 
         int shift = (sub & 1) * 4;
         #pragma unroll
         for (int j = 0; j < 32; j++) y[j] = ds * (float)((qs[j] >> shift) & 0xF) - dm;
-    } else {                                     // Q6_K: 210-byte superblock of 256
+    } else if (fmt == 4) {                       // Q6_K: 210-byte superblock of 256
         const unsigned char* b = row + (k0 / 256) * 210;
         int e = k0 % 256, h = e / 128, qq = (e % 128) / 32;
         const unsigned char* ql = b + 64 * h;
@@ -1174,6 +1312,8 @@ __device__ __forceinline__ void pg_deq32(int fmt, const unsigned char* row, int 
             int q = ((ql[l + lo_off] >> lo_shift) & 0xF) | (((qh[l] >> hi_shift) & 3) << 4);
             y[l] = d * (float)sc[l / 16 + 2 * qq] * (float)(q - 32);
         }
+    } else {                                     // every other GGML type
+        gq_deq32(fmt, row, k0, y);
     }
 }
 
@@ -1825,6 +1965,23 @@ extern "C" __global__ void prefill_store_n_f16(
     cache[pg_slot(bt, has_bt, bs, pos[c], kv_dim) + i] = pg_f2h(src[(size_t)c * kv_dim + i]);
 }
 
+// OpusEdge ghost tier (block size 1): a table entry e <= -2 names int4 ghost
+// slot g = -(e+2). Keys carry per-channel scale/min per 32-token group, values
+// per-token scale/min per 32 channels (same layout the decode kernel reads).
+__device__ __forceinline__ void pg_ghost_kv(
+    const unsigned char* gkq, const float* gks, const unsigned char* gvq, const float* gvs,
+    int g, int kvh, int head_dim, int kv_dim, int d, unsigned short& kh, unsigned short& vh
+) {
+    const unsigned char kb = gkq[(size_t)g * (kv_dim / 2) + kvh * (head_dim / 2) + (d >> 1)];
+    const float* ks = gks + ((size_t)(g >> 5) * kv_dim + kvh * head_dim) * 2;
+    const float kn = (float)((d & 1) ? (kb >> 4) : (kb & 15));
+    kh = pg_f2h(kn * ks[2 * d] + ks[2 * d + 1]);
+    const unsigned char vb = gvq[(size_t)g * (kv_dim / 2) + kvh * (head_dim / 2) + (d >> 1)];
+    const float* vs = gvs + (size_t)g * (kv_dim / 16) + ((kvh * head_dim + d) >> 5) * 2;
+    const float vn = (float)((d & 1) ? (vb >> 4) : (vb & 15));
+    vh = pg_f2h(vn * vs[0] + vs[1]);
+}
+
 // ── Causal flash attention for a prefill chunk (f16 KV cache) ──
 // Grid (ceil(n/FA_QT), num_heads), block 128. A block owns FA_QT consecutive
 // query columns of one head and streams the K/V history through shared memory
@@ -1841,7 +1998,9 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
     float* __restrict__ out, const float* __restrict__ q,
     const unsigned short* __restrict__ k_cache, const unsigned short* __restrict__ v_cache,
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
-    int n, int num_heads, int num_kv_heads, int head_dim, float scale
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale,
+    const unsigned char* __restrict__ gkq, const float* __restrict__ gks,
+    const unsigned char* __restrict__ gvq, const float* __restrict__ gvs
 ) {
     __shared__ float Qs[FA_QT][FA_MAXD];
     // +2 halves per row: keys r and r+8 of one query land in different banks.
@@ -1878,12 +2037,15 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
             int kk = i / head_dim, d = i % head_dim, j = j0 + kk;
             unsigned short kv = 0, vv = 0;
             const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            const bool ghost = gkq != nullptr && j <= max_pos && e <= -2;
             if (j <= max_pos && e >= 0) {
                 size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
                 size_t off = slot * kv_dim + kvh * head_dim + d;
                 kv = k_cache[off]; vv = v_cache[off];
+            } else if (ghost) {
+                pg_ghost_kv(gkq, gks, gvq, gvs, -(e + 2), kvh, head_dim, kv_dim, d, kv, vv);
             }
-            if (d == 0) Kok[kk] = (e >= 0);
+            if (d == 0) Kok[kk] = (e >= 0) || ghost;
             Ks[kk][d] = kv; Vs[kk][d] = vv;
         }
         __syncthreads();
@@ -1947,7 +2109,9 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
     float* __restrict__ out, const float* __restrict__ q,
     const unsigned short* __restrict__ k_cache, const unsigned short* __restrict__ v_cache,
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
-    int n, int num_heads, int num_kv_heads, int head_dim, float scale
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale,
+    const unsigned char* __restrict__ gkq, const float* __restrict__ gks,
+    const unsigned char* __restrict__ gvq, const float* __restrict__ gvs
 ) {
     __shared__ __align__(16) unsigned short Ks[FA2_KT][FA2_MAXD + 8];   // [key][d]
     __shared__ __align__(16) unsigned short Vt[FA2_MAXD][FA2_KT + 8];   // [d][key]
@@ -1992,13 +2156,20 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
             int kk = i / (head_dim / 2), d = (i % (head_dim / 2)) * 2, j = j0 + kk;
             unsigned int kv = 0, vv = 0;
             const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            const bool ghost = gkq != nullptr && j <= max_pos && e <= -2;
             if (j <= max_pos && e >= 0) {
                 size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
                 size_t off = slot * kv_dim + kvh * head_dim + d;
                 kv = *(const unsigned int*)(k_cache + off);
                 vv = *(const unsigned int*)(v_cache + off);
+            } else if (ghost) {
+                unsigned short k0, v0, k1, v1;
+                pg_ghost_kv(gkq, gks, gvq, gvs, -(e + 2), kvh, head_dim, kv_dim, d, k0, v0);
+                pg_ghost_kv(gkq, gks, gvq, gvs, -(e + 2), kvh, head_dim, kv_dim, d + 1, k1, v1);
+                kv = (unsigned int)k0 | ((unsigned int)k1 << 16);
+                vv = (unsigned int)v0 | ((unsigned int)v1 << 16);
             }
-            if (d == 0) Kok[kk] = (e >= 0);
+            if (d == 0) Kok[kk] = (e >= 0) || ghost;
             *(unsigned int*)&Ks[kk][d] = kv;
             Vt[d][kk] = (unsigned short)(vv & 0xFFFF);
             Vt[d + 1][kk] = (unsigned short)(vv >> 16);
@@ -4714,6 +4885,48 @@ extern "C" __global__ void flash_attn_decode_q8kv_paged(
 //
 // `head_dim` is even on every supported arch and a head's base offset is
 // h*head_dim, so a head never starts mid-byte and packing stays simple.
+// Randomized Hadamard rotation of one head vector (TurboQuant / QuaRot idea):
+// y = H.D.x / sqrt(n) with a fixed +-1 diagonal D. It is orthogonal, so q.k is
+// unchanged when both are rotated, and it spreads outlier channels (Qwen2 keys)
+// across all coordinates before the single per-head int4 scale is chosen.
+// n must be a power of two <= KVROT_MAX; all threads of the block must call.
+#define KVROT_MAX 512
+__device__ __forceinline__ bool kvrot_ok(int n) { return n > 0 && n <= KVROT_MAX && (n & (n - 1)) == 0; }
+__device__ __forceinline__ float kvrot_sign(int d) { return ((((unsigned)d * 2654435761u) >> 31) & 1u) ? -1.0f : 1.0f; }
+__device__ void kvrot_fwht(float* x, int n) {
+    for (int len = 1; len < n; len <<= 1) {
+        for (int i = threadIdx.x; i < n / 2; i += blockDim.x) {
+            const int j = (i / len) * 2 * len + (i % len);
+            const float a = x[j], b = x[j + len];
+            x[j] = a + b; x[j + len] = a - b;
+        }
+        __syncthreads();
+    }
+}
+__device__ void kvrot_forward(float* x, int n) {
+    for (int d = threadIdx.x; d < n; d += blockDim.x) x[d] *= kvrot_sign(d);
+    __syncthreads();
+    kvrot_fwht(x, n);
+    const float r = rsqrtf((float)n);
+    for (int d = threadIdx.x; d < n; d += blockDim.x) x[d] *= r;
+    __syncthreads();
+}
+__device__ void kvrot_inverse(float* x, int n) {
+    kvrot_fwht(x, n);
+    const float r = rsqrtf((float)n);
+    for (int d = threadIdx.x; d < n; d += blockDim.x) x[d] *= r * kvrot_sign(d);
+    __syncthreads();
+}
+
+// INT4 KV layout: per (slot, kv_head), KVQ4_G(head_dim) groups of equal size
+// (32 values when head_dim allows, else the whole head), each with its own f16
+// scale at scale[(slot*num_kv_heads + h)*G + g]. q4_0 rounding: d = (value of
+// largest |x|) / -8, codes -8..7 as two's-complement nibbles.
+#ifndef KVROT
+#define KVROT 1
+#endif
+__device__ __forceinline__ int KVQ4_G(int head_dim) { return (head_dim % 32 == 0) ? head_dim / 32 : 1; }
+
 __device__ __forceinline__ void store_kv_q4_body(
     unsigned char*  __restrict__ quant,
     unsigned short* __restrict__ scale,
@@ -4727,40 +4940,33 @@ __device__ __forceinline__ void store_kv_q4_body(
     const int pos    = pos_buf[seq];
     const int slot   = kv_slot_q8(block_table, block_size, pos);
     const int kv_dim = num_kv_heads * head_dim;
-    const float* row = src + (size_t)seq * kv_dim + (size_t)h * head_dim;
+    const float* src_row = src + (size_t)seq * kv_dim + (size_t)h * head_dim;
+    __shared__ float s_row[KVROT_MAX];
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) s_row[d] = src_row[d];
+    __syncthreads();
+    if (KVROT && kvrot_ok(head_dim)) kvrot_forward(s_row, head_dim);
 
-    __shared__ float s_max[NUM_THREADS / WARP_SIZE];
-    float m = 0.0f;
-    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) m = fmaxf(m, fabsf(row[d]));
-    #pragma unroll
-    for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, off));
+    const int G = KVQ4_G(head_dim), gs = head_dim / G;
     const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
-    if (lane == 0) s_max[warp] = m;
-    __syncthreads();
-    if (warp == 0) {
-        float t = (lane < blockDim.x / WARP_SIZE) ? s_max[lane] : 0.0f;
-        #pragma unroll
-        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-            t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, off));
-        if (lane == 0) s_max[0] = t;
-    }
-    __syncthreads();
-
-    const float absmax = s_max[0];
-    const float sc  = absmax > 0.0f ? absmax / 7.0f : 0.0f;
-    const float inv = absmax > 0.0f ? 7.0f / absmax : 0.0f;
-    if (threadIdx.x == 0) scale[(size_t)slot * num_kv_heads + h] = f32_to_f16_q8(sc);
-
-    // One thread per PAIR: both nibbles of a byte are written by the same
-    // thread, so no read-modify-write race on the shared byte.
     const size_t base = (size_t)slot * (size_t)kv_dim + (size_t)h * head_dim;
-    for (int p = threadIdx.x; p < head_dim / 2; p += blockDim.x) {
-        int q0 = (int)rintf(row[2*p + 0] * inv);
-        int q1 = (int)rintf(row[2*p + 1] * inv);
-        q0 = q0 < -7 ? -7 : (q0 > 7 ? 7 : q0);
-        q1 = q1 < -7 ? -7 : (q1 > 7 ? 7 : q1);
-        quant[(base >> 1) + p] = (unsigned char)((q0 & 0xF) | ((q1 & 0xF) << 4));
+    for (int g = warp; g < G; g += blockDim.x / WARP_SIZE) {
+        const float* x = s_row + g * gs;
+        float am = 0.0f, mv = 0.0f;
+        for (int e = lane; e < gs; e += WARP_SIZE) { const float a = fabsf(x[e]); if (a > am) { am = a; mv = x[e]; } }
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            const float oa = __shfl_xor_sync(0xffffffff, am, off), ov = __shfl_xor_sync(0xffffffff, mv, off);
+            if (oa > am || (oa == am && ov < mv)) { am = oa; mv = ov; }   // ties: one agreed value
+        }
+        const float dq  = mv / -8.0f;
+        const float inv = dq != 0.0f ? 1.0f / dq : 0.0f;
+        if (lane == 0) scale[((size_t)slot * num_kv_heads + h) * G + g] = f32_to_f16_q8(dq);
+        for (int p = lane; p < gs / 2; p += WARP_SIZE) {
+            int q0 = (int)rintf(x[2*p + 0] * inv), q1 = (int)rintf(x[2*p + 1] * inv);
+            q0 = q0 < -8 ? -8 : (q0 > 7 ? 7 : q0);
+            q1 = q1 < -8 ? -8 : (q1 > 7 ? 7 : q1);
+            quant[((base + (size_t)g * gs) >> 1) + p] = (unsigned char)((q0 & 0xF) | ((q1 & 0xF) << 4));
+        }
     }
 }
 
@@ -4798,8 +5004,10 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim,
-    const float scale
+    const float scale, const bool k8
 ) {
+    // k8: K is int8 with one scale per (slot, kv_head), stored unrotated
+    // (`store_to_cache_q8`); V stays rotated int4 (the K8V4 layout).
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
     const int head_idx  = bh % num_heads;
@@ -4823,6 +5031,9 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     const int q_base = (size_t)batch_idx * q_seq_stride + (size_t)head_idx * head_dim;
     for (int d = tid; d < head_dim; d += NUM_THREADS) Q_smem[d] = q[q_base + d];
     __syncthreads();
+    const bool rot = KVROT && kvrot_ok(head_dim);   // V (and K unless k8) stored rotated
+    const int G = KVQ4_G(head_dim), gs = head_dim / G;
+    if (rot && !k8) kvrot_forward(Q_smem, head_dim);
 
     const int kv_dim = num_kv_heads * head_dim;
     const size_t head_off = (size_t)kv_head_idx * head_dim;
@@ -4840,14 +5051,22 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
         if (kslot >= 0) {
             const int slot = kslot;
             const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
-            const float ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kv_head_idx]);
-            float acc = 0.0f, acc1 = 0.0f;
-            for (int p = 0; p < head_dim / 2; p++) {
-                const unsigned int b = k_q[nb + p];
-                acc  += Q_smem[2*p + 0] * (float)nib_to_int(b & 0xFu);
-                acc1 += Q_smem[2*p + 1] * (float)nib_to_int((b >> 4) & 0xFu);
+            const unsigned short* ksg = k_s + ((size_t)slot * num_kv_heads + kv_head_idx) * (k8 ? 1 : G);
+            float tot = 0.0f;
+            if (k8) {
+                const signed char* kr = (const signed char*)k_q + (size_t)slot * kv_dim + head_off;
+                for (int d = 0; d < head_dim; d++) tot += Q_smem[d] * (float)kr[d];
+                tot *= f16_to_f32_q8(ksg[0]);
+            } else for (int g = 0; g < G; g++) {
+                float acc = 0.0f, acc1 = 0.0f;
+                for (int p = g * gs / 2; p < (g + 1) * gs / 2; p++) {
+                    const unsigned int b = k_q[nb + p];
+                    acc  += Q_smem[2*p + 0] * (float)nib_to_int(b & 0xFu);
+                    acc1 += Q_smem[2*p + 1] * (float)nib_to_int((b >> 4) & 0xFu);
+                }
+                tot += (acc + acc1) * f16_to_f32_q8(ksg[g]);
             }
-            s_j = (acc + acc1) * ks * scale;
+            s_j = tot * scale;
         }
 
         float bmax = s_j;
@@ -4873,12 +5092,12 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
             const int slot = (seq_bt == nullptr) ? vj : oe_slot_q(seq_bt, block_size, vj);
             if (slot < 0) continue;   // evicted: p_j is 0 and the slot is not ours
             const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
-            const float vs = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kv_head_idx]);
+            const unsigned short* vsg = v_s + ((size_t)slot * num_kv_heads + kv_head_idx) * G;
             int sidx = 0;
             for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
                 const unsigned int b = v_q[nb + (d >> 1)];
                 const unsigned int nib = (d & 1) ? ((b >> 4) & 0xFu) : (b & 0xFu);
-                o_w[sidx] += pj * (float)nib_to_int(nib) * vs;
+                o_w[sidx] += pj * (float)nib_to_int(nib) * f16_to_f32_q8(vsg[d / gs]);
                 sidx++;
             }
         }
@@ -4903,7 +5122,12 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
         float num = 0.0f;
         #pragma unroll
         for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
-        out[out_base + d] = num * inv;
+        if (rot) Q_smem[d] = num * inv; else out[out_base + d] = num * inv;
+    }
+    if (rot) {
+        __syncthreads();
+        kvrot_inverse(Q_smem, head_dim);   // V was stored rotated
+        for (int d = tid; d < head_dim; d += NUM_THREADS) out[out_base + d] = Q_smem[d];
     }
 }
 
@@ -4915,7 +5139,18 @@ extern "C" __global__ void flash_attn_decode_q4kv(
     const int num_heads, const int num_kv_heads, const int head_dim, const float scale
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale);
+                           num_heads, num_kv_heads, head_dim, scale, false);
+}
+
+extern "C" __global__ void flash_attn_decode_k8v4(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
+                           num_heads, num_kv_heads, head_dim, scale, true);
 }
 
 extern "C" __global__ void flash_attn_decode_q4kv_paged(
@@ -4928,7 +5163,20 @@ extern "C" __global__ void flash_attn_decode_q4kv_paged(
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale);
+                           num_heads, num_kv_heads, head_dim, scale, false);
+}
+
+extern "C" __global__ void flash_attn_decode_k8v4_paged(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+) {
+    flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
+                           block_table, block_size, max_blocks_per_seq,
+                           num_heads, num_kv_heads, head_dim, scale, true);
 }
 "#;
 
