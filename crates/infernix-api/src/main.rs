@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use infernix_core::InfernixConfig;
-use infernix_engine::{FlagOverrides, InfernixEngine};
+use infernix_engine::InfernixEngine;
 
 mod parsers;
 mod server;
@@ -202,6 +202,18 @@ struct ModelLoadArgs {
     #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "int4"])]
     kv_type: Option<String>,
 
+    /// Shorthand for `--kv-type int4`.
+    #[arg(long = "kv-q4")]
+    kv_q4: bool,
+
+    /// Shorthand for `--kv-type int8`.
+    #[arg(long = "kv-q8")]
+    kv_q8: bool,
+
+    /// Shorthand for `--kv-type f16` (the default).
+    #[arg(long = "kv-f16")]
+    kv_f16: bool,
+
     /// PagedAttention KV cache (vLLM-style block table indirection).
     ///
     /// Prerequisite for serving several sequences from one pool. On a single
@@ -303,34 +315,6 @@ struct ModelLoadArgs {
     /// [llama.cpp -ctv/--cache-type-v]
     #[arg(long = "cache-type-v", visible_aliases = ["ctv"], default_value = "f16")]
     cache_type_v: String,
-    // ── Engine-specific feature flags ───────────────────────────────────
-    /// Disable TurboQuant KV cache compression.
-    #[arg(long)]
-    no_turboquant: bool,
-
-    /// Disable Flash Attention kernels.
-    #[arg(long)]
-    no_fa: bool,
-
-    /// Enable DFlash speculative decoding (EXPERIMENTAL).
-    #[arg(long)]
-    dflash: bool,
-
-    /// Disable MoE Stackable sparse routing.
-    #[arg(long)]
-    no_moe_stackable: bool,
-
-    /// Disable Multi-head Latent Attention.
-    #[arg(long)]
-    no_mla: bool,
-
-    /// Force OLLM SSD offload.
-    #[arg(long)]
-    ollm: bool,
-
-    /// KV cache quantization bits for TurboQuant (3 or 4).
-    #[arg(long, default_value_t = 4)]
-    kv_bits: u8,
 }
 
 /// Generation-time runtime knobs (llama.cpp `main` + `llama-cli`).
@@ -485,7 +469,6 @@ engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
 });
 
 engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
-    "n-hot-expert" => n_hot_expert_mb = "INX_GPUEXPERT_MB" : usize => "VRAM budget (MB) for the expert pool; SIZES it only, does not enable it (needs --gpu-expert). Only useful when the model does not fit in VRAM - on a card that holds the model, leave off.";
     "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM.";
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
@@ -521,7 +504,6 @@ engine_tunables!(MtpFlags, "MTP / NextN drafter", {
 
 engine_tunables!(MtpArgs, "MTP / NextN drafter", {
     "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4). Only useful for a MULTI-LAYER nextn: a single-layer module chained on its own output collapses acceptance to ~35%.";
-    "verify-moe" => verify_moe = "INFERNIX_VERIFY_MOE" : String => "MoE implementation for the batched/verify path: host (grouped RAM GEMV) or gpu (VRAM pool per column).";
     "spec-draft-n-max" => spec_draft_n_max = "INFERNIX_SPEC_DRAFT_N_MAX" : usize => "Max drafts per n-gram chain verify.";
 });
 #[derive(Args, Clone, Debug, Default)]
@@ -550,17 +532,13 @@ impl MtpTune {
     }
 }
 engine_tunables!(KvFlags, "KV cache", {
-    "kv-f16" => kv_f16 = "INFERNIX_KV_F16" : bool => "Store KV in f16 (default) rather than f32.";
-    "kv-q8" => kv_q8 = "INFERNIX_KV_Q8" : bool => "Quantize KV to int8: memory win, ~1% decode cost, not lossless.";
-    "kv-q4" => kv_q4 = "INFERNIX_KV_Q4" : bool => "Quantize KV to int4.";
-    "paged-kv" => paged_kv = "INFERNIX_PAGED_KV" : bool => "PagedAttention block-table indirection (prerequisite for multi-sequence serving).";
     "paged-shuffle" => paged_shuffle = "INFERNIX_PAGED_SHUFFLE" : bool => "Shuffle paged block order to spread physical pages.";
+    "no-prefix-cache" => no_prefix_cache = "INX_NO_PREFIX_CACHE" : bool => "Disable prefix reuse between requests (every prompt is prefilled from scratch). For A/B checks.";
+    "radix-cache" => radix_cache = "INX_RADIX_CACHE" : bool => "SGLang-style radix prefix cache: KV of earlier requests (system prompts, other conversations, shared documents) is kept in a paged pool and reused by any later request that starts with it; least-recently-used prefixes are evicted when the pool fills. Hybrid (DeltaNet/Mamba) models also keep recurrent-state checkpoints. Turns on paged KV.";
 });
 
 engine_tunables!(KvArgs, "KV cache", {
-    "kv-quant-k" => kv_quant_k = "INFERNIX_KV_QUANT_K" : String => "Per-channel K quantization type (overrides --kv-type).";
-    "kv-quant-v" => kv_quant_v = "INFERNIX_KV_QUANT_V" : String => "Per-channel V quantization type (overrides --kv-type).";
-    "paged-block" => paged_block = "INFERNIX_PAGED_BLOCK" : usize => "Tokens per KV block when --paged-kv is on; power of two.";
+    "radix-ckpts" => radix_ckpts = "INX_RADIX_CKPTS" : usize => "Recurrent-state checkpoints the radix cache keeps for hybrid models (default: as many as fit in 512 MB, 2..64).";
     "kv-cache" => kv_cache = "INX_KV_CACHE" : String => "KV cache policy: full (default) | opusedge. OpusEdge keeps a telemetry-scored subset of the KV (native SSM/DeltaNet Δ, RMS-drift Δ_proxy, MoE router importance) in a pool of --opusedge-budget tokens; evicted tokens free real memory. Works on any model with an f16/int8/int4 KV cache. Lossy - check with `inx perplexity`.";
     "opusedge-budget" => opusedge_budget = "INX_OE_BUDGET" : usize => "OpusEdge: KV tokens kept resident (default ctx/8, the paper's 87.5% eviction point). CAL scales it per task tier.";
     "opusedge-policy" => opusedge_policy = "INX_OE_POLICY" : String => "OpusEdge retention policy: auto (from the model's signals) | selkv | denseevic | gakv | moe | smsa | heavy (H2O attention mass; see --opusedge-decay) | random | recency.";
@@ -610,8 +588,6 @@ engine_tunables!(KernelFlags, "Kernel selection / numerics", {
     "no-bias" => no_bias = "INFERNIX_NO_BIAS" : bool => "Ignore bias tensors when present.";
     "load-all-kernels" => load_all_kernels = "INFERNIX_LOAD_ALL_KERNELS" : bool => "Compile every kernel module, not only the ones this model uses.";
     "kernel-quiet" => kernel_quiet = "INFERNIX_KERNEL_QUIET" : bool => "Suppress per-kernel compile logs.";
-    "cpu-moe" => cpu_moe = "INFERNIX_CPU_MOE" : bool => "Force the host MoE path.";
-    "cpu-moe-f" => cpu_moe_f = "INFERNIX_CPU_MOE_F" : bool => "Host MoE: fused per-expert variant.";
     "cpu-moe-compute" => cpu_moe_compute = "INFERNIX_CPU_MOE_COMPUTE" : bool => "Host MoE: fused compute variant.";
     "allow-experimental-arch" => allow_experimental_arch = "INFERNIX_ALLOW_EXPERIMENTAL_ARCH" : bool => "Allow architectures still marked experimental.";
 });
@@ -619,7 +595,6 @@ engine_tunables!(KernelFlags, "Kernel selection / numerics", {
 engine_tunables!(KernelArgs, "Kernel selection / numerics", {
     "mmvq-nwarps" => mmvq_nwarps = "INFERNIX_MMVQ_NWARPS" : usize => "Warps per mmvq block.";
     "prefill-n" => prefill_n = "INFERNIX_PREFILL_N" : usize => "Columns per prefill chunk, clamped to the kernel maximum (8).";
-    "n-cpu-moe" => n_cpu_moe = "INFERNIX_N_CPU_MOE" : usize => "Layers whose MoE runs on the host; 0 = all when --cpu-moe.";
 });
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct KernelTune {
@@ -638,7 +613,6 @@ impl KernelTune {
     }
 }
 engine_tunables!(DiagFlags, "Diagnostics", {
-    "inx-prof" => inx_prof = "INX_PROF" : bool => "Per-phase forward timing. NOTE: this ALSO disables graph capture, which is why a fast number quoted with it must be re-checked without it.";
     "debug-tokens" => debug_tokens = "INFERNIX_DEBUG_TOKENS" : bool => "Verbose token and layer tracing.";
     "debug-mitm" => debug_mitm = "INFERNIX_DEBUG_MITM" : bool => "MITM GPU-vs-CPU comparison at every op; prints the first divergence.";
     "mitm" => mitm = "INFERNIX_MITM" : bool => "Dump activations for offline comparison.";
@@ -734,19 +708,6 @@ impl ModelLoadArgs {
         if self.verify_moe == "gpu" {
             std::env::set_var("INFERNIX_VERIFY_MOE", "gpu");
         }
-    }
-
-    fn overrides(&self) -> FlagOverrides {
-        build_flag_overrides(
-            self.no_turboquant,
-            self.no_fa,
-            self.dflash,
-            self.no_moe_stackable,
-            self.no_mla,
-            self.ollm,
-            self.gpu_layers,
-            self.kv_bits,
-        )
     }
 
     /// Push every supported flag into the corresponding `INFERNIX_*` env var
@@ -858,6 +819,10 @@ impl ModelLoadArgs {
         if let Some(kv) = &self.kv_type {
             return kv.clone();
         }
+        // Shorthands, most compressed first if several are given.
+        if self.kv_q4 { return "int4".into(); }
+        if self.kv_q8 { return "int8".into(); }
+        if self.kv_f16 { return "f16".into(); }
         match cache_type_to_kv(&self.cache_type_k) {
             Some(kv) => kv.to_string(),
             None => {
@@ -896,32 +861,15 @@ impl ModelLoadArgs {
         let ignored: Vec<String> = {
             let mut v = Vec::new();
             if let Some(n) = self.gpu_layers {
-                v.push(format!(
-                    "--ngl {n} (partial GPU offload unimplemented — ALL layers are on GPU{})",
-                    if n == 0 {
-                        "; llama.cpp reads -ngl 0 as CPU-only"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-            v.push(
-                "turboquant / --no-turboquant (TurboQuant is NOT wired to the GPU forward — \
-                 both the default and the negation are no-ops on the live path)"
-                    .into(),
-            );
-            v.push(
-                "--flash-attention / --no-flash-attention (FA kernels are not switchable \
-                 via flag; the GPU forward always uses its built-in attention)"
-                    .into(),
-            );
-            v.push(
-                "--moe-stackable / --no-moe-stackable (MoE Stackable is NOT wired to the \
-                 GPU forward)"
-                    .into(),
-            );
-            if self.dflash {
-                v.push("--dflash (engine-level drafter only; not used by the GPU forward)".into());
+                if n == 0 {
+                    // llama.cpp -ngl 0 means CPU-only; this engine cannot honour
+                    // that, so refuse instead of silently using the GPU.
+                    eprintln!("error: -ngl 0 (CPU-only) is not supported by the CUDA engine; \
+                               for MoE models keep experts in RAM with --cpu-moe / --n-cpu-moe");
+                    std::process::exit(2);
+                }
+                // -ngl N >= 1: every layer lives on the GPU (what -ngl 99 asks for);
+                // experts can still be kept in RAM with --cpu-moe / --n-cpu-moe.
             }
             v
         };
@@ -985,10 +933,6 @@ enum Commands {
         /// Served model name reported by /v1/models. [vLLM --served-model-name]
         #[arg(long = "served-model-name")]
         served_model_name: Option<String>,
-
-        /// Enable DFlash speculative decoding (UNSTABLE)
-        #[arg(long)]
-        experimental_dflash: bool,
 
         #[command(flatten)]
         sampling: SamplingArgs,
@@ -1324,7 +1268,6 @@ async fn main() -> Result<()> {
             backend,
             api_key,
             served_model_name,
-            experimental_dflash,
             sampling,
             template,
             load,
@@ -1337,9 +1280,6 @@ async fn main() -> Result<()> {
             export_server_extra_env(&server_extra);
             export_runtime_env(&runtime);
             print_runtime_acceptance_report(&runtime);
-            if experimental_dflash || load.dflash {
-                tracing::warn!("DFlash speculative decoding is EXPERIMENTAL and UNSTABLE");
-            }
 
             // Export the llama.cpp/vLLM knobs so the REST layer (server.rs) uses
             // them as defaults for requests that omit the corresponding field.
@@ -1363,12 +1303,7 @@ async fn main() -> Result<()> {
             config.server.port = port;
             config.backend.default = backend;
 
-            if experimental_dflash || load.dflash {
-                config.experimental.dflash_enabled = true;
-            }
-
             let mut engine = InfernixEngine::new(config);
-            engine.apply_flag_overrides(&load.overrides());
 
             // Resolve the model source: explicit --model path, or download --hf.
             // Apply the SAME resolution `run` uses (registry / models_dir / abs path),
@@ -2795,8 +2730,6 @@ async fn main() -> Result<()> {
             // tensor split, etc.). Replaces the old single-flag setter.
             load.export_env();
             load.print_acceptance_report();
-            // Build flag overrides for benchmark
-            let _overrides = load.overrides();
 
             #[cfg(feature = "cuda")]
             {
@@ -2814,11 +2747,9 @@ async fn main() -> Result<()> {
                 // marked so nobody reports a bench against a flag that did
                 // nothing.
                 let flags_desc = format!(
-                    "kv={}, paged_kv={}, dflash={}, kv_bits={} (turboquant/flash_attn/moe_stackable/mla/ollm: deferred, not wired to GPU forward)",
+                    "kv={}, paged_kv={}",
                     load.effective_kv_type(),
                     if load.paged_kv { "on" } else { "off" },
-                    load.dflash,
-                    load.kv_bits,
                 );
 
                 println!("═══════════════════════════════════════════════════");
@@ -4634,32 +4565,3 @@ fn resolve_or_pull(
     )
 }
 
-/// Build FlagOverrides from CLI boolean flags.
-///
-/// CLI uses "presence means disable" pattern (e.g. `--no-turboquant`).
-/// `FlagOverrides` uses `Option<bool>` where `Some(false)` means "disable".
-fn build_flag_overrides(
-    no_turboquant: bool,
-    no_fa: bool,
-    dflash: bool,
-    no_moe_stackable: bool,
-    no_mla: bool,
-    ollm: bool,
-    gpu_layers: Option<usize>,
-    kv_bits: u8,
-) -> FlagOverrides {
-    FlagOverrides {
-        turboquant: if no_turboquant { Some(false) } else { None },
-        flash_attention: if no_fa { Some(false) } else { None },
-        dflash: if dflash { Some(true) } else { None },
-        moe_stackable: if no_moe_stackable { Some(false) } else { None },
-        mla: if no_mla { Some(false) } else { None },
-        ollm: if ollm { Some(true) } else { None },
-        // Only a value we can actually honour reaches the engine. Partial
-        // offload is unimplemented on the CUDA path, so an explicit value is
-        // surfaced by `print_acceptance_report` as ignored instead of being
-        // passed on as if it had taken effect.
-        gpu_layers: gpu_layers.filter(|&n| n > 0),
-        kv_quant_bits: if kv_bits != 4 { Some(kv_bits) } else { None },
-    }
-}
