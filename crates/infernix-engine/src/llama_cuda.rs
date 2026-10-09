@@ -2138,6 +2138,62 @@ fn prefill_gemm_fmt(fmt: FfnFormat) -> Option<i32> {
 /// contiguous one, which is how this is verified: same prompt, same greedy
 /// output, byte for byte.
 #[cfg(feature = "cuda")]
+/// Where a telemetry kernel finds the positions of its columns.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub(crate) enum OePos<'a> {
+    /// Single-token decode: `pos_buf[0]` (CUDA-graph safe).
+    Decode,
+    /// Batched: `pos[c]` per column.
+    PerCol(&'a CudaSlice<i32>),
+    /// Batched, contiguous: `base + c`.
+    Base(usize),
+}
+
+/// Device + host state for `--kv-cache opusedge` (see `crate::opusedge`).
+#[cfg(feature = "cuda")]
+pub(crate) struct OeState {
+    pub host: crate::opusedge::OpusEdge,
+    native: CudaSlice<f32>,
+    proxy: CudaSlice<f32>,
+    ir: CudaSlice<f32>,
+    /// Residual stream of the previous token at each layer input (Δ_proxy).
+    h_prev: Vec<CudaSlice<f32>>,
+    n_layers: usize,
+    /// Layers contributing native Δ / router IR (the averages' denominators).
+    n_ssm_layers: usize,
+    n_moe_layers: usize,
+    hidden: usize,
+    /// Logical positions currently masked by Delta-AR routing.
+    routed_out: Vec<usize>,
+}
+
+/// Sentinel in `BlockTable::blocks` for a logical block evicted by OpusEdge.
+#[cfg(feature = "cuda")]
+const OE_EVICTED: usize = usize::MAX;
+
+/// KV positions to allocate per attention layer: the OpusEdge pool when
+/// `--kv-cache opusedge` is on and the cache type can be paged, else the full
+/// context. With a pool smaller than the context the KV is only addressable
+/// through the paged block table, which `maybe_enable_paged_kv` then forces.
+#[cfg(feature = "cuda")]
+fn oe_kv_alloc_len(max_seq_len: usize, pageable: bool) -> usize {
+    match crate::opusedge::OeConfig::from_env(max_seq_len) {
+        Some(c) if pageable => {
+            let pool = c.pool_tokens(max_seq_len);
+            eprintln!("[opusedge] KV pool {pool} of {max_seq_len} tokens ({:.1}% smaller)",
+                      100.0 * (1.0 - pool as f64 / max_seq_len as f64));
+            pool
+        }
+        Some(_) => {
+            eprintln!("[opusedge] this model's KV cache type cannot be paged (f32 / sliding \
+                       window) — OpusEdge off, full KV cache");
+            max_seq_len
+        }
+        None => max_seq_len,
+    }
+}
+
 pub struct PagedKv {
     /// Physical block id per logical block, for the single resident sequence.
     /// Device-side because the store and attention kernels index it directly —
@@ -2540,6 +2596,14 @@ pub struct LlamaGpuModel {
     /// PagedAttention state. `None` = contiguous KV (the historical layout).
     /// See `PagedKv`.
     paged_kv: Option<PagedKv>,
+    /// Positions actually allocated per KV layer (== max_seq_len unless the
+    /// OpusEdge pool is smaller).
+    kv_alloc_len: usize,
+    /// `--kv-cache opusedge` state.
+    oe: Option<Box<OeState>>,
+    /// Position of column 0 while a batched prefill chunk runs (router IR in
+    /// `gpu_moe_topk_batch` needs it; `None` during single-token decode).
+    oe_batch_base: std::cell::Cell<Option<usize>>,
     /// Per-frequency RoPE divisors (`rope_freqs.weight`, [n_rot/2]) — Llama-3.1+
     /// context-extension factors baked into the GGUF. When set, every RoPE
     /// helper dispatches to the factor-scaled kernels in `rope_longrope`.
@@ -6517,8 +6581,9 @@ impl LlamaGpuModel {
         // takes precedence over f16, which is why the earlier block forces
         // `kv_f16_planned = false` whenever Q8/Q4 is set.
         let kv_f16 = kv_f16_planned;
-        let cache_per_layer = max_seq_len * kv_dim;
-        let scales_per_layer = max_seq_len * num_kv_heads;
+        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4);
+        let cache_per_layer = kv_alloc_len * kv_dim;
+        let scales_per_layer = kv_alloc_len * num_kv_heads;
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut v_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut k_cache_f16: Vec<CudaSlice<half::f16>> = Vec::new();
@@ -6692,6 +6757,9 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            kv_alloc_len,
+            oe: None,
+            oe_batch_base: std::cell::Cell::new(None),
             rope_freq_factors,
             kv_q8, kv_q4, k_cache_q4, v_cache_q4,
             k_cache_q8, v_cache_q8,
@@ -7177,8 +7245,9 @@ impl LlamaGpuModel {
         }
         let conv_elems = dims.conv_dim * (dims.d_conv - 1);              // 8192*3
         let ssm_elems  = dims.head_k_dim * dims.head_k_dim * dims.n_v_heads; // 128*128*32
-        let kv_per_layer = max_seq_len * dims.kv_dim;
-        let kv_scales_per_layer = max_seq_len * dims.n_head_kv;
+        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4);
+        let kv_per_layer = kv_alloc_len * dims.kv_dim;
+        let kv_scales_per_layer = kv_alloc_len * dims.n_head_kv;
         let mut k_cache_q4: Vec<CudaSlice<u8>> = Vec::with_capacity(n_layer_trunk);
         let mut v_cache_q4: Vec<CudaSlice<u8>> = Vec::with_capacity(n_layer_trunk);
         let mut k_cache_q8: Vec<CudaSlice<i8>> = Vec::with_capacity(n_layer_trunk);
@@ -7411,6 +7480,9 @@ impl LlamaGpuModel {
             hidden_buf_t1, scratch_n2, gate_buf_n2,
             prefill_batch: None,
             paged_kv: None,
+            kv_alloc_len,
+            oe: None,
+            oe_batch_base: std::cell::Cell::new(None),
             rope_freq_factors: None,
             kv_q8,
             kv_q4, k_cache_q4, v_cache_q4,
@@ -7709,8 +7781,10 @@ impl LlamaGpuModel {
             None => return Err(InfernixError::BackendError(
                 "forward_qwen35_prefill_chunk: qwen35moe data missing".into())),
         };
+        self.oe_batch_base.set(Some(pos0));
         let r = self.qwen35_super_alloc(m, &mut data)
             .and_then(|_| self.qwen35_prefill_chunk_impl(tokens, pos0, &mut data));
+        self.oe_batch_base.set(None);
         self.qwen35moe = Some(data);
         r
     }
@@ -8327,6 +8401,10 @@ impl LlamaGpuModel {
                     self.ctx.memcpy_htod_i32(&pos_stage, &mut b.pos)
                         .map_err(|e| InfernixError::BackendError(
                             format!("qwen35 prefill pos h2d: {e}")))?;
+                    {
+                        let bb = &*(b_ptr as *const Qwen35Batch);
+                        self.oe_drift(&bb.hidden, il, n, OePos::PerCol(&bb.pos))?;
+                    }
 
                     // ── [A] Pre-attention norm, all N columns in one launch ──
                     self.gpu_rms_norm_rows_v(
@@ -8373,6 +8451,11 @@ impl LlamaGpuModel {
                                             ssm_alpha.cols, ssm_alpha.fmt, n, sh, il, "ssm_alpha")?;
                             }
 
+                            {
+                                let bb = &*(b_ptr as *const Qwen35Batch);
+                                self.oe_native(&bb.gbuf.as_view(), ssm_alpha.rows, Some(ssm_dt_bias),
+                                               dims.n_v_heads, n, OePos::PerCol(&bb.pos))?;
+                            }
                             // ── [C0] Both gates for ALL columns in one launch ──
                             // sigmoid(beta) and softplus(alpha + dt_bias) * a are
                             // elementwise in the column, and dt_bias/ssm_a are
@@ -9212,6 +9295,7 @@ impl LlamaGpuModel {
             for il in 0..n_layer_trunk {
                 let sc = &mut *sc_ptr;
                 let layer = &(&(*dptr).layers)[il];
+                self.oe_drift(&*hidden_ptr, il, 1, OePos::Decode)?;
 
                 // ── ATTENTION SUB-BLOCK ──
                 // cur = rms_norm(hidden, attn_norm); cur = attn(cur); hidden += cur
@@ -9242,6 +9326,8 @@ impl LlamaGpuModel {
                         //     (ssm_a already stores -exp(A_log) from conversion)
                         self.gpu_gemv(&sc.s_normed, &ssm_alpha.buf, &mut sc.s_g,
                             ssm_alpha.rows, ssm_alpha.cols, ssm_alpha.blocks, ssm_alpha.fmt)?;
+                        // OpusEdge native Δ = softplus(alpha + dt_bias), pre-scale.
+                        self.oe_native(&sc.s_g.as_view(), 0, Some(ssm_dt_bias), dims.n_v_heads, 1, OePos::Decode)?;
                         self.gpu_add_bias_softplus_inplace(&mut sc.s_g, ssm_dt_bias, dims.n_v_heads)?;
                         self.gpu_mul_inplace(&mut sc.s_g, ssm_a, dims.n_v_heads)?;
                         // `g` is a decay rate fed to an exp() inside the step kernel,
@@ -10139,6 +10225,7 @@ impl LlamaGpuModel {
         let hidden_dim = self.spec.hidden_size;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe { self.oe_drift(&*hidden_ptr, layer_idx, 1, OePos::Decode)?; }
             // gemma3 dual RoPE: local (SWA) layers rotate with the smaller
             // `freq_base_swa`; global (full-attn) layers keep the model base.
             if self.arch_variant.sliding_window > 0
@@ -13219,6 +13306,11 @@ impl LlamaGpuModel {
     /// is the final multiplicative factor (DeepSeek-style).
     fn gpu_moe_topk(&self, logits: &CudaSlice<f32>, ids: &mut CudaSlice<i32>, w: &mut CudaSlice<f32>,
                     n_expert: usize, k: usize) -> Result<()> {
+        // OpusEdge router importance (single-token decode only; batched
+        // prefill reports through `gpu_moe_topk_batch`).
+        if self.oe.is_some() && self.oe_batch_base.get().is_none() {
+            self.oe_router(logits, n_expert, 1, OePos::Decode)?;
+        }
         let module = self.ctx.get_module("gemv_unified")
             .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
         // Sigmoid vs softmax gate — llama.cpp `LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID`.
@@ -13295,6 +13387,9 @@ impl LlamaGpuModel {
     fn gpu_moe_topk_batch(&self, logits: &CudaSlice<f32>, ids: &mut CudaSlice<i32>,
                           w: &mut CudaSlice<f32>, n_expert: usize, k: usize,
                           n_tok: usize) -> Result<()> {
+        if let Some(base) = self.oe_batch_base.get().filter(|_| self.oe.is_some()) {
+            self.oe_router(logits, n_expert, n_tok, OePos::Base(base))?;
+        }
         let module = self.ctx.get_module("gemv_unified")
             .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
         let fname = if self.arch_variant.moe_gate_sigmoid {
@@ -13556,6 +13651,11 @@ impl LlamaGpuModel {
     ) -> Result<()> {
         // [1] in_proj: zxBCdt = ssm_in · x   (z | xBC | dt)
         self.gpu_gemv(xin, &mb.ssm_in.buf, zx, mb.ssm_in.rows, mb.ssm_in.cols, mb.ssm_in.blocks, mb.ssm_in.fmt)?;
+        {
+            // OpusEdge native Δ: softplus(dt + dt_bias) over the heads.
+            let dt0 = mb.d_inner + mb.conv_dim;
+            self.oe_native(&zx.slice(dt0..dt0 + mb.n_head), 0, Some(&mb.dt_b), mb.n_head, 1, OePos::Decode)?;
+        }
 
         let module = self.ctx.get_module("mamba")
             .ok_or_else(|| InfernixError::BackendError("mamba module not loaded".into()))?;
@@ -15294,7 +15394,12 @@ impl LlamaGpuModel {
     /// Sync GPU — force all queued kernels to complete.
     /// One-line summary of the active KV retention policy (`--kv-cache
     /// opusedge`), for `inx perplexity` / bench reports. `None` when off.
-    pub fn kv_policy_report(&self) -> Option<String> { None }
+    pub fn kv_policy_report(&self) -> Option<String> {
+        #[cfg(feature = "cuda")]
+        { self.oe_report() }
+        #[cfg(not(feature = "cuda"))]
+        { None }
+    }
 
     /// The last forward's logits on the host (`vocab` floats). Synchronizes.
     pub fn logits_host(&self) -> Result<Vec<f32>> {
@@ -15917,7 +16022,11 @@ impl LlamaGpuModel {
         // The pool must round DOWN: the KV allocation is exactly max_seq_len
         // positions, so a block whose last slot lands past that would be an
         // out-of-bounds write, not a clean failure.
-        let num_blocks = self.max_seq_len / block_size;
+        // Physical pool (what the KV buffers hold) vs logical table width
+        // (positions a sequence may reach). Equal unless OpusEdge shrank the
+        // pool; then evicted positions free pool blocks for new ones.
+        let num_blocks = self.kv_alloc_len.min(self.max_seq_len) / block_size;
+        let logical_blocks = self.max_seq_len / block_size;
         if num_blocks == 0 {
             return Err(InfernixError::BackendError(format!(
                 "paged KV: max_seq_len {} < block_size {block_size}", self.max_seq_len)));
@@ -15927,7 +16036,7 @@ impl LlamaGpuModel {
         // last block and hit "OOM: need N blocks" at a position the user was
         // told was valid, so clamp the usable context to what the pool actually
         // covers and say so.
-        let usable = num_blocks * block_size;
+        let usable = logical_blocks * block_size;
         if usable < self.max_seq_len {
             eprintln!("[paged-kv] context clamped {} -> {usable} (largest multiple of \
                        block size {block_size}); pass a block size that divides the \
@@ -15961,14 +16070,14 @@ impl LlamaGpuModel {
         // share one pool — a pre-filled identity table is just the contiguous
         // cache wearing an indirection.
         let table = crate::block_allocator::BlockTable::new(block_size);
-        let table_host: Vec<i32> = vec![0; num_blocks];
+        let table_host: Vec<i32> = vec![0; logical_blocks];
         let block_table = self.ctx.host_to_device_i32(&table_host)
             .map_err(InfernixError::BackendError)?;
         self.paged_kv = Some(PagedKv {
             block_table, block_size, num_blocks,
-            // One resident sequence, so its table row spans the whole pool.
-            // Multi-sequence divides this among the batch slots.
-            max_blocks_per_seq: num_blocks,
+            // One resident sequence, so its table row spans the whole logical
+            // context. Multi-sequence divides the pool among the batch slots.
+            max_blocks_per_seq: logical_blocks,
             table_host, allocator, table,
             slots: Vec::new(), pos_batch: None, logits_one: None,
         });
@@ -16519,7 +16628,11 @@ impl LlamaGpuModel {
             pk.table.num_tokens = pk.table.num_tokens.max(tokens);
             return Ok(());
         }
-        let extra = need - pk.table.blocks.len();
+        let have = pk.table.blocks.len();
+        let extra = need - have;
+        // OpusEdge: make room (and refresh Delta-AR routing) before growing.
+        let evicted = if self.oe.is_some() { self.oe_maybe_evict(tokens, extra)? } else { false };
+        let pk = self.paged_kv.as_mut().unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -16531,13 +16644,14 @@ impl LlamaGpuModel {
         })?;
         pk.table.blocks.extend(ids);
         pk.table.num_tokens = tokens;
-        for (i, &b) in pk.table.blocks.iter().enumerate() {
-            pk.table_host[i] = b as i32;
+        for i in have..need {
+            pk.table_host[i] = pk.table.blocks[i] as i32;
         }
-        // Full-width upload: the device buffer is num_blocks wide and
-        // `memcpy_htod_i32` writes a whole CudaSlice. Entries past the table's
-        // length are never read, because the kernels only index up to kv_len.
-        self.ctx.memcpy_htod_i32(&pk.table_host, &mut pk.block_table)
+        // Upload only what changed: the appended entries, or the whole table
+        // after an eviction / routing update. (With 1-token blocks a
+        // full-width upload per token would be the table size every step.)
+        let (lo, hi) = if evicted { (0, need) } else { (have, need) };
+        self.ctx.stream.memcpy_htod(&pk.table_host[lo..hi], &mut pk.block_table.slice_mut(lo..hi))
             .map_err(|e| InfernixError::BackendError(format!("paged block table h2d: {e}")))?;
         Ok(())
     }
@@ -16546,6 +16660,9 @@ impl LlamaGpuModel {
     /// when a forward begins at position 0, i.e. a new sequence.
     #[cfg(feature = "cuda")]
     fn paged_reset(&mut self) {
+        if self.oe.is_some() {
+            if let Err(e) = self.oe_reset() { tracing::warn!("opusedge reset: {e}"); }
+        }
         if let Some(pk) = self.paged_kv.as_mut() {
             if !pk.table.blocks.is_empty() {
                 let blocks = std::mem::take(&mut pk.table.blocks);
@@ -16583,10 +16700,16 @@ impl LlamaGpuModel {
     /// than running without it.
     #[cfg(feature = "cuda")]
     fn maybe_enable_paged_kv(&mut self) {
-        if std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
-        let block_size = std::env::var("INFERNIX_PAGED_BLOCK").ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(256);
+        let oe_cfg = crate::opusedge::OeConfig::from_env(self.max_seq_len)
+            .filter(|_| self.kv_f16 || self.kv_q8 || self.kv_q4);
+        if oe_cfg.is_none() && std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
+        // OpusEdge evicts single tokens: block size 1 makes the block table a
+        // per-token map, so an evicted token frees exactly its own slot.
+        let block_size = if oe_cfg.is_some() { 1 } else {
+            std::env::var("INFERNIX_PAGED_BLOCK").ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(256)
+        };
         match self.enable_paged_kv(block_size) {
             Ok(()) => {
                 let pk = self.paged_kv.as_ref().unwrap();
@@ -16608,6 +16731,266 @@ impl LlamaGpuModel {
             }
             Err(e) => eprintln!("[paged-kv] NOT enabled: {e}"),
         }
+        if let Some(cfg) = oe_cfg {
+            if self.paged_kv.is_none() {
+                // The KV buffers are pool-sized; without the block table they
+                // cannot address the context. Refuse loudly rather than corrupt.
+                panic!("--kv-cache opusedge: paged KV could not be enabled for this model");
+            }
+            match self.oe_init(cfg) {
+                Ok(()) => {}
+                Err(e) => panic!("--kv-cache opusedge: {e}"),
+            }
+        }
+    }
+
+    /// Build the OpusEdge state: signal buffers and capability detection
+    /// (from what the model actually contains — any architecture).
+    fn oe_init(&mut self, cfg: crate::opusedge::OeConfig) -> Result<()> {
+        if !self.ctx.has_module("opusedge") {
+            self.ctx.load_ptx("opusedge", crate::opusedge::OPUSEDGE_KERNEL)
+                .map_err(|e| InfernixError::BackendError(format!("opusedge kernels: {e}")))?;
+        }
+        let (n_layers, n_ssm, n_moe) = match self.qwen35moe.as_ref() {
+            Some(d) => (d.n_layer_trunk,
+                        d.layers.iter().filter(|l| matches!(l.variant, Qwen35MoeAttnVariant::LinearGdn { .. })).count(),
+                        d.layers.iter().filter(|l| matches!(l.ffn, Qwen35Ffn::Moe { .. })).count()),
+            None => (self.layers.len(),
+                     self.layers.iter().filter(|l| l.mamba.is_some()).count(),
+                     self.layers.iter().filter(|l| matches!(l.ffn,
+                         FfnKind::Moe(_) | FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_))).count()),
+        };
+        let (native_delta, router) = (n_ssm > 0, n_moe > 0);
+        let caps = crate::opusedge::Capabilities { native_delta, router };
+        let hidden = self.spec.hidden_size;
+        let a = |n: usize| self.ctx.alloc_f32(n).map_err(InfernixError::BackendError);
+        let n = self.max_seq_len;
+        let st = OeState {
+            native: a(n)?, proxy: a(n)?, ir: a(n)?,
+            h_prev: (0..n_layers).map(|_| a(hidden)).collect::<Result<Vec<_>>>()?,
+            n_layers, n_ssm_layers: n_ssm, n_moe_layers: n_moe, hidden, routed_out: Vec::new(),
+            host: crate::opusedge::OpusEdge::new(cfg, caps),
+        };
+        eprintln!("[opusedge] on — policy {} (signals: native Δ {}, Δ_proxy yes, router IR {}), \
+                   budget {} tokens, sinks {}, recent {}",
+                  st.host.effective_policy().name(), native_delta, router,
+                  st.host.cfg.budget, st.host.cfg.sink, st.host.cfg.recent);
+        self.oe = Some(Box::new(st));
+        self.oe_reset()
+    }
+
+    /// New sequence: clear the signal accumulators and residual history.
+    fn oe_reset(&mut self) -> Result<()> {
+        let Some(st) = self.oe.as_mut() else { return Ok(()) };
+        let s = &self.ctx.stream;
+        let e = |x: cudarc::driver::DriverError| InfernixError::BackendError(format!("opusedge reset: {x}"));
+        s.memset_zeros(&mut st.native).map_err(e)?;
+        s.memset_zeros(&mut st.proxy).map_err(e)?;
+        s.memset_zeros(&mut st.ir).map_err(e)?;
+        for h in st.h_prev.iter_mut() { s.memset_zeros(h).map_err(e)?; }
+        st.routed_out.clear();
+        Ok(())
+    }
+
+    /// CAL: tell OpusEdge what the request is so it can pick an integrity tier.
+    pub fn opusedge_set_prompt(&mut self, prompt: &str) {
+        if let Some(st) = self.oe.as_mut() { st.host.set_prompt(prompt); }
+    }
+
+    /// EB-AR: feed the output entropy (nats) of the step just sampled.
+    pub fn opusedge_observe_entropy(&mut self, h: f32) {
+        if let Some(st) = self.oe.as_mut() { st.host.observe_entropy(h); }
+    }
+
+    /// EB-AR hook after a token is picked: only when enabled does it pull the
+    /// logits to the host (greedy decode otherwise never leaves the GPU).
+    pub fn opusedge_after_pick(&mut self, id: u32) {
+        if !self.oe.as_ref().is_some_and(|st| st.host.wants_entropy()) { return; }
+        let Ok(mut lg) = self.ctx.device_to_host(&self.logits_buf) else { return };
+        lg.truncate(self.spec.vocab_size);
+        let h = crate::opusedge::OpusEdge::token_entropy_term(&lg, id as usize);
+        self.opusedge_observe_entropy(h);
+    }
+
+    fn oe_launch_pos<'a>(&'a self, pos: OePos<'a>) -> (&'a CudaSlice<i32>, i32) {
+        match pos {
+            OePos::Decode => (&self.pos_buf, 0),
+            OePos::PerCol(p) => (p, 1),
+            OePos::Base(b) => (&self.pos_buf, 2 + b as i32),
+        }
+    }
+
+    /// Δ_proxy at the input of `layer`: `h` holds `n` consecutive tokens.
+    pub(crate) fn oe_drift(&self, h: &CudaSlice<f32>, layer: usize, n: usize, pos: OePos<'_>) -> Result<()> {
+        let Some(st) = self.oe.as_ref() else { return Ok(()) };
+        if layer >= st.n_layers || n == 0 { return Ok(()); }
+        let module = self.ctx.get_module("opusedge").unwrap();
+        let f = module.load_function("oe_drift").map_err(|e| InfernixError::BackendError(format!("oe_drift: {e}")))?;
+        let g = module.load_function("oe_keep_last").map_err(|e| InfernixError::BackendError(format!("oe_keep_last: {e}")))?;
+        let (pb, mode) = self.oe_launch_pos(pos);
+        // Reference Δ_proxy: uniform mean over layers of ||h_t − h_{t−1}|| / √D.
+        let w = 1.0f32 / st.n_layers as f32;
+        let d = st.hidden as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(h).arg(&st.h_prev[layer]).arg(&st.proxy).arg(pb).arg(&mode)
+                .arg(&(n as i32)).arg(&d).arg(&(self.max_seq_len as i32)).arg(&w)
+                .launch(LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("oe_drift: {e}")))?;
+            self.ctx.stream.launch_builder(&g)
+                .arg(h).arg(&st.h_prev[layer]).arg(&(n as i32)).arg(&d)
+                .launch(LaunchConfig { grid_dim: (((st.hidden + 255) / 256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("oe_keep_last: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Router importance from `n` columns of router logits.
+    pub(crate) fn oe_router(&self, logits: &CudaSlice<f32>, n_expert: usize, n: usize, pos: OePos<'_>) -> Result<()> {
+        let Some(st) = self.oe.as_ref() else { return Ok(()) };
+        if n == 0 { return Ok(()); }
+        let module = self.ctx.get_module("opusedge").unwrap();
+        let f = module.load_function("oe_router").map_err(|e| InfernixError::BackendError(format!("oe_router: {e}")))?;
+        let (pb, mode) = self.oe_launch_pos(pos);
+        let sig = self.arch_variant.moe_gate_sigmoid as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(logits).arg(&(n_expert as i32)).arg(&st.ir).arg(pb).arg(&mode)
+                .arg(&(n as i32)).arg(&(self.max_seq_len as i32)).arg(&sig)
+                .arg(&(1.0f32 / st.n_moe_layers.max(1) as f32))
+                .launch(LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("oe_router: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Native Δ = mean softplus(raw + bias) over `width` heads, for `n` columns
+    /// `stride` floats apart.
+    pub(crate) fn oe_native(&self, raw: &CudaView<'_, f32>, stride: usize,
+                                bias: Option<&CudaSlice<f32>>, width: usize, n: usize,
+                                pos: OePos<'_>) -> Result<()> {
+        let Some(st) = self.oe.as_ref() else { return Ok(()) };
+        if n == 0 || width == 0 { return Ok(()); }
+        let module = self.ctx.get_module("opusedge").unwrap();
+        let f = module.load_function("oe_native").map_err(|e| InfernixError::BackendError(format!("oe_native: {e}")))?;
+        let (pb, mode) = self.oe_launch_pos(pos);
+        let (b, has_b) = match bias { Some(b) => (b, 1i32), None => (&st.proxy, 0i32) };
+        let w = 1.0f32 / st.n_ssm_layers.max(1) as f32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(raw).arg(&(stride as i32)).arg(b).arg(&has_b).arg(&(width as i32))
+                .arg(&st.native).arg(pb).arg(&mode).arg(&(n as i32))
+                .arg(&(self.max_seq_len as i32)).arg(&w)
+                .launch(LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("oe_native: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Shrink the resident KV set before `extra` new positions are appended
+    /// (sequence then reaches `tokens`). Returns whether the table changed.
+    fn oe_maybe_evict(&mut self, tokens: usize, extra: usize) -> Result<bool> {
+        let (Some(st), Some(pk)) = (self.oe.as_mut(), self.paged_kv.as_mut()) else { return Ok(false) };
+        let resident: Vec<usize> = pk.table.blocks.iter().enumerate()
+            .filter(|(_, &b)| b != OE_EVICTED).map(|(i, _)| i).collect();
+        let pool = pk.num_blocks;
+        let mut budget = st.host.effective_budget().min(pool.saturating_sub(extra));
+        let pull = |v: &CudaSlice<f32>, n: usize, ctx: &CudaContextWrapper| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; n];
+            ctx.memcpy_dtoh_f32_view(&v.slice(0..n), &mut h).map_err(InfernixError::BackendError)?;
+            Ok(h)
+        };
+        let upto = tokens.min(self.max_seq_len);
+        let policy = st.host.effective_policy();
+        let need_sig = !matches!(policy, crate::opusedge::Policy::Random | crate::opusedge::Policy::Recency);
+        let want_dar = st.host.cfg.delta_ar_k > 0;
+        let sig = if need_sig || want_dar {
+            self.ctx.sync().map_err(InfernixError::BackendError)?;
+            let mut proxy = pull(&st.proxy, upto, &self.ctx)?;
+            // Token 0 has no predecessor: mirror token 1 (reference boundary rule).
+            if proxy.len() > 1 { proxy[0] = proxy[1]; }
+            crate::opusedge::Signals {
+                native: pull(&st.native, upto, &self.ctx)?,
+                proxy,
+                ir: pull(&st.ir, upto, &self.ctx)?,
+            }
+        } else { crate::opusedge::Signals::default() };
+        if policy == crate::opusedge::Policy::Smsa {
+            budget = budget.min(st.host.cfg.sink + st.host.smsa_window(&sig, upto));
+        }
+        let mut changed = false;
+        if resident.len() + extra > budget || pk.allocator.free_blocks() < extra {
+            let chunk = st.host.cfg.chunk;
+            let target = budget.saturating_sub(chunk).max(st.host.cfg.sink + st.host.cfg.recent);
+            let n = (resident.len() + extra).saturating_sub(target)
+                .max(extra.saturating_sub(pk.allocator.free_blocks()));
+            let victims = st.host.select_victims(&resident, tokens - 1, n, &sig);
+            for v in victims {
+                let b = pk.table.blocks[v];
+                if b != OE_EVICTED {
+                    pk.allocator.free(&[b]);
+                    pk.table.blocks[v] = OE_EVICTED;
+                    pk.table_host[v] = -1;
+                }
+            }
+            changed = true;
+        }
+        // Delta-AR: route attention away from low-Δ history (tokens stay
+        // resident; their entries are masked in the table attention reads).
+        if want_dar {
+            let resident: Vec<usize> = pk.table.blocks.iter().enumerate()
+                .filter(|(_, &b)| b != OE_EVICTED).map(|(i, _)| i).collect();
+            for &p in &st.routed_out { if pk.table.blocks[p] != OE_EVICTED { pk.table_host[p] = pk.table.blocks[p] as i32; } }
+            st.routed_out = st.host.delta_ar_mask(&resident, tokens - 1, &sig);
+            for &p in &st.routed_out { pk.table_host[p] = -1; }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// The accumulated OpusEdge signals for positions `0..n` (synchronizes).
+    pub fn opusedge_signals(&self, n: usize) -> Result<Option<crate::opusedge::Signals>> {
+        let Some(st) = self.oe.as_ref() else { return Ok(None) };
+        let n = n.min(self.max_seq_len);
+        self.ctx.sync().map_err(InfernixError::BackendError)?;
+        let pull = |v: &CudaSlice<f32>| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; n];
+            self.ctx.memcpy_dtoh_f32_view(&v.slice(0..n), &mut h).map_err(InfernixError::BackendError)?;
+            Ok(h)
+        };
+        let mut proxy = pull(&st.proxy)?;
+        if proxy.len() > 1 { proxy[0] = proxy[1]; }
+        Ok(Some(crate::opusedge::Signals { native: pull(&st.native)?, proxy, ir: pull(&st.ir)? }))
+    }
+
+    /// Reference SelKV keep set (see `OpusEdge::keep_set`).
+    pub fn opusedge_keep_set(&self, sig: &crate::opusedge::Signals, n: usize, ratio: f32,
+                             random: bool) -> Option<Vec<usize>> {
+        self.oe.as_ref().map(|st| st.host.keep_set(sig, n, ratio, random))
+    }
+
+    /// OpusEdge all-primitives audit over the first `n` positions.
+    pub fn opusedge_audit(&self, sig: &crate::opusedge::Signals, n: usize, out_entropy: &[f32]) -> Vec<String> {
+        let Some(st) = self.oe.as_ref() else { return Vec::new() };
+        let state_dim = self.qwen35moe.as_ref().map(|d| d.dims.head_k_dim * d.dims.head_v_dim)
+            .unwrap_or(self.spec.hidden_size);
+        let shape = crate::opusedge::Shape {
+            n_heads: self.spec.num_heads, head_dim: self.spec.head_dim,
+            hidden: self.spec.hidden_size, state_dim,
+        };
+        crate::opusedge::audit(&st.host, sig, n, shape, out_entropy)
+    }
+
+    /// Name of the policy OpusEdge resolved for this model.
+    pub fn opusedge_policy_name(&self) -> Option<&'static str> {
+        self.oe.as_ref().map(|st| st.host.effective_policy().name())
+    }
+
+    /// `--kv-cache opusedge` summary line (resident vs logical KV tokens).
+    fn oe_report(&self) -> Option<String> {
+        let (st, pk) = (self.oe.as_ref()?, self.paged_kv.as_ref()?);
+        let resident = pk.table.blocks.iter().filter(|&&b| b != OE_EVICTED).count();
+        Some(st.host.report(resident, pk.table.blocks.len()))
     }
 
     /// PagedAttention KV store. Same value written as the contiguous store; only
@@ -17202,6 +17585,7 @@ impl LlamaGpuModel {
         let mut freq_base = self.spec.rope_theta;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe { self.oe_drift(&*hidden_ptr, layer_idx, 1, OePos::Decode)?; }
             // gemma3 dual RoPE: local (SWA) layers rotate with the smaller
             // `freq_base_swa`; global (full-attn) layers keep the model base.
             if self.arch_variant.sliding_window > 0
@@ -18177,6 +18561,14 @@ impl LlamaGpuModel {
     fn forward_prefill_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         let n = tokens.len();
         if n == 0 { return Ok(()); }
+        self.oe_batch_base.set(Some(pos0));
+        let r = self.forward_prefill_chunk_inner(tokens, pos0);
+        self.oe_batch_base.set(None);
+        r
+    }
+
+    fn forward_prefill_chunk_inner(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+        let n = tokens.len();
         // NEW-013: the qwen35 chunker checks this; the generic chunker did not.
         // An over-long prompt drove the paged/contiguous stores past the KV
         // allocation → device OOB write + sticky illegal-address, instead of a
@@ -18198,6 +18590,14 @@ impl LlamaGpuModel {
                  caller must check prefill_batch_reject_reason() first".into()));
         }
         self.ensure_prefill_batch()?;
+        // Paged KV: the chunk's stores resolve through the block table, so its
+        // positions must have blocks before any layer writes (the qwen35
+        // chunker does the same). Without this every position of the chunk
+        // mapped through unallocated (zero) entries onto block 0.
+        if self.paged_kv.is_some() {
+            if pos0 == 0 { self.paged_reset(); }
+            self.paged_ensure_capacity(pos0 + n)?;
+        }
         let gemm = self.prefill_batch.as_ref().map_or(false, |pb| pb.gemm);
 
         let hidden_dim = self.spec.hidden_size;
@@ -18267,6 +18667,7 @@ impl LlamaGpuModel {
         }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            unsafe { let pb = &*pb_ptr; self.oe_drift(&pb.hidden, layer_idx, n, OePos::PerCol(&pb.pos))?; }
             unsafe {
                 let pb = &mut *pb_ptr;
 
@@ -19655,6 +20056,7 @@ impl LlamaGpuModel {
                         (l.iter().take(self.spec.vocab_size).map(|v| v * v).sum::<f32>()).sqrt());
                 }
             }
+            self.opusedge_after_pick(id);
             return Ok(id);
         }
 
@@ -19693,6 +20095,10 @@ impl LlamaGpuModel {
             }
             None => s.sample_constrained(&mut logits, previous, None) as u32,
         };
+        if self.oe.as_ref().is_some_and(|st| st.host.wants_entropy()) {
+            let h = crate::opusedge::OpusEdge::token_entropy_term(&logits, id as usize);
+            self.opusedge_observe_entropy(h);
+        }
         Ok(id)
     }
 

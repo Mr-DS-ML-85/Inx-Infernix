@@ -551,6 +551,15 @@ engine_tunables!(KvArgs, "KV cache", {
     "kv-quant-k" => kv_quant_k = "INFERNIX_KV_QUANT_K" : String => "Per-channel K quantization type (overrides --kv-type).";
     "kv-quant-v" => kv_quant_v = "INFERNIX_KV_QUANT_V" : String => "Per-channel V quantization type (overrides --kv-type).";
     "paged-block" => paged_block = "INFERNIX_PAGED_BLOCK" : usize => "Tokens per KV block when --paged-kv is on; power of two.";
+    "kv-cache" => kv_cache = "INX_KV_CACHE" : String => "KV cache policy: full (default) | opusedge. OpusEdge keeps a telemetry-scored subset of the KV (native SSM/DeltaNet Δ, RMS-drift Δ_proxy, MoE router importance) in a pool of --opusedge-budget tokens; evicted tokens free real memory. Works on any model with an f16/int8/int4 KV cache. Lossy - check with `inx perplexity`.";
+    "opusedge-budget" => opusedge_budget = "INX_OE_BUDGET" : usize => "OpusEdge: KV tokens kept resident (default ctx/8, the paper's 87.5% eviction point). CAL scales it per task tier.";
+    "opusedge-policy" => opusedge_policy = "INX_OE_POLICY" : String => "OpusEdge retention policy: auto (from the model's signals) | selkv | denseevic | gakv | moe | smsa | random | recency.";
+    "opusedge-sink" => opusedge_sink = "INX_OE_SINK" : usize => "OpusEdge protected initial tokens (attention sinks / system prompt). Default 4.";
+    "opusedge-recent" => opusedge_recent = "INX_OE_RECENT" : usize => "OpusEdge protected rolling window of recent tokens. Default 64.";
+    "opusedge-cal" => opusedge_cal = "INX_OE_CAL" : String => "OpusEdge Contextual Accuracy Locking tier: auto (classify the prompt) | code | reasoning | chat | summarize | off | <S_k number>.";
+    "opusedge-primitives" => opusedge_primitives = "INX_OE_PRIMITIVES" : String => "Extra OpusEdge primitives, comma-separated: delta-ar (top-K Δ attention routing), eb-ar (entropy-buffered budget).";
+    "opusedge-delta-ar-k" => opusedge_delta_ar_k = "INX_OE_DELTA_AR_K" : usize => "Delta-AR: history tokens each query attends to (default budget/2).";
+    "opusedge-snapshot" => opusedge_snapshot = "INX_OE_SNAPSHOT" : String => "OpusEdge Reasoning Snapshot: JSONL audit log of every eviction decision.";
 });
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct KvTune {
@@ -1106,6 +1115,16 @@ enum Commands {
         /// Window for the per-window PPL breakdown.
         #[arg(long = "ppl-window", default_value_t = 256)]
         window: usize,
+        /// `stream` (default): score every token while decoding with whatever
+        /// KV policy is active. `subset`: the OpusEdge reference protocol —
+        /// collect Δ on a full pass, keep the top (1−ratio) tokens (token 0
+        /// anchored), re-run on the kept tokens only and score them; a seeded
+        /// random keep set is the baseline. Needs `--kv-cache opusedge`.
+        #[arg(long = "ppl-protocol", default_value = "stream")]
+        protocol: String,
+        /// Eviction ratios for `--ppl-protocol subset`, comma-separated.
+        #[arg(long = "ppl-ratios", default_value = "0.25,0.5,0.625,0.75,0.875,0.9375")]
+        ratios: String,
         #[command(flatten)]
         load: ModelLoadArgs,
         #[command(flatten)]
@@ -1826,6 +1845,7 @@ async fn main() -> Result<()> {
                     if token_ids.is_empty() {
                         continue;
                     }
+                    gpu_model.opusedge_set_prompt(&input);
 
                     rfilter = crate::parsers::ReasoningFilter::new();
                     sdec = tokenizer.stream_decoder();
@@ -2609,6 +2629,7 @@ async fn main() -> Result<()> {
                             generated as f64 / elapsed
                         );
                     }
+                    if let Some(r) = gpu_model.kv_policy_report() { eprintln!("{r}"); }
                     // MITM: no-op unless INFERNIX_TRACE_LAUNCH is set.
                     infernix_tensor::cuda::mitm_report("run");
                 }
@@ -2651,8 +2672,13 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Perplexity { model, file, n_tokens, skip, window, load, tune: _ } => {
+        Commands::Perplexity { model, file, n_tokens, skip, window, protocol, ratios, load, tune: _ } => {
             load.export_env();
+            if protocol == "subset" {
+                // Signals only: the full pass must not evict anything.
+                std::env::set_var("INX_KV_CACHE", "opusedge");
+                std::env::set_var("INX_OE_BUDGET", (n_tokens + 64).to_string());
+            }
             #[cfg(feature = "cuda")]
             {
                 let path = resolve_model_path(&model);
@@ -2667,6 +2693,7 @@ async fn main() -> Result<()> {
                 let t0 = std::time::Instant::now();
                 let (mut nll_sum, mut cnt) = (0f64, 0usize);
                 let (mut w_sum, mut w_cnt) = (0f64, 0usize);
+                let mut out_entropy: Vec<f32> = Vec::new();
                 for t in 0..n - 1 {
                     if t == 0 { model.embed_and_forward(toks[0], 0)?; }
                     else { model.embed_and_forward_decode(toks[t], t)?; }
@@ -2676,6 +2703,11 @@ async fn main() -> Result<()> {
                     let lse = mx + lg.iter().map(|&x| ((x as f64) - mx).exp()).sum::<f64>().ln();
                     let nll = lse - lg[toks[t + 1] as usize] as f64;
                     nll_sum += nll; cnt += 1;
+                    if protocol == "subset" {
+                        // Reference EB-AR input: −p·ln p of the scored token.
+                        let p = (-nll).exp();
+                        out_entropy.push((p * nll) as f32);
+                    }
                     w_sum += nll; w_cnt += 1;
                     if w_cnt == window || t + 2 == n {
                         eprintln!("[ppl]   window ending at {:>6}: PPL {:.4}", t + 1, (w_sum / w_cnt as f64).exp());
@@ -2685,6 +2717,38 @@ async fn main() -> Result<()> {
                 let ppl = (nll_sum / cnt.max(1) as f64).exp();
                 println!("PPL = {ppl:.4}  over {cnt} tokens  ({:.1} tok/s)",
                          (n - 1) as f64 / t0.elapsed().as_secs_f64());
+                if protocol == "subset" {
+                    let sig = model.opusedge_signals(n)?.ok_or_else(|| infernix_core::InfernixError::BackendError(
+                        "--ppl-protocol subset needs --kv-cache opusedge on a pageable KV cache".into()))?;
+                    // Teacher-forced PPL of a token subsequence, from position 0.
+                    let ppl_of = |model: &mut infernix_engine::llama_cuda::LlamaGpuModel, ids: &[u32]| -> Result<f64> {
+                        let (mut s, mut c) = (0f64, 0usize);
+                        for t in 0..ids.len() - 1 {
+                            if t == 0 { model.embed_and_forward(ids[0], 0)?; }
+                            else { model.embed_and_forward_decode(ids[t], t)?; }
+                            let lg = model.logits_host()?;
+                            let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                            let lse = mx + lg.iter().map(|&x| ((x as f64) - mx).exp()).sum::<f64>().ln();
+                            s += lse - lg[ids[t + 1] as usize] as f64; c += 1;
+                        }
+                        Ok((s / c.max(1) as f64).exp())
+                    };
+                    println!("[audit] OpusEdge primitives over {n} tokens (live telemetry):");
+                    for l in model.opusedge_audit(&sig, n, &out_entropy) { println!("  {l}"); }
+                    println!("[subset] policy {} — reference protocol (kept-token PPL)",
+                             model.opusedge_policy_name().unwrap_or("?"));
+                    println!("{:>8} {:>7} {:>12} {:>12} {:>9}", "evict", "kept", "SelKV PPL", "random PPL", "ratio");
+                    for r in ratios.split(',').filter_map(|x| x.trim().parse::<f32>().ok()) {
+                        let keep = model.opusedge_keep_set(&sig, n, r, false).unwrap();
+                        let rnd = model.opusedge_keep_set(&sig, n, r, true).unwrap();
+                        let sub = |k: &[usize]| k.iter().map(|&i| toks[i]).collect::<Vec<u32>>();
+                        let (a, b) = (sub(&keep), sub(&rnd));
+                        if a.len() < 2 { continue; }
+                        let pa = ppl_of(&mut model, &a)?;
+                        let pb = ppl_of(&mut model, &b)?;
+                        println!("{:>7.1}% {:>7} {:>12.4} {:>12.4} {:>8.1}x", r * 100.0, a.len(), pa, pb, pb / pa);
+                    }
+                }
                 if let Some(r) = model.kv_policy_report() { println!("{r}"); }
             }
         }
@@ -3963,7 +4027,7 @@ fn pick_next(
     prev: &[u32],
     grammar: Option<&mut dyn infernix_engine::grammar::GrammarBackend>,
 ) -> infernix_core::Result<u32> {
-    if greedy && grammar.is_none() {
+    let id = if greedy && grammar.is_none() {
         gpu_model.gpu_argmax()
     } else {
         let mut lg = gpu_model
@@ -3978,7 +4042,9 @@ fn pick_next(
             }
             None => Ok(sampler.sample_constrained(&mut lg, prev, None) as u32),
         }
-    }
+    }?;
+    gpu_model.opusedge_after_pick(id);
+    Ok(id)
 }
 
 /// Summary statistics for a vector of per-token latency samples (ms).

@@ -3616,6 +3616,7 @@ extern "C" __global__ void flash_attn_decode_paged_f32(
         int logical_block = j / block_size;
         int slot = j - logical_block * block_size;
         int physical_block = my_block_table[logical_block];
+        if (physical_block < 0) continue;   // evicted (block-uniform: no barrier skew)
 
         int block_offset = physical_block * block_stride + slot * kv_dim + kv_head_idx * head_dim;
         const float* k_j = k_pool + block_offset;
@@ -4532,6 +4533,12 @@ extern "C" __global__ void store_to_cache_q8_paged(
 
 // Flash decode over an int8 KV cache. Same online-softmax recurrence and the
 // same warp-strided position map as the f16 kernel; only the dequant differs.
+// Logical position -> pool slot; -1 when the position's block was evicted
+// (OpusEdge KV eviction writes -1 into the block table).
+__device__ __forceinline__ int oe_slot_q(const int* bt, int bs, int j) {
+    const int b = bt[j / bs];
+    return b < 0 ? -1 : b * bs + (j % bs);
+}
 __device__ __forceinline__ void flash_decode_q8kv_body(
     float*             __restrict__ out,
     const float*       __restrict__ q,
@@ -4580,9 +4587,10 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
     for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
         const int my_j = j0 + num_warps * lane_id;
         float s_j = -1e30f;
-        if (my_j < kv_len) {
-            const int slot = (seq_bt == nullptr) ? my_j
-                : seq_bt[my_j / block_size] * block_size + (my_j % block_size);
+        const int kslot = (my_j >= kv_len) ? -1
+            : (seq_bt == nullptr) ? my_j : oe_slot_q(seq_bt, block_size, my_j);
+        if (kslot >= 0) {
+            const int slot = kslot;
             const signed char* kj = k_q + (size_t)slot * kv_dim + head_off;
             const float ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kv_head_idx]);
             float acc = 0.0f, acc1 = 0.0f;
@@ -4625,8 +4633,8 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
         for (int jj = 0; jj < jn; jj++) {
             const float pj = __shfl_sync(0xffffffff, p_j, jj);
             const int vj = j0 + num_warps * jj;
-            const int slot = (seq_bt == nullptr) ? vj
-                : seq_bt[vj / block_size] * block_size + (vj % block_size);
+            const int slot = (seq_bt == nullptr) ? vj : oe_slot_q(seq_bt, block_size, vj);
+            if (slot < 0) continue;   // evicted: p_j is 0 and the slot is not ours
             const signed char* vjp = v_q + (size_t)slot * kv_dim + head_off;
             const float vs = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kv_head_idx]);
             int sidx = 0;
@@ -4818,9 +4826,10 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
         const int my_j = j0 + num_warps * lane_id;
         float s_j = -1e30f;
-        if (my_j < kv_len) {
-            const int slot = (seq_bt == nullptr) ? my_j
-                : seq_bt[my_j / block_size] * block_size + (my_j % block_size);
+        const int kslot = (my_j >= kv_len) ? -1
+            : (seq_bt == nullptr) ? my_j : oe_slot_q(seq_bt, block_size, my_j);
+        if (kslot >= 0) {
+            const int slot = kslot;
             const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
             const float ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kv_head_idx]);
             float acc = 0.0f, acc1 = 0.0f;
@@ -4852,8 +4861,8 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
         for (int jj = 0; jj < jn; jj++) {
             const float pj = __shfl_sync(0xffffffff, p_j, jj);
             const int vj = j0 + num_warps * jj;
-            const int slot = (seq_bt == nullptr) ? vj
-                : seq_bt[vj / block_size] * block_size + (vj % block_size);
+            const int slot = (seq_bt == nullptr) ? vj : oe_slot_q(seq_bt, block_size, vj);
+            if (slot < 0) continue;   // evicted: p_j is 0 and the slot is not ours
             const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
             const float vs = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kv_head_idx]);
             int sidx = 0;
@@ -5066,6 +5075,12 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv(
 // contains a `flash_attn_decode_paged_f32` that was written as a separate copy,
 // is referenced nowhere, and has since drifted to a different flash structure
 // and the wrong KV dtype. Sharing the body is what stops that recurring.
+// Logical position -> pool slot; -1 when the position's block was evicted
+// (OpusEdge KV eviction writes -1 into the block table).
+__device__ __forceinline__ int oe_slot_h(const int* bt, int bs, int j) {
+    const int b = bt[j / bs];
+    return b < 0 ? -1 : b * bs + (j % bs);
+}
 __device__ __forceinline__ void flash_decode_f16kv_body(
     float*                __restrict__ out,
     const float*          __restrict__ q,
@@ -5156,9 +5171,9 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         // from a cudaMalloc base). Warp-uniform branch: head_dim is a
         // kernel arg, so no divergence.
         float s_j = -1e30f;
-        if (my_j < kv_len) {
-            const int k_slot = (block_table == nullptr) ? my_j
-                : seq_block_table[my_j / block_size] * block_size + (my_j % block_size);
+        const int k_slot = (my_j >= kv_len) ? -1
+            : (block_table == nullptr) ? my_j : oe_slot_h(seq_block_table, block_size, my_j);
+        if (k_slot >= 0) {
             const unsigned short* k_j = k + kv_base + (size_t)k_slot * kv_seq_stride;
             float acc = 0.0f;
             if ((head_dim & 7) == 0) {
@@ -5214,7 +5229,8 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
-                    : seq_block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
+                    : oe_slot_h(seq_block_table, block_size, v_j_log);
+                if (v_slot < 0) continue;   // evicted
                 const unsigned int* v_j2 = reinterpret_cast<const unsigned int*>(
                     v + kv_base + (size_t)v_slot * kv_seq_stride);
                 int slot = 0;
@@ -5230,7 +5246,8 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const float pj = __shfl_sync(0xffffffff, p_j, jj);
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
-                    : seq_block_table[v_j_log / block_size] * block_size + (v_j_log % block_size);
+                    : oe_slot_h(seq_block_table, block_size, v_j_log);
+                if (v_slot < 0) continue;   // evicted
                 const unsigned short* v_j = v + kv_base + (size_t)v_slot * kv_seq_stride;
                 int slot = 0;
                 for (int d = lane_id; d < head_dim; d += WARP_SIZE) {

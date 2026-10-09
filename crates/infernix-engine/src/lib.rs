@@ -18,6 +18,7 @@ pub mod ollm;
 pub mod cpu_moe;
 #[cfg(feature = "cuda")]
 pub(crate) mod x8_cache;
+pub mod opusedge;
 pub mod iq_dequant;
 pub mod mla;
 pub mod distributed;

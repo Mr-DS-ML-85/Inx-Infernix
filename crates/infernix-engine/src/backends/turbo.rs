@@ -131,6 +131,8 @@ impl Backend for TurboBackend {
         // Tokenize prompt
         let prompt_ids = tokenizer.encode(&request.prompt, true)?;
         let prompt_tokens = prompt_ids.len();
+        // OpusEdge CAL: the integrity tier follows what the request is.
+        model.opusedge_set_prompt(&request.prompt);
 
         // Generation: pass the model's REAL stop-token set so we cut off at
         // `<|im_end|>` / `<|eot_id|>` / `<end_of_turn>` / `<|end|>` /
