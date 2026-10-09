@@ -569,6 +569,9 @@ engine_tunables!(KvArgs, "KV cache", {
     "opusedge-cal" => opusedge_cal = "INX_OE_CAL" : String => "OpusEdge Contextual Accuracy Locking tier: auto (classify the prompt) | code | reasoning | chat | summarize | off | <S_k number>.";
     "opusedge-primitives" => opusedge_primitives = "INX_OE_PRIMITIVES" : String => "Extra OpusEdge primitives, comma-separated: delta-ar (top-K Δ attention routing), eb-ar (entropy-buffered budget).";
     "opusedge-delta-ar-k" => opusedge_delta_ar_k = "INX_OE_DELTA_AR_K" : usize => "Delta-AR: history tokens each query attends to (default budget/2).";
+    "opusedge-layers" => opusedge_layers = "INX_OE_LAYERS" : String => "Layer-asymmetric eviction: how the budget is spread over depth. flat (default) | pyramid (more KV in lower layers, PyramidKV) | inverse (more in upper layers) | split (bottom third: 0.3x budget under recency; upper layers share the rest). Same total KV for every profile.";
+    "opusedge-oracle" => opusedge_oracle = "INX_OE_ORACLE" : String => "MTP lookahead oracle weight (models with an MTP/NextN head; heavy policy): the drafter's attention one position ahead is added to every layer's heavy-hitter score. 0 = off.";
+    "opusedge-ghost" => opusedge_ghost = "INX_OE_GHOST" : String => "Ghost tier: demote evicted tokens to int4 (keys per-channel, values per-token) instead of deleting them; capacity per layer = this multiple of the layer budget (0 = off). Needs the f16 KV cache.";
     "opusedge-decay" => opusedge_decay = "INX_OE_DECAY" : String => "Heavy policy: per-token decay of each position's attention mass (1.0 = H2O cumulative, e.g. 0.95 = exponential moving average / attention momentum).";
     "opusedge-snapshot" => opusedge_snapshot = "INX_OE_SNAPSHOT" : String => "OpusEdge Reasoning Snapshot: JSONL audit log of every eviction decision.";
 });
@@ -1702,7 +1705,8 @@ async fn main() -> Result<()> {
                 // REPL builds LlamaGpuModel itself, so it has to ask for the
                 // weights here or the flag silently does nothing.
                 let want_mtp = infernix_engine::mtp::mtp_requested();
-                if want_mtp {
+                gpu_model.opusedge_attach_oracle(&gguf);
+                if want_mtp && gpu_model.mtp.is_none() {
                     match gpu_model.load_mtp_from_gguf(&gguf) {
                         Ok(()) => {
                             eprintln!(
@@ -2698,6 +2702,9 @@ async fn main() -> Result<()> {
                 toks.truncate(n_tokens.max(2));
                 let n = toks.len();
                 let mut model = infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?;
+                // MTP lookahead oracle: the drafter must be resident and stepped.
+                model.opusedge_attach_oracle(&gguf);
+                let oracle = model.opusedge_oracle_wanted();
                 eprintln!("[ppl] {} tokens from {file}, scoring predictions {skip}..{}", n, n - 1);
                 let t0 = std::time::Instant::now();
                 let (mut nll_sum, mut cnt) = (0f64, 0usize);
@@ -2706,12 +2713,16 @@ async fn main() -> Result<()> {
                 for t in 0..n - 1 {
                     if t == 0 { model.embed_and_forward(toks[0], 0)?; }
                     else { model.embed_and_forward_decode(toks[t], t)?; }
-                    if t < skip { continue; }
+                    if t < skip {
+                        if oracle { model.opusedge_oracle_step(toks[t + 1], t)?; }
+                        continue;
+                    }
                     let lg = model.logits_host()?;
                     let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
                     let lse = mx + lg.iter().map(|&x| ((x as f64) - mx).exp()).sum::<f64>().ln();
                     let nll = lse - lg[toks[t + 1] as usize] as f64;
                     nll_sum += nll; cnt += 1;
+                    if oracle { model.opusedge_oracle_step(toks[t + 1], t)?; }
                     if protocol == "subset" {
                         // Reference EB-AR input: −p·ln p of the scored token.
                         let p = (-nll).exp();
