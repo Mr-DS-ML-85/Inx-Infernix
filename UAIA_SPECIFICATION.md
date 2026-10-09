@@ -238,9 +238,11 @@ Current conformance state:
 | Level | Status |
 |---|---|
 | UAIA-CORE | ✅ Conformant — Q4_K mmvq, flash_attn_decode, rope, rms_norm, llama arch |
-| UAIA-STD  | ⚠️ Partial — needs Gemma2 attention softcap; rest landed |
-| UAIA-FULL | ⚠️ Partial — Falcon-H1 ✅; MLA pending; continuous batching scheduler stub only |
-| UAIA-EXT  | ❌ Not started — multi-GPU/multimodal/AWQ pending |
+| UAIA-STD  | ⚠️ Partial — all required formats run on the GPU (Q5_K decoded in-kernel); llama, qwen2, qwen3, gemma2 (softcap + SWA), olmoe verified; mixtral routed but not verified end to end |
+| UAIA-FULL | ⚠️ Partial — Falcon-H1 ✅, prefix cache ✅ (radix, with recurrent checkpoints), SWA/softcap ✅; MLA, longrope, LoRA and continuous batching with preemption pending |
+| UAIA-EXT  | ❌ Not started — multi-GPU/multimodal/AWQ/GPTQ/FP8 pending |
+
+Status as of 2026-10-09; see `docs/FEATURE_GAP.md` §6 and `KNOWN_ISSUES.md`.
 
 The bench `inx bench` IS the conformance reporter. Its output, with
 `tok/s`, `% of DRAM ceiling`, and `[flags] live/accepted` lines, is the
@@ -258,7 +260,7 @@ Other inference engines can be described in UAIA terms:
 | vLLM | CUDA, ROCm | Triton, CUTLASS | broad (Hugging Face) | continuous batch | OpenAI-compat |
 | TensorRT-LLM | CUDA only | TensorRT engines | curated set | continuous batch | TRT-LLM-IS |
 | MLX | Metal only | mlx-c | curated set | minimal | minimal |
-| **inx** | CUDA (Vulkan/Metal/ROCm planned) | custom Rust+PTX | growing | n=2 spec decode | OpenAI-compat |
+| **inx** | CUDA (Vulkan/Metal/ROCm planned) | custom Rust+NVRTC, all GGML weight types | growing | single stream + MTP spec decode, radix prefix cache | OpenAI/Anthropic/Ollama-compat |
 
 Each row is a UAIA implementation today — they just don't have a shared name
 or trait surface. UAIA gives them one.

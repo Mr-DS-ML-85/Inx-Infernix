@@ -144,6 +144,10 @@ pub(crate) enum FfnFormat {
     /// IQ2_XS: 74-byte codebook blocks (ggml-common.h block_iq2_xs).
     IQ2_XS,
     F32,
+    /// Any other GGML block format, kept in its GGUF bytes and decoded inside
+    /// the kernel (`gemv_dq_f32`, `prefill_gemm_f16mma`). Also used for the
+    /// variants above that have no dedicated dense kernel.
+    Gq(infernix_tensor::ggml_quant::QFmt),
 }
 
 #[cfg(feature = "cuda")]
@@ -164,7 +168,13 @@ fn detect_ffn_format(gguf: &GgufReader, name: &str) -> FfnFormat {
         // which reported a misleading "format F32 not supported" for every
         // UD-Q2_K_XL / Q2_K_XL GGUF (IQ2_XS experts).
         Some(DType::IQ2_XS) => FfnFormat::IQ2_XS,
-        _ => FfnFormat::F32,
+        // F16/BF16 stay `F32` (load_quant widens them); every other block
+        // format is decoded in-kernel instead of being read as raw floats.
+        Some(d) => match infernix_tensor::ggml_quant::QFmt::from_dtype(d) {
+            Some(q) if q != infernix_tensor::ggml_quant::QFmt::F32 => FfnFormat::Gq(q),
+            _ => FfnFormat::F32,
+        },
+        None => FfnFormat::F32,
     }
 }
 
@@ -193,6 +203,8 @@ impl From<FfnFormat> for infernix_tensor::cuda::QuantFormat {
             FfnFormat::Q5_1 => Q::Q5_1,
             FfnFormat::IQ2_XS => Q::IQ2_XS,
             FfnFormat::F32 => Q::F32,
+            // No registry kernel takes these; Q8_K has none either.
+            FfnFormat::Gq(_) => Q::Q8_K,
         }
     }
 }
@@ -208,6 +220,80 @@ fn host_fmt(f: FfnFormat) -> Result<crate::cpu_moe::CpuQuantFormat> {
     }
 }
 
+/// Dense-weight format for `fmt`: formats without a dedicated dense GEMV are
+/// kept in their GGUF bytes and decoded in-kernel (`FfnFormat::Gq`).
+fn dense_fmt(fmt: FfnFormat) -> FfnFormat {
+    use infernix_tensor::ggml_quant::QFmt;
+    match fmt {
+        FfnFormat::Q5_K => FfnFormat::Gq(QFmt::Q5_K),
+        FfnFormat::Q2_K => FfnFormat::Gq(QFmt::Q2_K),
+        FfnFormat::Q3_K => FfnFormat::Gq(QFmt::Q3_K),
+        FfnFormat::Q4_0 => FfnFormat::Gq(QFmt::Q4_0),
+        FfnFormat::Q4_1 => FfnFormat::Gq(QFmt::Q4_1),
+        FfnFormat::Q5_1 => FfnFormat::Gq(QFmt::Q5_1),
+        FfnFormat::IQ2_XS => FfnFormat::Gq(QFmt::IQ2_XS),
+        f => f,
+    }
+}
+
+/// Compile the in-kernel decode GEMV once per context (load time).
+#[cfg(feature = "cuda")]
+fn ensure_gemv_dq(ctx: &CudaContextWrapper) -> Result<()> {
+    if ctx.get_module("gemv_dq").is_none() {
+        ctx.load_ptx("gemv_dq", &infernix_tensor::cuda::gemv_dq_source())
+            .map_err(InfernixError::BackendError)?;
+    }
+    Ok(())
+}
+
+/// Per-format tally of dense weights as loaded: GGUF type, how it runs, bytes.
+static LOAD_FORMATS: std::sync::Mutex<std::collections::BTreeMap<String, (usize, usize)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn record_load_format(raw: Option<infernix_core::DType>, fmt: FfnFormat, bytes: usize) {
+    let path = match fmt {
+        FfnFormat::Gq(_) => "in-kernel decode",
+        FfnFormat::F32 if !matches!(raw, Some(infernix_core::DType::F32)) => "widened to F32",
+        _ => "native kernel",
+    };
+    let key = format!("{:?} -> {path}", raw.unwrap_or(infernix_core::DType::F32));
+    let mut m = LOAD_FORMATS.lock().unwrap();
+    let e = m.entry(key).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += bytes;
+}
+
+/// One line per (GGUF type, path) since the last call, e.g.
+/// `IQ4_XS -> in-kernel decode: 123 tensors, 1480 MB`.
+pub(crate) fn take_load_format_report() -> Vec<String> {
+    std::mem::take(&mut *LOAD_FORMATS.lock().unwrap()).into_iter()
+        .map(|(k, (n, b))| format!("{k}: {n} tensors, {} MB", b >> 20)).collect()
+}
+
+/// Refuse a KV cache that cannot fit before allocating it, naming the numbers
+/// and the ways out. Without this an explicit `-c` past VRAM died inside the
+/// allocator as `kv_q4 alloc: GPU alloc failed` with no budget to adjust.
+#[cfg(feature = "cuda")]
+fn check_kv_fits(ctx: &CudaContextWrapper, alloc_positions: usize, bytes_per_pos: usize,
+                 kv_name: &str) -> Result<()> {
+    let need = alloc_positions.saturating_mul(bytes_per_pos);
+    let Ok((free, _)) = ctx.mem_get_info() else { return Ok(()) };
+    let slack = 256usize << 20;
+    if need + slack <= free { return Ok(()); }
+    let fit = free.saturating_sub(slack) / bytes_per_pos.max(1);
+    Err(InfernixError::ModelLoadError(format!(
+        "KV cache does not fit: {alloc_positions} positions x {bytes_per_pos} B ({kv_name}) = {:.2} GB, \
+         but only {:.2} GB of VRAM is free after the weights. Largest context that fits: ~{fit}. \
+         Lower -c, use a smaller --kv-type (int8 < k8v4 < int4), or shrink --n-hot-expert.",
+        need as f64 / 1e9, free as f64 / 1e9)))
+}
+
+/// f16 scales per (slot, kv head) in the INT4 KV cache; mirrors `KVQ4_G` in
+/// `KV_Q8_KERNEL` (32-value groups when head_dim allows, else one per head).
+fn kv_q4_groups(head_dim: usize) -> usize {
+    if head_dim % 32 == 0 { head_dim / 32 } else { 1 }
+}
+
 fn weights_per_block(fmt: FfnFormat) -> usize {
     match fmt {
         FfnFormat::Q4_K | FfnFormat::Q5_K | FfnFormat::Q6_K |
@@ -215,6 +301,7 @@ fn weights_per_block(fmt: FfnFormat) -> usize {
         FfnFormat::Q8_0 | FfnFormat::Q4_0 | FfnFormat::Q4_1 |
         FfnFormat::Q5_0 | FfnFormat::Q5_1 => 32,
         FfnFormat::F32 => 1,
+        FfnFormat::Gq(q) => q.block_weights(),
     }
 }
 
@@ -229,12 +316,13 @@ fn ffn_block_bytes(fmt: FfnFormat) -> usize {
         FfnFormat::Q2_K => 84,
         FfnFormat::Q3_K => 110,
         FfnFormat::Q8_0 => 34,
-        FfnFormat::Q4_0 => 20,
-        FfnFormat::Q4_1 => 24,
+        FfnFormat::Q4_0 => 18,
+        FfnFormat::Q4_1 => 20,
         FfnFormat::Q5_0 => 22,
         FfnFormat::Q5_1 => 24,
         FfnFormat::IQ2_XS => 74,
         FfnFormat::F32 => 4,
+        FfnFormat::Gq(q) => q.block_bytes(),
     }
 }
 
@@ -1943,6 +2031,10 @@ fn maybe_init_gpu_expert_cache<'a>(
     let (free, _total) = ctx.mem_get_info()
         .map_err(|e| InfernixError::BackendError(format!("gpuxpert vram query: {e}")))?;
     let budget = (budget_mb << 20).min((free as u64).saturating_sub(512 << 20));
+    if budget < budget_mb << 20 {
+        eprintln!("[gpuxpert{label}] expert pool clamped: asked {budget_mb} MB, {} MB fits \
+                   (free VRAM after weights and KV, minus 512 MB)", budget >> 20);
+    }
     let n_slots = (budget / bundle.max(1)) as usize;
     if n_slots < n_used {
         eprintln!("[gpuxpert{label}] OFF: {budget} B budget fits only {n_slots} slots < {n_used} needed");
@@ -2109,6 +2201,7 @@ fn prefill_gemm_fmt(fmt: FfnFormat) -> Option<i32> {
         FfnFormat::Q5_0 => 2,
         FfnFormat::Q4_K => 3,
         FfnFormat::Q6_K => 4,
+        FfnFormat::Gq(q) => q.code(),
         _ => return None,
     })
 }
@@ -2707,6 +2800,9 @@ pub struct LlamaGpuModel {
     /// with int8; values are packed two per byte, so the quant buffer is
     /// `kv_dim/2` bytes per slot. Mutually exclusive with `kv_q8`/`kv_f16`.
     kv_q4: bool,
+    /// K8V4 (`--kv-type k8v4`): with `kv_q4`, K is int8 (per-head scale, in the
+    /// `k_cache_q4` bytes) and only V is rotated int4.
+    kv_k8: bool,
     k_cache_q4: Vec<CudaSlice<u8>>,
     v_cache_q4: Vec<CudaSlice<u8>>,
     k_cache_q8: Vec<CudaSlice<i8>>,
@@ -2955,6 +3051,11 @@ pub(crate) fn dense_graph_blockers(
         {
             out.push("LongRoPE (long/short factors + attention factor) is not implemented".into());
         }
+    }
+    if gguf.get_usize(&key("num_loops")).map_or(false, |n| n > 1) {
+        out.push(format!(
+            "looped layers ({}.num_loops = {}: the block stack runs repeatedly, one KV per pass) \
+             are not implemented", arch, gguf.get_usize(&key("num_loops")).unwrap_or(1)));
     }
     match arch {
         "smollm3" | "exaone4" | "llama4" => out.push(
@@ -6359,7 +6460,8 @@ impl LlamaGpuModel {
             eprintln!("[kv] no-RoPE arch: KV f16 disabled — the f16 K store \
                 fuses RoPE and this arch does not rotate K");
         }
-        let kv_name = if kv_q4 { "int4" } else if kv_q8 { "int8" }
+        let kv_k8 = kv_q4 && env_on("INFERNIX_KV_K8V4");
+        let kv_name = if kv_k8 { "k8v4" } else if kv_q4 { "int4" } else if kv_q8 { "int8" }
                       else if kv_f16_planned { "f16" } else { "f32" };
         let kv_byte = if kv_f16_planned { 2usize } else { 4usize };
         // Bytes per position across all layers, K+V. Quant adds one f16 scale
@@ -6367,7 +6469,7 @@ impl LlamaGpuModel {
         // packed quants — the same formula the qwen35moe budget uses, so both
         // loaders auto-fit against what the kernel really consumes.
         let bytes_per_pos = if kv_q4 {
-            num_layers * (kv_dim + 4 * num_kv_heads)
+            num_layers * (if kv_k8 { kv_dim + kv_dim / 2 } else { kv_dim } + 4 * num_kv_heads * kv_q4_groups(head_dim))
         } else if kv_q8 {
             num_layers * (2 * kv_dim + 4 * num_kv_heads)
         } else {
@@ -6522,9 +6624,19 @@ impl LlamaGpuModel {
                 "[model-type] {} (dense_layers={} moe_layers={} ssm_layers={} deltanet_arch={})",
                 model_type, n_dense_layers, n_moe_layers, n_ssm_layers, is_deltanet_arch
             );
+            for line in take_load_format_report() { eprintln!("[weights] {line}"); }
         }
         // Any allocation / kernel-load below MUST use the specific counter,
         // NOT the arch name. Enforced by the checks that follow.
+
+        // The Q5_0 LM head lives in gemv_unified, which the format auto-detect
+        // only loads for natively-kernelled weight formats. Without it an
+        // all-IQ model fell back to the f16 head (2.9x the bytes per token).
+        if lm_head_q50_buf.is_some() && !ctx.has_module("gemv_unified") {
+            if let Err(e) = ctx.load_ptx("gemv_unified", infernix_tensor::cuda::GEMV_UNIFIED_KERNEL) {
+                eprintln!("[kernel] gemv_unified (Q5_0 LM head) failed to load: {e}");
+            }
+        }
 
         // ── Q4_K mmvq fast-path kernels: format-gated ──
         // `quantize_q8_1` and `gemv_q4k_mmvq` are only reachable via
@@ -6671,8 +6783,9 @@ impl LlamaGpuModel {
         // `kv_f16_planned = false` whenever Q8/Q4 is set.
         let kv_f16 = kv_f16_planned;
         let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4, num_layers);
+        check_kv_fits(&ctx, kv_alloc_len, bytes_per_pos, kv_name)?;
         let cache_per_layer = kv_alloc_len * kv_dim;
-        let scales_per_layer = kv_alloc_len * num_kv_heads;
+        let scales_per_layer = kv_alloc_len * num_kv_heads * if kv_q4 { kv_q4_groups(head_dim) } else { 1 };
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut v_cache: Vec<CudaSlice<f32>> = Vec::new();
         let mut k_cache_f16: Vec<CudaSlice<half::f16>> = Vec::new();
@@ -6722,7 +6835,7 @@ impl LlamaGpuModel {
                 } else {
                     if cache_per_layer % 2 != 0 { return Err(InfernixError::BackendError(
                         format!("int4 KV: kv_dim*max_seq_len must be even to pack (got {cache_per_layer})"))); }
-                    k_cache_q4.push(ctx.alloc_u8(cache_per_layer / 2)
+                    k_cache_q4.push(ctx.alloc_u8(if kv_k8 { cache_per_layer } else { cache_per_layer / 2 })
                         .map_err(|e| InfernixError::BackendError(format!("kv_q4 alloc: {e}")))?);
                     v_cache_q4.push(ctx.alloc_u8(cache_per_layer / 2)
                         .map_err(|e| InfernixError::BackendError(format!("kv_q4 alloc: {e}")))?);
@@ -6740,11 +6853,12 @@ impl LlamaGpuModel {
                     .map_err(|e| InfernixError::BackendError(format!("kv scale alloc: {e}")))?);
             }
             if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
-                eprintln!("[kv] {} KV cache enabled — {} MB across {} layers ({}× smaller than f32)",
+                // Measured from the real byte budget (scales included), not a nominal ratio.
+                eprintln!("[kv] {} KV cache enabled — {} MB across {} layers ({:.1}× smaller than f32)",
                     kv_name,
                     max_seq_len * bytes_per_pos / (1024*1024),
                     num_layers,
-                    if kv_q4 { "8" } else { "4" });
+                    (num_layers * kv_dim * 2 * 4) as f64 / bytes_per_pos.max(1) as f64);
             }
         } else if kv_f16 {
             // Load the f16 kernel modules upfront so the dispatch sites don't
@@ -6856,7 +6970,7 @@ impl LlamaGpuModel {
             oe: None,
             oe_batch_base: std::cell::Cell::new(None),
             rope_freq_factors,
-            kv_q8, kv_q4, k_cache_q4, v_cache_q4,
+            kv_q8, kv_q4, kv_k8, k_cache_q4, v_cache_q4,
             k_cache_q8, v_cache_q8,
             k_scale_q8, v_scale_q8,
             q8_1_act_buf,
@@ -7210,8 +7324,10 @@ impl LlamaGpuModel {
         // bytes per position = std layers x (K+V) x element size, plus, for
         // int8, one f16 scale per kv_head per side.
         let kv_q4 = std::env::var("INFERNIX_KV_Q4").as_deref() == Ok("1");
+        let kv_k8 = kv_q4 && std::env::var("INFERNIX_KV_K8V4").as_deref() == Ok("1");
         let bytes_per_pos = if kv_q4 {
-            n_std_layers.max(1) * (dims.kv_dim + 4 * dims.n_head_kv)
+            n_std_layers.max(1) * (if kv_k8 { dims.kv_dim + dims.kv_dim / 2 } else { dims.kv_dim }
+                + 4 * dims.n_head_kv * kv_q4_groups(dims.head_dim))
         } else if kv_q8 {
             n_std_layers.max(1) * (2 * dims.kv_dim + 4 * dims.n_head_kv)
         } else {
@@ -7357,8 +7473,10 @@ impl LlamaGpuModel {
         let conv_elems = dims.conv_dim * (dims.d_conv - 1);              // 8192*3
         let ssm_elems  = dims.head_k_dim * dims.head_k_dim * dims.n_v_heads; // 128*128*32
         let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4, n_layer_trunk);
+        check_kv_fits(&ctx, kv_alloc_len, bytes_per_pos,
+                      if kv_k8 { "k8v4" } else if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" })?;
         let kv_per_layer = kv_alloc_len * dims.kv_dim;
-        let kv_scales_per_layer = kv_alloc_len * dims.n_head_kv;
+        let kv_scales_per_layer = kv_alloc_len * dims.n_head_kv * if kv_q4 { kv_q4_groups(dims.head_dim) } else { 1 };
         let mut k_cache_q4: Vec<CudaSlice<u8>> = Vec::with_capacity(n_layer_trunk);
         let mut v_cache_q4: Vec<CudaSlice<u8>> = Vec::with_capacity(n_layer_trunk);
         let mut k_cache_q8: Vec<CudaSlice<i8>> = Vec::with_capacity(n_layer_trunk);
@@ -7387,7 +7505,8 @@ impl LlamaGpuModel {
                 v_scale_q8.push(ctx.alloc_f16(s_elems).map_err(InfernixError::BackendError)?);
                 // Two values per byte.
                 let q4_bytes = if kv_q4 && live { kv_per_layer / 2 } else { 1 };
-                k_cache_q4.push(ctx.alloc_u8(q4_bytes).map_err(InfernixError::BackendError)?);
+                let k_bytes = if kv_k8 && live { kv_per_layer } else { q4_bytes };
+                k_cache_q4.push(ctx.alloc_u8(k_bytes).map_err(InfernixError::BackendError)?);
                 v_cache_q4.push(ctx.alloc_u8(q4_bytes).map_err(InfernixError::BackendError)?);
             }
             if is_recr {
@@ -7467,7 +7586,7 @@ impl LlamaGpuModel {
             // beside a wrong name. `bytes_per_pos` is the same quantity the
             // auto-fit budget used, so the two lines can no longer disagree.
             let kv_mb   = (max_seq_len * bytes_per_pos) as f64 / 1e6;
-            let kv_name = if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" };
+            let kv_name = if kv_k8 { "k8v4" } else if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" };
             eprintln!("[{mtag}] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
                        routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={})",
                 n_layer_trunk, n_lin, n_std, host_bytes as f64 / 1e9, recur_mb, kv_mb,
@@ -7520,7 +7639,7 @@ impl LlamaGpuModel {
             // projections run on the int8/f16 GEMMs. Otherwise the dp4a
             // N-column kernels cap a sub-chunk at PREFILL_MAX_N.
             let gemm = ctx.has_module("prefill")
-                || ctx.load_ptx("prefill", infernix_tensor::cuda::PREFILL_KERNEL).is_ok();
+                || ctx.load_ptx("prefill", &infernix_tensor::cuda::prefill_kernel_source()).is_ok();
             let n = if gemm { PREFILL_GEMM_N } else { PREFILL_MAX_N };
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let hd_h2 = dims.head_dim * dims.n_head * 2;
@@ -7600,7 +7719,7 @@ impl LlamaGpuModel {
             oe_batch_base: std::cell::Cell::new(None),
             rope_freq_factors: None,
             kv_q8,
-            kv_q4, k_cache_q4, v_cache_q4,
+            kv_q4, kv_k8, k_cache_q4, v_cache_q4,
             k_cache_q8, v_cache_q8, k_scale_q8, v_scale_q8,
             q8_1_act_buf,
             pos_buf, argmax_out_buf, argmax_part_val, argmax_part_idx,
@@ -8887,8 +9006,8 @@ impl LlamaGpuModel {
                                     let ks = &mut (&mut (*ks8_ptr))[il];
                                     let vs = &mut (&mut (*vs8_ptr))[il];
                                     let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
-                                    self.gpu_store_cache_q4(kq, ks, &sc.s_k.as_view(), &pv)?;
-                                    self.gpu_store_cache_q4(vq, vs, &sc.s_v.as_view(), &pv)?;
+                                    self.gpu_store_cache_q4(kq, ks, &sc.s_k.as_view(), &pv, true)?;
+                                    self.gpu_store_cache_q4(vq, vs, &sc.s_v.as_view(), &pv, false)?;
                                     self.gpu_attn_decode_q4(&sc.s_q.as_view(), kq, ks, vq, vs,
                                         &mut sc.s_attn.as_view_mut(), &pv)?;
                                 } else if kv_q8 {
@@ -9699,8 +9818,8 @@ impl LlamaGpuModel {
                             let ks = &mut (&mut (*ks8_ptr))[il];
                             let vs = &mut (&mut (*vs8_ptr))[il];
                             let pv = (*(&self.pos_buf as *const CudaSlice<i32>)).as_view();
-                            self.gpu_store_cache_q4(kq, ks, &sc.s_k.as_view(), &pv)?;
-                            self.gpu_store_cache_q4(vq, vs, &sc.s_v.as_view(), &pv)?;
+                            self.gpu_store_cache_q4(kq, ks, &sc.s_k.as_view(), &pv, true)?;
+                            self.gpu_store_cache_q4(vq, vs, &sc.s_v.as_view(), &pv, false)?;
                             self.gpu_attn_decode_q4(&sc.s_q.as_view(), kq, ks, vq, vs,
                                 &mut sc.s_attn.as_view_mut(), &pv)?;
                         } else if kv_q8 {
@@ -10094,9 +10213,13 @@ impl LlamaGpuModel {
             let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
             return Ok((dev, rows, cols, 1, FfnFormat::F32));
         }
+        let fmt = dense_fmt(fmt);
         let wpb = weights_per_block(fmt);
         // blocks PER ROW, not total — kernel uses row_off = row * blocks * block_size
         let blocks = if wpb > 0 { cols / wpb } else { 1 };
+        record_load_format(raw_dtype, fmt, bytes.len());
+        #[cfg(feature = "cuda")]
+        if matches!(fmt, FfnFormat::Gq(_)) { ensure_gemv_dq(ctx)?; }
 
         // Check kernel compatibility.
         //
@@ -10111,7 +10234,8 @@ impl LlamaGpuModel {
             FfnFormat::Q8_0 => cols % 32 == 0,
             FfnFormat::Q5_0 => cols % 32 == 0,
             FfnFormat::F32 => true,
-            // Re-quantize at load via dequant_to_f32 → quantize_f32_to_q5_0.
+            FfnFormat::Gq(q) => cols % q.block_weights() == 0 && cols % 32 == 0,
+            // `dense_fmt` maps these to `Gq`.
             FfnFormat::Q5_K | FfnFormat::Q2_K | FfnFormat::Q3_K
             | FfnFormat::Q4_0 | FfnFormat::Q4_1 | FfnFormat::Q5_1
             | FfnFormat::IQ2_XS => false,
@@ -10152,7 +10276,7 @@ impl LlamaGpuModel {
         (CudaSlice<u8>, usize, usize, usize, FfnFormat),
         (CudaSlice<u8>, usize, usize, usize, FfnFormat),
     )> {
-        let fmt = detect_ffn_format(gguf, name);
+        let fmt = dense_fmt(detect_ffn_format(gguf, name));
         let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
         let (rows, cols) = if shape.len() >= 2 {
             (shape[1], shape[0])
@@ -10177,6 +10301,7 @@ impl LlamaGpuModel {
             FfnFormat::Q4_K | FfnFormat::Q6_K => cols % 256 == 0,
             FfnFormat::Q8_0 | FfnFormat::Q5_0 => cols % 32 == 0,
             FfnFormat::F32 => true,
+            FfnFormat::Gq(q) => cols % q.block_weights() == 0 && cols % 32 == 0,
             _ => false,
         };
 
@@ -10653,8 +10778,8 @@ impl LlamaGpuModel {
                         let vq = &mut (&mut (*v_cache_q4_ptr))[layer_idx];
                         let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
                         let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
-                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv)?;
-                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv, true)?;
+                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv, false)?;
                         self.gpu_attn_decode_q4(&q.as_view(), kq, ks, vq, vs,
                             &mut scratch.as_view_mut(), &pv)?;
                     } else {
@@ -11749,6 +11874,29 @@ impl LlamaGpuModel {
     // `num_blocks` is retained in the signature for symmetry with the loader
     // and the batched (n=2 / n=8) sibling kernels — the single-token gemv path
     // derives it from `cols` inside every dispatch below, so it's unused here.
+    /// `gemv_dq_f32`: `ncols` activation columns (`cols` floats apart; their
+    /// outputs `rows` apart) against a weight in any GGML block format.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gemv_dq(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                   rows: usize, cols: usize, q: infernix_tensor::ggml_quant::QFmt,
+                   ncols: usize, _reserved: usize, accumulate: bool) -> Result<()> {
+        ensure_gemv_dq(&self.ctx)?;
+        let module = self.ctx.get_module("gemv_dq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_dq not loaded".into()))?;
+        let fname = infernix_tensor::cuda::gemv_dq_kernel_name(q);
+        let func = module.load_function(&fname)
+            .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
+        let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1),
+                                 shared_mem_bytes: infernix_tensor::cuda::gemv_dq_smem_bytes(ncols, cols) };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(input).arg(data)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                .arg(&(ncols as i32)).arg(&(cols as i32)).arg(&(rows as i32)).arg(&(accumulate as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_dq_f32: {e}")))
+    }
+
     fn gpu_gemv(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                 rows: usize, cols: usize, _num_blocks: usize, fmt: FfnFormat) -> Result<()> {
         // mmvq fast-path — port of llama.cpp `mul_mat_vec_q<T, !fusion>`
@@ -11776,6 +11924,7 @@ impl LlamaGpuModel {
                 // Fallback to f32 GEMV (data was dequantized at load time)
                 return self.gpu_gemv_f32(input, data, output, rows, cols);
             },
+            FfnFormat::Gq(q) => return self.gpu_gemv_dq(input, data, output, rows, cols, q, 1, 0, false),
         };
 
         let blocks_per_row = cols / block_weights;
@@ -14191,7 +14340,9 @@ impl LlamaGpuModel {
         // as gemv_f16_v3, but dp4a over Q5_0 with a once-per-block activation
         // quantize. Falls through to the f16 kernels if unavailable.
         let q50_smem = (cols as u32) * 4 + (self.lm_head_blocks as u32) * 72;
-        if let Some(q50) = self.lm_head_q50.as_ref().filter(|_| q50_smem <= LM_SMEM_LIMIT) {
+        // INFERNIX_LMHEAD_F16: debug A/B of the f16 head against the Q5_0 one.
+        if let Some(q50) = self.lm_head_q50.as_ref().filter(|_| q50_smem <= LM_SMEM_LIMIT
+            && std::env::var("INFERNIX_LMHEAD_F16").is_err()) {
             if let Some(module) = self.ctx.get_module("gemv_unified") {
                 if let Ok(func) = module.load_function("gemv_q5_0_lmhead") {
                     let num_blocks = self.lm_head_blocks;            // cols/32
@@ -14691,12 +14842,14 @@ impl LlamaGpuModel {
         let scale = self.arch_variant.attention_scale_or_default(hd);
         let mma = hd % 16 == 0 && hd <= 128;
         let (name, qt) = if mma { ("prefill_flash_attn_mma_f16", 64) } else { ("prefill_flash_attn_f16", 16) };
+        let oe_g = self.oe_ghost_args();
         let f = pm.load_function(name).map_err(|e| InfernixError::BackendError(format!("{name}: {e}")))?;
         unsafe {
             self.ctx.stream.launch_builder(&f)
                 .arg(&mut b.zbuf).arg(&b.aq).arg(&*k_cache).arg(&*v_cache)
                 .arg(&b.pos).arg(bt).arg(&has_bt).arg(&bs)
                 .arg(&(n as i32)).arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale)
+                .arg(&oe_g[0]).arg(&oe_g[1]).arg(&oe_g[2]).arg(&oe_g[3])
                 .launch(LaunchConfig { grid_dim: (((n + qt - 1) / qt) as u32, nh as u32, 1),
                                        block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }.map_err(be("attention"))?;
@@ -15726,19 +15879,11 @@ impl LlamaGpuModel {
         f32::from_bits(f32_bits)
     }
 
+    /// IEEE f16 bits of `f` (round to nearest even). A hand-rolled version
+    /// here rebiased the exponent by 113 instead of 112, halving every Q5_0
+    /// LM-head scale and with it every logit.
     fn f32_to_f16_bytes(f: f32) -> [u8; 2] {
-        let bits = f.to_bits();
-        let sign = (bits >> 16) & 0x8000;
-        let exp = ((bits >> 23) & 0xFF) as i32;
-        let mant = bits & 0x7FFFFF;
-        let h: u16 = if exp < 113 {
-            (sign | ((mant | 0x800000) >> (113 - exp)) >> 13) as u16
-        } else if exp > 142 {
-            (sign | 0x7C00) as u16
-        } else {
-            (sign | ((exp - 113) as u32) << 10 | mant >> 13) as u16
-        };
-        h.to_le_bytes()
+        half::f16::from_f32(f).to_bits().to_le_bytes()
     }
 
     fn dequant_to_f32(data: &[u8], n: usize, fmt: FfnFormat) -> Vec<f32> {
@@ -15769,6 +15914,11 @@ impl LlamaGpuModel {
             }
         }
         match fmt {
+            FfnFormat::Gq(q) => {
+                let mut v = Vec::new();
+                infernix_tensor::ggml_quant::decode_into(q, data, n, &mut v);
+                out.extend_from_slice(&v);
+            }
             FfnFormat::IQ2_XS => {
                 let v = crate::iq_dequant::dequant_row_iq2_xs(data, n);
                 out.extend_from_slice(&v);
@@ -18039,7 +18189,7 @@ impl LlamaGpuModel {
     /// per byte, so the quant buffer is half the size again.
     #[cfg(feature = "cuda")]
     fn gpu_store_cache_q4(&self, quant: &mut CudaSlice<u8>, scale: &mut CudaSlice<half::f16>,
-                          src: &CudaView<'_, f32>, pos: &CudaView<'_, i32>) -> Result<()> {
+                          src: &CudaView<'_, f32>, pos: &CudaView<'_, i32>, is_k: bool) -> Result<()> {
         let module = self.ctx.get_module("kv_q8")
             .ok_or_else(|| InfernixError::BackendError("kv_q8 module not loaded".into()))?;
         let n_kv = self.spec.num_kv_heads;
@@ -18047,8 +18197,11 @@ impl LlamaGpuModel {
         let cfg = LaunchConfig {
             grid_dim: (n_kv as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0,
         };
+        // K8V4: the K side is int8 in the same byte buffer (store_to_cache_q8).
+        let (f_flat, f_paged) = if is_k && self.kv_k8 { ("store_to_cache_q8", "store_to_cache_q8_paged") }
+                                else { ("store_to_cache_q4", "store_to_cache_q4_paged") };
         if let Some(pk) = self.paged_kv.as_ref() {
-            let func = module.load_function("store_to_cache_q4_paged")
+            let func = module.load_function(f_paged)
                 .map_err(|e| InfernixError::BackendError(format!("store_to_cache_q4_paged: {e}")))?;
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
@@ -18059,8 +18212,8 @@ impl LlamaGpuModel {
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
                 format!("store_to_cache_q4_paged: {e}")));
         }
-        let func = module.load_function("store_to_cache_q4")
-            .map_err(|e| InfernixError::BackendError(format!("store_to_cache_q4: {e}")))?;
+        let func = module.load_function(f_flat)
+            .map_err(|e| InfernixError::BackendError(format!("{f_flat}: {e}")))?;
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(quant).arg(scale).arg(src).arg(pos)
@@ -18088,7 +18241,7 @@ impl LlamaGpuModel {
             block_dim: (256, 1, 1), shared_mem_bytes: smem,
         };
         if let Some(pk) = self.paged_kv.as_ref() {
-            let func = module.load_function("flash_attn_decode_q4kv_paged")
+            let func = module.load_function(if self.kv_k8 { "flash_attn_decode_k8v4_paged" } else { "flash_attn_decode_q4kv_paged" })
                 .map_err(|e| InfernixError::BackendError(
                     format!("flash_attn_decode_q4kv_paged: {e}")))?;
             return unsafe {
@@ -18103,7 +18256,7 @@ impl LlamaGpuModel {
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
                 format!("flash_attn_decode_q4kv_paged: {e}")));
         }
-        let func = module.load_function("flash_attn_decode_q4kv")
+        let func = module.load_function(if self.kv_k8 { "flash_attn_decode_k8v4" } else { "flash_attn_decode_q4kv" })
             .map_err(|e| InfernixError::BackendError(format!("flash_attn_decode_q4kv: {e}")))?;
         unsafe {
             self.ctx.stream.launch_builder(&func)
@@ -18492,8 +18645,8 @@ impl LlamaGpuModel {
                         let vq = &mut (&mut (*v_cache_q4_ptr))[layer_idx];
                         let ks = &mut (&mut (*k_scale_q8_ptr))[layer_idx];
                         let vs = &mut (&mut (*v_scale_q8_ptr))[layer_idx];
-                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv)?;
-                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv)?;
+                        self.gpu_store_cache_q4(kq, ks, &k.as_view(), &pv, true)?;
+                        self.gpu_store_cache_q4(vq, vs, &v.as_view(), &pv, false)?;
                         self.gpu_attn_decode_q4(&q.as_view(), kq, ks, vq, vs,
                             &mut scratch.as_view_mut(), &pv)?;
                     } else {
@@ -18855,6 +19008,8 @@ impl LlamaGpuModel {
                 let blocks_div = match fmt {
                     FfnFormat::Q4_K | FfnFormat::Q6_K => 256,
                     FfnFormat::Q5_0 | FfnFormat::Q8_0 => 32,
+                    // The tensor-core chunker decodes these in its GEMM.
+                    FfnFormat::Gq(_) if self.prefill_gemm_capable() => continue,
                     _ => return Some(format!("layer {li} {what}: no ncols kernel for {fmt:?}")),
                 };
                 if cols == 0 || cols % blocks_div != 0 {
@@ -19220,12 +19375,15 @@ impl LlamaGpuModel {
         let (name, q_tile) = if mma { ("prefill_flash_attn_mma_f16", 64) }
                              else { ("prefill_flash_attn_f16", 16) };
         let f = lf(name)?;
+        // This layer's int4 ghost tier (OpusEdge); null pointers when none.
+        let oe_g = self.oe_ghost_args();
         unsafe {
             self.ctx.stream.launch_builder(&f)
                 .arg(&mut pb.attn).arg(&pb.q).arg(&*k_cache).arg(&*v_cache)
                 .arg(&pb.pos).arg(bt).arg(&has_bt).arg(&bs)
                 .arg(&(n as i32)).arg(&(num_heads as i32)).arg(&(num_kv_heads as i32))
                 .arg(&(head_dim as i32)).arg(&scale)
+                .arg(&oe_g[0]).arg(&oe_g[1]).arg(&oe_g[2]).arg(&oe_g[3])
                 .launch(LaunchConfig { grid_dim: (((n + q_tile - 1) / q_tile) as u32, num_heads as u32, 1),
                                        block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }.map_err(err("attention"))?;
@@ -19237,7 +19395,7 @@ impl LlamaGpuModel {
         // Tensor-core path: needs sm_80+ (`mma.m16n8k16`). A failed compile on
         // an older part is not an error — prefill keeps the dp4a path.
         let gemm = self.prefill_gemm_capable() && (self.ctx.has_module("prefill") || {
-            match self.ctx.load_ptx("prefill", infernix_tensor::cuda::PREFILL_KERNEL) {
+            match self.ctx.load_ptx("prefill", &infernix_tensor::cuda::prefill_kernel_source()) {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!("tensor-core prefill unavailable ({e}); using dp4a N-column prefill");
@@ -22851,5 +23009,23 @@ mod rope_layout_tests {
         assert_eq!(RopeType::for_arch("gpt2"), Some(RopeType::None));
         assert_eq!(RopeType::for_arch("qwen35moe"), Some(RopeType::Multi));
         assert_eq!(RopeType::for_arch("not-an-arch"), None);
+    }
+}
+
+/// The Q5_0 LM head is built on the host; its blocks must decode (by the
+/// format's reference decoder) to the weights they encode, at full scale.
+#[cfg(all(test, feature = "cuda"))]
+mod lm_head_q5_0_tests {
+    use super::LlamaGpuModel;
+
+    #[test]
+    fn host_q5_0_encoder_round_trips_at_full_scale() {
+        let w: Vec<f32> = (0..32 * 64).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+        let q = LlamaGpuModel::quantize_f32_to_q5_0(&w);
+        let back = infernix_tensor::ggml_quant::decode(infernix_tensor::ggml_quant::QFmt::Q5_0, &q, w.len());
+        let (num, den): (f64, f64) = w.iter().zip(&back)
+            .map(|(&a, &b)| ((a - b) as f64 * (a - b) as f64, a as f64 * a as f64))
+            .fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+        assert!((num / den).sqrt() < 0.05, "relative RMS error {}", (num / den).sqrt());
     }
 }

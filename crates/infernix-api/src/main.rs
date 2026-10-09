@@ -199,7 +199,10 @@ struct ModelLoadArgs {
     /// When set, this is the single source of truth for the KV element type
     /// and overrides `--cache-type-k`. When absent, the KV type is derived
     /// from `--cache-type-k` (llama.cpp style), defaulting to `f16`.
-    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "int4"])]
+    /// `k8v4` keeps keys at int8 and stores values as Hadamard-rotated int4
+    /// (25% smaller than int8). Prefer it over `int4` for Qwen-family models,
+    /// whose keys carry outlier channels that 4-bit keys cannot hold.
+    #[arg(long = "kv-type", value_parser = ["f32", "f16", "int8", "k8v4", "int4"])]
     kv_type: Option<String>,
 
     /// Shorthand for `--kv-type int4`.
@@ -499,7 +502,7 @@ engine_tunables!(MtpFlags, "MTP / NextN drafter", {
     "mtp-selftest" => mtp_selftest = "INFERNIX_MTP_SELFTEST" : bool => "Assert the drafter reproduces the trunk argmax on a warm slot - the oracle that caught the stub-norm bug.";
     "mtp-headtop5" => mtp_headtop5 = "INFERNIX_MTP_HEADTOP5" : bool => "Log the drafter's top-5 logits (pulls the logit row to the host).";
     "mtp-reset" => mtp_reset = "INFERNIX_MTP_RESET" : bool => "Reset the drafter KV each round instead of truncating to the committed prefix. Debug switch for cache desync.";
-    "prefill-verify" => prefill_verify = "INFERNIX_PREFILL_VERIFY" : bool => "Use the batched path for prefill.";
+    "prefill-verify" => prefill_verify = "INFERNIX_PREFILL_VERIFY" : bool => "Debug: after a batched prefill, recompute the prompt per token (mmvq on and off) and print how far the final logits differ.";
 });
 
 engine_tunables!(MtpArgs, "MTP / NextN drafter", {
@@ -754,7 +757,8 @@ impl ModelLoadArgs {
         let effective_kv = self.effective_kv_type();
         if let Some(kv) = &self.kv_type {
             if let Some(mapped) = cache_type_to_kv(&self.cache_type_k) {
-                if mapped != *kv {
+                // Only when the user actually set --cache-type-k (default f16).
+                if mapped != *kv && !self.cache_type_k.eq_ignore_ascii_case("f16") {
                     eprintln!(
                         "[kv] note: --kv-type {kv} overrides --cache-type-k {} (would map to {mapped})",
                         self.cache_type_k
@@ -767,7 +771,7 @@ impl ModelLoadArgs {
                 cache_type_to_kv(&self.cache_type_k),
                 cache_type_to_kv(&self.cache_type_v),
             ) {
-                if k != v {
+                if k != v && !(k == "int8" && v == "int4") {
                     eprintln!(
                         "[kv] warning: --cache-type-k {} != --cache-type-v {} — one type is used for both sides; using {k}",
                         self.cache_type_k, self.cache_type_v
@@ -780,8 +784,9 @@ impl ModelLoadArgs {
         // of these vars as "quantization requested").
         std::env::remove_var("INFERNIX_KV_QUANT_K");
         std::env::remove_var("INFERNIX_KV_QUANT_V");
+        std::env::set_var("INFERNIX_KV_K8V4", if effective_kv == "k8v4" { "1" } else { "0" });
         match effective_kv.as_str() {
-            "int4" => {
+            "int4" | "k8v4" => {
                 std::env::set_var("INFERNIX_KV_Q4", "1");
                 std::env::set_var("INFERNIX_KV_Q8", "0");
                 std::env::set_var("INFERNIX_KV_F16", "0");
@@ -823,6 +828,11 @@ impl ModelLoadArgs {
         if self.kv_q4 { return "int4".into(); }
         if self.kv_q8 { return "int8".into(); }
         if self.kv_f16 { return "f16".into(); }
+        // llama.cpp's `-ctk q8_0 -ctv q4_0` is the K8V4 layout.
+        if cache_type_to_kv(&self.cache_type_k) == Some("int8")
+            && cache_type_to_kv(&self.cache_type_v) == Some("int4") {
+            return "k8v4".into();
+        }
         match cache_type_to_kv(&self.cache_type_k) {
             Some(kv) => kv.to_string(),
             None => {
@@ -843,6 +853,7 @@ impl ModelLoadArgs {
         let kv_desc = match kv_fmt.as_str() {
             "int8" => "kv-cache int8 (2x context, ~1% slower, lossy)",
             "int4" => "kv-cache int4 (4x context, MORE lossy than int8)",
+            "k8v4" => "kv-cache k8v4 (int8 K + rotated int4 V, ~2.5x context)",
             "f32" => "kv-cache f32",
             _ => "kv-cache f16",
         };
@@ -890,6 +901,30 @@ impl ModelLoadArgs {
 /// Map a llama.cpp `--cache-type-*` value to the engine's KV element type
 /// (`f32`, `f16`, `int8`, `int4`). Returns `None` for values the GPU
 /// dense path cannot allocate (q5_*, unknown strings).
+/// `--backend auto`: the GPU backend when this build has CUDA and a device is
+/// visible, else CPU. A serve that silently ran on the CPU was the main reason
+/// it was "much slower than the REPL", which always uses the GPU.
+fn resolve_backend(b: &str) -> String {
+    if b != "auto" { return b.to_string(); }
+    #[cfg(feature = "cuda")]
+    if infernix_tensor::cuda::is_cuda_available() { return "nvidia".into(); }
+    "cpu".into()
+}
+
+/// More REPL input is already here: buffered by us, or readable on stdin within
+/// a few milliseconds (the rest of a paste). Typed input never waits that short.
+fn repl_input_pending(r: &std::io::BufReader<std::io::Stdin>) -> bool {
+    if !r.buffer().is_empty() { return true; }
+    #[cfg(unix)]
+    {
+        let mut fds = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd for the process's stdin.
+        return unsafe { libc::poll(&mut fds, 1, 15) } > 0 && fds.revents & libc::POLLIN != 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 fn cache_type_to_kv(ct: &str) -> Option<&'static str> {
     match ct.to_lowercase().as_str() {
         "f32" => Some("f32"),
@@ -917,13 +952,19 @@ enum Commands {
         #[arg(short, long)]
         model: Option<String>,
 
+        /// Model as a positional argument, like `inx run <MODEL>` and
+        /// `vllm serve <MODEL>`. Same as `--model`.
+        #[arg(value_name = "MODEL", conflicts_with = "model")]
+        model_pos: Option<String>,
+
         /// Tokenizer file path (tokenizer.json).
         /// Long-only: `-t` is llama.cpp `--threads` (RuntimeArgs).
         #[arg(long)]
         tokenizer: Option<String>,
 
-        /// Backend: cpu, nvidia, openvino, distributed.
-        #[arg(long, default_value = "cpu")]
+        /// Backend: auto (GPU when CUDA is built in and a device is present,
+        /// as `inx run` does), cpu, nvidia, openvino, distributed.
+        #[arg(long, default_value = "auto")]
         backend: String,
 
         /// API key required in `Authorization: Bearer <key>`. [--api-key]
@@ -1219,7 +1260,9 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Logs go to stderr: stdout carries generated text (`inx run -p .. > out`).
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::from_default_env().add_directive("infernix=info".parse()?))
         .init();
 
@@ -1264,6 +1307,7 @@ async fn main() -> Result<()> {
             host,
             port,
             model,
+            model_pos,
             tokenizer,
             backend,
             api_key,
@@ -1301,7 +1345,8 @@ async fn main() -> Result<()> {
             };
             config.server.host = host;
             config.server.port = port;
-            config.backend.default = backend;
+            config.backend.default = resolve_backend(&backend);
+            let model = model.or(model_pos);
 
             let mut engine = InfernixEngine::new(config);
 
@@ -1672,7 +1717,7 @@ async fn main() -> Result<()> {
                 // always waited on stdin.
                 use std::io::{self, BufRead, Write};
 
-                let stdin = io::stdin();
+                let mut stdin = io::BufReader::with_capacity(1 << 16, io::stdin());
                 let mut stdout = io::stdout();
                 let mut history: Vec<infernix_core::ChatMessage> = Vec::new();
                 // One-shot per session: the MTP-disabled warning must not repeat
@@ -1719,7 +1764,7 @@ async fn main() -> Result<()> {
                         // session. Pressing Enter on a bare prompt used to break
                         // the loop, so the REPL looked like it shut itself off
                         // mid-conversation.
-                        let n = match stdin.lock().read_line(&mut line) {
+                        let n = match stdin.read_line(&mut line) {
                             Ok(n) => n,
                             // A read error is not a reason to hang or to spin;
                             // treat it like EOF and end the session.
@@ -1727,6 +1772,25 @@ async fn main() -> Result<()> {
                         };
                         if n == 0 {
                             break;   // EOF (Ctrl-D / closed pipe)
+                        }
+                        // A pasted block arrives as many lines at once; read_line
+                        // returned only the first, and every other line used to
+                        // become its own turn (the model then answered each one,
+                        // which looked like a hang). Take what is already pending.
+                        // `"""` ... `"""` (Ollama style) delimits a block explicitly.
+                        if line.trim() == "\"\"\"" {
+                            line.clear();
+                            loop {
+                                let mut l = String::new();
+                                match stdin.read_line(&mut l) { Ok(0) | Err(_) => break, Ok(_) => {} }
+                                if l.trim() == "\"\"\"" { break; }
+                                line.push_str(&l);
+                            }
+                        } else {
+                            while repl_input_pending(&stdin) {
+                                let mut l = String::new();
+                                match stdin.read_line(&mut l) { Ok(0) | Err(_) => break, Ok(_) => line.push_str(&l) }
+                            }
                         }
                         if line.trim().is_empty() {
                             continue;

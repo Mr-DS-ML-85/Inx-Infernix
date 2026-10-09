@@ -16,6 +16,8 @@ name = "inx"
 path = "src/main.rs"
 
 [dependencies]
+# poll(2) on stdin: a multi-line paste arrives as one REPL turn.
+libc = "0.2"
 # UAIA public ABI — `inx` is the reference implementation of this spec.
 # The CLI's `conformance` subcommand serializes its bench output as a
 # ConformanceReport from this crate.

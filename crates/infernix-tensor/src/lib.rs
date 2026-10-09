@@ -4,6 +4,8 @@ pub mod cpu;
 pub mod ops;
 pub mod nn_ops;
 pub mod quant;
+pub mod ggml_grids;
+pub mod ggml_quant;
 pub mod dtype;
 pub mod storage;
 

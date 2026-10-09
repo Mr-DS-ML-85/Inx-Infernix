@@ -1,0 +1,173 @@
+//! GPU decode of every GGML weight type, checked against the CPU decoder
+//! (`ggml_quant::decode`, itself pinned to gguf-py by its unit test).
+//!
+//! Covers both consumers of `gq_deq32`: the decode-in-kernel GEMV
+//! (`gemv_dq_f32`, f32 math, tight tolerance) and the tensor-core prefill GEMM
+//! (`prefill_gemm_f16mma`, f16 operands, loose tolerance).
+
+#![cfg(feature = "cuda")]
+
+use cudarc::driver::{LaunchConfig, PushKernelArg};
+use infernix_tensor::cuda::{gemv_dq_kernel_name, gemv_dq_smem_bytes, gemv_dq_source, is_cuda_available, prefill_kernel_source, CudaContextWrapper};
+use infernix_tensor::ggml_quant::{decode, QFmt};
+
+struct Rec { fmt: QFmt, n: usize, data: Vec<u8> }
+
+fn records() -> Vec<Rec> {
+    let buf = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ggml_decode_ref.bin"))
+        .expect("fixture (scripts/ggml_decode_ref.py)");
+    let mut o = 0;
+    let mut out = Vec::new();
+    let rd = |o: &mut usize| { let v = u32::from_le_bytes(buf[*o..*o + 4].try_into().unwrap()); *o += 4; v as usize };
+    while o < buf.len() {
+        let t = rd(&mut o) as u32; let n = rd(&mut o); let nb = rd(&mut o);
+        out.push(Rec { fmt: QFmt::from_ggml_type(t).unwrap(), n, data: buf[o..o + nb].to_vec() });
+        o += nb + 4 * n;
+    }
+    out
+}
+
+fn lcg(seed: &mut u64) -> f32 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+}
+
+#[test]
+fn gemv_dq_and_prefill_match_cpu_decoder() {
+    if !is_cuda_available() { eprintln!("skip: no CUDA"); return; }
+    let ctx = CudaContextWrapper::new(0).expect("cuda ctx");
+    ctx.load_ptx("gemv_dq_test", &gemv_dq_source()).expect("compile gemv_dq");
+    ctx.load_ptx("prefill_test", &prefill_kernel_source()).expect("compile prefill");
+    let m_dq = ctx.get_module("gemv_dq_test").unwrap();
+    let pre = ctx.get_module("prefill_test").unwrap().load_function("prefill_gemm_f16mma").unwrap();
+    let ncols = 3usize;
+    let mut seed = 7u64;
+    let recs = records();
+    assert_eq!(recs.len(), 25);
+    for r in recs {
+        let cols = if r.n % 256 == 0 && 256 % r.fmt.block_weights() == 0 { 256 } else { r.fmt.block_weights() };
+        let rows = r.n / cols;
+        let row_bytes = r.fmt.row_bytes(cols);
+        assert_eq!(row_bytes * rows, r.data.len(), "{:?}", r.fmt);
+        let w = decode(r.fmt, &r.data, r.n);
+        let x: Vec<f32> = (0..ncols * cols).map(|_| lcg(&mut seed)).collect();
+        let mut want = vec![0f64; ncols * rows];
+        let mut scale = vec![0f64; ncols * rows];
+        for c in 0..ncols { for i in 0..rows { for k in 0..cols {
+            let p = w[i * cols + k] as f64 * x[c * cols + k] as f64;
+            want[c * rows + i] += p; scale[c * rows + i] += p.abs();
+        } } }
+
+        let dw = ctx.host_to_device_u8(&r.data).unwrap();
+        let dx = ctx.host_to_device(&x).unwrap();
+        let mut dy = ctx.alloc_f32(ncols * rows).unwrap();
+        let code = r.fmt.code();
+        // Both x paths: staged in shared memory, and read from global.
+        for smem in [gemv_dq_smem_bytes(ncols, cols), 0] {
+            let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+            unsafe {
+                ctx.stream.launch_builder(&m_dq.load_function(&gemv_dq_kernel_name(r.fmt)).unwrap()).arg(&mut dy).arg(&dx).arg(&dw)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(row_bytes as i32))
+                    .arg(&(ncols as i32)).arg(&(cols as i32)).arg(&(rows as i32)).arg(&0i32)
+                    .launch(cfg).unwrap();
+            }
+            let got = ctx.device_to_host(&dy).unwrap();
+            for i in 0..ncols * rows {
+                let err = (got[i] as f64 - want[i]).abs();
+                assert!(err <= 2e-3 * scale[i] + 1e-6, "gemv_dq {:?} smem={smem} out {i}: got {} want {}", r.fmt, got[i], want[i]);
+            }
+        }
+
+        let mut dy2 = ctx.alloc_f32(ncols * rows).unwrap();
+        let cfg2 = LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, ((ncols + 63) / 64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            ctx.stream.launch_builder(&pre).arg(&mut dy2).arg(&dx).arg(&dw)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(ncols as i32))
+                .arg(&(row_bytes as i32)).arg(&code).arg(&(rows as i32)).arg(&0i32)
+                .launch(cfg2).unwrap();
+        }
+        let got2 = ctx.device_to_host(&dy2).unwrap();
+        for i in 0..ncols * rows {
+            let err = (got2[i] as f64 - want[i]).abs();
+            assert!(err <= 2e-3 * scale[i] + 1e-4, "prefill {:?} out {i}: got {} want {}", r.fmt, got2[i], want[i]);
+        }
+        eprintln!("{:?}: rows={rows} cols={cols} ok", r.fmt);
+    }
+}
+
+/// Production-sized rows (many 32-groups per lane) for the 32-weight formats.
+#[test]
+fn gemv_dq_wide_rows() {
+    if !is_cuda_available() { eprintln!("skip: no CUDA"); return; }
+    let ctx = CudaContextWrapper::new(0).expect("cuda ctx");
+    ctx.load_ptx("gemv_dq_wide", &gemv_dq_source()).expect("compile gemv_dq");
+    let m_dq = ctx.get_module("gemv_dq_wide").unwrap();
+    let mut seed = 99u64;
+    for fmt in [QFmt::Q4_0, QFmt::IQ4_NL, QFmt::MXFP4, QFmt::IQ4_XS] {
+        let (rows, cols) = (64usize, 4864usize);
+        let rb = fmt.row_bytes(cols);
+        let mut data: Vec<u8> = (0..rows * rb).map(|_| ((lcg(&mut seed) + 1.0) * 127.9) as u8).collect();
+        let bb = fmt.block_bytes();
+        for blk in data.chunks_exact_mut(bb) {
+            match fmt {
+                QFmt::MXFP4 => blk[0] = 120 + (blk[0] % 16),
+                _ => blk[..2].copy_from_slice(&half::f16::from_f32(lcg(&mut seed) * 0.05).to_bits().to_le_bytes()),
+            }
+        }
+        let w = decode(fmt, &data, rows * cols);
+        let x: Vec<f32> = (0..cols).map(|_| lcg(&mut seed)).collect();
+        let dw = ctx.host_to_device_u8(&data).unwrap();
+        let dx = ctx.host_to_device(&x).unwrap();
+        for smem in [gemv_dq_smem_bytes(1, cols), 0] {
+            let mut dy = ctx.alloc_f32(rows).unwrap();
+            let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+            unsafe {
+                ctx.stream.launch_builder(&m_dq.load_function(&gemv_dq_kernel_name(fmt)).unwrap()).arg(&mut dy).arg(&dx).arg(&dw)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(rb as i32))
+                    .arg(&1i32).arg(&(cols as i32)).arg(&(rows as i32)).arg(&0i32)
+                    .launch(cfg).unwrap();
+            }
+            let got = ctx.device_to_host(&dy).unwrap();
+            for i in 0..rows {
+                let (mut want, mut sc) = (0f64, 0f64);
+                for k in 0..cols { let p = w[i * cols + k] as f64 * x[k] as f64; want += p; sc += p.abs(); }
+                assert!((got[i] as f64 - want).abs() <= 2e-3 * sc + 1e-6,
+                        "{fmt:?} smem={smem} row {i}: got {} want {want}", got[i]);
+            }
+        }
+        eprintln!("{fmt:?} wide ok");
+    }
+}
+
+/// Effective weight bandwidth of `gemv_dq_f32` per format on an FFN-sized
+/// matrix. Informational: `cargo test ... gemv_dq_bandwidth -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn gemv_dq_bandwidth() {
+    if !is_cuda_available() { return; }
+    let ctx = CudaContextWrapper::new(0).expect("cuda ctx");
+    ctx.load_ptx("gemv_dq_bw", &gemv_dq_source()).unwrap();
+    let m_dq = ctx.get_module("gemv_dq_bw").unwrap();
+    let (rows, cols) = (10752usize, 3072usize);
+    let x = ctx.host_to_device(&vec![0.5f32; cols]).unwrap();
+    for fmt in [QFmt::Q8_0, QFmt::Q4_K, QFmt::Q6_K, QFmt::Q4_0, QFmt::IQ4_XS, QFmt::IQ4_NL, QFmt::IQ3_S, QFmt::IQ2_XS, QFmt::Q2_K, QFmt::MXFP4] {
+        let rb = fmt.row_bytes(cols);
+        let w = ctx.host_to_device_u8(&vec![0x11u8; rows * rb]).unwrap();
+        let mut y = ctx.alloc_f32(rows).unwrap();
+        let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: gemv_dq_smem_bytes(1, cols) };
+        let gemv = m_dq.load_function(&gemv_dq_kernel_name(fmt)).unwrap();
+        let run = |y: &mut cudarc::driver::CudaSlice<f32>| unsafe {
+            ctx.stream.launch_builder(&gemv).arg(y).arg(&x).arg(&w)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(rb as i32))
+                .arg(&1i32).arg(&(cols as i32)).arg(&(rows as i32)).arg(&0i32).launch(cfg).unwrap();
+        };
+        for _ in 0..5 { run(&mut y); }
+        ctx.sync().unwrap();
+        let t = std::time::Instant::now();
+        let iters = 50;
+        for _ in 0..iters { run(&mut y); }
+        ctx.sync().unwrap();
+        let s = t.elapsed().as_secs_f64() / iters as f64;
+        eprintln!("{fmt:?}: {:.1} us, {:.0} GB/s of weights", s * 1e6, (rows * rb) as f64 / s / 1e9);
+    }
+}

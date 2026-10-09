@@ -8,6 +8,8 @@ infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
 tokenizers = { workspace = true }
 memmap2 = { workspace = true }
+# posix_fadvise: drop a tensor's page-cache pages after a --no-mmap copy.
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
