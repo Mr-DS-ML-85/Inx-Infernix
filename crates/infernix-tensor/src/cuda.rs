@@ -5093,10 +5093,17 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
-    const float scale
+    const float scale,
+    float* __restrict__ score_buf,
+    float* __restrict__ mass_acc
 ) {
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
+    // OpusEdge attention mass (heavy-hitter signal): when `mass_acc` is set,
+    // each position's softmax probability is added to mass_acc[pos], summed
+    // over heads and layers. `score_buf` holds this head's raw logits between
+    // the two passes. Only the paged entry point passes them.
+    const int oe_max_len = max_blocks_per_seq * block_size;
     const int head_idx  = bh % num_heads;
     // Per-sequence length. Batched decode runs S sequences at DIFFERENT
     // positions in one launch, so the length has to be read per sequence — a
@@ -5199,6 +5206,8 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
             }
             s_j = acc * scale;
         }
+        if (mass_acc != nullptr && my_j < kv_len)
+            score_buf[(size_t)bh * oe_max_len + my_j] = s_j;
 
         // One online-softmax step for all 32 positions at once.
         float bmax = s_j;
@@ -5295,6 +5304,13 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
             num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
         out[out_base + d] = num * inv;
     }
+    if (mass_acc != nullptr) {
+        for (int j = tid; j < kv_len; j += NUM_THREADS) {
+            const float s = score_buf[(size_t)bh * oe_max_len + j];
+            if (s > -1e29f)
+                atomicAdd(&mass_acc[(size_t)batch_idx * oe_max_len + j], expf(s - gm) * inv);
+        }
+    }
 }
 
 // Contiguous entry point. Signature unchanged, so every existing call site is
@@ -5311,7 +5327,7 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
     const float scale
 ) {
     flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0, 0,
-                            num_heads, num_kv_heads, head_dim, scale);
+                            num_heads, num_kv_heads, head_dim, scale, nullptr, nullptr);
 }
 
 // PagedAttention entry point (vLLM). `k_pool`/`v_pool` are the block pool;
@@ -5328,11 +5344,13 @@ extern "C" __global__ void flash_attn_decode_paged_f16kv(
     const int num_heads,
     const int num_kv_heads,
     const int head_dim,
-    const float scale
+    const float scale,
+    float* __restrict__ score_buf,
+    float* __restrict__ mass_acc
 ) {
     flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table,
                             block_size, max_blocks_per_seq,
-                            num_heads, num_kv_heads, head_dim, scale);
+                            num_heads, num_kv_heads, head_dim, scale, score_buf, mass_acc);
 }
 "#;
 
@@ -7990,17 +8008,16 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1_act(
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm_x, dm_y, d8);
 }
 
-extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
+template <int NC>
+__device__ __forceinline__ void gemv_q4k_mmvq_ncols_f32_body(
     const char*  __restrict__ vx,
     const char*  __restrict__ vy,
     unsigned long long act_stride_bytes,
     float*       __restrict__ dst,
     int          rows,
-    int          num_blocks,
-    int          ncols
+    int          num_blocks
 ) {
     const int row0 = blockIdx.x;
-    if (row0 >= rows) return;
 
     const int tid = 32 * threadIdx.y + threadIdx.x;
     constexpr int blocks_per_iter = 4;
@@ -8009,9 +8026,9 @@ extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
 
     const char* vx_row = vx + (long long)row0 * num_blocks * 144;
 
-    float tmp[MMVQ_MAX_NCOLS];
+    float tmp[NC];
     #pragma unroll
-    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] = 0.0f;
+    for (int c = 0; c < NC; ++c) tmp[c] = 0.0f;
 
     for (int kbx = kbx_init; kbx < num_blocks; kbx += blocks_per_iter) {
         const int kby = kbx * 8;
@@ -8038,7 +8055,7 @@ extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
         const float dm_y = f16_to_f32_mmvq(dm[1]);
 
         // ---- accumulate against each activation column ----
-        for (int c = 0; c < ncols; ++c) {
+        for (int c = 0; c < NC; ++c) {
             const char* vy_col = vy + (long long)c * act_stride_bytes
                                     + (long long)kby * 36;
             tmp[c] += vec_dot_q4_K_q8_1_act(v, sc, m, dm_x, dm_y,
@@ -8047,24 +8064,50 @@ extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
     }
 
     // 2-warp reduce → warp 0 → lane 0 writes all columns for this row.
-    __shared__ float sm[MMVQ_MAX_NCOLS][32];
+    __shared__ float sm[NC][32];
     if (threadIdx.y > 0) {
         #pragma unroll
-        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) sm[c][threadIdx.x] = tmp[c];
+        for (int c = 0; c < NC; ++c) sm[c][threadIdx.x] = tmp[c];
     }
     __syncthreads();
     if (threadIdx.y > 0) return;
     #pragma unroll
-    for (int c = 0; c < MMVQ_MAX_NCOLS; ++c) tmp[c] += sm[c][threadIdx.x];
+    for (int c = 0; c < NC; ++c) tmp[c] += sm[c][threadIdx.x];
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         #pragma unroll
-        for (int c = 0; c < MMVQ_MAX_NCOLS; ++c)
+        for (int c = 0; c < NC; ++c)
             tmp[c] += __shfl_down_sync(0xffffffff, tmp[c], o);
     }
     if (threadIdx.x == 0) {
-        for (int c = 0; c < ncols; ++c)
+        for (int c = 0; c < NC; ++c)
             dst[(long long)c * rows + row0] = tmp[c];
+    }
+}
+
+// Column count as a template constant: a runtime `ncols` loop indexing
+// tmp[] forced the accumulators into local memory (measured: 2 columns
+// cost 1.8x one column instead of ~1.1x).
+extern "C" __global__ void gemv_q4k_mmvq_ncols_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    unsigned long long act_stride_bytes,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks,
+    int ncols
+) {
+    if ((int)blockIdx.x >= rows) return;
+    switch (ncols) {
+    case 1: gemv_q4k_mmvq_ncols_f32_body<1>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 2: gemv_q4k_mmvq_ncols_f32_body<2>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 3: gemv_q4k_mmvq_ncols_f32_body<3>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 4: gemv_q4k_mmvq_ncols_f32_body<4>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 5: gemv_q4k_mmvq_ncols_f32_body<5>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 6: gemv_q4k_mmvq_ncols_f32_body<6>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 7: gemv_q4k_mmvq_ncols_f32_body<7>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 8: gemv_q4k_mmvq_ncols_f32_body<8>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    default: break;
     }
 }
 
@@ -8399,43 +8442,72 @@ extern "C" __global__ void gemv_q8_0_mmvq_ncols_f32(
         for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
 }
 
-extern "C" __global__ void gemv_q6k_mmvq_ncols_f32(
-    const char* __restrict__ vx, const char* __restrict__ vy,
-    unsigned long long act_stride_bytes, float* __restrict__ dst,
-    int rows, int num_blocks, int ncols
+template <int NC>
+__device__ __forceinline__ void gemv_q6k_mmvq_ncols_f32_body(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    unsigned long long act_stride_bytes,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks
 ) {
     const int row0 = blockIdx.x;
-    if (row0 >= rows) return;
     const int tid = 32*threadIdx.y + threadIdx.x;
     constexpr int blocks_per_iter = 2;
     const int kbx_init = tid/32;
     const int kqs = tid%32;
     const char* vx_row = vx + (long long)row0*num_blocks*210;
-    float tmp[MMVQ_MAX_NCOLS];
+    float tmp[NC];
     #pragma unroll
-    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]=0.0f;
+    for (int c=0;c<NC;++c) tmp[c]=0.0f;
     for (int kbx=kbx_init; kbx<num_blocks; kbx+=blocks_per_iter) {
         const int kby = kbx*8;
-        for (int c=0;c<ncols;++c) {
+        for (int c=0;c<NC;++c) {
             const char* vy_col = vy + (long long)c*act_stride_bytes + (long long)kby*36;
             tmp[c] += vec_dot_q6_K_q8_1_lane(vx_row, kbx, vy_col, kqs);
         }
     }
-    __shared__ float sm[1][MMVQ_MAX_NCOLS][32];
+    __shared__ float sm[1][NC][32];
     if (threadIdx.y > 0) {
         #pragma unroll
-        for (int c=0;c<MMVQ_MAX_NCOLS;++c) sm[0][c][threadIdx.x]=tmp[c];
+        for (int c=0;c<NC;++c) sm[0][c][threadIdx.x]=tmp[c];
     }
     __syncthreads();
     if (threadIdx.y > 0) return;
     #pragma unroll
-    for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=sm[0][c][threadIdx.x];
+    for (int c=0;c<NC;++c) tmp[c]+=sm[0][c][threadIdx.x];
     #pragma unroll
     for (int o=16;o>0;o>>=1)
         #pragma unroll
-        for (int c=0;c<MMVQ_MAX_NCOLS;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
+        for (int c=0;c<NC;++c) tmp[c]+=__shfl_down_sync(0xffffffff,tmp[c],o);
     if (threadIdx.x==0)
-        for (int c=0;c<ncols;++c) dst[(long long)c*rows+row0]=tmp[c];
+        for (int c=0;c<NC;++c) dst[(long long)c*rows+row0]=tmp[c];
+}
+
+// Column count as a template constant: a runtime `ncols` loop indexing
+// tmp[] forced the accumulators into local memory (measured: 2 columns
+// cost 1.8x one column instead of ~1.1x).
+extern "C" __global__ void gemv_q6k_mmvq_ncols_f32(
+    const char*  __restrict__ vx,
+    const char*  __restrict__ vy,
+    unsigned long long act_stride_bytes,
+    float*       __restrict__ dst,
+    int          rows,
+    int          num_blocks,
+    int ncols
+) {
+    if ((int)blockIdx.x >= rows) return;
+    switch (ncols) {
+    case 1: gemv_q6k_mmvq_ncols_f32_body<1>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 2: gemv_q6k_mmvq_ncols_f32_body<2>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 3: gemv_q6k_mmvq_ncols_f32_body<3>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 4: gemv_q6k_mmvq_ncols_f32_body<4>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 5: gemv_q6k_mmvq_ncols_f32_body<5>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 6: gemv_q6k_mmvq_ncols_f32_body<6>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 7: gemv_q6k_mmvq_ncols_f32_body<7>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    case 8: gemv_q6k_mmvq_ncols_f32_body<8>(vx, vy, act_stride_bytes, dst, rows, num_blocks); break;
+    default: break;
+    }
 }
 
 // ─── Decode MoE: all routed experts of a layer per launch ───────────────
