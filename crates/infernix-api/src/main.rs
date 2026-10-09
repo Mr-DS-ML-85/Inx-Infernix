@@ -510,6 +510,7 @@ impl ExpertTune {
     }
 }
 engine_tunables!(MtpFlags, "MTP / NextN drafter", {
+    "mtp-shared" => mtp_shared = "INX_MTP_SHARED" : bool => "Shared GPU/CPU MTP: implies --spec-type draft-mtp, --mtp-gpu and --defer-misses. GPU drafts and verifies the anchor column plus every VRAM-resident expert; the CPU computes the draft columns' expert misses from RAM concurrently (no speculative PCIe promotion) and does the acceptance bookkeeping.";
     "mtp-gpu" => mtp_gpu = "INFERNIX_MTP_GPU" : bool => "Run the drafter on the GPU: draft 25 ms -> 2 ms. Same graph, same weights, dims derived from the GGUF.";
     "mtp-verify" => mtp_verify = "INFERNIX_MTP_VERIFY" : bool => "Verify drafts against the trunk (on = correct, off = draft and hope).";
     "mtp-selftest" => mtp_selftest = "INFERNIX_MTP_SELFTEST" : bool => "Assert the drafter reproduces the trunk argmax on a warm slot - the oracle that caught the stub-norm bug.";
@@ -531,7 +532,16 @@ pub(crate) struct MtpTune {
     pub mtpargs: MtpArgs,
 }
 impl MtpTune {
-    fn apply_env(&self) { self.mtpflags.apply_env(); self.mtpargs.apply_env(); }
+    fn apply_env(&self) {
+        self.mtpflags.apply_env();
+        self.mtpargs.apply_env();
+        // Shared MTP keeps cache misses on the host for every column (measured
+        // 53.0 vs 49.0 tok/s on a 35B MoE without it), unless the user set
+        // --defer-misses explicitly.
+        if self.mtpflags.mtp_shared == Some(true) && std::env::var("INX_DEFER_MISSES").is_err() {
+            std::env::set_var("INX_DEFER_MISSES", "true");
+        }
+    }
     fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = Vec::new();
         v.extend(self.mtpflags.describe());
@@ -1690,9 +1700,7 @@ async fn main() -> Result<()> {
                 // `serve` gets this from the turbo backend's load_model; the
                 // REPL builds LlamaGpuModel itself, so it has to ask for the
                 // weights here or the flag silently does nothing.
-                let want_mtp = std::env::var("INFERNIX_SPEC_TYPE")
-                    .map(|s| s.split(',').any(|t| t.trim() == "draft-mtp"))
-                    .unwrap_or(false);
+                let want_mtp = infernix_engine::mtp::mtp_requested();
                 if want_mtp {
                     match gpu_model.load_mtp_from_gguf(&gguf) {
                         Ok(()) => {
@@ -4152,9 +4160,7 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
     //    so PASS 4 below measures the flag a server operator would actually
     //    pass. A GGUF without nextn.* tensors falls back to plain decode with
     //    a line — never an error, exactly like serve. ──
-    let want_mtp = std::env::var("INFERNIX_SPEC_TYPE")
-        .map(|s| s.split(',').any(|t| t.trim() == "draft-mtp"))
-        .unwrap_or(false);
+    let want_mtp = infernix_engine::mtp::mtp_requested();
     if want_mtp {
         match model.load_mtp_from_gguf(gguf) {
             Ok(()) => eprintln!(

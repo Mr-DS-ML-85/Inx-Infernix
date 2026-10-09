@@ -22,6 +22,25 @@ use infernix_core::{InfernixError, Result};
 
 pub type TokenId = u32;
 
+fn env_on(k: &str) -> bool {
+    matches!(std::env::var(k).as_deref(), Ok("1") | Ok("true") | Ok("on") | Ok("yes"))
+}
+
+/// `--mtp-shared`: MTP speculative decoding with the work split between GPU
+/// and CPU where each is faster. GPU: draft head, the anchor column of every
+/// verify and every VRAM-resident expert. CPU: the draft columns' expert
+/// misses (computed from RAM while the GPU runs, never promoted over PCIe for
+/// a token that may be rejected), acceptance and module-KV bookkeeping.
+pub fn mtp_shared() -> bool { env_on("INX_MTP_SHARED") }
+
+/// Whether the NextN drafter should be loaded: `--spec-type draft-mtp` or
+/// `--mtp-shared` (which implies it).
+pub fn mtp_requested() -> bool {
+    mtp_shared() || std::env::var("INFERNIX_SPEC_TYPE")
+        .map(|s| s.split(',').any(|t| t.trim() == "draft-mtp"))
+        .unwrap_or(false)
+}
+
 /// One MTP module's weights (all f32, row-major).
 #[derive(Debug, Clone, Default)]
 pub struct MtpWeights {
