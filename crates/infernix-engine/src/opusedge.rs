@@ -42,6 +42,10 @@ pub enum Policy {
     MoeImportance,
     /// Sinks + adaptive sliding window (Eq. smsa_width).
     Smsa,
+    /// Heavy hitters: accumulated softmax attention each position received
+    /// (summed over heads and layers), optionally decayed per step (H2O; with
+    /// `--opusedge-decay` < 1 an EMA, i.e. attention momentum).
+    Heavy,
     /// Baselines for evaluation.
     Random,
     Recency,
@@ -56,6 +60,7 @@ impl Policy {
             "gakv" | "semantic" => Policy::Gakv,
             "moe" | "router" | "router-ir" | "moe-importance" => Policy::MoeImportance,
             "smsa" | "window" => Policy::Smsa,
+            "heavy" | "h2o" | "attn" | "attention" => Policy::Heavy,
             "random" => Policy::Random,
             "recency" | "streaming" => Policy::Recency,
             _ => return None,
@@ -65,7 +70,7 @@ impl Policy {
         match self {
             Policy::Auto => "auto", Policy::SelKv => "SelKV", Policy::DenseEvic => "DenseEvic",
             Policy::Gakv => "GAKV", Policy::MoeImportance => "Router-IR", Policy::Smsa => "SMSA",
-            Policy::Random => "random", Policy::Recency => "recency",
+            Policy::Heavy => "heavy", Policy::Random => "random", Policy::Recency => "recency",
         }
     }
 }
@@ -134,6 +139,9 @@ pub struct OeConfig {
     pub ebar: bool,
     /// Reasoning Snapshot JSONL path.
     pub snapshot: Option<String>,
+    /// Per-token decay of the attention-mass score (Heavy policy); 1.0 = H2O
+    /// cumulative sum, < 1 = exponential moving average.
+    pub decay: f32,
 }
 
 impl OeConfig {
@@ -146,13 +154,18 @@ impl OeConfig {
         let budget = num("INX_OE_BUDGET").unwrap_or((max_seq_len / 8).max(256)).min(max_seq_len);
         // Reference SelKV anchors only token 0 (BOS) and protects nothing else.
         let sink = num("INX_OE_SINK").unwrap_or(1);
-        let recent = num("INX_OE_RECENT").unwrap_or(0);
         let policy = std::env::var("INX_OE_POLICY").ok()
             .map(|v| Policy::parse(&v).unwrap_or_else(|| {
                 eprintln!("[opusedge] unknown policy '{v}' — using auto");
                 Policy::Auto
             }))
             .unwrap_or(Policy::Auto);
+        // Heavy hitters split the budget between heavy and recent tokens (H2O):
+        // a token needs some decode steps before its attention mass means much.
+        let recent = num("INX_OE_RECENT")
+            .unwrap_or(if policy == Policy::Heavy { budget / 2 } else { 0 });
+        let decay = std::env::var("INX_OE_DECAY").ok()
+            .and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
         let tier = std::env::var("INX_OE_CAL").ok().and_then(|v| Tier::parse(&v)).flatten();
         let prim = std::env::var("INX_OE_PRIMITIVES").unwrap_or_default().to_ascii_lowercase();
         let delta_ar_k = if prim.split(',').any(|p| p.trim().starts_with("delta-ar")) {
@@ -165,6 +178,7 @@ impl OeConfig {
             delta_ar_k,
             ebar: prim.split(',').any(|p| p.trim() == "eb-ar" || p.trim() == "ebar"),
             snapshot: std::env::var("INX_OE_SNAPSHOT").ok().filter(|s| !s.is_empty()),
+            decay,
         })
     }
 
@@ -182,6 +196,8 @@ pub struct Signals {
     pub native: Vec<f32>,
     pub proxy: Vec<f32>,
     pub ir: Vec<f32>,
+    /// Decayed attention mass per position (Heavy policy only).
+    pub attn: Vec<f32>,
 }
 
 /// What the model provides; set once at load.
@@ -369,6 +385,7 @@ impl OpusEdge {
                 Box::new(move |p| 0.8 * dn(at(delta, p))
                     + if has_ir { 0.2 * rn(at(&sig.ir, p)) } else { 0.0 })
             }
+            Policy::Heavy => Box::new(move |p| at(&sig.attn, p)),
             _ => Box::new(|_| 0.0),
         }
     }
@@ -638,7 +655,7 @@ mod tests {
 
     fn cfg(policy: Policy) -> OeConfig {
         OeConfig { budget: 64, sink: 2, recent: 4, policy, tier: Some(Tier::Chat), chunk: 8,
-                   delta_ar_k: 0, ebar: false, snapshot: None }
+                   delta_ar_k: 0, ebar: false, snapshot: None, decay: 1.0 }
     }
 
     #[test]

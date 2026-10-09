@@ -563,12 +563,13 @@ engine_tunables!(KvArgs, "KV cache", {
     "paged-block" => paged_block = "INFERNIX_PAGED_BLOCK" : usize => "Tokens per KV block when --paged-kv is on; power of two.";
     "kv-cache" => kv_cache = "INX_KV_CACHE" : String => "KV cache policy: full (default) | opusedge. OpusEdge keeps a telemetry-scored subset of the KV (native SSM/DeltaNet Δ, RMS-drift Δ_proxy, MoE router importance) in a pool of --opusedge-budget tokens; evicted tokens free real memory. Works on any model with an f16/int8/int4 KV cache. Lossy - check with `inx perplexity`.";
     "opusedge-budget" => opusedge_budget = "INX_OE_BUDGET" : usize => "OpusEdge: KV tokens kept resident (default ctx/8, the paper's 87.5% eviction point). CAL scales it per task tier.";
-    "opusedge-policy" => opusedge_policy = "INX_OE_POLICY" : String => "OpusEdge retention policy: auto (from the model's signals) | selkv | denseevic | gakv | moe | smsa | random | recency.";
+    "opusedge-policy" => opusedge_policy = "INX_OE_POLICY" : String => "OpusEdge retention policy: auto (from the model's signals) | selkv | denseevic | gakv | moe | smsa | heavy (H2O attention mass; see --opusedge-decay) | random | recency.";
     "opusedge-sink" => opusedge_sink = "INX_OE_SINK" : usize => "OpusEdge protected initial tokens (attention sinks / system prompt). Default 4.";
     "opusedge-recent" => opusedge_recent = "INX_OE_RECENT" : usize => "OpusEdge protected rolling window of recent tokens. Default 64.";
     "opusedge-cal" => opusedge_cal = "INX_OE_CAL" : String => "OpusEdge Contextual Accuracy Locking tier: auto (classify the prompt) | code | reasoning | chat | summarize | off | <S_k number>.";
     "opusedge-primitives" => opusedge_primitives = "INX_OE_PRIMITIVES" : String => "Extra OpusEdge primitives, comma-separated: delta-ar (top-K Δ attention routing), eb-ar (entropy-buffered budget).";
     "opusedge-delta-ar-k" => opusedge_delta_ar_k = "INX_OE_DELTA_AR_K" : usize => "Delta-AR: history tokens each query attends to (default budget/2).";
+    "opusedge-decay" => opusedge_decay = "INX_OE_DECAY" : String => "Heavy policy: per-token decay of each position's attention mass (1.0 = H2O cumulative, e.g. 0.95 = exponential moving average / attention momentum).";
     "opusedge-snapshot" => opusedge_snapshot = "INX_OE_SNAPSHOT" : String => "OpusEdge Reasoning Snapshot: JSONL audit log of every eviction decision.";
 });
 #[derive(Args, Clone, Debug, Default)]

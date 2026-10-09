@@ -2166,6 +2166,13 @@ pub(crate) struct OeState {
     hidden: usize,
     /// Logical positions currently masked by Delta-AR routing.
     routed_out: Vec<usize>,
+    /// Heavy policy: per-head logits scratch and per-position attention mass
+    /// written by the paged f16 decode kernel; folded into `attn_ema` (with
+    /// the configured decay) at each eviction event.
+    attn_scores: Option<CudaSlice<f32>>,
+    attn_mass: Option<CudaSlice<f32>>,
+    attn_ema: Vec<f32>,
+    attn_last: usize,
 }
 
 /// Sentinel in `BlockTable::blocks` for a logical block evicted by OpusEdge.
@@ -11299,18 +11306,20 @@ impl LlamaGpuModel {
                 _ => unreachable!(),
             }
 
-            // Batched N-column result via the unified dispatcher.
+            // Batched result via the unified dispatcher, for EVERY column count:
+            // each count is its own template instantiation in the kernel.
+            for n in 1..=N {
             let mut out_batch = self.ctx.alloc_f32(N * rows).map_err(InfernixError::BackendError)?;
             let act_stride_bytes = ((cols / 32) * 36) as u64;
-            let did = self.gpu_gemv_mmvq_ncols(weight, &mut out_batch, rows, cols, want, N, act_stride_bytes)?;
-            if !did { eprintln!("[validate_ncols] {want:?}: no batched kernel — skip"); continue; }
+            let did = self.gpu_gemv_mmvq_ncols(weight, &mut out_batch, rows, cols, want, n, act_stride_bytes)?;
+            if !did { eprintln!("[validate_ncols] {want:?}: no batched kernel — skip"); break; }
 
             self.ctx.sync().map_err(InfernixError::BackendError)?;
             let h_ref = self.ctx.device_to_host(&out_ref).map_err(InfernixError::BackendError)?;
             let h_batch = self.ctx.device_to_host(&out_batch).map_err(InfernixError::BackendError)?;
 
             let (mut max_abs, mut max_rel) = (0.0f32, 0.0f32);
-            for c in 0..N {
+            for c in 0..n {
                 for r in 0..rows {
                     let (a, b) = (h_ref[r], h_batch[c * rows + r]);
                     let d = (a - b).abs();
@@ -11319,8 +11328,9 @@ impl LlamaGpuModel {
                     if rel > max_rel { max_rel = rel; }
                 }
             }
-            eprintln!("[validate_ncols] layer{li}.{tag}_proj {want:?} rows={rows} cols={cols} N={N}  max_abs_diff={max_abs:.3e}  max_rel_diff={max_rel:.3e}  {}",
+            eprintln!("[validate_ncols] layer{li}.{tag}_proj {want:?} rows={rows} cols={cols} N={n}  max_abs_diff={max_abs:.3e}  max_rel_diff={max_rel:.3e}  {}",
                       if max_abs < 1e-3 { "PASS" } else { "FAIL" });
+            }
         }
         Ok(())
     }
@@ -15986,6 +15996,7 @@ impl LlamaGpuModel {
         };
         // Single dispatch point for paging — see `gpu_store_cache_graph_f16_v`.
         if let Some(pk) = self.paged_kv.as_ref() {
+            let (oe_sc, oe_mass) = self.oe_attn_args();
             let func = module.load_function("flash_attn_decode_paged_f16kv")
                 .map_err(|e| InfernixError::BackendError(
                     format!("flash_attn_decode_paged_f16kv: {e}")))?;
@@ -15999,6 +16010,7 @@ impl LlamaGpuModel {
                     .arg(&(self.spec.num_kv_heads as i32))
                     .arg(&(head_dim as i32))
                     .arg(&scale)
+                    .arg(&oe_sc).arg(&oe_mass)
                     .launch(cfg)
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
                 format!("flash_attn_decode_paged_f16kv: {e}")));
@@ -16799,10 +16811,14 @@ impl LlamaGpuModel {
         let hidden = self.spec.hidden_size;
         let a = |n: usize| self.ctx.alloc_f32(n).map_err(InfernixError::BackendError);
         let n = self.max_seq_len;
+        let heavy = cfg.policy == crate::opusedge::Policy::Heavy;
         let st = OeState {
             native: a(n)?, proxy: a(n)?, ir: a(n)?,
             h_prev: (0..n_layers).map(|_| a(hidden)).collect::<Result<Vec<_>>>()?,
             n_layers, n_ssm_layers: n_ssm, n_moe_layers: n_moe, hidden, routed_out: Vec::new(),
+            attn_scores: if heavy { Some(a(self.spec.num_heads * n)?) } else { None },
+            attn_mass: if heavy { Some(a(n)?) } else { None },
+            attn_ema: Vec::new(), attn_last: 0,
             host: crate::opusedge::OpusEdge::new(cfg, caps),
         };
         eprintln!("[opusedge] on — policy {} (signals: native Δ {}, Δ_proxy yes, router IR {}), \
@@ -16822,8 +16838,27 @@ impl LlamaGpuModel {
         s.memset_zeros(&mut st.proxy).map_err(e)?;
         s.memset_zeros(&mut st.ir).map_err(e)?;
         for h in st.h_prev.iter_mut() { s.memset_zeros(h).map_err(e)?; }
+        if let Some(m) = st.attn_mass.as_mut() { s.memset_zeros(m).map_err(e)?; }
+        st.attn_ema.clear();
+        st.attn_last = 0;
         st.routed_out.clear();
         Ok(())
+    }
+
+    /// Raw device pointers for the paged f16 decode kernel's attention-mass
+    /// outputs (0, 0 = off).
+    fn oe_attn_args(&self) -> (u64, u64) {
+        match self.oe.as_ref() {
+            Some(st) => match (st.attn_scores.as_ref(), st.attn_mass.as_ref()) {
+                (Some(sc), Some(m)) => {
+                    use cudarc::driver::DevicePtr;
+                    let s = &self.ctx.stream;
+                    (sc.device_ptr(s).0 as u64, m.device_ptr(s).0 as u64)
+                }
+                _ => (0, 0),
+            },
+            None => (0, 0),
+        }
     }
 
     /// CAL: tell OpusEdge what the request is so it can pick an integrity tier.
@@ -16943,10 +16978,23 @@ impl LlamaGpuModel {
             let mut proxy = pull(&st.proxy, upto, &self.ctx)?;
             // Token 0 has no predecessor: mirror token 1 (reference boundary rule).
             if proxy.len() > 1 { proxy[0] = proxy[1]; }
+            // Heavy: fold the attention mass since the last event into the
+            // decayed score, then restart the accumulator.
+            let mut attn = Vec::new();
+            if let Some(m) = st.attn_mass.as_mut() {
+                let mass = pull(m, upto, &self.ctx)?;
+                self.ctx.stream.memset_zeros(m).map_err(|e| InfernixError::BackendError(format!("oe mass reset: {e}")))?;
+                let k = st.host.cfg.decay.powi(tokens.saturating_sub(st.attn_last) as i32);
+                st.attn_ema.resize(upto, 0.0);
+                for (e, x) in st.attn_ema.iter_mut().zip(mass.iter()) { *e = *e * k + x; }
+                st.attn_last = tokens;
+                attn = st.attn_ema.clone();
+            }
             crate::opusedge::Signals {
                 native: pull(&st.native, upto, &self.ctx)?,
                 proxy,
                 ir: pull(&st.ir, upto, &self.ctx)?,
+                attn,
             }
         } else { crate::opusedge::Signals::default() };
         if policy == crate::opusedge::Policy::Smsa {
@@ -16994,7 +17042,8 @@ impl LlamaGpuModel {
         };
         let mut proxy = pull(&st.proxy)?;
         if proxy.len() > 1 { proxy[0] = proxy[1]; }
-        Ok(Some(crate::opusedge::Signals { native: pull(&st.native)?, proxy, ir: pull(&st.ir)? }))
+        Ok(Some(crate::opusedge::Signals { native: pull(&st.native)?, proxy, ir: pull(&st.ir)?,
+                                           attn: st.attn_ema.clone() }))
     }
 
     /// Reference SelKV keep set (see `OpusEdge::keep_set`).
@@ -17073,6 +17122,7 @@ impl LlamaGpuModel {
             block_dim: (256, 1, 1),
             shared_mem_bytes: smem,
         };
+        let (oe_sc, oe_mass) = self.oe_attn_args();
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k_pool).arg(v_pool)
@@ -17083,6 +17133,7 @@ impl LlamaGpuModel {
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
                 .arg(&scale)
+                .arg(&oe_sc).arg(&oe_mass)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
             format!("flash_attn_decode_paged_f16kv: {e}")))
@@ -17130,6 +17181,7 @@ impl LlamaGpuModel {
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
                 .arg(&scale)
+                .arg(&0u64).arg(&0u64)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
             format!("flash_attn_decode_paged_batch_f16: {e}")))
@@ -18602,6 +18654,9 @@ impl LlamaGpuModel {
     }
 
     fn forward_prefill_chunk_inner(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+        if pos0 == 0 && std::env::var("INX_VALIDATE_NCOLS").as_deref() == Ok("1") {
+            let _ = self.validate_ncols_gemm();
+        }
         let n = tokens.len();
         // NEW-013: the qwen35 chunker checks this; the generic chunker did not.
         // An over-long prompt drove the paged/contiguous stores past the KV
