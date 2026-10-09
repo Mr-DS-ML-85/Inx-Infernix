@@ -8271,7 +8271,9 @@ impl LlamaGpuModel {
         if self.radix.is_some() && !self.prefix_cache_disabled { return self.radix_prefill(tokens); }
         let mut reuse = 0usize;
         let mut from_prompt_ckpt = false;
-        if !self.prefix_cache_disabled && !self.cache_tokens.is_empty() {
+        // Prefix cache and OpusEdge are alternative KV modes: evicted or
+        // ghosted tokens make the cached KV inexact, so OpusEdge never reuses.
+        if !self.prefix_cache_disabled && self.oe.is_none() && !self.cache_tokens.is_empty() {
             let lcp = self.cache_tokens.iter().zip(tokens.iter())
                 .take_while(|(a, b)| a == b).count();
             let cap = tokens.len() - 1;
@@ -17014,6 +17016,9 @@ impl LlamaGpuModel {
         // The radix cache shares KV between requests; OpusEdge evicts it, so
         // the two are exclusive (OpusEdge wins).
         let radix = radix_cache_requested() && oe_cfg.is_none();
+        if oe_cfg.is_some() {
+            eprintln!("[kv] --kv-cache opusedge: prefix cache off (OpusEdge and the prefix/radix cache are alternative KV modes)");
+        }
         if oe_cfg.is_none() && !radix && std::env::var("INFERNIX_PAGED_KV").as_deref() != Ok("1") { return; }
         // OpusEdge evicts single tokens and the radix tree shares single
         // tokens: block size 1 makes the block table a per-token map.
