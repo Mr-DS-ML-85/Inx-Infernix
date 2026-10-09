@@ -568,8 +568,11 @@ impl MtpProposer {
         }
         let down = matvec(&w.w_down, &ffn_in, d, w.d_ffn);
         // Scalar sigmoid gate from ffn_gate_inp_shexp (trunk qwen35moe.cpp:529).
-        let gate_logit: f32 = w.shexp_gate.iter().zip(normed2.iter()).map(|(&a, &b)| a * b).sum();
-        let g = 1.0 / (1.0 + (-gate_logit).exp());
+        // A dense NextN head has no gate: plain FFN.
+        let g = if w.shexp_gate.is_empty() { 1.0 } else {
+            let gate_logit: f32 = w.shexp_gate.iter().zip(normed2.iter()).map(|(&a, &b)| a * b).sum();
+            1.0 / (1.0 + (-gate_logit).exp())
+        };
         for i in 0..d {
             ffn_out[i] += down[i] * g;
         }

@@ -142,7 +142,70 @@ pub struct OeConfig {
     /// Per-token decay of the attention-mass score (Heavy policy); 1.0 = H2O
     /// cumulative sum, < 1 = exponential moving average.
     pub decay: f32,
+    /// How the budget is spread over depth (layer-asymmetric eviction).
+    pub layers: LayerProfile,
+    /// Ghost tier: int4 capacity per layer as a multiple of that layer's
+    /// budget (0 = off: victims are freed, not demoted).
+    pub ghost: f32,
+    /// MTP lookahead oracle weight: the drafter's attention mass (one
+    /// position ahead) added to every layer's heavy-hitter score (0 = off).
+    pub oracle: f32,
 }
+
+/// Per-layer budget profile. Weights average 1 over depth, so every profile
+/// spends the same total KV as `Flat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerProfile {
+    /// Same budget in every layer.
+    Flat,
+    /// More budget in lower layers, less in upper ones (1.5 → 0.5): lower
+    /// layers attend broadly, upper ones concentrate (PyramidKV).
+    Pyramid,
+    /// The reverse (0.5 → 1.5): lower layers are local, upper layers keep
+    /// long-range context.
+    Inverse,
+    /// Bottom third: aggressive recency window (0.3 of the budget); the upper
+    /// two thirds share the rest under the configured policy.
+    Split,
+}
+
+impl LayerProfile {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "" | "flat" | "uniform" => LayerProfile::Flat,
+            "pyramid" | "pyramidkv" => LayerProfile::Pyramid,
+            "inverse" | "inverted" => LayerProfile::Inverse,
+            "split" | "local-global" => LayerProfile::Split,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            LayerProfile::Flat => "flat", LayerProfile::Pyramid => "pyramid",
+            LayerProfile::Inverse => "inverse", LayerProfile::Split => "split",
+        }
+    }
+    /// Budget weight of layer `li` out of `n` (by depth).
+    pub fn weight(self, li: usize, n: usize) -> f32 {
+        let x = if n > 1 { li as f32 / (n - 1) as f32 } else { 0.5 };
+        match self {
+            LayerProfile::Flat => 1.0,
+            LayerProfile::Pyramid => 1.5 - x,
+            LayerProfile::Inverse => 0.5 + x,
+            LayerProfile::Split => {
+                let n1 = n.div_ceil(3);
+                if li < n1 { 0.3 } else if n > n1 { (n as f32 - 0.3 * n1 as f32) / (n - n1) as f32 } else { 1.0 }
+            }
+        }
+    }
+    /// Policy forced on layer `li` (Split: recency in the bottom third).
+    pub fn policy_override(self, li: usize, n: usize) -> Option<Policy> {
+        (self == LayerProfile::Split && li < n.div_ceil(3)).then_some(Policy::Recency)
+    }
+}
+
+/// Tokens per ghost group: keys are quantized per channel across a group.
+pub const GHOST_GROUP: usize = 32;
 
 impl OeConfig {
     /// `None` unless `--kv-cache opusedge` was given.
@@ -166,6 +229,16 @@ impl OeConfig {
             .unwrap_or(if policy == Policy::Heavy { budget / 2 } else { 0 });
         let decay = std::env::var("INX_OE_DECAY").ok()
             .and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+        let layers = std::env::var("INX_OE_LAYERS").ok()
+            .map(|v| LayerProfile::parse(&v).unwrap_or_else(|| {
+                eprintln!("[opusedge] unknown layer profile '{v}' — using flat");
+                LayerProfile::Flat
+            }))
+            .unwrap_or(LayerProfile::Flat);
+        let oracle = std::env::var("INX_OE_ORACLE").ok()
+            .and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).max(0.0);
+        let ghost = std::env::var("INX_OE_GHOST").ok()
+            .and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).max(0.0);
         let tier = std::env::var("INX_OE_CAL").ok().and_then(|v| Tier::parse(&v)).flatten();
         let prim = std::env::var("INX_OE_PRIMITIVES").unwrap_or_default().to_ascii_lowercase();
         let delta_ar_k = if prim.split(',').any(|p| p.trim().starts_with("delta-ar")) {
@@ -174,11 +247,12 @@ impl OeConfig {
         Some(OeConfig {
             budget: budget.max(sink + recent + 8),
             sink, recent, policy, tier,
-            chunk: (budget / 16).clamp(8, 512),
+            // Ghost groups quantize keys across 32 tokens: evict whole groups.
+            chunk: if ghost > 0.0 { (budget / 16).clamp(GHOST_GROUP, 512) } else { (budget / 16).clamp(8, 512) },
             delta_ar_k,
             ebar: prim.split(',').any(|p| p.trim() == "eb-ar" || p.trim() == "ebar"),
             snapshot: std::env::var("INX_OE_SNAPSHOT").ok().filter(|s| !s.is_empty()),
-            decay,
+            decay, layers, ghost, oracle,
         })
     }
 
@@ -187,6 +261,21 @@ impl OeConfig {
     pub fn pool_tokens(&self, max_seq_len: usize) -> usize {
         let top = (self.budget as f32 * (1.0 + Tier::Code.s_k())) as usize;
         (top + self.chunk).min(max_seq_len)
+    }
+
+    /// Hot (full-precision) pool of layer `li` of `n`: the weighted budget at
+    /// the most sensitive CAL tier plus one chunk of headroom.
+    pub fn layer_pool_tokens(&self, li: usize, n: usize, max_seq_len: usize) -> usize {
+        let w = self.layers.weight(li, n);
+        let top = (self.budget as f32 * w * (1.0 + Tier::Code.s_k())).ceil() as usize;
+        (top + 2 * self.chunk).max(self.sink + self.recent + 2 * self.chunk + 8).min(max_seq_len)
+    }
+
+    /// Ghost-tier groups for layer `li` of `n` (0 when the tier is off).
+    pub fn layer_ghost_groups(&self, li: usize, n: usize) -> usize {
+        if self.ghost <= 0.0 { return 0; }
+        let toks = self.budget as f32 * self.layers.weight(li, n) * self.ghost;
+        (toks.ceil() as usize).div_ceil(GHOST_GROUP).max(1)
     }
 }
 
@@ -230,6 +319,8 @@ pub struct OpusEdge {
     snapshot: Option<std::io::BufWriter<std::fs::File>>,
     pub evicted_total: usize,
     pub events: usize,
+    /// Attention layers sharing the counters (per-layer eviction sums them).
+    pub n_attn: usize,
 }
 
 impl OpusEdge {
@@ -239,7 +330,7 @@ impl OpusEdge {
             .map(std::io::BufWriter::new);
         let tier = cfg.tier.unwrap_or(Tier::Chat);
         OpusEdge { cfg, caps, tier, entropy_buf: 0.0, compute: 1.0, rng: 0x9E37_79B9_7F4A_7C15,
-                   snapshot, evicted_total: 0, events: 0 }
+                   snapshot, evicted_total: 0, events: 0, n_attn: 1 }
     }
 
     /// The policy actually used, after resolving `Auto` from the capabilities.
@@ -300,13 +391,26 @@ impl OpusEdge {
     /// sequence whose newest position is `pos`. Sinks and the recent window are
     /// never chosen (DenseEvic protected boundary).
     pub fn select_victims(&mut self, resident: &[usize], pos: usize, n: usize, sig: &Signals) -> Vec<usize> {
-        let (sink, recent) = (self.cfg.sink, self.cfg.recent);
+        let (policy, recent) = (self.effective_policy(), self.cfg.recent);
+        let v = self.select_victims_with(resident, pos, n, sig, policy, recent);
+        self.note_event();
+        v
+    }
+
+    /// Count one eviction event (all layers of one chunk boundary).
+    pub fn note_event(&mut self) { self.events += 1; }
+
+    /// `select_victims` with an explicit policy and recent window (per-layer
+    /// eviction: each layer has its own budget, window and possibly policy).
+    pub fn select_victims_with(&mut self, resident: &[usize], pos: usize, n: usize, sig: &Signals,
+                               policy: Policy, recent: usize) -> Vec<usize> {
+        let sink = self.cfg.sink;
         let cand: Vec<usize> = resident.iter().copied()
             .filter(|&p| p >= sink && p + recent < pos)
             .collect();
         if cand.is_empty() || n == 0 { return Vec::new(); }
         let n = n.min(cand.len());
-        let policy = self.effective_policy();
+        let policy = if policy == Policy::Auto { self.effective_policy() } else { policy };
         let mut victims: Vec<usize> = match policy {
             Policy::Recency | Policy::Smsa => cand[..n].to_vec(), // oldest first
             Policy::Random => {
@@ -332,7 +436,6 @@ impl OpusEdge {
         };
         victims.sort_unstable();
         self.evicted_total += victims.len();
-        self.events += 1;
         victims
     }
 
@@ -428,10 +531,10 @@ impl OpusEdge {
 
     pub fn report(&self, resident: usize, logical: usize) -> String {
         format!("[opusedge] policy {} | tier S_k {:.2} | KV resident {resident}/{logical} tokens \
-                 ({:.1}% reduction) | {} evicted in {} events",
+                 ({:.1}% reduction) | {} evicted/layer in {} events",
                 self.effective_policy().name(), self.tier.s_k(),
                 if logical > 0 { 100.0 * (1.0 - resident as f64 / logical as f64) } else { 0.0 },
-                self.evicted_total, self.events)
+                self.evicted_total / self.n_attn.max(1), self.events)
     }
 }
 
@@ -554,6 +657,115 @@ pub fn audit(oe: &OpusEdge, sig: &Signals, n: usize, shape: Shape, out_entropy: 
 /// `per_col`, else `pos[0] + c`. All read positions from the device, so they
 /// are safe inside a captured CUDA graph.
 pub const OPUSEDGE_KERNEL: &str = r#"
+__device__ __forceinline__ float oe_h2f(unsigned short h) {
+    float f;
+    asm("{ .reg .f16 t; mov.b16 t, %1; cvt.f32.f16 %0, t; }" : "=f"(f) : "h"(h));
+    return f;
+}
+
+// Batched table update: pairs = [idx0, val0, idx1, val1, ...].
+extern "C" __global__ void oe_scatter_i32(int* __restrict__ t, const int* __restrict__ pairs, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) t[pairs[2 * i]] = pairs[2 * i + 1];
+}
+
+// MTP lookahead oracle: softmax attention mass of the drafter's query (one
+// position ahead of the trunk) over its own f32 KV, added to mass[j] and
+// summed over heads. One block per head; scores staged in `sc`.
+extern "C" __global__ void oe_attn_mass_f32(
+    const float* __restrict__ q, const float* __restrict__ k, const int* __restrict__ pos,
+    int num_heads, int num_kv_heads, int head_dim, float scale,
+    float* __restrict__ mass, float* __restrict__ sc, int max_len
+) {
+    __shared__ float qs[512];
+    __shared__ float red[32];
+    const int h = blockIdx.x, tid = threadIdx.x;
+    const int kvh = h / (num_heads / num_kv_heads), kv_dim = num_kv_heads * head_dim;
+    const int n = min(pos[0] + 1, max_len);
+    for (int d = tid; d < head_dim; d += blockDim.x) qs[d] = q[h * head_dim + d];
+    __syncthreads();
+    float* s = sc + (size_t)h * max_len;
+    float m = -1e30f;
+    for (int j = tid; j < n; j += blockDim.x) {
+        const float* kr = k + (size_t)j * kv_dim + kvh * head_dim;
+        float a = 0.0f;
+        for (int d = 0; d < head_dim; ++d) a += qs[d] * kr[d];
+        a *= scale; s[j] = a; m = fmaxf(m, a);
+    }
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    m = red[0];
+    for (int w = 1; w < (int)(blockDim.x >> 5); ++w) m = fmaxf(m, red[w]);
+    __syncthreads();
+    float z = 0.0f;
+    for (int j = tid; j < n; j += blockDim.x) z += expf(s[j] - m);
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffff, z, o);
+    if ((tid & 31) == 0) red[tid >> 5] = z;
+    __syncthreads();
+    z = 0.0f;
+    for (int w = 0; w < (int)(blockDim.x >> 5); ++w) z += red[w];
+    const float inv = z > 0.0f ? 1.0f / z : 0.0f;
+    for (int j = tid; j < n; j += blockDim.x) atomicAdd(&mass[j], expf(s[j] - m) * inv);
+}
+
+// Ghost demotion of up to 32 tokens of one layer into ghost group `grp`.
+//   K: per-channel asymmetric int4 across the group's tokens (KIVI keys):
+//      ks[(grp*kv_dim + c)*2] = {scale, min}; kq[(grp*32 + t)*kv_dim/2 + c/2].
+//   V: per-token asymmetric int4 over 32-channel groups:
+//      vs[((grp*32 + t)*(kv_dim/32) + c/32)*2] = {scale, min}.
+// blockIdx.y = 0: K (one thread per channel pair), 1: V (one thread per
+// (token, 32-channel group)). Unused rows of a partial group are zero-filled.
+extern "C" __global__ void oe_ghost_demote(
+    const unsigned short* __restrict__ k, const unsigned short* __restrict__ v,
+    unsigned char* __restrict__ kq, float* __restrict__ ks,
+    unsigned char* __restrict__ vq, float* __restrict__ vs,
+    const int* __restrict__ src, int n_tok, int grp, int kv_dim
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t g0 = (size_t)grp * 32;
+    if (blockIdx.y == 0) {
+        const int c = 2 * i;
+        if (c >= kv_dim) return;
+        float lo0 = 1e30f, hi0 = -1e30f, lo1 = 1e30f, hi1 = -1e30f;
+        for (int t = 0; t < n_tok; ++t) {
+            const size_t r = (size_t)src[t] * kv_dim;
+            const float a = oe_h2f(k[r + c]), b = oe_h2f(k[r + c + 1]);
+            lo0 = fminf(lo0, a); hi0 = fmaxf(hi0, a); lo1 = fminf(lo1, b); hi1 = fmaxf(hi1, b);
+        }
+        const float s0 = fmaxf((hi0 - lo0) / 15.0f, 1e-8f), s1 = fmaxf((hi1 - lo1) / 15.0f, 1e-8f);
+        float* sc = ks + ((size_t)grp * kv_dim + c) * 2;
+        sc[0] = s0; sc[1] = lo0; sc[2] = s1; sc[3] = lo1;
+        for (int t = 0; t < 32; ++t) {
+            unsigned char byte = 0;
+            if (t < n_tok) {
+                const size_t r = (size_t)src[t] * kv_dim;
+                const int q0 = min(15, max(0, __float2int_rn((oe_h2f(k[r + c]) - lo0) / s0)));
+                const int q1 = min(15, max(0, __float2int_rn((oe_h2f(k[r + c + 1]) - lo1) / s1)));
+                byte = (unsigned char)(q0 | (q1 << 4));
+            }
+            kq[(g0 + t) * (kv_dim / 2) + c / 2] = byte;
+        }
+    } else {
+        const int ng = kv_dim / 32;
+        const int t = i / ng, cg = i % ng;
+        if (t >= 32) return;
+        float* sc = vs + ((g0 + t) * ng + cg) * 2;
+        unsigned char* dq = vq + (g0 + t) * (kv_dim / 2) + cg * 16;
+        if (t >= n_tok) { sc[0] = 0.0f; sc[1] = 0.0f; for (int b = 0; b < 16; ++b) dq[b] = 0; return; }
+        const unsigned short* row = v + (size_t)src[t] * kv_dim + cg * 32;
+        float lo = 1e30f, hi = -1e30f;
+        for (int d = 0; d < 32; ++d) { const float x = oe_h2f(row[d]); lo = fminf(lo, x); hi = fmaxf(hi, x); }
+        const float s = fmaxf((hi - lo) / 15.0f, 1e-8f);
+        sc[0] = s; sc[1] = lo;
+        for (int b = 0; b < 16; ++b) {
+            const int q0 = min(15, max(0, __float2int_rn((oe_h2f(row[2 * b]) - lo) / s)));
+            const int q1 = min(15, max(0, __float2int_rn((oe_h2f(row[2 * b + 1]) - lo) / s)));
+            dq[b] = (unsigned char)(q0 | (q1 << 4));
+        }
+    }
+}
+
 // mode 0: pos[0] + c (decode), 1: pos[c] (per-column buffer), 2+: (mode-2) + c (base).
 __device__ __forceinline__ int oe_pos(const int* pos, int mode, int c) {
     return mode == 0 ? pos[0] + c : mode == 1 ? pos[c] : (mode - 2) + c;
@@ -655,7 +867,8 @@ mod tests {
 
     fn cfg(policy: Policy) -> OeConfig {
         OeConfig { budget: 64, sink: 2, recent: 4, policy, tier: Some(Tier::Chat), chunk: 8,
-                   delta_ar_k: 0, ebar: false, snapshot: None, decay: 1.0 }
+                   delta_ar_k: 0, ebar: false, snapshot: None, decay: 1.0,
+                   layers: LayerProfile::Flat, ghost: 0.0, oracle: 0.0 }
     }
 
     #[test]
@@ -687,5 +900,19 @@ mod tests {
         oe.set_prompt("```rust\nfn main() {}\n``` fix this");
         assert_eq!(oe.tier(), Tier::Code);
         assert!(oe.effective_budget() > 64);
+    }
+
+    #[test]
+    fn layer_profiles_average_one() {
+        for prof in [LayerProfile::Flat, LayerProfile::Pyramid, LayerProfile::Inverse, LayerProfile::Split] {
+            for n in [6usize, 16, 24, 32, 41] {
+                let mean: f32 = (0..n).map(|l| prof.weight(l, n)).sum::<f32>() / n as f32;
+                assert!((mean - 1.0).abs() < 1e-3, "{prof:?} n={n} mean {mean}");
+            }
+        }
+        assert!(LayerProfile::Pyramid.weight(0, 10) > LayerProfile::Pyramid.weight(9, 10));
+        assert!(LayerProfile::Inverse.weight(0, 10) < LayerProfile::Inverse.weight(9, 10));
+        assert_eq!(LayerProfile::Split.policy_override(0, 9), Some(Policy::Recency));
+        assert_eq!(LayerProfile::Split.policy_override(5, 9), None);
     }
 }

@@ -1848,6 +1848,9 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
     __shared__ unsigned short Ks[FA_KT][FA_MAXD + 2];
     __shared__ unsigned short Vs[FA_KT][FA_MAXD + 2];
     __shared__ float Ps[FA_QT][FA_KT];
+    // Paged keys whose table entry is negative (OpusEdge evicted / ghost)
+    // are masked; reading them would index the pool with a negative slot.
+    __shared__ unsigned char Kok[FA_KT];
 
     const int tid = threadIdx.x, qi = tid >> 3, r = tid & 7;
     const int c0 = blockIdx.x * FA_QT, h = blockIdx.y;
@@ -1874,11 +1877,13 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
         for (int i = tid; i < FA_KT * head_dim; i += 128) {
             int kk = i / head_dim, d = i % head_dim, j = j0 + kk;
             unsigned short kv = 0, vv = 0;
-            if (j <= max_pos) {
-                size_t slot = has_bt ? ((size_t)bt[j / bs] * bs + (j % bs)) : (size_t)j;
+            const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            if (j <= max_pos && e >= 0) {
+                size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
                 size_t off = slot * kv_dim + kvh * head_dim + d;
                 kv = k_cache[off]; vv = v_cache[off];
             }
+            if (d == 0) Kok[kk] = (e >= 0);
             Ks[kk][d] = kv; Vs[kk][d] = vv;
         }
         __syncthreads();
@@ -1891,7 +1896,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_f16(
             int kk = r + 8 * t, j = j0 + kk;
             float acc = 0.0f;
             for (int d = 0; d < head_dim; d++) acc += Qs[qi][d] * pg_h2f(Ks[kk][d]);
-            sc[t] = (live && j <= my_pos) ? acc : -1e30f;
+            sc[t] = (live && j <= my_pos && Kok[kk]) ? acc : -1e30f;
             tmax = fmaxf(tmax, sc[t]);
         }
         #pragma unroll
@@ -1946,6 +1951,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
 ) {
     __shared__ __align__(16) unsigned short Ks[FA2_KT][FA2_MAXD + 8];   // [key][d]
     __shared__ __align__(16) unsigned short Vt[FA2_MAXD][FA2_KT + 8];   // [d][key]
+    __shared__ unsigned char Kok[FA2_KT];   // negative table entry → masked
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -1985,12 +1991,14 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
         for (int i = tid; i < FA2_KT * (head_dim / 2); i += 128) {
             int kk = i / (head_dim / 2), d = (i % (head_dim / 2)) * 2, j = j0 + kk;
             unsigned int kv = 0, vv = 0;
-            if (j <= max_pos) {
-                size_t slot = has_bt ? ((size_t)bt[j / bs] * bs + (j % bs)) : (size_t)j;
+            const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            if (j <= max_pos && e >= 0) {
+                size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
                 size_t off = slot * kv_dim + kvh * head_dim + d;
                 kv = *(const unsigned int*)(k_cache + off);
                 vv = *(const unsigned int*)(v_cache + off);
             }
+            if (d == 0) Kok[kk] = (e >= 0);
             *(unsigned int*)&Ks[kk][d] = kv;
             Vt[d][kk] = (unsigned short)(vv & 0xFFFF);
             Vt[d + 1][kk] = (unsigned short)(vv >> 16);
@@ -2014,10 +2022,11 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
         #pragma unroll
         for (int nt = 0; nt < FA2_KT / 8; nt++) {
             int j = j0 + nt * 8 + 2 * t;
-            if (j     > posA) sc[nt][0] = -1e30f;
-            if (j + 1 > posA) sc[nt][1] = -1e30f;
-            if (j     > posB) sc[nt][2] = -1e30f;
-            if (j + 1 > posB) sc[nt][3] = -1e30f;
+            const bool ok0 = Kok[nt * 8 + 2 * t], ok1 = Kok[nt * 8 + 2 * t + 1];
+            if (j     > posA || !ok0) sc[nt][0] = -1e30f;
+            if (j + 1 > posA || !ok1) sc[nt][1] = -1e30f;
+            if (j     > posB || !ok0) sc[nt][2] = -1e30f;
+            if (j + 1 > posB || !ok1) sc[nt][3] = -1e30f;
             tmA = fmaxf(tmA, fmaxf(sc[nt][0], sc[nt][1]));
             tmB = fmaxf(tmB, fmaxf(sc[nt][2], sc[nt][3]));
         }
@@ -5095,7 +5104,11 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     const int head_dim,
     const float scale,
     float* __restrict__ score_buf,
-    float* __restrict__ mass_acc
+    float* __restrict__ mass_acc,
+    const unsigned char* __restrict__ gkq,
+    const float*         __restrict__ gks,
+    const unsigned char* __restrict__ gvq,
+    const float*         __restrict__ gvs
 ) {
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
@@ -5180,6 +5193,21 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         float s_j = -1e30f;
         const int k_slot = (my_j >= kv_len) ? -1
             : (block_table == nullptr) ? my_j : oe_slot_h(seq_block_table, block_size, my_j);
+        // OpusEdge ghost tier: a table entry <= -2 is an int4 ghost slot
+        // (block size 1). Keys: per-channel scale/min per 32-token group.
+        const int k_ent = (gkq == nullptr || my_j >= kv_len) ? 0 : seq_block_table[my_j];
+        if (k_slot < 0 && k_ent <= -2) {
+            const int g = -(k_ent + 2);
+            const unsigned char* qr = gkq + (size_t)g * (kv_seq_stride / 2) + kv_head_idx * (head_dim / 2);
+            const float* sc = gks + ((size_t)(g >> 5) * kv_seq_stride + kv_head_idx * head_dim) * 2;
+            float acc = 0.0f;
+            for (int d = 0; d < head_dim; d += 2) {
+                const unsigned char b = qr[d >> 1];
+                acc += Q_smem[d]     * ((float)(b & 15) * sc[2 * d]     + sc[2 * d + 1]);
+                acc += Q_smem[d + 1] * ((float)(b >> 4) * sc[2 * d + 2] + sc[2 * d + 3]);
+            }
+            s_j = acc * scale;
+        }
         if (k_slot >= 0) {
             const unsigned short* k_j = k + kv_base + (size_t)k_slot * kv_seq_stride;
             float acc = 0.0f;
@@ -5239,7 +5267,23 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
                     : oe_slot_h(seq_block_table, block_size, v_j_log);
-                if (v_slot < 0) continue;   // evicted
+                if (v_slot < 0) {
+                    const int ent = (gvq == nullptr) ? -1 : seq_block_table[v_j_log];
+                    if (ent <= -2) {   // ghost V: per-token scale/min per 32 channels
+                        const int g = -(ent + 2);
+                        const unsigned char* qr = gvq + (size_t)g * (kv_seq_stride / 2) + kv_head_idx * (head_dim / 2);
+                        const float* sc = gvs + (size_t)g * (kv_seq_stride / 16);
+                        int slot = 0;
+                        for (int d2 = lane_id; d2 < hd2; d2 += WARP_SIZE) {
+                            const unsigned char b = qr[d2];
+                            const float* s2 = sc + ((kv_head_idx * head_dim + 2 * d2) >> 5) * 2;
+                            o_w[slot]     += pj * ((float)(b & 15) * s2[0] + s2[1]);
+                            o_w[slot + 1] += pj * ((float)(b >> 4) * s2[0] + s2[1]);
+                            slot += 2;
+                        }
+                    }
+                    continue;   // evicted (or ghost, done above)
+                }
                 const unsigned int* v_j2 = reinterpret_cast<const unsigned int*>(
                     v + kv_base + (size_t)v_slot * kv_seq_stride);
                 int slot = 0;
@@ -5256,7 +5300,22 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
                 const int v_j_log = j0 + num_warps * jj;
                 const int v_slot = (block_table == nullptr) ? v_j_log
                     : oe_slot_h(seq_block_table, block_size, v_j_log);
-                if (v_slot < 0) continue;   // evicted
+                if (v_slot < 0) {
+                    const int ent = (gvq == nullptr) ? -1 : seq_block_table[v_j_log];
+                    if (ent <= -2) {
+                        const int g = -(ent + 2);
+                        const unsigned char* qr = gvq + (size_t)g * (kv_seq_stride / 2) + kv_head_idx * (head_dim / 2);
+                        const float* sc = gvs + (size_t)g * (kv_seq_stride / 16);
+                        int slot = 0;
+                        for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
+                            const unsigned char b = qr[d >> 1];
+                            const float* s2 = sc + ((kv_head_idx * head_dim + d) >> 5) * 2;
+                            o_w[slot] += pj * ((float)((d & 1) ? (b >> 4) : (b & 15)) * s2[0] + s2[1]);
+                            slot++;
+                        }
+                    }
+                    continue;
+                }
                 const unsigned short* v_j = v + kv_base + (size_t)v_slot * kv_seq_stride;
                 int slot = 0;
                 for (int d = lane_id; d < head_dim; d += WARP_SIZE) {
@@ -5327,7 +5386,8 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
     const float scale
 ) {
     flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0, 0,
-                            num_heads, num_kv_heads, head_dim, scale, nullptr, nullptr);
+                            num_heads, num_kv_heads, head_dim, scale, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr);
 }
 
 // PagedAttention entry point (vLLM). `k_pool`/`v_pool` are the block pool;
@@ -5346,11 +5406,16 @@ extern "C" __global__ void flash_attn_decode_paged_f16kv(
     const int head_dim,
     const float scale,
     float* __restrict__ score_buf,
-    float* __restrict__ mass_acc
+    float* __restrict__ mass_acc,
+    const unsigned char* __restrict__ gkq,
+    const float*         __restrict__ gks,
+    const unsigned char* __restrict__ gvq,
+    const float*         __restrict__ gvs
 ) {
     flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table,
                             block_size, max_blocks_per_seq,
-                            num_heads, num_kv_heads, head_dim, scale, score_buf, mass_acc);
+                            num_heads, num_kv_heads, head_dim, scale, score_buf, mass_acc,
+                            gkq, gks, gvq, gvs);
 }
 "#;
 

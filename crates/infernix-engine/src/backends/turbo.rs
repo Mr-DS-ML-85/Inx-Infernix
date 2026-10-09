@@ -68,7 +68,8 @@ impl Backend for TurboBackend {
         // it (--spec-type draft-mtp → INFERNIX_SPEC_TYPE) and the GGUF
         // actually carries nextn.* tensors. A missing set falls back to plain
         // autoregressive decode with a warning, never an error.
-        if crate::mtp::mtp_requested() {
+        model.opusedge_attach_oracle(&gguf);
+        if crate::mtp::mtp_requested() && model.mtp.is_none() {
             if let Err(e) = model.load_mtp_from_gguf(&gguf) {
                 tracing::warn!("--spec-type draft-mtp: NextN drafting unavailable: {e}");
             }

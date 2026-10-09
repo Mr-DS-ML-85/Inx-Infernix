@@ -2170,9 +2170,57 @@ pub(crate) struct OeState {
     /// written by the paged f16 decode kernel; folded into `attn_ema` (with
     /// the configured decay) at each eviction event.
     attn_scores: Option<CudaSlice<f32>>,
+    /// `[n_layers × width]`: each attention layer's own mass row.
     attn_mass: Option<CudaSlice<f32>>,
-    attn_ema: Vec<f32>,
+    attn_ema: Vec<Vec<f32>>,
     attn_last: usize,
+    /// Per-layer token tables, pools and ghost tiers.
+    lay: OeLayers,
+    /// MTP lookahead oracle: drafter attention mass per position, its
+    /// score scratch, and the decayed host copy.
+    oracle: Option<(CudaSlice<f32>, CudaSlice<f32>)>,
+    oracle_ema: Vec<f32>,
+}
+
+/// Int4 ghost tier of one layer (see `oe_ghost_demote`).
+#[cfg(feature = "cuda")]
+pub(crate) struct OeGhost {
+    kq: CudaSlice<u8>,
+    ks: CudaSlice<f32>,
+    vq: CudaSlice<u8>,
+    vs: CudaSlice<f32>,
+    free: Vec<u32>,
+    /// Live groups, oldest first, with the positions each one holds.
+    fifo: std::collections::VecDeque<(u32, Vec<usize>)>,
+}
+
+/// Per-layer KV residency for OpusEdge. Every model layer has a row of
+/// `width` entries in `dev`/`host`: `>= 0` hot slot in that layer's f16 pool,
+/// `-1` evicted, `<= -2` ghost slot `-(e + 2)`. Kernels read the row of the
+/// layer currently running (`cur`), so layers can hold different tokens.
+#[cfg(feature = "cuda")]
+pub(crate) struct OeLayers {
+    width: usize,
+    n_layers: usize,
+    attn: Vec<bool>,
+    pool: Vec<usize>,
+    free: Vec<Vec<i32>>,
+    hot: Vec<usize>,
+    dev: CudaSlice<i32>,
+    host: Vec<i32>,
+    /// Pending `(index, value)` updates, flushed in one scatter launch.
+    pending: Vec<i32>,
+    stage: Option<CudaSlice<i32>>,
+    gsrc: CudaSlice<i32>,
+    /// Positions `0..assigned` have a slot in every attention layer.
+    assigned: usize,
+    /// Tokens the sequence has actually reached.
+    tokens: usize,
+    ghost: Vec<Option<OeGhost>>,
+    kv_dim: usize,
+    /// Delta-AR routing masks: (flat index, saved entry).
+    masked: Vec<(usize, i32)>,
+    cur: std::cell::Cell<usize>,
 }
 
 /// Sentinel in `BlockTable::blocks` for a logical block evicted by OpusEdge.
@@ -2184,12 +2232,16 @@ const OE_EVICTED: usize = usize::MAX;
 /// context. With a pool smaller than the context the KV is only addressable
 /// through the paged block table, which `maybe_enable_paged_kv` then forces.
 #[cfg(feature = "cuda")]
-fn oe_kv_alloc_len(max_seq_len: usize, pageable: bool) -> usize {
+fn oe_kv_alloc_len(max_seq_len: usize, pageable: bool, n_layers: usize) -> usize {
     match crate::opusedge::OeConfig::from_env(max_seq_len) {
         Some(c) if pageable => {
-            let pool = c.pool_tokens(max_seq_len);
-            eprintln!("[opusedge] KV pool {pool} of {max_seq_len} tokens ({:.1}% smaller)",
-                      100.0 * (1.0 - pool as f64 / max_seq_len as f64));
+            let n = n_layers.max(1);
+            let pools: Vec<usize> = (0..n).map(|l| c.layer_pool_tokens(l, n, max_seq_len)).collect();
+            let pool = pools.iter().copied().max().unwrap_or(max_seq_len);
+            let mean = pools.iter().sum::<usize>() as f64 / n as f64;
+            eprintln!("[opusedge] KV pool {:.0} of {max_seq_len} tokens per layer on average \
+                       ({:.1}% smaller; layer profile {}, largest layer {pool})",
+                      mean, 100.0 * (1.0 - mean / max_seq_len as f64), c.layers.name());
             pool
         }
         Some(_) => {
@@ -2199,6 +2251,15 @@ fn oe_kv_alloc_len(max_seq_len: usize, pageable: bool) -> usize {
         }
         None => max_seq_len,
     }
+}
+
+/// f16 KV positions for layer `li` of `n`: its own OpusEdge pool (budgets can
+/// differ by depth), else `fallback`.
+#[cfg(feature = "cuda")]
+fn oe_layer_kv_len(max_seq_len: usize, li: usize, n: usize, fallback: usize) -> usize {
+    crate::opusedge::OeConfig::from_env(max_seq_len)
+        .map(|c| c.layer_pool_tokens(li, n.max(1), max_seq_len))
+        .unwrap_or(fallback)
 }
 
 pub struct PagedKv {
@@ -6588,7 +6649,7 @@ impl LlamaGpuModel {
         // takes precedence over f16, which is why the earlier block forces
         // `kv_f16_planned = false` whenever Q8/Q4 is set.
         let kv_f16 = kv_f16_planned;
-        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4);
+        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4, num_layers);
         let cache_per_layer = kv_alloc_len * kv_dim;
         let scales_per_layer = kv_alloc_len * num_kv_heads;
         let mut k_cache: Vec<CudaSlice<f32>> = Vec::new();
@@ -6681,15 +6742,19 @@ impl LlamaGpuModel {
             }
             k_cache_f16.reserve(num_layers);
             v_cache_f16.reserve(num_layers);
-            for _ in 0..num_layers {
+            let mut f16_elems = 0usize;
+            for li in 0..num_layers {
+                // OpusEdge sizes each layer's pool by its own budget.
+                let n = oe_layer_kv_len(max_seq_len, li, num_layers, kv_alloc_len) * kv_dim;
+                f16_elems += n;
                 // alloc_zeros for half::f16 — uses cudarc's generic typed alloc.
-                k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(cache_per_layer)
+                k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(n)
                     .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
-                v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(cache_per_layer)
+                v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(n)
                     .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
             }
             if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
-                let kv_mb = num_layers * cache_per_layer * 2 * 2 / (1024*1024);
+                let kv_mb = f16_elems * 2 * 2 / (1024*1024);
                 eprintln!("[kv] f16 KV cache enabled — {} MB across {} layers (50% smaller than f32)",
                     kv_mb, num_layers);
             }
@@ -7252,7 +7317,7 @@ impl LlamaGpuModel {
         }
         let conv_elems = dims.conv_dim * (dims.d_conv - 1);              // 8192*3
         let ssm_elems  = dims.head_k_dim * dims.head_k_dim * dims.n_v_heads; // 128*128*32
-        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4);
+        let kv_alloc_len = oe_kv_alloc_len(max_seq_len, kv_f16 || kv_q8 || kv_q4, n_layer_trunk);
         let kv_per_layer = kv_alloc_len * dims.kv_dim;
         let kv_scales_per_layer = kv_alloc_len * dims.n_head_kv;
         let mut k_cache_q4: Vec<CudaSlice<u8>> = Vec::with_capacity(n_layer_trunk);
@@ -7314,9 +7379,10 @@ impl LlamaGpuModel {
                 } else if kv_f16 {
                     k_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
                     v_cache.push(ctx.alloc_f32(1).map_err(InfernixError::BackendError)?);
-                    k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(kv_per_layer)
+                    let n = oe_layer_kv_len(max_seq_len, il, n_layer_trunk, kv_alloc_len) * dims.kv_dim;
+                    k_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(n)
                         .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
-                    v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(kv_per_layer)
+                    v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(n)
                         .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
                 } else {
                     k_cache.push(ctx.alloc_f32(kv_per_layer).map_err(InfernixError::BackendError)?);
@@ -14430,9 +14496,10 @@ impl LlamaGpuModel {
         let pm = self.ctx.get_module("prefill")
             .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
         let (bt, has_bt, bs) = match self.paged_kv.as_ref() {
-            Some(pk) => (&pk.block_table, 1i32, pk.block_size as i32),
-            None => (&b.pos, 0i32, 1i32),
+            Some(pk) => (self.paged_tbl(pk), 1i32, pk.block_size as i32),
+            None => (b.pos.slice(..), 0i32, 1i32),
         };
+        let bt = &bt;
         let f = pm.load_function("prefill_store_n_f16")
             .map_err(|e| InfernixError::BackendError(format!("prefill_store_n_f16: {e}")))?;
         for (cache, src) in [(&mut *k_cache, &b.kbuf), (&mut *v_cache, &b.vbuf)] {
@@ -15889,7 +15956,7 @@ impl LlamaGpuModel {
                 .map_err(|e| InfernixError::BackendError(format!("store_to_cache_paged_f16: {e}")))?;
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
-                    .arg(cache).arg(src).arg(pos).arg(&pk.block_table)
+                    .arg(cache).arg(src).arg(pos).arg(&self.paged_tbl(pk))
                     .arg(&(self.kv_dim as i32)).arg(&(pk.block_size as i32))
                     .launch(cfg)
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
@@ -15926,7 +15993,7 @@ impl LlamaGpuModel {
                     .map_err(|e| InfernixError::BackendError(format!("rope_ff_store_paged_f16: {e}")))?;
                 return unsafe {
                     self.ctx.stream.launch_builder(&func)
-                        .arg(cache).arg(src).arg(pos).arg(ff).arg(&pk.block_table)
+                        .arg(cache).arg(src).arg(pos).arg(ff).arg(&self.paged_tbl(pk))
                         .arg(&(pk.block_size as i32))
                         .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32))
                         .arg(&(kv_dim as i32)).arg(&freq_base)
@@ -15950,7 +16017,7 @@ impl LlamaGpuModel {
                     format!("rope_and_store_cache_paged_f16: {e}")))?;
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
-                    .arg(cache).arg(src).arg(pos).arg(&pk.block_table)
+                    .arg(cache).arg(src).arg(pos).arg(&self.paged_tbl(pk))
                     .arg(&(pk.block_size as i32))
                     .arg(&(num_kv_heads as i32)).arg(&(head_dim as i32))
                     .arg(&(kv_dim as i32)).arg(&freq_base)
@@ -15997,13 +16064,14 @@ impl LlamaGpuModel {
         // Single dispatch point for paging — see `gpu_store_cache_graph_f16_v`.
         if let Some(pk) = self.paged_kv.as_ref() {
             let (oe_sc, oe_mass) = self.oe_attn_args();
+        let oe_g = self.oe_ghost_args();
             let func = module.load_function("flash_attn_decode_paged_f16kv")
                 .map_err(|e| InfernixError::BackendError(
                     format!("flash_attn_decode_paged_f16kv: {e}")))?;
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(output).arg(q).arg(k).arg(v)
-                    .arg(pos).arg(&pk.block_table)
+                    .arg(pos).arg(&self.paged_tbl(pk))
                     .arg(&(pk.block_size as i32))
                     .arg(&(pk.max_blocks_per_seq as i32))
                     .arg(&(self.spec.num_heads as i32))
@@ -16011,6 +16079,7 @@ impl LlamaGpuModel {
                     .arg(&(head_dim as i32))
                     .arg(&scale)
                     .arg(&oe_sc).arg(&oe_mass)
+                    .arg(&oe_g[0]).arg(&oe_g[1]).arg(&oe_g[2]).arg(&oe_g[3])
                     .launch(cfg)
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
                 format!("flash_attn_decode_paged_f16kv: {e}")));
@@ -16668,6 +16737,7 @@ impl LlamaGpuModel {
     /// tokens — so steady-state decode pays a comparison and nothing else.
     #[cfg(feature = "cuda")]
     fn paged_ensure_capacity(&mut self, tokens: usize) -> Result<()> {
+        if self.oe.is_some() { return self.oe_ensure(tokens); }
         let Some(pk) = self.paged_kv.as_mut() else { return Ok(()) };
         let need = crate::block_allocator::BlockTable::blocks_needed_for(tokens, pk.block_size);
         if need <= pk.table.blocks.len() {
@@ -16676,8 +16746,7 @@ impl LlamaGpuModel {
         }
         let have = pk.table.blocks.len();
         let extra = need - have;
-        // OpusEdge: make room (and refresh Delta-AR routing) before growing.
-        let evicted = if self.oe.is_some() { self.oe_maybe_evict(tokens, extra)? } else { false };
+        let evicted = false;
         let pk = self.paged_kv.as_mut().unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -16812,15 +16881,23 @@ impl LlamaGpuModel {
         let a = |n: usize| self.ctx.alloc_f32(n).map_err(InfernixError::BackendError);
         let n = self.max_seq_len;
         let heavy = cfg.policy == crate::opusedge::Policy::Heavy;
+        let lay = self.oe_layers_new(&cfg, n_layers)?;
         let st = OeState {
             native: a(n)?, proxy: a(n)?, ir: a(n)?,
             h_prev: (0..n_layers).map(|_| a(hidden)).collect::<Result<Vec<_>>>()?,
             n_layers, n_ssm_layers: n_ssm, n_moe_layers: n_moe, hidden, routed_out: Vec::new(),
             attn_scores: if heavy { Some(a(self.spec.num_heads * n)?) } else { None },
-            attn_mass: if heavy { Some(a(n)?) } else { None },
-            attn_ema: Vec::new(), attn_last: 0,
+            attn_mass: if heavy { Some(a(n_layers * n)?) } else { None },
+            attn_ema: vec![Vec::new(); n_layers], attn_last: 0,
+            oracle: if cfg.oracle > 0.0 && heavy {
+                Some((a(n)?, a(self.spec.num_heads.max(64) * n)?))
+            } else { None },
+            oracle_ema: Vec::new(),
             host: crate::opusedge::OpusEdge::new(cfg, caps),
+            lay,
         };
+        let mut st = st;
+        st.host.n_attn = st.lay.attn.iter().filter(|&&a| a).count().max(1);
         eprintln!("[opusedge] on — policy {} (signals: native Δ {}, Δ_proxy yes, router IR {}), \
                    budget {} tokens, sinks {}, recent {}",
                   st.host.effective_policy().name(), native_delta, router,
@@ -16839,9 +16916,28 @@ impl LlamaGpuModel {
         s.memset_zeros(&mut st.ir).map_err(e)?;
         for h in st.h_prev.iter_mut() { s.memset_zeros(h).map_err(e)?; }
         if let Some(m) = st.attn_mass.as_mut() { s.memset_zeros(m).map_err(e)?; }
-        st.attn_ema.clear();
+        for v in st.attn_ema.iter_mut() { v.clear(); }
+        if let Some((m, _)) = st.oracle.as_mut() { s.memset_zeros(m).map_err(e)?; }
+        st.oracle_ema.clear();
         st.attn_last = 0;
         st.routed_out.clear();
+        // Every slot back to its layer's free list, every ghost group free.
+        let lay = &mut st.lay;
+        lay.host.iter_mut().for_each(|x| *x = -1);
+        for l in 0..lay.n_layers {
+            lay.free[l] = (0..lay.pool[l] as i32).rev().collect();
+            lay.hot[l] = 0;
+            if let Some(g) = lay.ghost[l].as_mut() {
+                let ng = g.free.len() + g.fifo.len();
+                g.free = (0..ng as u32).rev().collect();
+                g.fifo.clear();
+            }
+        }
+        lay.assigned = 0;
+        lay.tokens = 0;
+        lay.pending.clear();
+        lay.masked.clear();
+        s.memcpy_htod(&lay.host, &mut lay.dev).map_err(e)?;
         Ok(())
     }
 
@@ -16853,7 +16949,9 @@ impl LlamaGpuModel {
                 (Some(sc), Some(m)) => {
                     use cudarc::driver::DevicePtr;
                     let s = &self.ctx.stream;
-                    (sc.device_ptr(s).0 as u64, m.device_ptr(s).0 as u64)
+                    // This layer's own mass row.
+                    let row = (st.lay.cur.get() * st.lay.width * 4) as u64;
+                    (sc.device_ptr(s).0 as u64, m.device_ptr(s).0 as u64 + row)
                 }
                 _ => (0, 0),
             },
@@ -16874,6 +16972,12 @@ impl LlamaGpuModel {
     /// EB-AR hook after a token is picked: only when enabled does it pull the
     /// logits to the host (greedy decode otherwise never leaves the GPU).
     pub fn opusedge_after_pick(&mut self, id: u32) {
+        // Lookahead oracle: step the drafter on the token just picked unless a
+        // speculative round is driving it this turn.
+        if self.opusedge_oracle_wanted() && !(self.mtp_engaged && self.mtp_verify_enabled && !self.mtp_gate_paused) {
+            let pos = self.oe.as_ref().map(|st| st.lay.tokens).unwrap_or(0).saturating_sub(1);
+            if let Err(e) = self.opusedge_oracle_step(id, pos) { tracing::warn!("opusedge oracle: {e}"); }
+        }
         if !self.oe.as_ref().is_some_and(|st| st.host.wants_entropy()) { return; }
         let Ok(mut lg) = self.ctx.device_to_host(&self.logits_buf) else { return };
         lg.truncate(self.spec.vocab_size);
@@ -16892,6 +16996,8 @@ impl LlamaGpuModel {
     /// Δ_proxy at the input of `layer`: `h` holds `n` consecutive tokens.
     pub(crate) fn oe_drift(&self, h: &CudaSlice<f32>, layer: usize, n: usize, pos: OePos<'_>) -> Result<()> {
         let Some(st) = self.oe.as_ref() else { return Ok(()) };
+        // The paged kernels of this layer read its own table row.
+        st.lay.cur.set(layer);
         if layer >= st.n_layers || n == 0 { return Ok(()); }
         let module = self.ctx.get_module("opusedge").unwrap();
         let f = module.load_function("oe_drift").map_err(|e| InfernixError::BackendError(format!("oe_drift: {e}")))?;
@@ -16958,76 +17064,392 @@ impl LlamaGpuModel {
 
     /// Shrink the resident KV set before `extra` new positions are appended
     /// (sequence then reaches `tokens`). Returns whether the table changed.
-    fn oe_maybe_evict(&mut self, tokens: usize, extra: usize) -> Result<bool> {
-        let (Some(st), Some(pk)) = (self.oe.as_mut(), self.paged_kv.as_mut()) else { return Ok(false) };
-        let resident: Vec<usize> = pk.table.blocks.iter().enumerate()
-            .filter(|(_, &b)| b != OE_EVICTED).map(|(i, _)| i).collect();
-        let pool = pk.num_blocks;
-        let mut budget = st.host.effective_budget().min(pool.saturating_sub(extra));
-        let pull = |v: &CudaSlice<f32>, n: usize, ctx: &CudaContextWrapper| -> Result<Vec<f32>> {
-            let mut h = vec![0f32; n];
-            ctx.memcpy_dtoh_f32_view(&v.slice(0..n), &mut h).map_err(InfernixError::BackendError)?;
-            Ok(h)
+    /// Build the per-layer tables, free lists and ghost tiers.
+    fn oe_layers_new(&self, cfg: &crate::opusedge::OeConfig, n_layers: usize) -> Result<OeLayers> {
+        let width = self.max_seq_len;
+        let attn: Vec<bool> = match self.qwen35moe.as_ref() {
+            Some(d) => (0..n_layers).map(|l| d.layers.get(l)
+                .is_some_and(|x| !matches!(x.variant, Qwen35MoeAttnVariant::LinearGdn { .. }))).collect(),
+            None => (0..n_layers).map(|l| self.layers.get(l).is_some_and(|x| x.mamba.is_none())).collect(),
         };
-        let upto = tokens.min(self.max_seq_len);
-        let policy = st.host.effective_policy();
-        let need_sig = !matches!(policy, crate::opusedge::Policy::Random | crate::opusedge::Policy::Recency);
-        let want_dar = st.host.cfg.delta_ar_k > 0;
-        let sig = if need_sig || want_dar {
-            self.ctx.sync().map_err(InfernixError::BackendError)?;
-            let mut proxy = pull(&st.proxy, upto, &self.ctx)?;
-            // Token 0 has no predecessor: mirror token 1 (reference boundary rule).
-            if proxy.len() > 1 { proxy[0] = proxy[1]; }
-            // Heavy: fold the attention mass since the last event into the
-            // decayed score, then restart the accumulator.
-            let mut attn = Vec::new();
-            if let Some(m) = st.attn_mass.as_mut() {
-                let mass = pull(m, upto, &self.ctx)?;
-                self.ctx.stream.memset_zeros(m).map_err(|e| InfernixError::BackendError(format!("oe mass reset: {e}")))?;
-                let k = st.host.cfg.decay.powi(tokens.saturating_sub(st.attn_last) as i32);
-                st.attn_ema.resize(upto, 0.0);
-                for (e, x) in st.attn_ema.iter_mut().zip(mass.iter()) { *e = *e * k + x; }
-                st.attn_last = tokens;
-                attn = st.attn_ema.clone();
-            }
-            crate::opusedge::Signals {
-                native: pull(&st.native, upto, &self.ctx)?,
-                proxy,
-                ir: pull(&st.ir, upto, &self.ctx)?,
-                attn,
-            }
-        } else { crate::opusedge::Signals::default() };
-        if policy == crate::opusedge::Policy::Smsa {
-            budget = budget.min(st.host.cfg.sink + st.host.smsa_window(&sig, upto));
+        let kv_dim = match self.qwen35moe.as_ref() {
+            Some(d) => d.dims.kv_dim,
+            None => self.spec.num_kv_heads * self.spec.head_dim,
+        };
+        let pool: Vec<usize> = (0..n_layers).map(|l| if attn[l] {
+            cfg.layer_pool_tokens(l, n_layers, width).min(self.kv_alloc_len.max(1))
+        } else { 0 }).collect();
+        // Ghost tier: f16 KV only (the kernel reading it), channel groups of 32.
+        let ghost_ok = cfg.ghost > 0.0 && self.kv_f16 && kv_dim % 32 == 0 && self.spec.head_dim % 2 == 0;
+        if cfg.ghost > 0.0 && !ghost_ok {
+            eprintln!("[opusedge] ghost tier needs the f16 KV cache and kv_dim % 32 == 0 — off");
         }
-        let mut changed = false;
-        if resident.len() + extra > budget || pk.allocator.free_blocks() < extra {
-            let chunk = st.host.cfg.chunk;
-            let target = budget.saturating_sub(chunk).max(st.host.cfg.sink + st.host.cfg.recent);
-            let n = (resident.len() + extra).saturating_sub(target)
-                .max(extra.saturating_sub(pk.allocator.free_blocks()));
-            let victims = st.host.select_victims(&resident, tokens - 1, n, &sig);
-            for v in victims {
-                let b = pk.table.blocks[v];
-                if b != OE_EVICTED {
-                    pk.allocator.free(&[b]);
-                    pk.table.blocks[v] = OE_EVICTED;
-                    pk.table_host[v] = -1;
+        let be = |e: String| InfernixError::BackendError(format!("opusedge layers: {e}"));
+        let mut ghost = Vec::with_capacity(n_layers);
+        let mut ghost_mb = 0f64;
+        for l in 0..n_layers {
+            let ng = if ghost_ok && attn[l] { cfg.layer_ghost_groups(l, n_layers) } else { 0 };
+            if ng == 0 { ghost.push(None); continue; }
+            let rows = ng * crate::opusedge::GHOST_GROUP;
+            let q = rows * kv_dim / 2;
+            let ks = ng * kv_dim * 2;
+            let vs = rows * (kv_dim / 32) * 2;
+            ghost_mb += (2 * q + 4 * (ks + vs)) as f64 / 1048576.0;
+            ghost.push(Some(OeGhost {
+                kq: self.ctx.alloc_u8(q).map_err(be)?,
+                ks: self.ctx.alloc_f32(ks).map_err(be)?,
+                vq: self.ctx.alloc_u8(q).map_err(be)?,
+                vs: self.ctx.alloc_f32(vs).map_err(be)?,
+                free: (0..ng as u32).rev().collect(),
+                fifo: std::collections::VecDeque::new(),
+            }));
+        }
+        if ghost_ok {
+            eprintln!("[opusedge] ghost tier: int4 keys per-channel / values per-token, \
+                       {:.1}× budget per layer, {ghost_mb:.1} MB", cfg.ghost);
+        }
+        let host = vec![-1i32; n_layers * width];
+        Ok(OeLayers {
+            width, n_layers, kv_dim,
+            free: pool.iter().map(|&p| (0..p as i32).rev().collect()).collect(),
+            hot: vec![0; n_layers],
+            dev: self.ctx.host_to_device_i32(&host).map_err(be)?,
+            host, attn, pool,
+            pending: Vec::new(), stage: None,
+            gsrc: self.ctx.alloc_i32(crate::opusedge::GHOST_GROUP).map_err(be)?,
+            assigned: 0, tokens: 0, ghost, masked: Vec::new(),
+            cur: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Block-table row of the layer that is running (OpusEdge), else the
+    /// shared paged table.
+    fn paged_tbl<'a>(&'a self, pk: &'a PagedKv) -> CudaView<'a, i32> {
+        match self.oe.as_ref() {
+            Some(st) => {
+                let (w, l) = (st.lay.width, st.lay.cur.get().min(st.lay.n_layers.saturating_sub(1)));
+                st.lay.dev.slice(l * w..(l + 1) * w)
+            }
+            None => pk.block_table.slice(..),
+        }
+    }
+
+    /// MTP lookahead oracle: add the drafter's attention mass to the oracle
+    /// accumulator (no-op unless `--opusedge-oracle` is on).
+    fn oe_oracle_mass(&self, q: &CudaSlice<f32>, k: &CudaSlice<f32>, pos: &CudaSlice<i32>,
+                      n_head: usize, n_kv_head: usize, hd: usize) -> Result<()> {
+        let Some(st) = self.oe.as_ref() else { return Ok(()) };
+        let Some((mass, sc)) = st.oracle.as_ref() else { return Ok(()) };
+        if hd > 512 || n_head == 0 || n_kv_head == 0 || sc.len() < n_head * st.lay.width { return Ok(()); }
+        let f = self.ctx.get_module("opusedge").unwrap().load_function("oe_attn_mass_f32")
+            .map_err(|e| InfernixError::BackendError(format!("oe_attn_mass_f32: {e}")))?;
+        let scale = self.arch_variant.attention_scale_or_default(hd);
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(q).arg(k).arg(pos).arg(&(n_head as i32)).arg(&(n_kv_head as i32)).arg(&(hd as i32))
+                .arg(&scale).arg(mass).arg(sc).arg(&(st.lay.width as i32))
+                .launch(LaunchConfig { grid_dim: (n_head as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| InfernixError::BackendError(format!("oe_attn_mass_f32: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// `--opusedge-oracle`: make sure the MTP drafter is resident. Without
+    /// `--spec-type draft-mtp` / `--mtp-shared` it is attached as a scorer
+    /// only (no speculative verification). No-op for models without an MTP
+    /// head or when the oracle is off.
+    pub fn opusedge_attach_oracle(&mut self, gguf: &infernix_model::GgufReader) {
+        let want = self.oe.as_ref().is_some_and(|st| st.oracle.is_some());
+        if !want { return; }
+        if self.mtp_gpu.is_none() {
+            let speculative = crate::mtp::mtp_requested();
+            std::env::set_var("INFERNIX_MTP_GPU", "1");
+            if let Err(e) = self.load_mtp_from_gguf(gguf) {
+                eprintln!("[opusedge] lookahead oracle off: no MTP head in this model ({e})");
+                return;
+            }
+            if !speculative { self.mtp_verify_enabled = false; }
+        }
+        if self.mtp_gpu.is_some() {
+            eprintln!("[opusedge] lookahead oracle on (MTP drafter one position ahead)");
+        } else {
+            eprintln!("[opusedge] lookahead oracle off: the MTP head could not be built on the GPU");
+        }
+    }
+
+    /// Whether the MTP lookahead oracle needs the drafter run every step.
+    pub fn opusedge_oracle_wanted(&self) -> bool {
+        self.oe.as_ref().is_some_and(|st| st.oracle.is_some()) && self.mtp_gpu.is_some()
+    }
+
+    /// Run the drafter once for the lookahead oracle when no speculative
+    /// decoding drives it (perplexity, plain decode): the trunk has just
+    /// processed position `pos`; the drafter consumes h_pos and `next_tok`
+    /// (position pos+1) and attends over its own cache.
+    pub fn opusedge_oracle_step(&mut self, next_tok: u32, pos: usize) -> Result<()> {
+        if !self.opusedge_oracle_wanted() { return Ok(()); }
+        {
+            let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, qwen35moe, .. } = self;
+            let weight: &CudaSlice<f32> = qwen35moe.as_ref().map(|d| &d.output_norm).unwrap_or(norm);
+            Self::gpu_rms_norm_into_ref(ctx, hidden_buf, weight, scratch, spec.hidden_size, spec.rms_norm_eps)
+                .map_err(|e| InfernixError::BackendError(format!("oracle norm: {e}")))?;
+        }
+        let hb: *const CudaSlice<f32> = &self.scratch;
+        self.mtp_gpu_step(unsafe { &*hb }, next_tok, pos + 1).map(|_| ())
+    }
+
+    /// Raw pointers of the running layer's ghost tier (all 0 = none).
+    fn oe_ghost_args(&self) -> [u64; 4] {
+        use cudarc::driver::DevicePtr;
+        let Some(st) = self.oe.as_ref() else { return [0; 4] };
+        let l = st.lay.cur.get();
+        match st.lay.ghost.get(l).and_then(|g| g.as_ref()) {
+            Some(g) => {
+                let s = &self.ctx.stream;
+                [g.kq.device_ptr(s).0 as u64, g.ks.device_ptr(s).0 as u64,
+                 g.vq.device_ptr(s).0 as u64, g.vs.device_ptr(s).0 as u64]
+            }
+            None => [0; 4],
+        }
+    }
+
+    /// Largest prefill chunk OpusEdge can hold: every position of a chunk
+    /// needs a slot at once, on top of the protected sinks and recent window
+    /// and one eviction chunk of lookahead (usize::MAX when off).
+    fn oe_prefill_cap(&self) -> usize {
+        let Some(st) = self.oe.as_ref() else { return usize::MAX };
+        let c = &st.host.cfg;
+        let nl = st.lay.n_layers;
+        (0..nl).filter(|&l| st.lay.attn[l]).map(|l| {
+            let recent = (c.recent as f32 * c.layers.weight(l, nl)) as usize;
+            st.lay.pool[l].saturating_sub(c.sink + recent + c.chunk + 1)
+        }).min().unwrap_or(usize::MAX).max(1)
+    }
+
+    /// Push the pending table updates to the device in one scatter launch.
+    fn oe_flush(&mut self) -> Result<()> {
+        let Some(st) = self.oe.as_mut() else { return Ok(()) };
+        let lay = &mut st.lay;
+        let n = lay.pending.len() / 2;
+        if n == 0 { return Ok(()); }
+        let be = |e: String| InfernixError::BackendError(format!("opusedge flush: {e}"));
+        if lay.stage.as_ref().map_or(true, |b| b.len() < 2 * n) {
+            lay.stage = Some(self.ctx.alloc_i32((2 * n).next_power_of_two()).map_err(be)?);
+        }
+        let stage = lay.stage.as_mut().unwrap();
+        self.ctx.stream.memcpy_htod(&lay.pending[..], &mut stage.slice_mut(0..2 * n))
+            .map_err(|e| be(e.to_string()))?;
+        let f = self.ctx.get_module("opusedge").unwrap().load_function("oe_scatter_i32")
+            .map_err(|e| be(e.to_string()))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&f).arg(&mut lay.dev).arg(&*stage).arg(&(n as i32))
+                .launch(LaunchConfig { grid_dim: (n.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| be(e.to_string()))?;
+        }
+        lay.pending.clear();
+        Ok(())
+    }
+
+    /// Demote `victims` of layer `l` (hot entries) into its ghost tier, in
+    /// groups of 32; the oldest ghost groups are dropped when the tier is full.
+    fn oe_demote(&mut self, l: usize, victims: &[usize]) -> Result<()> {
+        let be = |e: String| InfernixError::BackendError(format!("opusedge ghost: {e}"));
+        let f = self.ctx.get_module("opusedge").unwrap().load_function("oe_ghost_demote")
+            .map_err(|e| be(e.to_string()))?;
+        let (kpool, vpool): (*const CudaSlice<half::f16>, *const CudaSlice<half::f16>) = match self.qwen35moe.as_ref() {
+            Some(_) => (&self.k_cache_f16[l], &self.v_cache_f16[l]),
+            None => (&self.k_cache_f16[l], &self.v_cache_f16[l]),
+        };
+        let st = self.oe.as_mut().unwrap();
+        let lay = &mut st.lay;
+        let (w, kv_dim) = (lay.width, lay.kv_dim);
+        for chunk in victims.chunks(crate::opusedge::GHOST_GROUP) {
+            let g = lay.ghost[l].as_mut().unwrap();
+            let grp = match g.free.pop() {
+                Some(x) => x,
+                None => {
+                    let (old, poss) = g.fifo.pop_front().ok_or_else(|| be("ghost tier has no groups".into()))?;
+                    for p in poss {
+                        let i = l * w + p;
+                        if lay.host[i] <= -2 { lay.host[i] = -1; lay.pending.extend_from_slice(&[i as i32, -1]); }
+                    }
+                    old
+                }
+            };
+            let src: Vec<i32> = chunk.iter().map(|&p| lay.host[l * w + p]).collect();
+            self.ctx.stream.memcpy_htod(&src[..], &mut lay.gsrc.slice_mut(0..src.len()))
+                .map_err(|e| be(e.to_string()))?;
+            let g = lay.ghost[l].as_mut().unwrap();
+            let pairs = (kv_dim / 2) as u32;
+            let vthreads = (crate::opusedge::GHOST_GROUP * (kv_dim / 32)) as u32;
+            let gx = pairs.max(vthreads).div_ceil(128);
+            unsafe {
+                self.ctx.stream.launch_builder(&f)
+                    .arg(&*kpool).arg(&*vpool)
+                    .arg(&mut g.kq).arg(&mut g.ks).arg(&mut g.vq).arg(&mut g.vs)
+                    .arg(&lay.gsrc).arg(&(chunk.len() as i32)).arg(&(grp as i32)).arg(&(kv_dim as i32))
+                    .launch(LaunchConfig { grid_dim: (gx, 2, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                    .map_err(|e| be(e.to_string()))?;
+            }
+            for (t, &p) in chunk.iter().enumerate() {
+                let i = l * w + p;
+                lay.free[l].push(lay.host[i]);
+                lay.hot[l] -= 1;
+                let code = -((grp as i32) * crate::opusedge::GHOST_GROUP as i32 + t as i32 + 2);
+                lay.host[i] = code;
+                lay.pending.extend_from_slice(&[i as i32, code]);
+            }
+            g.fifo.push_back((grp, chunk.to_vec()));
+        }
+        Ok(())
+    }
+
+    /// Make positions `0..tokens` addressable in every attention layer. Runs
+    /// once per eviction chunk: per layer, evict (or demote to the ghost tier)
+    /// down to that layer's budget, then pre-assign slots for the next chunk
+    /// so the steps in between upload nothing.
+    fn oe_ensure(&mut self, tokens: usize) -> Result<()> {
+        let Some(st) = self.oe.as_mut() else { return Ok(()) };
+        // Positions below `written` hold KV; the rest of `0..assigned` only has
+        // slots reserved for the forward about to run and must not be evicted.
+        let written = st.lay.tokens;
+        st.lay.tokens = st.lay.tokens.max(tokens);
+        if tokens <= st.lay.assigned { return Ok(()); }
+        let (w, nl) = (st.lay.width, st.lay.n_layers);
+        if tokens > w {
+            return Err(InfernixError::BackendError(format!("opusedge: {tokens} tokens > context {w}")));
+        }
+        // Exactly one chunk ahead in steady state (tokens == assigned + 1).
+        let want = (tokens + st.host.cfg.chunk - 1).min(w);
+        let need = want - st.lay.assigned;
+        let upto = st.lay.assigned;
+        let policy = st.host.effective_policy();
+        let profile = st.host.cfg.layers;
+        // Victims per layer: down to the layer's budget, and always enough free
+        // slots for the chunk being pre-assigned.
+        let n_victims = |st: &OeState, l: usize| -> usize {
+            let eff = ((st.host.effective_budget() as f32 * profile.weight(l, nl)) as usize)
+                .max(st.host.cfg.sink + 8);
+            (st.lay.hot[l] + need).saturating_sub(eff).max(need.saturating_sub(st.lay.free[l].len()))
+        };
+        let any_evict = (0..nl).any(|l| st.lay.attn[l] && n_victims(st, l) > 0);
+        let want_dar = st.host.cfg.delta_ar_k > 0;
+        // Signals only when something is evicted (or routed).
+        let mut sig = crate::opusedge::Signals::default();
+        if (any_evict || want_dar) && upto > 0 {
+            self.ctx.sync().map_err(InfernixError::BackendError)?;
+            let st = self.oe.as_mut().unwrap();
+            let pull = |v: &CudaView<'_, f32>, ctx: &CudaContextWrapper| -> Result<Vec<f32>> {
+                let mut h = vec![0f32; v.len()];
+                ctx.memcpy_dtoh_f32_view(v, &mut h).map_err(InfernixError::BackendError)?;
+                Ok(h)
+            };
+            let need_sig = !matches!(policy, crate::opusedge::Policy::Random | crate::opusedge::Policy::Recency
+                                     | crate::opusedge::Policy::Heavy);
+            if need_sig || want_dar {
+                let mut proxy = pull(&st.proxy.slice(0..upto), &self.ctx)?;
+                if proxy.len() > 1 { proxy[0] = proxy[1]; }
+                sig.proxy = proxy;
+                sig.native = pull(&st.native.slice(0..upto), &self.ctx)?;
+                sig.ir = pull(&st.ir.slice(0..upto), &self.ctx)?;
+            }
+            // Heavy: fold each layer's attention mass into its decayed score.
+            if st.attn_mass.is_some() {
+                let k = st.host.cfg.decay.powi(tokens.saturating_sub(st.attn_last) as i32);
+                for l in 0..nl {
+                    if !st.lay.attn[l] { continue; }
+                    let mass = pull(&st.attn_mass.as_ref().unwrap().slice(l * w..l * w + upto), &self.ctx)?;
+                    let e = &mut st.attn_ema[l];
+                    e.resize(upto, 0.0);
+                    for (x, m) in e.iter_mut().zip(mass.iter()) { *x = *x * k + m; }
+                }
+                if let Some((om, _)) = st.oracle.as_ref() {
+                    let mass = pull(&om.slice(0..upto), &self.ctx)?;
+                    st.oracle_ema.resize(upto, 0.0);
+                    for (x, m) in st.oracle_ema.iter_mut().zip(mass.iter()) { *x = *x * k + m; }
+                }
+                if let Some((om, _)) = st.oracle.as_mut() {
+                    self.ctx.stream.memset_zeros(om)
+                        .map_err(|e| InfernixError::BackendError(format!("oe oracle reset: {e}")))?;
+                }
+                st.attn_last = tokens;
+                self.ctx.stream.memset_zeros(st.attn_mass.as_mut().unwrap())
+                    .map_err(|e| InfernixError::BackendError(format!("oe mass reset: {e}")))?;
+            }
+        }
+        // Delta-AR: restore last round's routing masks before re-planning.
+        {
+            let lay = &mut self.oe.as_mut().unwrap().lay;
+            for (i, v) in std::mem::take(&mut lay.masked) {
+                if lay.host[i] == -1 { lay.host[i] = v; lay.pending.extend_from_slice(&[i as i32, v]); }
+            }
+        }
+        for l in 0..nl {
+            let st = self.oe.as_mut().unwrap();
+            if !st.lay.attn[l] { continue; }
+            let wl = profile.weight(l, nl);
+            let mut n = n_victims(st, l);
+            // Ghost groups quantize 32 tokens together: demote whole groups.
+            if n > 0 && st.lay.ghost[l].is_some() { n = n.next_multiple_of(crate::opusedge::GHOST_GROUP); }
+            if n > 0 {
+                let resident: Vec<usize> = (0..upto.min(written)).filter(|&p| st.lay.host[l * w + p] >= 0).collect();
+                let pol = profile.policy_override(l, nl).unwrap_or(policy);
+                let recent = (st.host.cfg.recent as f32 * wl) as usize;
+                if pol == crate::opusedge::Policy::Heavy {
+                    // Lagging signal (this layer's own attention) plus the
+                    // leading one (the drafter's attention one step ahead).
+                    let lam = st.host.cfg.oracle;
+                    sig.attn = st.attn_ema[l].clone();
+                    if lam > 0.0 {
+                        sig.attn.resize(st.oracle_ema.len().max(sig.attn.len()), 0.0);
+                        for (x, o) in sig.attn.iter_mut().zip(st.oracle_ema.iter()) { *x += lam * o; }
+                    }
+                }
+                let victims = st.host.select_victims_with(&resident, tokens - 1, n, &sig, pol, recent);
+                if st.lay.ghost[l].is_some() {
+                    self.oe_demote(l, &victims)?;
+                } else {
+                    let lay = &mut st.lay;
+                    for p in victims {
+                        let i = l * w + p;
+                        lay.free[l].push(lay.host[i]);
+                        lay.hot[l] -= 1;
+                        lay.host[i] = -1;
+                        lay.pending.extend_from_slice(&[i as i32, -1]);
+                    }
                 }
             }
-            changed = true;
+            let lay = &mut self.oe.as_mut().unwrap().lay;
+            for p in upto..want {
+                let slot = lay.free[l].pop().ok_or_else(|| InfernixError::BackendError(format!(
+                    "opusedge: layer {l} pool of {} slots exhausted", lay.pool[l])))?;
+                let i = l * w + p;
+                lay.host[i] = slot;
+                lay.hot[l] += 1;
+                lay.pending.extend_from_slice(&[i as i32, slot]);
+            }
         }
-        // Delta-AR: route attention away from low-Δ history (tokens stay
-        // resident; their entries are masked in the table attention reads).
-        if want_dar {
-            let resident: Vec<usize> = pk.table.blocks.iter().enumerate()
-                .filter(|(_, &b)| b != OE_EVICTED).map(|(i, _)| i).collect();
-            for &p in &st.routed_out { if pk.table.blocks[p] != OE_EVICTED { pk.table_host[p] = pk.table.blocks[p] as i32; } }
-            st.routed_out = st.host.delta_ar_mask(&resident, tokens - 1, &sig);
-            for &p in &st.routed_out { pk.table_host[p] = -1; }
-            changed = true;
+        // Delta-AR routing: mask low-Δ history in every attention layer.
+        if want_dar && upto > 0 {
+            let st = self.oe.as_mut().unwrap();
+            let resident: Vec<usize> = (0..upto.min(written)).collect();
+            let out = st.host.delta_ar_mask(&resident, tokens - 1, &sig);
+            let lay = &mut st.lay;
+            for l in 0..nl {
+                if !lay.attn[l] { continue; }
+                for &p in &out {
+                    let i = l * w + p;
+                    if lay.host[i] != -1 {
+                        lay.masked.push((i, lay.host[i]));
+                        lay.host[i] = -1;
+                        lay.pending.extend_from_slice(&[i as i32, -1]);
+                    }
+                }
+            }
         }
-        Ok(changed)
+        self.oe.as_mut().unwrap().lay.assigned = want;
+        if any_evict { self.oe.as_mut().unwrap().host.note_event(); }
+        self.oe_flush()
     }
 
     /// The accumulated OpusEdge signals for positions `0..n` (synchronizes).
@@ -17043,7 +17465,12 @@ impl LlamaGpuModel {
         let mut proxy = pull(&st.proxy)?;
         if proxy.len() > 1 { proxy[0] = proxy[1]; }
         Ok(Some(crate::opusedge::Signals { native: pull(&st.native)?, proxy, ir: pull(&st.ir)?,
-                                           attn: st.attn_ema.clone() }))
+                                           attn: {
+            // Sum of the per-layer decayed attention mass.
+            let mut t = vec![0f32; n];
+            for e in &st.attn_ema { for (x, y) in t.iter_mut().zip(e.iter()) { *x += y; } }
+            t
+        } }))
     }
 
     /// Reference SelKV keep set (see `OpusEdge::keep_set`).
@@ -17071,9 +17498,28 @@ impl LlamaGpuModel {
 
     /// `--kv-cache opusedge` summary line (resident vs logical KV tokens).
     fn oe_report(&self) -> Option<String> {
-        let (st, pk) = (self.oe.as_ref()?, self.paged_kv.as_ref()?);
-        let resident = pk.table.blocks.iter().filter(|&&b| b != OE_EVICTED).count();
-        Some(st.host.report(resident, pk.table.blocks.len()))
+        let st = self.oe.as_ref()?;
+        let lay = &st.lay;
+        let attn: Vec<usize> = (0..lay.n_layers).filter(|&l| lay.attn[l]).collect();
+        let na = attn.len().max(1);
+        // Slots pre-assigned past the current token are not resident yet.
+        let ahead = lay.assigned.saturating_sub(lay.tokens);
+        let hot = attn.iter().map(|&l| lay.hot[l].saturating_sub(ahead)).sum::<usize>() as f64 / na as f64;
+        let ghost = attn.iter().map(|&l| lay.ghost[l].as_ref()
+            .map(|g| g.fifo.iter().map(|x| x.1.len()).sum::<usize>()).unwrap_or(0)).sum::<usize>() as f64 / na as f64;
+        let seen = lay.tokens;
+        let mut r = st.host.report(hot.round() as usize, seen);
+        if ghost > 0.0 {
+            // f16 = 2 B/value; ghost int4 + scales ≈ 0.75 B/value.
+            let mem = (hot * 2.0 + ghost * 0.75) / (seen.max(1) as f64 * 2.0);
+            r.push_str(&format!(" | ghost int4 {:.0} tokens/layer | KV memory {:.1}% of full",
+                                ghost, 100.0 * mem));
+        }
+        if st.host.cfg.layers != crate::opusedge::LayerProfile::Flat {
+            let per: Vec<String> = attn.iter().map(|&l| lay.hot[l].saturating_sub(ahead).to_string()).collect();
+            r.push_str(&format!(" | layers {} hot/layer [{}]", st.host.cfg.layers.name(), per.join(",")));
+        }
+        Some(r)
     }
 
     /// PagedAttention KV store. Same value written as the contiguous store; only
@@ -17094,7 +17540,7 @@ impl LlamaGpuModel {
         };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(&self.pos_buf).arg(&pk.block_table)
+                .arg(cache).arg(src).arg(&self.pos_buf).arg(&self.paged_tbl(pk))
                 .arg(&(n as i32)).arg(&(pk.block_size as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
@@ -17123,10 +17569,11 @@ impl LlamaGpuModel {
             shared_mem_bytes: smem,
         };
         let (oe_sc, oe_mass) = self.oe_attn_args();
+        let oe_g = self.oe_ghost_args();
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k_pool).arg(v_pool)
-                .arg(&self.pos_buf).arg(&pk.block_table)
+                .arg(&self.pos_buf).arg(&self.paged_tbl(pk))
                 .arg(&(pk.block_size as i32))
                 .arg(&(pk.max_blocks_per_seq as i32))
                 .arg(&(self.spec.num_heads as i32))
@@ -17134,6 +17581,7 @@ impl LlamaGpuModel {
                 .arg(&(head_dim as i32))
                 .arg(&scale)
                 .arg(&oe_sc).arg(&oe_mass)
+                    .arg(&oe_g[0]).arg(&oe_g[1]).arg(&oe_g[2]).arg(&oe_g[3])
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
             format!("flash_attn_decode_paged_f16kv: {e}")))
@@ -17174,14 +17622,14 @@ impl LlamaGpuModel {
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(output).arg(q).arg(k_pool).arg(v_pool)
-                .arg(pos_batch).arg(&pk.block_table)
+                .arg(pos_batch).arg(&self.paged_tbl(pk))
                 .arg(&(pk.block_size as i32))
                 .arg(&(pk.max_blocks_per_seq as i32))
                 .arg(&(self.spec.num_heads as i32))
                 .arg(&(self.spec.num_kv_heads as i32))
                 .arg(&(head_dim as i32))
                 .arg(&scale)
-                .arg(&0u64).arg(&0u64)
+                .arg(&0u64).arg(&0u64).arg(&0u64).arg(&0u64).arg(&0u64).arg(&0u64)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(
             format!("flash_attn_decode_paged_batch_f16: {e}")))
@@ -17386,7 +17834,7 @@ impl LlamaGpuModel {
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(quant).arg(scale).arg(src).arg(pos)
-                    .arg(&pk.block_table).arg(&(pk.block_size as i32))
+                    .arg(&self.paged_tbl(pk)).arg(&(pk.block_size as i32))
                     .arg(&(n_kv as i32)).arg(&(hd as i32))
                     .launch(cfg)
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
@@ -17427,7 +17875,7 @@ impl LlamaGpuModel {
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(output).arg(q).arg(k_q).arg(k_s).arg(v_q).arg(v_s)
-                    .arg(pos).arg(&pk.block_table)
+                    .arg(pos).arg(&self.paged_tbl(pk))
                     .arg(&(pk.block_size as i32)).arg(&(pk.max_blocks_per_seq as i32))
                     .arg(&(self.spec.num_heads as i32))
                     .arg(&(self.spec.num_kv_heads as i32))
@@ -17470,7 +17918,7 @@ impl LlamaGpuModel {
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(quant).arg(scale).arg(src).arg(pos)
-                    .arg(&pk.block_table).arg(&(pk.block_size as i32))
+                    .arg(&self.paged_tbl(pk)).arg(&(pk.block_size as i32))
                     .arg(&(n_kv as i32)).arg(&(hd as i32))
                     .launch(cfg)
             }.map(|_| ()).map_err(|e| InfernixError::BackendError(
@@ -17512,7 +17960,7 @@ impl LlamaGpuModel {
             return unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(output).arg(q).arg(k_q).arg(k_s).arg(v_q).arg(v_s)
-                    .arg(pos).arg(&pk.block_table)
+                    .arg(pos).arg(&self.paged_tbl(pk))
                     .arg(&(pk.block_size as i32)).arg(&(pk.max_blocks_per_seq as i32))
                     .arg(&(self.spec.num_heads as i32))
                     .arg(&(self.spec.num_kv_heads as i32))
@@ -17556,7 +18004,7 @@ impl LlamaGpuModel {
         };
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(cache).arg(src).arg(pos_batch).arg(&pk.block_table)
+                .arg(cache).arg(src).arg(pos_batch).arg(&self.paged_tbl(pk))
                 .arg(&(n as i32)).arg(&(pk.block_size as i32))
                 .arg(&(pk.max_blocks_per_seq as i32))
                 .launch(cfg)
@@ -18502,9 +18950,10 @@ impl LlamaGpuModel {
             None => (&self.scratch, 0i32),
         };
         let (bt, has_bt, bs) = match self.paged_kv.as_ref() {
-            Some(pk) => (&pk.block_table, 1i32, pk.block_size as i32),
-            None => (&pb.bt_identity, 0i32, 1i32),
+            Some(pk) => (self.paged_tbl(pk), 1i32, pk.block_size as i32),
+            None => (pb.bt_identity.slice(..), 0i32, 1i32),
         };
+        let bt = &bt;
         let blocks = |work: usize| (((work + 255) / 256) as u32, n as u32, 1u32);
         let lf = |name: &str| module.load_function(name)
             .map_err(|e| InfernixError::BackendError(format!("{name}: {e}")));
@@ -19036,6 +19485,7 @@ impl LlamaGpuModel {
                 let gpu_tier = self.gpu_expert_cache.is_some() && self.ctx.has_module("prefill");
                 let step = if dense { gemm_w.unwrap_or_else(prefill_width) }
                            else if gpu_tier { PREFILL_SUPER_M_GPU } else { PREFILL_SUPER_M };
+                let step = step.min(self.oe_prefill_cap());
                 let mut i = 0usize;
                 while i < tokens.len() {
                     let end = (i + step).min(tokens.len());
@@ -19113,6 +19563,7 @@ impl LlamaGpuModel {
                 Some(pb) if pb.gemm => pb.max_n,
                 _ => prefill_width(),
             };
+            let width = width.min(self.oe_prefill_cap());
             let mut i = 0usize;
             while i < tokens.len() {
                 let end = (i + width).min(tokens.len());
@@ -20666,6 +21117,7 @@ impl LlamaGpuModel {
         m.gpu_store_cache_graph_v(&mut g.kv_v, &g.v.as_view(), &g.pos1.as_view(), kv_dim)?;
         m.gpu_attn_decode_graph_v(&g.q.as_view(), &g.kv_k, &g.kv_v,
                                   &mut g.attn.as_view_mut(), &g.pos1.as_view())?;
+        m.oe_oracle_mass(&g.q, &g.kv_k, &g.pos1, g.n_head, g.n_kv_head, hd)?;
         g.cache_len = pos + 1;
         // Sigmoid-gated attention output, then the output projection and the
         // residual against the eh_proj output (graph_mtp `mtp_attn_residual`).
@@ -20872,9 +21324,11 @@ impl LlamaGpuModel {
             n_expert_used: if is_moe { gguf.get_usize(&format!("{arch}.expert_used_count")).unwrap_or(0) } else { 0 },
             gate_inp,
             gate_inp_shexp,
-            shexp_gate: opt_qw(&blk("ffn_gate_shexp.weight"), &blk("ffn_gate_shexp.weight"))?,
-            shexp_up: opt_qw(&blk("ffn_up_shexp.weight"), &blk("ffn_up_shexp.weight"))?,
-            shexp_down: opt_qw(&blk("ffn_down_shexp.weight"), &blk("ffn_down_shexp.weight"))?,
+            // A dense NextN head ships plain ffn_{gate,up,down}: same slots,
+            // run ungated by the dense branch of `mtp_gpu_forward`.
+            shexp_gate: opt_qw(&blk("ffn_gate_shexp.weight"), &blk("ffn_gate.weight"))?,
+            shexp_up: opt_qw(&blk("ffn_up_shexp.weight"), &blk("ffn_up.weight"))?,
+            shexp_down: opt_qw(&blk("ffn_down_shexp.weight"), &blk("ffn_down.weight"))?,
             d_ffn,
             routed,
             cache,
@@ -21229,7 +21683,11 @@ impl LlamaGpuModel {
             k_norm: tl(&[nx("attn_k_norm.weight"), blk("attn_k_norm.weight")], head_dim)?,
             // Shared-expert scalar gate (sigmoid) — ffn_gate_inp_shexp is a
             // single-row projection producing the gate logit.
-            shexp_gate: tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?,
+            // Absent on a dense NextN head (plain ffn_gate/up/down, no gate).
+            shexp_gate: if gguf.tensor_exists(&nx("ffn_gate_inp_shexp.weight"))
+                || gguf.tensor_exists(&blk("ffn_gate_inp_shexp.weight")) {
+                tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?
+            } else { Vec::new() },
             shared_head_norm,
             input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
             post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
