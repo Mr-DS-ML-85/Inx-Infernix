@@ -622,6 +622,7 @@ async fn chat_completions(
         let engine = state.engine.clone();
         let model = req.model.clone();
         let request_id = request.request_id.clone();
+        let max_tokens = request.max_tokens;
 
         let stream = async_stream::stream! {
             // Role delta first (OpenAI opens with a chunk that only sets
@@ -639,6 +640,8 @@ async fn chat_completions(
             // useless to a client, and OpenAI assembles calls from the index.
             let mut sp = crate::parsers::StreamParser::new(do_reasoning, do_tools);
             let mut had_error = false;
+            // Tokens received; reaching max_tokens means finish_reason "length".
+            let mut n_tokens = 0usize;
 
             // Stream tokens one by one as they're generated.
             match engine.stream_tokens(&request).await {
@@ -646,6 +649,7 @@ async fn chat_completions(
                     'outer: while let Some(token_result) = token_stream.next().await {
                         match token_result {
                             Ok(token) => {
+                                n_tokens += 1;
                                 for piece in sp.push(&token.text) {
                                     let delta = match piece {
                                         crate::parsers::StreamPiece::Reasoning(s) => StreamDelta::reasoning(s),
@@ -708,7 +712,7 @@ async fn chat_completions(
                 }
 
                 let finish_reason = if tool_calls.is_empty() {
-                    "stop"
+                    if n_tokens >= max_tokens { "length" } else { "stop" }
                 } else {
                     // Emit the assembled tool calls as one delta before the
                     // terminal finish chunk.

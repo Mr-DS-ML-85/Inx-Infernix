@@ -93,6 +93,10 @@ pub struct ReasoningFilter {
     in_reasoning: bool,
     /// Bytes held before we conclude "no reasoning tags here".
     hold_budget: usize,
+    /// Streaming decision for the REPL (`for_turn`): `Some(true)` = plain text,
+    /// pass every chunk through; `Some(false)` = decide from the first
+    /// non-space characters; `None` = the bounded hold-back of `new()`.
+    plain: Option<bool>,
 }
 
 /// Hold-back ceiling (chars) before concluding a reply has no reasoning block.
@@ -100,13 +104,42 @@ const MAX_HOLD: usize = 4096;
 
 impl ReasoningFilter {
     pub fn new() -> Self {
-        ReasoningFilter { held: String::new(), in_reasoning: false, hold_budget: MAX_HOLD }
+        ReasoningFilter { held: String::new(), in_reasoning: false, hold_budget: MAX_HOLD, plain: None }
+    }
+
+    /// Filter for one REPL turn that streams as soon as it can. Holding up to
+    /// MAX_HOLD chars before deciding made every reply of a model without a
+    /// reasoning block appear at once at the end instead of token by token.
+    /// - the vocab has no `</think>`: no reasoning is possible, pass through;
+    /// - the prompt ends inside an open `<think>` (template-injected): start
+    ///   in reasoning, so text up to `</think>` is dropped;
+    /// - otherwise: only the reply's first non-space characters are held,
+    ///   until they show whether it opens with `<think>`.
+    pub fn for_turn(model_has_think: bool, prompt: &str) -> Self {
+        let mut f = Self::new();
+        if !model_has_think {
+            f.plain = Some(true);
+        } else if prompt.trim_end().ends_with(THINK_OPEN) {
+            f.in_reasoning = true;
+        } else {
+            f.plain = Some(false);
+        }
+        f
     }
 
     /// Feed one decoded chunk; returns whatever is now safe to print.
     pub fn push(&mut self, chunk: &str) -> String {
         if chunk.is_empty() { return String::new(); }
+        if self.plain == Some(true) && !self.in_reasoning { return chunk.to_string(); }
         self.held.push_str(chunk);
+        if self.plain == Some(false) && !self.in_reasoning {
+            let t = self.held.trim_start();
+            if t.is_empty() { return String::new(); }
+            if !t.starts_with(THINK_OPEN) && !THINK_OPEN.starts_with(t) {
+                self.plain = Some(true);   // not a reasoning reply: stream from here
+                return std::mem::take(&mut self.held);
+            }
+        }
         self.drain()
     }
 
@@ -750,6 +783,31 @@ mod reasoning_filter_tests {
     fn token_by_token_split() {
         let toks = ["<thi", "nk>rea", "son", "ing</thi", "nk>ans", "wer"];
         assert_eq!(run(&toks), "answer");
+    }
+
+    #[test]
+    fn for_turn_streams_plain_replies_immediately() {
+        let mut f = ReasoningFilter::for_turn(false, "user: hi");
+        assert_eq!(f.push("Hel"), "Hel");
+        let mut f = ReasoningFilter::for_turn(true, "user: hi");
+        assert_eq!(f.push("  "), "");
+        assert_eq!(f.push("Hello"), "  Hello");
+        assert_eq!(f.push(" there"), " there");
+    }
+
+    #[test]
+    fn for_turn_handles_reasoning_openers() {
+        let mut f = ReasoningFilter::for_turn(true, "user: hi");
+        let mut out = String::new();
+        for c in ["<thi", "nk>plan</think>", "Answer"] { out.push_str(&f.push(c)); }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Answer");
+        // Template injected the opener: everything before `</think>` is dropped.
+        let mut f = ReasoningFilter::for_turn(true, "assistant\n<think>\n");
+        let mut out = String::new();
+        for c in ["The user said hi.", THINK_CLOSE, "Hello!"] { out.push_str(&f.push(c)); }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Hello!");
     }
 
     #[test]

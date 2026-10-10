@@ -292,7 +292,11 @@ mut on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
         tokens_per_second,
         backend_used: "turbo".to_string(),
         quant_used: "none".to_string(),
-        finish_reason: "stop".to_string(),
+        // OpenAI semantics: "length" when the cap ended the turn, "stop" for
+        // an end-of-turn token or a stop string.
+        finish_reason: if completion_tokens >= request.max_tokens
+            && !generated_ids.last().is_some_and(|t| eos_ids.contains(t))
+        { "length" } else { "stop" }.to_string(),
     })
 }
 

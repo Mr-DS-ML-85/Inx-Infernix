@@ -841,7 +841,45 @@ q6k_dot_512!(vec_dot_q6_k_q8_k_avx512, "avx512f,avx512bw,avx512vl", dp_bw);
 /// Format tag exposed to callers — kept small so the engine crate doesn't have
 /// to import `FfnFormat` from the GPU module just for the CPU path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum CpuQuantFormat { Q4K, Q6K }
+pub enum CpuQuantFormat {
+    Q4K,
+    Q6K,
+    /// Any other GGML block format: decoded per 32 weights with the reference
+    /// decoder (`ggml_quant::decode32`) and dotted with the Q8_K activations.
+    /// Slower than the SIMD kernels, but every expert format runs on the host.
+    Gq(infernix_tensor::ggml_quant::QFmt),
+}
+
+impl CpuQuantFormat {
+    /// Bytes of one QK_K (256-weight) span of a row.
+    pub fn bytes_per_qk(self) -> usize {
+        match self {
+            CpuQuantFormat::Q4K => Q4_K_BYTES,
+            CpuQuantFormat::Q6K => Q6_K_BYTES,
+            CpuQuantFormat::Gq(q) => q.block_bytes() * QK_K / q.block_weights(),
+        }
+    }
+}
+
+/// `<W row, x>` for a generic block format against Q8_K activations.
+fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    let span = CpuQuantFormat::Gq(q).bytes_per_qk();
+    let mut y = [0f32; 32];
+    let mut sum = 0f32;
+    for b in 0..n / QK_K {
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+        let ws = &w[b * span..(b + 1) * span];
+        let mut acc = 0f32;
+        for g in 0..QK_K / 32 {
+            infernix_tensor::ggml_quant::decode32(q, ws, g * 32, &mut y);
+            let qs = &xb[4 + g * 32..4 + g * 32 + 32];
+            for i in 0..32 { acc += y[i] * (qs[i] as i8 as f32); }
+        }
+        sum += acc * d;
+    }
+    sum
+}
 
 /// Dispatch on [`cpu_isa`]: AVX-512 VNNI / AVX-512BW / AVX2 / scalar.
 pub fn dot_product(fmt: CpuQuantFormat, n: usize, weights: &[u8], x_q8k: &[u8]) -> f32 {
@@ -870,6 +908,7 @@ pub fn dot_product(fmt: CpuQuantFormat, n: usize, weights: &[u8], x_q8k: &[u8]) 
             }
             vec_dot_q6_k_q8_k_scalar(n, weights, x_q8k)
         }
+        CpuQuantFormat::Gq(q) => vec_dot_gq_q8_k(q, n, weights, x_q8k),
     }
 }
 
@@ -889,7 +928,7 @@ pub fn cpu_gemv(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let block_bytes = fmt.bytes_per_qk();
     let row_bytes = (cols / QK_K) * block_bytes;
     debug_assert!(weights.len() >= rows * row_bytes);
     debug_assert!(y.len() >= rows);
@@ -943,7 +982,7 @@ pub fn cpu_gemv_multi(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let block_bytes = fmt.bytes_per_qk();
     let row_bytes = (cols / QK_K) * block_bytes;
     debug_assert_eq!(y.len(), experts.len() * rows);
 
@@ -1005,8 +1044,7 @@ pub fn cpu_gate_up_multi(
     cols: usize, rows: usize,
     gate_y: &mut [f32], up_y: &mut [f32],
 ) {
-    let rb = |f: CpuQuantFormat| (cols / QK_K) * match f {
-        CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let rb = |f: CpuQuantFormat| (cols / QK_K) * f.bytes_per_qk();
     let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
     let total = experts.len() * rows;
     debug_assert!(gate_y.len() >= total && up_y.len() >= total);
@@ -1621,7 +1659,7 @@ pub fn cpu_gemv_grouped(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let block_bytes = fmt.bytes_per_qk();
     let row_bytes = (cols / QK_K) * block_bytes;
     debug_assert_eq!(offsets.len(), experts.len() + 1);
     debug_assert_eq!(y.len(), act_idx.len() * rows);
@@ -1912,7 +1950,7 @@ pub fn cpu_gemv_multi_pool(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+    let block_bytes = fmt.bytes_per_qk();
     let row_bytes = (cols / QK_K) * block_bytes;
     debug_assert_eq!(y.len(), experts.len() * rows);
     const CHUNK: usize = 32;
@@ -2117,7 +2155,7 @@ mod tests {
                 let mut xq = vec![0u8; nblk * Q8_K_BYTES];
                 quantize_row_q8_k(&x, &mut xq);
                 for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
-                    let bb = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+                    let bb = fmt.bytes_per_qk();
                     let mut w: Vec<u8> = (0..nblk * bb).map(|_| rnd() as u8).collect();
                     for blk in w.chunks_mut(bb) {
                         let d = half::f16::from_f32(0.001 + (trial as f32) * 0.0007).to_bits().to_le_bytes();
@@ -2127,6 +2165,7 @@ mod tests {
                                 blk[2..4].copy_from_slice(&half::f16::from_f32(0.0004).to_bits().to_le_bytes());
                             }
                             CpuQuantFormat::Q6K => blk[208..210].copy_from_slice(&d),
+                            CpuQuantFormat::Gq(_) => unreachable!(),
                         }
                     }
                     let isa = cpu_isa_detected();
@@ -2140,6 +2179,7 @@ mod tests {
                                 vec_dot_q6_k_q8_k_avx2(n, &w, &xq),
                                 (isa >= CpuIsa::Avx512).then(|| vec_dot_q6_k_q8_k_avx512(n, &w, &xq)),
                                 has_avx512_vnni().then(|| vec_dot_q6_k_q8_k_vnni(n, &w, &xq))),
+                            CpuQuantFormat::Gq(_) => unreachable!(),
                         }
                     };
                     let tol = 1e-4 * r.abs().max(1.0);
@@ -2301,7 +2341,7 @@ mod tests {
         }
         // Down projection: hidden=2048 rows x ffn=512 cols, per-expert activation.
         for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
-            let bb = match fmt { CpuQuantFormat::Q4K => Q4_K_BYTES, CpuQuantFormat::Q6K => Q6_K_BYTES };
+            let bb = fmt.bytes_per_qk();
             let (dr, dc) = (2048usize, 512usize);
             let dstride = dr * (dc / QK_K) * bb;
             let nd = (w.len() / dstride).min(32);
@@ -2326,7 +2366,7 @@ mod tests {
                 cpu_gemv_multi(fmt, &dw, dstride, &ex, &gq, gq_stride, dc, dr, &mut y);
             }
             let dt = t.elapsed().as_secs_f64();
-            eprintln!("down {:?} k=3: {:.1} us/call, {:.2} GB/s", fmt as u8, dt / reps as f64 * 1e6,
+            eprintln!("down {:?} k=3: {:.1} us/call, {:.2} GB/s", fmt, dt / reps as f64 * 1e6,
                       (reps * k * dstride) as f64 / dt / 1e9);
         }
     }
@@ -2887,5 +2927,30 @@ mod tests {
         assert!(g[0].abs() < 1e-5);
         assert!((g[1] - (1.0 * 1.0 / (1.0 + (-1.0f32).exp()) * 1.0)).abs() < 1e-5);
         assert!((g[2] - (-1.0 * 1.0 / (1.0 + 1.0f32.exp()) * 1.0)).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod gq_tests {
+    use super::*;
+
+    /// The generic host decoder must agree with the dedicated Q4_K kernel on
+    /// the same bytes (it is the path every other expert format takes).
+    #[test]
+    fn generic_decoder_matches_q4k_kernel() {
+        let n = 4 * QK_K;
+        let mut seed = 7u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+        let mut w: Vec<u8> = (0..(n / QK_K) * Q4_K_BYTES).map(|_| rnd() as u8).collect();
+        for blk in w.chunks_mut(Q4_K_BYTES) {
+            blk[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.004).to_bits().to_le_bytes());
+        }
+        let x: Vec<f32> = (0..n).map(|_| (rnd() % 2000) as f32 / 1000.0 - 1.0).collect();
+        let mut xq = vec![0u8; (n / QK_K) * Q8_K_BYTES];
+        quantize_row_q8_k(&x, &mut xq);
+        let r = vec_dot_q4_k_q8_k_scalar(n, &w, &xq);
+        let g = dot_product(CpuQuantFormat::Gq(infernix_tensor::ggml_quant::QFmt::Q4_K), n, &w, &xq);
+        assert!((r - g).abs() <= 1e-3 * r.abs().max(1.0), "generic {g} vs q4k {r}");
     }
 }

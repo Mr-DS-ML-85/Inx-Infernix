@@ -591,7 +591,6 @@ engine_tunables!(KernelFlags, "Kernel selection / numerics", {
     "no-bias" => no_bias = "INFERNIX_NO_BIAS" : bool => "Ignore bias tensors when present.";
     "load-all-kernels" => load_all_kernels = "INFERNIX_LOAD_ALL_KERNELS" : bool => "Compile every kernel module, not only the ones this model uses.";
     "kernel-quiet" => kernel_quiet = "INFERNIX_KERNEL_QUIET" : bool => "Suppress per-kernel compile logs.";
-    "cpu-moe-compute" => cpu_moe_compute = "INFERNIX_CPU_MOE_COMPUTE" : bool => "Host MoE: fused compute variant.";
     "allow-experimental-arch" => allow_experimental_arch = "INFERNIX_ALLOW_EXPERIMENTAL_ARCH" : bool => "Allow architectures still marked experimental.";
 });
 
@@ -901,6 +900,19 @@ impl ModelLoadArgs {
 /// Map a llama.cpp `--cache-type-*` value to the engine's KV element type
 /// (`f32`, `f16`, `int8`, `int4`). Returns `None` for values the GPU
 /// dense path cannot allocate (q5_*, unknown strings).
+/// One model from `-m/--model` and/or the positional MODEL. A second, different
+/// positional is almost always a value meant for a boolean flag
+/// (`--no-prefix-cache false`): say so instead of clap's bare conflict error.
+fn pick_model(cmd: &str, flag: Option<String>, pos: Option<String>) -> anyhow::Result<Option<String>> {
+    match (flag, pos) {
+        (Some(f), Some(p)) if f != p => Err(anyhow::anyhow!(
+            "inx {cmd}: got --model {f} and also '{p}' as a positional model. If '{p}' was meant \
+             as a flag's value, boolean flags take `--flag=value` (e.g. `--no-prefix-cache=false`); \
+             give the model once, as `{cmd} <MODEL>` or `--model <MODEL>`.")),
+        (f, p) => Ok(f.or(p)),
+    }
+}
+
 /// `--backend auto`: the GPU backend when this build has CUDA and a device is
 /// visible, else CPU. A serve that silently ran on the CPU was the main reason
 /// it was "much slower than the REPL", which always uses the GPU.
@@ -954,7 +966,7 @@ enum Commands {
 
         /// Model as a positional argument, like `inx run <MODEL>` and
         /// `vllm serve <MODEL>`. Same as `--model`.
-        #[arg(value_name = "MODEL", conflicts_with = "model")]
+        #[arg(value_name = "MODEL")]
         model_pos: Option<String>,
 
         /// Tokenizer file path (tokenizer.json).
@@ -1001,7 +1013,11 @@ enum Commands {
     /// Interactive chat (Ollama-style + llama-cli compatible).
     Run {
         /// Model name, path, or HF repo (with --hf).
-        model: String,
+        #[arg(value_name = "MODEL")]
+        model_pos: Option<String>,
+        /// Same as the positional MODEL (`-m/--model`, as in llama.cpp and `inx serve`).
+        #[arg(short = 'm', long = "model", value_name = "MODEL")]
+        model: Option<String>,
         /// System prompt.
         #[arg(long, visible_aliases = ["sys"])]
         system: Option<String>,
@@ -1343,10 +1359,17 @@ async fn main() -> Result<()> {
             } else {
                 InfernixConfig::default()
             };
+            // Fail before the (possibly minutes-long) model load if the port is
+            // taken, instead of after it.
+            if let Err(e) = std::net::TcpListener::bind((host.as_str(), port)) {
+                anyhow::bail!("cannot listen on {host}:{port}: {e}. Another server \
+                               (often an earlier `inx serve`) holds the port; stop it \
+                               or pass --port N.");
+            }
             config.server.host = host;
             config.server.port = port;
             config.backend.default = resolve_backend(&backend);
-            let model = model.or(model_pos);
+            let model = pick_model("serve", model, model_pos)?;
 
             let mut engine = InfernixEngine::new(config);
 
@@ -1506,6 +1529,7 @@ async fn main() -> Result<()> {
 
         #[allow(unused_variables)]
         Commands::Run {
+            model_pos,
             model,
             system,
             sampling,
@@ -1516,6 +1540,8 @@ async fn main() -> Result<()> {
             speculative,
             tune,
         } => {
+            let model = pick_model("run", model, model_pos)?
+                .ok_or_else(|| anyhow::anyhow!("inx run: no model given (inx run <MODEL> or -m <MODEL>)"))?;
             export_speculative_env(&speculative);
             #[cfg(feature = "cuda")]
             {
@@ -1859,7 +1885,8 @@ async fn main() -> Result<()> {
                     }
                     gpu_model.opusedge_set_prompt(&input);
 
-                    rfilter = crate::parsers::ReasoningFilter::new();
+                    rfilter = crate::parsers::ReasoningFilter::for_turn(
+                        tokenizer.token_to_id("</think>").is_some(), &prompt);
                     sdec = tokenizer.stream_decoder();
                     // Generate tokens — proper prefill + autoregressive decode
                     let mut tokens = token_ids.clone();
@@ -2209,7 +2236,9 @@ async fn main() -> Result<()> {
                     // `-n -1` run (max_tokens = 1<<20) stops one position short
                     // of the context wall instead of aborting the turn with a
                     // "context length exceeded" error from forward().
-                    let target_end = (token_ids.len() + max_tokens)
+                    // `first` (from prefill) already counts as one of the
+                    // max_tokens, so the loop generates max_tokens - 1 more.
+                    let target_end = (token_ids.len() + max_tokens.saturating_sub(1))
                         .min(gpu_model.max_seq_len().saturating_sub(1));
                     // pos = position of the NEXT token to forward = prompt length.
                     // `tokens` already includes `first` (pushed above) — starting

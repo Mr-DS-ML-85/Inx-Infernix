@@ -6,7 +6,8 @@ verified: same graph, same weights up to the target's rounding. gguf-py
 encodes Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/MXFP4/TQ*; IQ4_NL/IQ4_XS use the simple
 nearest-codebook encoders below (valid blocks, not llama.cpp's search).
 
-Run:  python3 -P scripts/gguf_requant.py <src.gguf> <dst.gguf> <FROM|ALL> <TO>
+Run:  python3 -P scripts/gguf_requant.py <src.gguf> <dst.gguf> <FROM|ALL|EXPERTS> <TO>
+      (ALL = every quantized 2-D weight; EXPERTS = the 3-D routed-expert tensors)
 """
 import sys
 import numpy as np
@@ -27,7 +28,7 @@ def enc_iq4_nl(x):
     df = d.astype(np.float32)
     q = nearest(np.where(df[:, None] != 0, b / np.where(df == 0, 1, df)[:, None], 0))
     out = np.concatenate([d.view(np.uint8).reshape(-1, 2), pack_nibbles(q)], 1)
-    return out.reshape(x.shape[0], -1)
+    return out.reshape(x.shape[:-1] + (-1,))
 
 def enc_iq4_xs(x):
     b = x.reshape(-1, 8, 32)
@@ -44,7 +45,7 @@ def enc_iq4_xs(x):
     sl = (ls[:, 0::2] & 0xF) | ((ls[:, 1::2] & 0xF) << 4)
     out = np.concatenate([d.view(np.uint8).reshape(-1, 2), sh.view(np.uint8).reshape(-1, 2),
                           sl.astype(np.uint8), pack_nibbles(q).reshape(len(b), 128)], 1)
-    return out.reshape(x.shape[0], -1)
+    return out.reshape(x.shape[:-1] + (-1,))
 
 ENC = {T.IQ4_NL: enc_iq4_nl, T.IQ4_XS: enc_iq4_xs}
 
@@ -62,8 +63,10 @@ if __name__ == "__main__":
     n = 0
     for t in r.tensors:
         shape = [int(x) for x in reversed(t.shape)]
-        pick = (t.tensor_type == T[frm]) if frm != "ALL" else \
-            (t.tensor_type not in (T.F32, T.F16, T.BF16) and len(shape) == 2)
+        quant = t.tensor_type not in (T.F32, T.F16, T.BF16)
+        if frm == "ALL":       pick = quant and len(shape) == 2
+        elif frm == "EXPERTS": pick = quant and "_exps." in t.name
+        else:                  pick = t.tensor_type == T[frm]
         if pick and shape[-1] % bw == 0:
             x = quants.dequantize(t.data, t.tensor_type).astype(np.float32).reshape(shape)
             q = ENC[to](x) if to in ENC else quants.quantize(x, to)

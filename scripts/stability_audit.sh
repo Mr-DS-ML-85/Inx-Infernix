@@ -26,9 +26,7 @@ run_one() {
 
     echo "=== $arch ($(basename $model)) ==="
     local out
-    # CPU-MoE paths need INFERNIX_CPU_MOE_COMPUTE=1 — set it unconditionally
-    # since the env var is harmless for non-MoE paths.
-    out=$(echo "$PROMPT" | INFERNIX_CPU_MOE_COMPUTE=1 INFERNIX_KERNEL_QUIET=1 timeout 90 "$INX" run $extra_flags "$model" -c $CTX --n-predict $PREDICT 2>&1 || true)
+    out=$(echo "$PROMPT" | INFERNIX_KERNEL_QUIET=1 timeout 90 "$INX" run $extra_flags "$model" -c $CTX --n-predict $PREDICT 2>&1 || true)
 
     # Parse signals
     local load="FAIL"

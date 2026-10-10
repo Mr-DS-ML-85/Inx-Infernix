@@ -48,7 +48,7 @@ measured after the LM-head fix of 2026-10-09 (see `KNOWN_ISSUES.md` item 11).
 | # | Gap | Status | Who does it well |
 |---|---|---|---|
 | G1 | Continuous batching / multi-sequence serve | Open | vLLM, SGLang, mini-sglang, LightLLM |
-| G2 | GPU kernels for every GGUF type | **Done** for correctness; dp4a speed for IQ types open | llama.cpp |
+| G2 | GPU kernels for every GGUF type | **Done**: dp4a decode for every non-mmvq type, dense and MoE experts | llama.cpp |
 | G3 | Encoders / embeddings / rerank | Open | llama.cpp, vLLM |
 | G4 | HF safetensors quants (GPTQ/AWQ/FP8) | Open | vLLM, SGLang |
 | G5 | Structured output | Open (GBNF flags exist, no token-mask engine) | vLLM (xgrammar), LightLLM |
@@ -57,8 +57,10 @@ measured after the LM-head fix of 2026-10-09 (see `KNOWN_ISSUES.md` item 11).
 | G8 | CUDA graphs on every path | Partial | vLLM, SGLang |
 | G9 | Metrics, idle unload, multi-model | Open | Strata, llama.cpp |
 | G10 | LoRA, multimodal, TP/PP | Open | vLLM, llama.cpp, ds4 |
-| G11 | 4-bit KV that survives Qwen keys | **Improved**: `k8v4` lossless-in-practice; 4-bit keys need KIVI | fork TurboQuant, Strata |
-| G12 | Looped layers (`num_loops`) | Open (refused at load) | llama.cpp |
+| G11 | 4-bit KV that survives Qwen keys | **Done**: int4 = KIVI keys + rotated int4 values (Qwen2.5-0.5B 32.56 vs f16 32.96) | KIVI, fork TurboQuant, Strata |
+| G12 | Looped layers (`num_loops`) | **Done** (Nanbeige 4.2 matches the numpy reference) | llama.cpp |
+| G13 | Long-context decode attention | **Done**: split-K (flash-decoding) + warp-cooperative int4/k8v4; f16/int8 per-lane kernels remain | llama.cpp fattn-vec, FlashDecoding |
+| G14 | Quantized-KV prefill | **Improved**: batched chunker with per-column quantized attention (2-3× f16); a tiled quantized prefill attention is next | llama.cpp fattn |
 
 ## 3. The combined design ("apple approach")
 
@@ -93,7 +95,9 @@ our setting. Each subsection follows **take → problem → solution**.
 - **Solution:** int4 = 32-value groups + a randomized Hadamard rotation (inside
   the store and attention kernels, Q rotated, output inverse-rotated); `k8v4` =
   int8 keys + rotated int4 values for key-sensitive models (33.64 = int8).
-  Per-channel key quantization (KIVI) remains the route to 4-bit keys.
+- **Then (2026-10-10):** int4 keys are quantized per channel over 32-token groups
+  (KIVI) with an f16 ring for the open group; the bias channels get their own
+  scale/min, so Qwen2.5-0.5B int4 is 32.56. Values stay rotated int4.
 
 ### 3.4 Weights: per-tensor format as the unit (implemented)
 - Every weight is a `(tensor, format)` pair; the loader logs one `[weights]` line
@@ -101,9 +105,11 @@ our setting. Each subsection follows **take → problem → solution**.
   type stays in its GGUF bytes and is decoded in-kernel (`gemv_dq_f32_<fmt>` for
   decode, the f16 tensor-core prefill GEMM for prompts). Correctness for all 25
   types is pinned to gguf-py.
-- **Next:** dp4a decoders for the common IQ types (the generic path reaches
-  50–65% of DRAM bandwidth vs ~70% for native mmvq), then GPTQ/AWQ as one W4
-  group GEMV with zero points.
+- **Done:** dp4a decode for every non-mmvq type (`gemv_dq8_f32_<fmt>`: each
+  32-weight group unpacked to int8 codes plus per-16 (d, m), dotted with the
+  pre-quantized Q8_1 activations). IQ2_XS 33 → 175 GB/s, IQ4_XS 137 → 267,
+  Q4_0 172 → 385; MoE experts use the expert-indexed twin.
+- **Next:** GPTQ/AWQ as one W4 group GEMV with zero points.
 
 ### 3.5 MoE: three tiers, cache-aware routing as an opt-in
 - **Take:** Strata VRAM cache, colibri PILOT prefetch and CACHE_ROUTE, FreeToken's
@@ -135,13 +141,13 @@ Legend: **N** native kernel · **D** kept in its bits, decoded in-kernel (`ggml_
 |---|---|---|---|---|
 | F32 / F16 / BF16 | ✓ | N (F16/BF16 widened to F32) | — | 0 |
 | Q8_0, Q4_K, Q6_K, Q5_0 | ✓ | N (mmvq) | N (Q4_K, Q6_K) | 0 |
-| Q5_K, Q4_0, Q4_1, Q5_1, Q2_K, Q3_K | ✓ | D | via `--expert-q4k` | 0 |
-| IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S, IQ4_NL, IQ4_XS | ✓ | D | via `--expert-q4k` | 0 |
-| IQ1_M | ✓ (new) | D | — | 0 |
-| TQ1_0 / TQ2_0 | ✓ (new) | D | — | 2 |
-| MXFP4 | ✓ (new) | D | — | 1 |
-| NVFP4 | ✓ (new) | D (dequant; no FP4 MMA yet) | — | 1 |
-| Q1_0 / Q2_0 | ✓ (new) | D | — | — |
+| Q5_K, Q4_0, Q4_1, Q5_1, Q2_K, Q3_K | ✓ | D (dp4a) | D (dp4a) | 0 |
+| IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S, IQ4_NL, IQ4_XS | ✓ | D (dp4a) | D (dp4a) | 0 |
+| IQ1_M | ✓ | D (dp4a) | D (dp4a) | 0 |
+| TQ1_0 / TQ2_0 | ✓ | D (dp4a) | D (dp4a) | 2 |
+| MXFP4 | ✓ | D (dp4a) | D (dp4a) | 1 |
+| NVFP4 | ✓ | D (dp4a; no FP4 MMA yet) | D (dp4a) | 1 |
+| Q1_0 / Q2_0 | ✓ | D (dp4a) | D (dp4a) | — |
 | ik types (IQ2_K…IQ6_K, `_R4`) | — | — | — | 2 |
 
 Measured on Qwen2.5-0.5B re-encoded per format (PPL / decode path): Q8_0 32.97 N,
@@ -173,7 +179,7 @@ groups, each one shared primitive in the generic path:
 | MoE variants | ~4.5k | shared experts, router bias, attention sinks | llama.cpp |
 | SSM hybrids | ~4k | short conv / Mamba2 in the hybrid path | llama.cpp, SGLang mamba pool |
 | NoPE layers | ~0.5k | per-layer RoPE skip | llama.cpp |
-| Looped layers (Nanbeige 4.2) | — | logical→physical layer map, KV per logical layer, `output_norm` between loops | llama.cpp nanbeige |
+| Looped layers (Nanbeige 4.2) | — | **done** | llama.cpp nanbeige |
 | Seq2seq | ~70k | encoder-decoder, cross-attention | last |
 
 ## 6. UAIA conformance view
@@ -187,9 +193,9 @@ groups, each one shared primitive in the generic path:
 
 ## 7. Order of work
 
-1. ~~Format correctness (G2)~~ done; remaining: dp4a IQ decoders.
+1. ~~Format correctness and dp4a speed (G2)~~ done.
 2. Generic-path primitives: LayerNorm, shared experts + router bias, NoPE,
-   attention sinks, looped layers.
+   attention sinks.
 3. Encoders + pooling + `/v1/embeddings` + rerank (G3).
 4. Throughput mode: continuous batching (G1, §3.1).
 5. HF quants: FP8 safetensors, then GPTQ/AWQ (G4).
