@@ -32,9 +32,12 @@ n_head = kv(f"{arch}.attention.head_count")
 n_kv = kv(f"{arch}.attention.head_count_kv")
 eps = kv(f"{arch}.attention.layer_norm_rms_epsilon")
 base = kv(f"{arch}.rope.freq_base")
-hd = n_embd // n_head
+hd = kv(f"{arch}.attention.key_length") if f"{arch}.attention.key_length" in f else n_embd // n_head
 n_rot = kv(f"{arch}.rope.dimension_count") if f"{arch}.rope.dimension_count" in f else hd
 tokens = kv("tokenizer.ggml.tokens")
+# Looped stacks (<arch>.num_loops): logical layer i runs physical i % n_layer.
+n_loops = kv(f"{arch}.num_loops") if f"{arch}.num_loops" in f else 1
+skip_loop_norm = bool(kv(f"{arch}.skip_loop_final_norm")) if f"{arch}.skip_loop_final_norm" in f else False
 bos = kv("tokenizer.ggml.bos_token_id")
 
 W = {}
@@ -98,7 +101,7 @@ def tokenize(text):
 
 def run(kind):
     ids = tokenize(prompt)
-    K = [[] for _ in range(n_layer)]; V = [[] for _ in range(n_layer)]
+    K = [[] for _ in range(n_layer * n_loops)]; V = [[] for _ in range(n_layer * n_loops)]
     emb = W["token_embd.weight"]
     head = W.get("output.weight", emb)
     out = []
@@ -107,7 +110,10 @@ def run(kind):
         tok = seq[step]
         pos = step
         x = emb[tok].astype(np.float64)
-        for l in range(n_layer):
+        for L in range(n_layer * n_loops):
+            l = L % n_layer
+            if L > 0 and l == 0 and not skip_loop_norm:
+                x = rms(x, W["output_norm.weight"])
             p = f"blk.{l}."
             h = rms(x, W[p + "attn_norm.weight"])
             q = W[p + "attn_q.weight"] @ qa(h) + W.get(p + "attn_q.bias", 0)
@@ -115,8 +121,8 @@ def run(kind):
             v = W[p + "attn_v.weight"] @ qa(h) + W.get(p + "attn_v.bias", 0)
             q = q.reshape(n_head, hd); k = k.reshape(n_kv, hd); v = v.reshape(n_kv, hd)
             q = rope(q, pos, kind); k = rope(k, pos, kind)
-            K[l].append(k); V[l].append(v)
-            Ks = np.stack(K[l]); Vs = np.stack(V[l])  # [T, n_kv, hd]
+            K[L].append(k); V[L].append(v)
+            Ks = np.stack(K[L]); Vs = np.stack(V[L])  # [T, n_kv, hd]
             att = np.zeros((n_head, hd))
             g = n_head // n_kv
             for hh in range(n_head):

@@ -27,6 +27,21 @@ fn records() -> Vec<Rec> {
     out
 }
 
+/// Host Q8_1 encoding matching `quantize_q8_1_f32_blocks` (36 B per 32 values).
+fn q8_1(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for b in x.chunks(32) {
+        let am = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let d = am / 127.0;
+        let id = if am == 0.0 { 0.0 } else { 1.0 / d };
+        let q: Vec<i8> = b.iter().map(|v| (v * id).round().clamp(-127.0, 127.0) as i8).collect();
+        out.extend(q.iter().map(|&v| v as u8));
+        out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        out.extend_from_slice(&half::f16::from_f32(b.iter().sum::<f32>()).to_bits().to_le_bytes());
+    }
+    out
+}
+
 fn lcg(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     ((*seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
@@ -168,6 +183,57 @@ fn gemv_dq_bandwidth() {
         for _ in 0..iters { run(&mut y); }
         ctx.sync().unwrap();
         let s = t.elapsed().as_secs_f64() / iters as f64;
-        eprintln!("{fmt:?}: {:.1} us, {:.0} GB/s of weights", s * 1e6, (rows * rb) as f64 / s / 1e9);
+        let mut line = format!("{fmt:?}: f32 {:.1} us, {:.0} GB/s", s * 1e6, (rows * rb) as f64 / s / 1e9);
+        if let Some((name, smem)) = infernix_tensor::cuda::gemv_dq8_launch(fmt, cols) {
+            let f8 = m_dq.load_function(&name).unwrap();
+            let cfg8 = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+            let xq = ctx.host_to_device_u8(&q8_1(&vec![0.5f32; cols])).unwrap();
+            let run8 = |y: &mut cudarc::driver::CudaSlice<f32>| unsafe {
+                ctx.stream.launch_builder(&f8).arg(y).arg(&xq).arg(&w)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(rb as i32)).arg(&0i32).launch(cfg8).unwrap();
+            };
+            for _ in 0..5 { run8(&mut y); }
+            ctx.sync().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..iters { run8(&mut y); }
+            ctx.sync().unwrap();
+            let s8 = t.elapsed().as_secs_f64() / iters as f64;
+            line += &format!(" | dp4a {:.1} us, {:.0} GB/s", s8 * 1e6, (rows * rb) as f64 / s8 / 1e9);
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// dp4a path: int8 activations bound the error (~1% of Σ|w·x|), same as mmvq.
+#[test]
+fn gemv_dq8_matches_cpu_decoder() {
+    if !is_cuda_available() { eprintln!("skip: no CUDA"); return; }
+    let ctx = CudaContextWrapper::new(0).expect("cuda ctx");
+    ctx.load_ptx("gemv_dq8_test", &gemv_dq_source()).expect("compile");
+    let m = ctx.get_module("gemv_dq8_test").unwrap();
+    let mut seed = 11u64;
+    for r in records() {
+        let Some((name, smem)) = infernix_tensor::cuda::gemv_dq8_launch(r.fmt, 256) else { continue };
+        let cols = if r.n % 256 == 0 && 256 % r.fmt.block_weights() == 0 { 256 } else { r.fmt.block_weights() };
+        let rows = r.n / cols;
+        let w = decode(r.fmt, &r.data, r.n);
+        let x: Vec<f32> = (0..cols).map(|_| lcg(&mut seed)).collect();
+        let dw = ctx.host_to_device_u8(&r.data).unwrap();
+        let dx = ctx.host_to_device_u8(&q8_1(&x)).unwrap();
+        let mut dy = ctx.alloc_f32(rows).unwrap();
+        let f = m.load_function(&name).unwrap();
+        let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+        unsafe {
+            ctx.stream.launch_builder(&f).arg(&mut dy).arg(&dx).arg(&dw)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(r.fmt.row_bytes(cols) as i32)).arg(&0i32)
+                .launch(cfg).unwrap();
+        }
+        let got = ctx.device_to_host(&dy).unwrap();
+        for i in 0..rows {
+            let (mut want, mut sc) = (0f64, 0f64);
+            for k in 0..cols { let p = w[i * cols + k] as f64 * x[k] as f64; want += p; sc += p.abs(); }
+            assert!((got[i] as f64 - want).abs() <= 2e-2 * sc + 1e-5, "{:?} row {i}: got {} want {want}", r.fmt, got[i]);
+        }
+        eprintln!("{:?}: dp4a ok", r.fmt);
     }
 }

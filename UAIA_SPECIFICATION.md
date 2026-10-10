@@ -1,6 +1,11 @@
 # UAIA — Unified AI Inference Architecture
 
-**Specification, version 0.1.0 (Draft)**
+**Specification, version 0.1.1 (Draft)**
+
+v0.1.1 adds: the weight-format registry (§2.7), KV-cache encodings and the
+eviction/sharing rule (§2.8), run modes for L5 (§2.9), looped layer stacks in
+L4 (§2.10), and two conformance checks (format decode suite, KV quality report).
+All additions are additive; no v0.1.0 ABI changed.
 
 A vendor-neutral, layered architecture for AI model inference. Designed to be
 to inference what CUDA is to compute: a single contract that every hardware
@@ -21,7 +26,8 @@ can all sit at their respective UAIA layer and interoperate.
 
 - Single-host inference of decoder-only and encoder-decoder transformer models,
   state-space models, and hybrids.
-- Quantized and dense weight formats (Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, F32).
+- Quantized and dense weight formats: every GGML weight block type (§2.7),
+  plus F16, BF16 and F32.
 - Streaming token generation with measurable per-token latency.
 - Multi-user batched serving with continuous batching.
 - Hardware backends: CUDA, ROCm/HIP, Metal, Vulkan, WebGPU, CPU-SIMD.
@@ -174,6 +180,99 @@ trait Scheduler {
 Wire protocol adapters. OpenAI `/v1/chat/completions`, Anthropic Messages,
 Ollama `/api/chat`. Routes wire-protocol requests into L5.
 
+### 2.7 Weight-format registry (normative, v0.1.1)
+
+A weight tensor is a sequence of rows; a row is a sequence of fixed-size blocks.
+The unit of decoding is the **32-weight group**: every block type below covers a
+whole number of groups, so a conforming `gemv_quant` MAY walk any format in
+groups of 32. Formats are identified by their GGUF `ggml_type` id.
+
+| ggml_type | Name | Weights / block | Bytes / block |
+|---:|---|---:|---:|
+| 0 | F32 | 1 | 4 |
+| 1 / 30 | F16 / BF16 | 1 | 2 |
+| 2 / 3 | Q4_0 / Q4_1 | 32 | 18 / 20 |
+| 6 / 7 | Q5_0 / Q5_1 | 32 | 22 / 24 |
+| 8 | Q8_0 | 32 | 34 |
+| 10–14 | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | 256 | 84, 110, 144, 176, 210 |
+| 16 / 17 / 22 | IQ2_XXS / IQ2_XS / IQ2_S | 256 | 66 / 74 / 82 |
+| 18 / 21 | IQ3_XXS / IQ3_S | 256 | 98 / 110 |
+| 19 / 29 | IQ1_S / IQ1_M | 256 | 50 / 56 |
+| 20 / 23 | IQ4_NL / IQ4_XS | 32 / 256 | 18 / 136 |
+| 34 / 35 | TQ1_0 / TQ2_0 | 256 | 54 / 66 |
+| 39 / 40 | MXFP4 / NVFP4 | 32 / 64 | 17 / 36 |
+| 41 / 42 | Q1_0 / Q2_0 | 128 / 64 | 18 / 18 |
+
+Rules:
+
+1. **Bit fidelity.** An implementation MUST NOT silently widen a weight to a
+   larger format or re-quantize it to a different one at load. Doing so is
+   allowed only behind an explicit, user-visible option, and the load report
+   MUST name the format each tensor runs in.
+2. **Exact decode.** The dequantized value of every weight MUST equal the GGML
+   reference decoder's value up to f32 rounding. The IQ codebooks
+   (`iq2xxs/iq2xs/iq2s/iq3xxs/iq3s/iq1s` grids and `ksigns_iq2xs`) are part of
+   the format definition and MUST be used bit-exactly.
+3. **Activation precision.** A GEMV MAY quantize its activation to int8 per 32
+   values (Q8_1-style: scale = max|x|/127) for dp4a/MMA; the format conformance
+   check below tolerates that rounding.
+4. **Per-tensor, not per-file.** A model file MAY mix formats freely; conformance
+   is per format, never "this file is IQ2_XS".
+
+### 2.8 KV-cache encodings (normative, v0.1.1)
+
+| Name | Keys | Values |
+|---|---|---|
+| `f16` | f16 | f16 |
+| `int8` | int8, one f16 scale per (token, kv head) | same |
+| `k8v4` | as `int8` | int4, one f16 scale per 32 values, after a randomized Hadamard rotation of each head |
+| `int4` | int4 per **channel**: one (scale, min) f16 pair per channel per 32-token group; the open group is held in f16 until complete (KIVI) | as `k8v4` |
+
+- The Hadamard rotation is `y = H·D·x / √n` with `D` a fixed ±1 diagonal and
+  `n = head_dim` (a power of two); the query is rotated the same way, or the
+  attention output inverse-rotated, so attention is unchanged up to rounding.
+- An implementation that offers a KV encoding MUST report its perplexity
+  against `f16` on the conformance text (see §3, check 5).
+
+**Eviction vs sharing.** A KV policy that evicts or demotes individual tokens
+(e.g. OpusEdge) and a cache that shares KV blocks between requests (prefix /
+radix cache) are **mutually exclusive per model instance**. An evicted or
+demoted token in a shared block would silently change another request's
+attention. Likewise, encodings that quantize across tokens (`int4` keys) MUST
+NOT share a partially filled token group between requests; a prefix cache MAY
+reuse only whole groups.
+
+### 2.9 L5 run modes (normative, v0.1.1)
+
+An L5 scheduler declares one of two modes per loaded model:
+
+- **Throughput mode**: all weights are resident in device memory. Continuous
+  batching with chunked prefill; admission MUST guarantee that the KV of every
+  admitted request fits at its predicted peak (preemption is optional).
+- **Constrained mode**: some weights (typically MoE experts) live in host memory
+  or on disk. Batching multiplies distinct-expert traffic, so the scheduler MAY
+  run a single sequence and MUST report the expert-cache hit rate.
+
+The mode is chosen from the load-time memory plan and MAY be overridden.
+
+### 2.10 Looped layer stacks (L4, v0.1.1)
+
+A model MAY declare `<arch>.num_loops = L > 1`: the physical layer stack runs L
+times per token, logical layer `i` executing physical layer `i mod n_layer` with
+its **own** KV cache. Unless `<arch>.skip_loop_final_norm` is true, the output
+norm is applied to the residual stream between passes. KV sizing, paging and
+eviction count logical layers; weights are not duplicated.
+
+### 2.11 Decode attention partitioning (L3, informative, v0.1.1)
+
+An L3 decode-attention primitive MAY split one sequence's positions into
+slices, computed in parallel and merged with the log-sum-exp rule
+(`m = max mᵢ`, `l = Σ e^{mᵢ-m} lᵢ`, `o = Σ e^{mᵢ-m} oᵢ / l`). The result MUST
+equal the unsplit attention up to floating-point reassociation, and slice
+bounds MUST be derived from the device-side sequence length so a captured
+execution graph stays valid as the sequence grows. A token-evicting KV policy
+that needs the global softmax per key (heavy-hitter mass) MAY require one slice.
+
 ---
 
 ## 3. Conformance Levels
@@ -227,6 +326,15 @@ Every implementation MUST pass:
 3. **DRAM ceiling check** — measured `% of ceiling` reported.
 4. **No estimation** — every published number must be measured. No
    "Estimated +X tok/s" lines.
+5. **Format decode suite (v0.1.1)** — for every weight format the
+   implementation claims (§2.7), decode random blocks and compare with the
+   GGML reference decoder (`gguf-py` `quants.dequantize` is acceptable): CPU
+   decode exact to f32 rounding; device GEMV within 2·10⁻³ (f16/f32
+   activations) or 2·10⁻² (int8 activations) of Σ|w·x|. `inx` ships the vectors
+   as `crates/infernix-tensor/tests/fixtures/ggml_decode_ref.bin`
+   (`scripts/ggml_decode_ref.py`).
+6. **KV quality report (v0.1.1)** — for every KV encoding offered (§2.8),
+   perplexity next to `f16` on the same text and context.
 
 ---
 
@@ -238,11 +346,19 @@ Current conformance state:
 | Level | Status |
 |---|---|
 | UAIA-CORE | ✅ Conformant — Q4_K mmvq, flash_attn_decode, rope, rms_norm, llama arch |
-| UAIA-STD  | ⚠️ Partial — all required formats run on the GPU (Q5_K decoded in-kernel); llama, qwen2, qwen3, gemma2 (softcap + SWA), olmoe verified; mixtral routed but not verified end to end |
+| UAIA-STD  | ⚠️ Partial — all required formats run on the GPU (dp4a decode for every non-mmvq type, dense and MoE experts, §2.7); llama, qwen2, qwen3, gemma2 (softcap + SWA), olmoe verified; mixtral routed but not verified end to end |
 | UAIA-FULL | ⚠️ Partial — Falcon-H1 ✅, prefix cache ✅ (radix, with recurrent checkpoints), SWA/softcap ✅; MLA, longrope, LoRA and continuous batching with preemption pending |
 | UAIA-EXT  | ❌ Not started — multi-GPU/multimodal/AWQ/GPTQ/FP8 pending |
 
-Status as of 2026-10-09; see `docs/FEATURE_GAP.md` §6 and `KNOWN_ISSUES.md`.
+v0.1.1 sections in `inx`:
+- §2.7: all 25 GGUF types; MoE experts in any of them on the GPU, through the
+  VRAM expert pool, or on the host.
+- §2.8: all four KV encodings, `int4` with KIVI keys; prefix reuse rounds down
+  to whole 32-token groups.
+- §2.10: looped stacks (Nanbeige 4.2 matches the reference).
+- §2.11: split-K decode for f16, int8, k8v4 and int4.
+
+Status as of 2026-10-10; see `docs/FEATURE_GAP.md` §6 and `KNOWN_ISSUES.md`.
 
 The bench `inx bench` IS the conformance reporter. Its output, with
 `tok/s`, `% of DRAM ceiling`, and `[flags] live/accepted` lines, is the
@@ -391,6 +507,6 @@ spec repo.
 
 ---
 
-**End of UAIA Specification v0.1.0 (Draft).**
+**End of UAIA Specification v0.1.1 (Draft).**
 
 Comments, PRs, and conformance reports welcome at the `inx` repository.

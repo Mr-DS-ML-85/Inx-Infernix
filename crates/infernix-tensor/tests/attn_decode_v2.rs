@@ -94,19 +94,21 @@ fn run_kernel(
         block_dim: (256, 1, 1),
         shared_mem_bytes: smem,
     };
+    let no_split = 0u64; // v2 takes a split-K partials pointer; null = one slice
+    let (nh_i, nkv_i, hd_i) = (num_heads as i32, num_kv_heads as i32, head_dim as i32);
     unsafe {
-        ctx.stream
-            .launch_builder(&func)
-            .arg(&mut out_dev)
+        let mut b = ctx.stream.launch_builder(&func);
+        b.arg(&mut out_dev)
             .arg(&q_dev)
             .arg(&k_dev)
             .arg(&v_dev)
             .arg(&pos_dev)
-            .arg(&(num_heads as i32))
-            .arg(&(num_kv_heads as i32))
-            .arg(&(head_dim as i32))
-            .arg(&scale)
-            .launch(cfg)
+            .arg(&nh_i)
+            .arg(&nkv_i)
+            .arg(&hd_i)
+            .arg(&scale);
+        if fname.ends_with("_v2") { b.arg(&no_split); }
+        b.launch(cfg)
     }
     .unwrap_or_else(|e| panic!("{fname} launch: {e}"));
 

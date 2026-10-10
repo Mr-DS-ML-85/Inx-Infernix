@@ -1114,14 +1114,36 @@ pub fn gemv_dq_source() -> String {
     // One instantiation per format, `gemv_dq_f32_<code>`: with the format a
     // compile-time constant the decoded group stays in registers (a runtime
     // switch spilled it to local memory; every format ran at ~200 us).
-    let wrappers: String = crate::ggml_quant::ALL.iter().map(|f| format!(
+    let wrappers8: String = crate::ggml_quant::ALL.iter().filter(|f| **f != crate::ggml_quant::QFmt::F32).map(|f| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq8_f32_{c}(\
+         float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
+         int rows, int cols, int row_bytes, int accumulate) \
+         {{ gemv_dq8_body<{c}>(y, xq, W, rows, cols, row_bytes, accumulate); }}\n",
+        c = f.code())).collect();
+    // Expert-indexed variant (MoE): weight slab = W + ids[k_idx] * stride.
+    let wrappers8_id: String = crate::ggml_quant::ALL.iter().filter(|f| **f != crate::ggml_quant::QFmt::F32).map(|f| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq8_id_f32_{c}(\
+         float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
+         const int* __restrict__ ids, int k_idx, unsigned long long stride, \
+         int rows, int cols, int row_bytes, int accumulate) \
+         {{ const int e = ids[k_idx]; if (e < 0) return; \
+            gemv_dq8_body<{c}>(y, xq, W + (size_t)e * stride, rows, cols, row_bytes, accumulate); }}\n",
+        c = f.code())).collect();
+    let wrappers: String = wrappers8 + &wrappers8_id + &crate::ggml_quant::ALL.iter().map(|f| format!(
         "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq_f32_{c}(\
          float* __restrict__ y, const float* __restrict__ x, const unsigned char* __restrict__ W, \
          int rows, int cols, int row_bytes, int ncols, int x_stride, int y_stride, int accumulate) \
          {{ gemv_dq_body<{c}>(y, x, W, rows, cols, row_bytes, ncols, x_stride, y_stride, accumulate); }}\n",
-        c = f.code())).collect();
+        c = f.code())).collect::<String>();
     crate::ggml_quant::cuda_source() + GEMV_DQ_SMEM
         + &GEMV_DQ_KERNEL.replace("@WRAPPERS@", &wrappers).replace("@F32", &crate::ggml_quant::QFmt::F32.code().to_string())
+}
+
+/// dp4a `gemv_dq8` for `fmt` (one column, x as Q8_1 blocks): kernel name and
+/// dynamic smem, or None when the format has no integer form.
+pub fn gemv_dq8_launch(fmt: crate::ggml_quant::QFmt, cols: usize) -> Option<(String, u32)> {
+    if fmt == crate::ggml_quant::QFmt::F32 || cols % 32 != 0 { return None; }
+    Some((format!("gemv_dq8_f32_{}", fmt.code()), 0))
 }
 
 /// Kernel name of the `gemv_dq` instantiation for `fmt`.
@@ -1235,6 +1257,54 @@ __device__ __forceinline__ void gemv_dq_body(
             }
         }
     }
+}
+
+// dp4a variant (one activation column). x arrives pre-quantized as Q8_1
+// blocks (`quantize_q8_1_f32_blocks`: 32 int8 + f16 d at byte 32, 36 B per
+// 32 values), so no block re-reads or re-quantizes the activation. Each lane
+// turns its weight group into int8 codes with per-16 (d, m) (`gq_deq32_i8`):
+//   y += dx * (d0*dot(q[0:16], xq) + d1*dot(q[16:32], xq) + m0*sum0 + m1*sum1).
+template <int FMT>
+__device__ __forceinline__ void gemv_dq8_body(
+    float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W,
+    int rows, int cols, int row_bytes, int accumulate
+) {
+    __shared__ __align__(16) unsigned char wbuf[8][GQ_CHUNK_BYTES];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const int bw = gq_bw(FMT), bb = gq_bb(FMT);
+    const unsigned char* r = W + (size_t)row * row_bytes;
+    unsigned char* buf = wbuf[warp];
+    float acc = 0.0f;
+    for (int c0 = 0; c0 < cols; c0 += GQ_CHUNK) {
+        const int nw = min(GQ_CHUNK, cols - c0);
+        const int nbytes = nw / bw * bb;
+        const unsigned char* src = r + (size_t)(c0 / bw) * bb;
+        if ((((size_t)src) & 3) == 0 && (nbytes & 3) == 0) {
+            for (int i = lane; i < nbytes / 4; i += 32) ((int*)buf)[i] = __ldg((const int*)src + i);
+        } else {
+            for (int i = lane; i < nbytes; i += 32) buf[i] = __ldg(src + i);
+        }
+        __syncwarp();
+        if (lane * 32 < nw) {
+            int q4[8]; float d[2], m[2];
+            gq_deq32_i8(FMT, buf, lane * 32, q4, d, m);
+            const int g = (c0 >> 5) + lane;
+            const int* xw = (const int*)(xq + (size_t)g * 36);
+            int s0 = 0, s1 = 0, x0 = 0, x1 = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; w++) { const int v = __ldg(xw + w); s0 = __dp4a(q4[w], v, s0); x0 = __dp4a(v, 0x01010101, x0); }
+            #pragma unroll
+            for (int w = 4; w < 8; w++) { const int v = __ldg(xw + w); s1 = __dp4a(q4[w], v, s1); x1 = __dp4a(v, 0x01010101, x1); }
+            const float dx = gq_h(xq + (size_t)g * 36 + 32);
+            acc += dx * (d[0] * (float)s0 + d[1] * (float)s1 + m[0] * (float)x0 + m[1] * (float)x1);
+        }
+        __syncwarp();
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffff, acc, o);
+    if (lane == 0) y[row] = accumulate ? y[row] + acc : acc;
 }
 @WRAPPERS@
 "#;
@@ -4719,6 +4789,39 @@ __device__ __forceinline__ int oe_slot_q(const int* bt, int bs, int j) {
     const int b = bt[j / bs];
     return b < 0 ? -1 : b * bs + (j % bs);
 }
+
+// Split-K decode ("flash-decoding"). gridDim.y > 1 splits a sequence's
+// positions into contiguous slices, one per blockIdx.y, so long contexts use
+// every SM instead of one block per head. Slices are whole 256-position
+// iterations, so a short context still lands in slice 0 only. Each slice
+// writes (max, denominator, unnormalized output) to `part`, and
+// attn_split_combine merges them. Ranges come from pos_buf on the device, so
+// a captured graph stays valid as the sequence grows.
+__device__ __forceinline__ void attn_split_range(int kv_len, int& jb, int& je) {
+    const int ns = gridDim.y;
+    if (ns == 1) { jb = 0; je = kv_len; return; }
+    int chunk = (kv_len + ns - 1) / ns;
+    chunk = ((chunk + 255) >> 8) << 8;
+    jb = min(kv_len, (int)blockIdx.y * chunk);
+    je = min(kv_len, jb + chunk);
+}
+__device__ __forceinline__ bool attn_split_store(float* part, const float* s_m, const float* s_l,
+        const float* s_O, int bh, int head_dim, int num_warps) {
+    if (gridDim.y == 1) return false;
+    float gm = -1e30f;
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float* pp = part + ((size_t)bh * gridDim.y + blockIdx.y) * (head_dim + 2);
+    if (threadIdx.x == 0) { pp[0] = gm; pp[1] = gden; }
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float num = 0.0f;
+        for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        pp[2 + d] = num;
+    }
+    return true;
+}
+
 __device__ __forceinline__ void flash_decode_q8kv_body(
     float*             __restrict__ out,
     const float*       __restrict__ q,
@@ -4731,11 +4834,14 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim,
     const float scale
+,
+    float* __restrict__ part
 ) {
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
     const int head_idx  = bh % num_heads;
     const int kv_len    = pos_buf[batch_idx] + 1;
+    int jb, je; attn_split_range(kv_len, jb, je);
     const int* seq_bt   = (block_table == nullptr)
         ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
 
@@ -4764,10 +4870,10 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
     { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
       for (int s = 0; s < n; s++) o_w[s] = 0.0f; }
 
-    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+    for (int j0 = jb + warp_id; j0 < je; j0 += num_warps * WARP_SIZE) {
         const int my_j = j0 + num_warps * lane_id;
         float s_j = -1e30f;
-        const int kslot = (my_j >= kv_len) ? -1
+        const int kslot = (my_j >= je) ? -1
             : (seq_bt == nullptr) ? my_j : oe_slot_q(seq_bt, block_size, my_j);
         if (kslot >= 0) {
             const int slot = kslot;
@@ -4809,7 +4915,7 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
           for (int s = 0; s < n; s++) o_w[s] *= alpha; }
         m_w = m_new;
 
-        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        const int jn = min(WARP_SIZE, (je - j0 + num_warps - 1) / num_warps);
         for (int jj = 0; jj < jn; jj++) {
             const float pj = __shfl_sync(0xffffffff, p_j, jj);
             const int vj = j0 + num_warps * jj;
@@ -4831,6 +4937,7 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
           s_O[warp_id * head_dim + d] = o_w[sidx]; sidx++; } }
     __syncthreads();
 
+    if (attn_split_store(part, s_m, s_l, s_O, bh, head_dim, num_warps)) return;
     float gm = -1e30f;
     #pragma unroll
     for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
@@ -4854,9 +4961,11 @@ extern "C" __global__ void flash_attn_decode_q8kv(
     const signed char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
     const int* __restrict__ pos_buf,
     const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+,
+    float* __restrict__ part
 ) {
     flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale);
+                           num_heads, num_kv_heads, head_dim, scale, part);
 }
 
 extern "C" __global__ void flash_attn_decode_q8kv_paged(
@@ -4866,10 +4975,12 @@ extern "C" __global__ void flash_attn_decode_q8kv_paged(
     const int* __restrict__ pos_buf, const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+,
+    float* __restrict__ part
 ) {
     flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale);
+                           num_heads, num_kv_heads, head_dim, scale, part);
 }
 
 // ─── INT4 KV ────────────────────────────────────────────────────────────────
@@ -4988,12 +5099,83 @@ extern "C" __global__ void store_to_cache_q4_paged(
                      num_kv_heads, head_dim, 0);
 }
 
+// KIVI keys (per-channel int4 over 32-token groups). The key-scale buffer of a
+// layer holds, per group g = pos/32, a (scale, min) f16 pair per channel at
+// ks[(g*kv_dim + c)*2], and from element `res_off` a ring of the newest 32
+// key rows as f16 (row pos%32). A key row is written to the ring; when the
+// group's 32nd row lands, the whole group is quantized per channel into the
+// int4 slots of its 32 positions (asymmetric: k = n*scale + min, n in 0..15).
+__device__ __forceinline__ void store_k_kivi_body(
+    unsigned char*  __restrict__ quant,
+    unsigned short* __restrict__ ks,
+    const float*    __restrict__ src,
+    const int*      __restrict__ pos_buf,
+    const int*      __restrict__ block_table,
+    int block_size, int num_kv_heads, int head_dim, int res_off
+) {
+    const int h = blockIdx.x;
+    if (h >= num_kv_heads) return;
+    const int pos = pos_buf[0];
+    const int kv_dim = num_kv_heads * head_dim;
+    unsigned short* ring = ks + res_off;
+    const float* row = src + (size_t)h * head_dim;
+    // Each thread owns channel pairs (2p, 2p+1) of this head for both the
+    // ring write and the group quantization, so no synchronization is needed.
+    for (int p = threadIdx.x; p < head_dim / 2; p += blockDim.x) {
+        const int c = h * head_dim + 2 * p;
+        ring[(size_t)(pos & 31) * kv_dim + c]     = f32_to_f16_q8(row[2 * p]);
+        ring[(size_t)(pos & 31) * kv_dim + c + 1] = f32_to_f16_q8(row[2 * p + 1]);
+        if ((pos & 31) != 31) continue;
+        const int g = pos >> 5;
+        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+        for (int t = 0; t < 32; t++)
+            for (int k = 0; k < 2; k++) {
+                const float v = f16_to_f32_q8(ring[(size_t)t * kv_dim + c + k]);
+                lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v);
+            }
+        float sc[2], inv[2];
+        for (int k = 0; k < 2; k++) {
+            sc[k] = (hi[k] - lo[k]) / 15.0f;
+            inv[k] = sc[k] > 0.0f ? 1.0f / sc[k] : 0.0f;
+            ks[((size_t)g * kv_dim + c + k) * 2]     = f32_to_f16_q8(sc[k]);
+            ks[((size_t)g * kv_dim + c + k) * 2 + 1] = f32_to_f16_q8(lo[k]);
+        }
+        for (int t = 0; t < 32; t++) {
+            int n[2];
+            for (int k = 0; k < 2; k++) {
+                const float v = f16_to_f32_q8(ring[(size_t)t * kv_dim + c + k]);
+                n[k] = (int)rintf((v - lo[k]) * inv[k]);
+                n[k] = n[k] < 0 ? 0 : (n[k] > 15 ? 15 : n[k]);
+            }
+            const int slot = kv_slot_q8(block_table, block_size, g * 32 + t);
+            quant[((size_t)slot * kv_dim + c) >> 1] = (unsigned char)(n[0] | (n[1] << 4));
+        }
+    }
+}
+
+extern "C" __global__ void store_k_kivi(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ ks,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    int num_kv_heads, int head_dim, int res_off
+) {
+    store_k_kivi_body(quant, ks, src, pos_buf, nullptr, 0, num_kv_heads, head_dim, res_off);
+}
+
+extern "C" __global__ void store_k_kivi_paged(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ ks,
+    const float* __restrict__ src, const int* __restrict__ pos_buf,
+    const int* __restrict__ block_table, int block_size,
+    int num_kv_heads, int head_dim, int res_off
+) {
+    store_k_kivi_body(quant, ks, src, pos_buf, block_table, block_size, num_kv_heads, head_dim, res_off);
+}
+
 // Sign-extend a 4-bit two's-complement nibble to int.
 __device__ __forceinline__ int nib_to_int(unsigned int nib) {
     return (nib & 0x8u) ? (int)(nib | ~0xFu) : (int)nib;
 }
 
-__device__ __forceinline__ void flash_decode_q4kv_body(
+__device__ __forceinline__ void flash_decode_q4kv_body_v1(
     float*                __restrict__ out,
     const float*          __restrict__ q,
     const unsigned char*  __restrict__ k_q,
@@ -5004,14 +5186,18 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim,
-    const float scale, const bool k8
+    const float scale, const bool k8, const int kivi_res_off
+,
+    float* __restrict__ part
 ) {
+    // kivi_res_off > 0: K uses the KIVI per-channel layout (see store_k_kivi).
     // k8: K is int8 with one scale per (slot, kv_head), stored unrotated
     // (`store_to_cache_q8`); V stays rotated int4 (the K8V4 layout).
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
     const int head_idx  = bh % num_heads;
     const int kv_len    = pos_buf[batch_idx] + 1;
+    int jb, je; attn_split_range(kv_len, jb, je);
     const int* seq_bt   = (block_table == nullptr)
         ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
 
@@ -5033,7 +5219,9 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     __syncthreads();
     const bool rot = KVROT && kvrot_ok(head_dim);   // V (and K unless k8) stored rotated
     const int G = KVQ4_G(head_dim), gs = head_dim / G;
-    if (rot && !k8) kvrot_forward(Q_smem, head_dim);
+    const bool kivi = kivi_res_off > 0;
+    if (rot && !k8 && !kivi) kvrot_forward(Q_smem, head_dim);
+    const int kivi_done = (kv_len >> 5) << 5;   // positions in quantized groups
 
     const int kv_dim = num_kv_heads * head_dim;
     const size_t head_off = (size_t)kv_head_idx * head_dim;
@@ -5043,17 +5231,29 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     { const int n = (head_dim + WARP_SIZE - 1) / WARP_SIZE;
       for (int s = 0; s < n; s++) o_w[s] = 0.0f; }
 
-    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+    for (int j0 = jb + warp_id; j0 < je; j0 += num_warps * WARP_SIZE) {
         const int my_j = j0 + num_warps * lane_id;
         float s_j = -1e30f;
-        const int kslot = (my_j >= kv_len) ? -1
+        const int kslot = (my_j >= je) ? -1
             : (seq_bt == nullptr) ? my_j : oe_slot_q(seq_bt, block_size, my_j);
         if (kslot >= 0) {
             const int slot = kslot;
             const size_t nb = ((size_t)slot * (size_t)kv_dim + head_off) >> 1;
             const unsigned short* ksg = k_s + ((size_t)slot * num_kv_heads + kv_head_idx) * (k8 ? 1 : G);
             float tot = 0.0f;
-            if (k8) {
+            if (kivi) {
+                if (my_j >= kivi_done) {   // newest, still-open group: f16 ring
+                    const unsigned short* rr = k_s + kivi_res_off + (size_t)(my_j & 31) * kv_dim + head_off;
+                    for (int d = 0; d < head_dim; d++) tot += Q_smem[d] * f16_to_f32_q8(rr[d]);
+                } else {
+                    const unsigned short* cs = k_s + ((size_t)(my_j >> 5) * kv_dim + head_off) * 2;
+                    for (int p = 0; p < head_dim / 2; p++) {
+                        const unsigned int b = k_q[nb + p];
+                        tot += Q_smem[2*p]     * ((float)(b & 0xFu) * f16_to_f32_q8(cs[4*p])     + f16_to_f32_q8(cs[4*p + 1]));
+                        tot += Q_smem[2*p + 1] * ((float)(b >> 4)   * f16_to_f32_q8(cs[4*p + 2]) + f16_to_f32_q8(cs[4*p + 3]));
+                    }
+                }
+            } else if (k8) {
                 const signed char* kr = (const signed char*)k_q + (size_t)slot * kv_dim + head_off;
                 for (int d = 0; d < head_dim; d++) tot += Q_smem[d] * (float)kr[d];
                 tot *= f16_to_f32_q8(ksg[0]);
@@ -5085,7 +5285,7 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
           for (int s = 0; s < n; s++) o_w[s] *= alpha; }
         m_w = m_new;
 
-        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        const int jn = min(WARP_SIZE, (je - j0 + num_warps - 1) / num_warps);
         for (int jj = 0; jj < jn; jj++) {
             const float pj = __shfl_sync(0xffffffff, p_j, jj);
             const int vj = j0 + num_warps * jj;
@@ -5109,6 +5309,7 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
           s_O[warp_id * head_dim + d] = o_w[sidx]; sidx++; } }
     __syncthreads();
 
+    if (attn_split_store(part, s_m, s_l, s_O, bh, head_dim, num_warps)) return;
     float gm = -1e30f;
     #pragma unroll
     for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
@@ -5131,15 +5332,216 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     }
 }
 
+// Warp-cooperative decode for the two int4-V layouts the engine uses (KIVI
+// int4 keys, k8v4 int8 keys). One warp walks one position at a time with the
+// lanes splitting head_dim, so each K/V row is a single coalesced read and the
+// score is a warp reduction; v1 had every lane walk a whole row alone (byte
+// loads, and 4 scale loads per KIVI element pair), which left decode attention
+// latency-bound at ~10x its memory time. A warp takes 4 positions per
+// iteration, all inside one 32-token KIVI group, so the per-channel key
+// scales are loaded once per iteration.
+// NB-byte vector load into 32-bit words (NB = 1..32, naturally aligned).
+template <int NB>
+__device__ __forceinline__ void ldvec(const void* p, unsigned int* w) {
+    if (NB == 1)       w[0] = *(const unsigned char*)p;
+    else if (NB == 2)  w[0] = *(const unsigned short*)p;
+    else if (NB == 4)  w[0] = *(const unsigned int*)p;
+    else if (NB == 8)  { const uint2 t = *(const uint2*)p; w[0] = t.x; w[1] = t.y; }
+    else {
+        #pragma unroll
+        for (int c = 0; c < NB / 16; c++) {
+            const uint4 t = ((const uint4*)p)[c];
+            w[4*c] = t.x; w[4*c + 1] = t.y; w[4*c + 2] = t.z; w[4*c + 3] = t.w;
+        }
+    }
+}
+__device__ __forceinline__ unsigned int wbyte(const unsigned int* w, int i) { return (w[i >> 2] >> (8 * (i & 3))) & 0xFFu; }
+__device__ __forceinline__ unsigned short whalf(const unsigned int* w, int i) { return (unsigned short)(w[i >> 1] >> (16 * (i & 1))); }
+
+template <int EPL>   // elements per lane = head_dim / 32
+__device__ __forceinline__ void flash_decode_q4kv_v2_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale, const bool k8, const int kivi_res_off, float* __restrict__ part
+) {
+    constexpr int P = 4;
+    const int bh = blockIdx.x;
+    const int batch_idx = bh / num_heads, head_idx = bh % num_heads;
+    const int kv_len = pos_buf[batch_idx] + 1;
+    int jb, je; attn_split_range(kv_len, jb, je);
+    const int* seq_bt = (block_table == nullptr) ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
+    const int kvh = head_idx / (num_heads / num_kv_heads);
+    const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+    extern __shared__ float smem[];
+    float* Q_smem = smem;
+    float* s_m = Q_smem + head_dim;
+    float* s_l = s_m + num_warps;
+    float* s_O = s_l + num_warps;
+
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t head_off = (size_t)kvh * head_dim;
+    const int d0 = lane_id * EPL;
+    const size_t q_base = (size_t)batch_idx * num_heads * head_dim + (size_t)head_idx * head_dim;
+    float qr[EPL];
+    #pragma unroll
+    for (int i = 0; i < EPL; i++) qr[i] = q[q_base + d0 + i];
+    const int kivi_done = (kv_len >> 5) << 5;
+    const int G = head_dim / 32;
+    const int vg = d0 >> 5;   // this lane's V scale group
+
+    float m = -1e30f, l = 0.0f, o[EPL];
+    #pragma unroll
+    for (int i = 0; i < EPL; i++) o[i] = 0.0f;
+    // KIVI: q.(n*s + m) = sum (q*s)*n + sum q*m, both per-group constants.
+    float qs[EPL], qm = 0.0f;
+    constexpr int NW = (EPL * 4 + 3) / 4;   // words for 2*EPL halves / up to EPL bytes
+
+    // A warp owns whole 32-token groups (slice starts are multiples of 256),
+    // so KIVI's per-channel scales load once per 32 positions.
+    for (int g0 = jb + warp_id * 32; g0 < je; g0 += num_warps * 32) {
+        const bool closed = !k8 && g0 + 32 <= kivi_done;
+        if (closed) {
+            unsigned int w[NW];
+            ldvec<4 * EPL>(k_s + ((size_t)(g0 >> 5) * kv_dim + head_off + d0) * 2, w);
+            qm = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < EPL; i++) {
+                qs[i] = qr[i] * f16_to_f32_q8(whalf(w, 2*i));
+                qm   += qr[i] * f16_to_f32_q8(whalf(w, 2*i + 1));
+            }
+        }
+        const int gend = min(je, g0 + 32);
+        for (int j0 = g0; j0 < gend; j0 += P) {
+        float sc[P], vv[P][EPL], vsc[P];
+        bool ok[P];
+        #pragma unroll
+        for (int p = 0; p < P; p++) {
+            const int j = j0 + p;
+            const int slot = (j >= gend) ? -1 : (seq_bt == nullptr) ? j : oe_slot_q(seq_bt, block_size, j);
+            ok[p] = slot >= 0;            // warp-uniform: every lane has the same j
+            sc[p] = 0.0f;
+            if (!ok[p]) continue;
+            const size_t row = (size_t)slot * kv_dim + head_off + d0;
+            float dot = 0.0f;
+            if (k8) {
+                unsigned int w[NW];
+                ldvec<EPL>(k_q + row, w);
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) dot += qr[i] * (float)(signed char)wbyte(w, i);
+                dot *= f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kvh]);
+            } else if (!closed) {         // open group: f16 ring, by logical position
+                unsigned int w[NW];
+                ldvec<2 * EPL>(k_s + kivi_res_off + (size_t)(j & 31) * kv_dim + head_off + d0, w);
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) dot += qr[i] * f16_to_f32_q8(whalf(w, i));
+            } else {
+                unsigned int w[NW];
+                ldvec<EPL / 2>(k_q + (row >> 1), w);
+                dot = qm;
+                #pragma unroll
+                for (int i = 0; i < EPL / 2; i++) {
+                    const unsigned int b = wbyte(w, i);
+                    dot += qs[2*i] * (float)(b & 0xFu) + qs[2*i + 1] * (float)(b >> 4);
+                }
+            }
+            sc[p] = dot;
+            unsigned int w[NW];
+            ldvec<EPL / 2>(v_q + (row >> 1), w);
+            vsc[p] = f16_to_f32_q8(v_s[((size_t)slot * num_kv_heads + kvh) * G + vg]);
+            #pragma unroll
+            for (int i = 0; i < EPL / 2; i++) {
+                const unsigned int b = wbyte(w, i);
+                vv[p][2*i]     = (float)nib_to_int(b & 0xFu);
+                vv[p][2*i + 1] = (float)nib_to_int((b >> 4) & 0xFu);
+            }
+        }
+        #pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int p = 0; p < P; p++) sc[p] += __shfl_xor_sync(0xffffffff, sc[p], off);
+        }
+        float m_new = m;
+        #pragma unroll
+        for (int p = 0; p < P; p++) { sc[p] *= scale; if (ok[p]) m_new = fmaxf(m_new, sc[p]); }
+        const float alpha = expf(m - m_new);
+        l *= alpha;
+        #pragma unroll
+        for (int i = 0; i < EPL; i++) o[i] *= alpha;
+        #pragma unroll
+        for (int p = 0; p < P; p++) {
+            if (!ok[p]) continue;
+            const float e = expf(sc[p] - m_new);
+            l += e;
+            const float ev = e * vsc[p];
+            #pragma unroll
+            for (int i = 0; i < EPL; i++) o[i] += ev * vv[p][i];
+        }
+        m = m_new;
+        }
+    }
+
+    if (lane_id == 0) { s_m[warp_id] = m; s_l[warp_id] = l; }
+    #pragma unroll
+    for (int i = 0; i < EPL; i++) s_O[warp_id * head_dim + d0 + i] = o[i];
+    __syncthreads();
+    if (attn_split_store(part, s_m, s_l, s_O, bh, head_dim, num_warps)) return;
+
+    float gm = -1e30f;
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    const float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
+    const bool rot = KVROT && kvrot_ok(head_dim);   // V stored rotated
+    for (int d = tid; d < head_dim; d += NUM_THREADS) {
+        float num = 0.0f;
+        for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        if (rot) Q_smem[d] = num * inv; else out[q_base + d] = num * inv;
+    }
+    if (rot) {
+        __syncthreads();
+        kvrot_inverse(Q_smem, head_dim);
+        for (int d = tid; d < head_dim; d += NUM_THREADS) out[q_base + d] = Q_smem[d];
+    }
+}
+
+__device__ __forceinline__ void flash_decode_q4kv_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale, const bool k8, const int kivi_res_off, float* __restrict__ part
+) {
+    if (k8 || kivi_res_off > 0) {
+        #define Q4V2(E) flash_decode_q4kv_v2_body<E>(out, q, k_q, k_s, v_q, v_s, pos_buf, block_table, \
+            block_size, max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, k8, kivi_res_off, part)
+        if (head_dim == 64)  { Q4V2(2); return; }
+        if (head_dim == 128) { Q4V2(4); return; }
+        if (head_dim == 256) { Q4V2(8); return; }
+        #undef Q4V2
+    }
+    flash_decode_q4kv_body_v1(out, q, k_q, k_s, v_q, v_s, pos_buf, block_table, block_size,
+        max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, k8, kivi_res_off, part);
+}
+
 extern "C" __global__ void flash_attn_decode_q4kv(
     float* __restrict__ out, const float* __restrict__ q,
     const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
     const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
     const int* __restrict__ pos_buf,
-    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const int kivi_res_off
+,
+    float* __restrict__ part
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale, false);
+                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part);
 }
 
 extern "C" __global__ void flash_attn_decode_k8v4(
@@ -5147,10 +5549,13 @@ extern "C" __global__ void flash_attn_decode_k8v4(
     const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
     const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
     const int* __restrict__ pos_buf,
-    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const int /*kivi_res_off: K is int8 here*/
+,
+    float* __restrict__ part
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale, true);
+                           num_heads, num_kv_heads, head_dim, scale, true, 0, part);
 }
 
 extern "C" __global__ void flash_attn_decode_q4kv_paged(
@@ -5159,11 +5564,14 @@ extern "C" __global__ void flash_attn_decode_q4kv_paged(
     const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
     const int* __restrict__ pos_buf, const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
-    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const int kivi_res_off
+,
+    float* __restrict__ part
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale, false);
+                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part);
 }
 
 extern "C" __global__ void flash_attn_decode_k8v4_paged(
@@ -5172,11 +5580,44 @@ extern "C" __global__ void flash_attn_decode_k8v4_paged(
     const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
     const int* __restrict__ pos_buf, const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
-    const int num_heads, const int num_kv_heads, const int head_dim, const float scale
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const int /*kivi_res_off: K is int8 here*/
+,
+    float* __restrict__ part
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale, true);
+                           num_heads, num_kv_heads, head_dim, scale, true, 0, part);
+}
+
+extern "C" __global__ void attn_split_combine_q(
+    float* __restrict__ out, const float* __restrict__ part,
+    const int n_split, const int head_dim, const int rot
+) {
+    const int bh = blockIdx.x;
+    const float* p = part + (size_t)bh * n_split * (head_dim + 2);
+    __shared__ float x[512];
+    float M = -1e30f;
+    for (int s = 0; s < n_split; s++) M = fmaxf(M, p[s * (head_dim + 2)]);
+    float den = 0.0f;
+    for (int s = 0; s < n_split; s++) den += expf(p[s * (head_dim + 2)] - M) * p[s * (head_dim + 2) + 1];
+    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+    float sx[16];
+    int k = 0;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x, k++) {
+        float num = 0.0f;
+        for (int s = 0; s < n_split; s++) num += expf(p[s * (head_dim + 2)] - M) * p[s * (head_dim + 2) + 2 + d];
+        sx[k] = num * inv;
+    }
+    if (rot && KVROT && kvrot_ok(head_dim)) {   // V was stored rotated
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) x[d] = sx[(d - threadIdx.x) / blockDim.x];
+        __syncthreads();
+        kvrot_inverse(x, head_dim);
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) out[(size_t)bh * head_dim + d] = x[d];
+        return;
+    }
+    k = 0;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x, k++) out[(size_t)bh * head_dim + d] = sx[k];
 }
 "#;
 
@@ -5332,6 +5773,39 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv(
 // contains a `flash_attn_decode_paged_f32` that was written as a separate copy,
 // is referenced nowhere, and has since drifted to a different flash structure
 // and the wrong KV dtype. Sharing the body is what stops that recurring.
+
+// Split-K decode ("flash-decoding"). gridDim.y > 1 splits a sequence's
+// positions into contiguous slices, one per blockIdx.y, so long contexts use
+// every SM instead of one block per head. Slices are whole 256-position
+// iterations, so a short context still lands in slice 0 only. Each slice
+// writes (max, denominator, unnormalized output) to `part`, and
+// attn_split_combine merges them. Ranges come from pos_buf on the device, so
+// a captured graph stays valid as the sequence grows.
+__device__ __forceinline__ void attn_split_range(int kv_len, int& jb, int& je) {
+    const int ns = gridDim.y;
+    if (ns == 1) { jb = 0; je = kv_len; return; }
+    int chunk = (kv_len + ns - 1) / ns;
+    chunk = ((chunk + 255) >> 8) << 8;
+    jb = min(kv_len, (int)blockIdx.y * chunk);
+    je = min(kv_len, jb + chunk);
+}
+__device__ __forceinline__ bool attn_split_store(float* part, const float* s_m, const float* s_l,
+        const float* s_O, int bh, int head_dim, int num_warps) {
+    if (gridDim.y == 1) return false;
+    float gm = -1e30f;
+    for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
+    float gden = 0.0f;
+    for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
+    float* pp = part + ((size_t)bh * gridDim.y + blockIdx.y) * (head_dim + 2);
+    if (threadIdx.x == 0) { pp[0] = gm; pp[1] = gden; }
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float num = 0.0f;
+        for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
+        pp[2 + d] = num;
+    }
+    return true;
+}
+
 // Logical position -> pool slot; -1 when the position's block was evicted
 // (OpusEdge KV eviction writes -1 into the block table).
 __device__ __forceinline__ int oe_slot_h(const int* bt, int bs, int j) {
@@ -5357,6 +5831,8 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     const float*         __restrict__ gks,
     const unsigned char* __restrict__ gvq,
     const float*         __restrict__ gvs
+,
+    float* __restrict__ part
 ) {
     const int bh        = blockIdx.x;
     const int batch_idx = bh / num_heads;
@@ -5372,6 +5848,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     // point launches with grid = num_heads, so batch_idx is 0 and this is
     // exactly the old pos_buf[0].
     const int kv_len = pos_buf[batch_idx] + 1;
+    int jb, je; attn_split_range(kv_len, jb, je);
     // Each sequence owns a row of the block table.
     const int* seq_block_table = (block_table == nullptr)
         ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
@@ -5428,7 +5905,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     // Complete partition of [0, kv_len). Unlike a contiguous 32-tile per
     // warp, ALL warps have work from kv_len >= num_warps — critical at
     // short contexts where a tile map leaves 6-7 of 8 warps idle.
-    for (int j0 = warp_id; j0 < kv_len; j0 += num_warps * WARP_SIZE) {
+    for (int j0 = jb + warp_id; j0 < je; j0 += num_warps * WARP_SIZE) {
         const int my_j = j0 + num_warps * lane_id;
 
         // Per-lane dot: full Q.K for ONE position. K row read is this
@@ -5439,11 +5916,11 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         // from a cudaMalloc base). Warp-uniform branch: head_dim is a
         // kernel arg, so no divergence.
         float s_j = -1e30f;
-        const int k_slot = (my_j >= kv_len) ? -1
+        const int k_slot = (my_j >= je) ? -1
             : (block_table == nullptr) ? my_j : oe_slot_h(seq_block_table, block_size, my_j);
         // OpusEdge ghost tier: a table entry <= -2 is an int4 ghost slot
         // (block size 1). Keys: per-channel scale/min per 32-token group.
-        const int k_ent = (gkq == nullptr || my_j >= kv_len) ? 0 : seq_block_table[my_j];
+        const int k_ent = (gkq == nullptr || my_j >= je) ? 0 : seq_block_table[my_j];
         if (k_slot < 0 && k_ent <= -2) {
             const int g = -(k_ent + 2);
             const unsigned char* qr = gkq + (size_t)g * (kv_seq_stride / 2) + kv_head_idx * (head_dim / 2);
@@ -5504,7 +5981,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
         // V accumulate: broadcast each lane's p_j, read V[j][d] with lanes
         // spanning d (coalesced). Warp-uniform bound on the kv_len tail:
         // lane jj's position j0 + num_warps*jj is valid iff < kv_len.
-        const int jn = min(WARP_SIZE, (kv_len - j0 + num_warps - 1) / num_warps);
+        const int jn = min(WARP_SIZE, (je - j0 + num_warps - 1) / num_warps);
         if ((head_dim & 7) == 0) {
             // uint loads: 2 halves per load, lanes span uint index d2.
             // Slot layout: slot 2s   <-> d = 2*(lane + 32s)
@@ -5594,6 +6071,7 @@ __device__ __forceinline__ void flash_decode_f16kv_body(
     }
     __syncthreads();
 
+    if (attn_split_store(part, s_m, s_l, s_O, bh, head_dim, num_warps)) return;
     float gm = -1e30f;
     #pragma unroll
     for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w]);
@@ -5632,10 +6110,12 @@ extern "C" __global__ void flash_attn_decode_pos_f16kv_v2(
     const int num_kv_heads,
     const int head_dim,
     const float scale
+,
+    float* __restrict__ part
 ) {
     flash_decode_f16kv_body(out, q, k, v, pos_buf, nullptr, 0, 0,
                             num_heads, num_kv_heads, head_dim, scale, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr);
+                            nullptr, nullptr, nullptr, nullptr, part);
 }
 
 // PagedAttention entry point (vLLM). `k_pool`/`v_pool` are the block pool;
@@ -5659,11 +6139,36 @@ extern "C" __global__ void flash_attn_decode_paged_f16kv(
     const float*         __restrict__ gks,
     const unsigned char* __restrict__ gvq,
     const float*         __restrict__ gvs
+,
+    float* __restrict__ part
 ) {
     flash_decode_f16kv_body(out, q, k_pool, v_pool, pos_buf, block_table,
                             block_size, max_blocks_per_seq,
                             num_heads, num_kv_heads, head_dim, scale, score_buf, mass_acc,
-                            gkq, gks, gvq, gvs);
+                            gkq, gks, gvq, gvs, part);
+}
+
+extern "C" __global__ void attn_split_combine_f16(
+    float* __restrict__ out, const float* __restrict__ part,
+    const int n_split, const int head_dim, const int rot
+) {
+    const int bh = blockIdx.x;
+    const float* p = part + (size_t)bh * n_split * (head_dim + 2);
+    __shared__ float x[512];
+    float M = -1e30f;
+    for (int s = 0; s < n_split; s++) M = fmaxf(M, p[s * (head_dim + 2)]);
+    float den = 0.0f;
+    for (int s = 0; s < n_split; s++) den += expf(p[s * (head_dim + 2)] - M) * p[s * (head_dim + 2) + 1];
+    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+    float sx[16];
+    int k = 0;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x, k++) {
+        float num = 0.0f;
+        for (int s = 0; s < n_split; s++) num += expf(p[s * (head_dim + 2)] - M) * p[s * (head_dim + 2) + 2 + d];
+        sx[k] = num * inv;
+    }
+    k = 0;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x, k++) out[(size_t)bh * head_dim + d] = sx[k];
 }
 "#;
 

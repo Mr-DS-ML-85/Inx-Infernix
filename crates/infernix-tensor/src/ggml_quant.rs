@@ -487,6 +487,181 @@ __device__ __forceinline__ int gq_bb(int f) {
     }
 }
 
+
+// Integer form of a 32-weight group for dp4a: w[j] = d[j/16] * q[j] + m[j/16]
+// with q in int8, packed four per int (q4[0..8]). Returns false for formats
+// without an integer form (F32). Mirrors gq_deq32 format by format.
+__device__ __forceinline__ int gq_pack4(int a, int b, int c, int e) {
+    return (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((e & 0xFF) << 24);
+}
+// 16-entry int8 codebook lookup on 8 packed nibbles (one int of codes in
+// each output lane): bytes are chosen with __byte_perm from the table's low
+// and high 8 entries, then picked by each nibble's top bit.
+__device__ __forceinline__ void gq_lut16(unsigned int nib8, const unsigned int* t, int& lo4, int& hi4) {
+    // nib8 holds 8 nibbles: byte i = (n_{2i+1} << 4) | n_{2i}; we want codes for
+    // the low nibbles (lo4) and high nibbles (hi4) of the four bytes.
+    const unsigned int lo = nib8 & 0x0F0F0F0Fu, hi = (nib8 >> 4) & 0x0F0F0F0Fu;
+    unsigned int r[2];
+    const unsigned int src[2] = {lo, hi};
+    #pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const unsigned int v = src[k];
+        const unsigned int sel = v & 0x07070707u;            // index within an 8-entry half
+        const unsigned int sel4 = (sel & 0x7u) | ((sel >> 4) & 0x70u) | ((sel >> 8) & 0x700u) | ((sel >> 12) & 0x7000u);
+        const unsigned int a = __byte_perm(t[0], t[1], sel4);  // entries 0..7
+        const unsigned int c = __byte_perm(t[2], t[3], sel4);  // entries 8..15
+        const unsigned int top = v & 0x08080808u;               // nibble bit 3 per byte
+        const unsigned int mask = (top >> 3) * 0xFFu;           // 0xFF where entry >= 8
+        r[k] = (a & ~mask) | (c & mask);
+    }
+    lo4 = (int)r[0]; hi4 = (int)r[1];
+}
+__device__ __forceinline__ unsigned int gq_ld32u(const unsigned char* p) {   // 2-byte aligned
+    return gq_u16(p) | (gq_u16(p + 2) << 16);
+}
+__device__ const unsigned int gq_kv_iq4nl_w[4] = {0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u};
+__device__ const unsigned int gq_kv_fp4_w[4]   = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};
+
+__device__ __forceinline__ bool gq_deq32_i8(int fmt, const unsigned char* row, int k0,
+                                            int* q4, float* d, float* m) {
+    if (fmt == @F32) return false;
+    const int bw = gq_bw(fmt);
+    const unsigned char* b = row + (size_t)(k0 / bw) * gq_bb(fmt);
+    const int sub = (k0 % bw) / 32;
+    // Packed fast path for nibble formats: 16 code bytes -> 8 code words.
+    if (fmt == 5 || fmt == 6 || fmt == 18 || fmt == 19 || fmt == 22) {
+        const unsigned char* qs; m[0] = m[1] = 0.0f;
+        if (fmt == 5)       { d[0] = d[1] = gq_h(b); qs = b + 2; }
+        else if (fmt == 6)  { d[0] = d[1] = gq_h(b); m[0] = m[1] = gq_h(b + 2); qs = b + 4; }
+        else if (fmt == 18) { d[0] = d[1] = gq_h(b); qs = b + 2; }
+        else if (fmt == 19) { unsigned int sh = gq_u16(b + 2); int ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 0xF) | (((sh >> (2 * sub)) & 3) << 4);
+                              d[0] = d[1] = gq_h(b) * (float)(ls - 32); qs = b + 8 + 16 * sub; }
+        else                { d[0] = d[1] = gq_e8m0_half(b[0]); qs = b + 1; }
+        #pragma unroll
+        for (int w = 0; w < 4; w++) {
+            const unsigned int v = (fmt == 22)
+                ? ((unsigned int)qs[4*w] | ((unsigned int)qs[4*w+1] << 8) | ((unsigned int)qs[4*w+2] << 16) | ((unsigned int)qs[4*w+3] << 24))
+                : gq_ld32u(qs + 4 * w);
+            if (fmt == 5 || fmt == 6) {
+                const unsigned int lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
+                q4[w] = (int)(fmt == 5 ? __vsub4(lo, 0x08080808u) : lo);
+                q4[w + 4] = (int)(fmt == 5 ? __vsub4(hi, 0x08080808u) : hi);
+            } else {
+                int lo4, hi4; gq_lut16(v, fmt == 22 ? gq_kv_fp4_w : gq_kv_iq4nl_w, lo4, hi4);
+                q4[w] = lo4; q4[w + 4] = hi4;
+            }
+        }
+        return true;
+    }
+    signed char q[32];
+    m[0] = m[1] = 0.0f;
+    switch (fmt) {
+    case 1: { d[0] = d[1] = gq_h(b); for (int j = 0; j < 32; j++) q[j] = (signed char)b[2 + j]; } break;
+    case 2: { d[0] = d[1] = gq_h(b); unsigned int qh = gq_u32(b + 2);
+        for (int j = 0; j < 16; j++) {
+            q[j] = (signed char)(((b[6 + j] & 0xF) | (((qh >> j) & 1) << 4)) - 16);
+            q[j + 16] = (signed char)(((b[6 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16); } } break;
+    case 7: { d[0] = d[1] = gq_h(b); m[0] = m[1] = gq_h(b + 2); unsigned int qh = gq_u32(b + 4);
+        for (int j = 0; j < 16; j++) {
+            q[j] = (signed char)((b[8 + j] & 0xF) | (((qh >> j) & 1) << 4));
+            q[j + 16] = (signed char)((b[8 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4)); } } break;
+    case 5: { d[0] = d[1] = gq_h(b);
+        for (int j = 0; j < 16; j++) { q[j] = (signed char)((b[2 + j] & 0xF) - 8); q[j + 16] = (signed char)((b[2 + j] >> 4) - 8); } } break;
+    case 6: { d[0] = d[1] = gq_h(b); m[0] = m[1] = gq_h(b + 2);
+        for (int j = 0; j < 16; j++) { q[j] = (signed char)(b[4 + j] & 0xF); q[j + 16] = (signed char)(b[4 + j] >> 4); } } break;
+    case 3: { float sc, mn; gq_smk4(sub, b + 4, sc, mn); d[0] = d[1] = gq_h(b) * sc; m[0] = m[1] = -gq_h(b + 2) * mn;
+        const unsigned char* qs = b + 16 + 32 * (sub / 2); int sh = (sub & 1) * 4;
+        for (int j = 0; j < 32; j++) q[j] = (signed char)((qs[j] >> sh) & 0xF); } break;
+    case 10: { float sc, mn; gq_smk4(sub, b + 4, sc, mn); d[0] = d[1] = gq_h(b) * sc; m[0] = m[1] = -gq_h(b + 2) * mn;
+        const unsigned char* qh = b + 16; const unsigned char* ql = b + 48 + 32 * (sub / 2);
+        int sh = (sub & 1) * 4; unsigned int u = 1u << sub;
+        for (int j = 0; j < 32; j++) q[j] = (signed char)(((ql[j] >> sh) & 0xF) + ((qh[j] & u) ? 16 : 0)); } break;
+    case 4: { int hh = sub / 4, qq = sub % 4;
+        const unsigned char* ql = b + 64 * hh; const unsigned char* qh = b + 128 + 32 * hh;
+        const signed char* sc = (const signed char*)(b + 192) + 8 * hh; float dd = gq_h(b + 208);
+        int lo_off = (qq & 1) * 32, lo_sh = (qq >> 1) * 4, hi_sh = qq * 2;
+        d[0] = dd * (float)sc[2 * qq]; d[1] = dd * (float)sc[1 + 2 * qq];
+        for (int l = 0; l < 32; l++) q[l] = (signed char)((((ql[l + lo_off] >> lo_sh) & 0xF) | (((qh[l] >> hi_sh) & 3) << 4)) - 32); } break;
+    case 8: { float dd = gq_h(b + 80), dmin = gq_h(b + 82); int n = sub / 4, j = sub % 4;
+        const unsigned char* qq = b + 16 + 32 * n; int sh = 2 * j;
+        for (int hf = 0; hf < 2; hf++) { unsigned int sc = b[8 * n + 2 * j + hf];
+            d[hf] = dd * (float)(sc & 0xF); m[hf] = -dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; l++) q[16 * hf + l] = (signed char)((qq[16 * hf + l] >> sh) & 3); } } break;
+    case 9: { float dd = gq_h(b + 108); const unsigned char* hm = b; const unsigned char* s = b + 96;
+        int n = sub / 4, j = sub % 4; const unsigned char* qq = b + 32 + 32 * n; int sh = 2 * j; unsigned int mk = 1u << (4 * n + j);
+        for (int hf = 0; hf < 2; hf++) { int is = 8 * n + 2 * j + hf;
+            int lo = (s[is % 8] >> (4 * (is / 8))) & 0xF, hi = (s[8 + is % 4] >> (2 * (is / 4))) & 3;
+            d[hf] = dd * (float)((lo | (hi << 4)) - 32);
+            for (int l = 0; l < 16; l++) { int k = 16 * hf + l; q[k] = (signed char)((int)((qq[k] >> sh) & 3) - ((hm[k] & mk) ? 0 : 4)); } } } break;
+    case 11: { float dd = gq_h(b); const unsigned char* o = b + 2 + 8 * sub; unsigned int a1 = gq_u32(o + 4);
+        d[0] = d[1] = dd * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; l++) { unsigned long long g = __ldg(&gq_iq2xxs[o[l]]); unsigned int sg = __ldg(&gq_ksigns[(a1 >> (7 * l)) & 127]);
+            for (int j = 0; j < 8; j++) { int v = (int)((g >> (8 * j)) & 0xFF); q[8 * l + j] = (signed char)(((sg >> j) & 1) ? -v : v); } } } break;
+    case 12: { float dd = gq_h(b); unsigned int sc = b[66 + sub];
+        d[0] = dd * (0.5f + (float)(sc & 0xF)) * 0.25f; d[1] = dd * (0.5f + (float)(sc >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) { unsigned int qv = gq_u16(b + 2 + 2 * (4 * sub + l));
+            unsigned long long g = __ldg(&gq_iq2xs[qv & 511]); unsigned int sg = __ldg(&gq_ksigns[qv >> 9]);
+            for (int j = 0; j < 8; j++) { int v = (int)((g >> (8 * j)) & 0xFF); q[8 * l + j] = (signed char)(((sg >> j) & 1) ? -v : v); } } } break;
+    case 13: { float dd = gq_h(b); const unsigned char* qs = b + 2 + 4 * sub; const unsigned char* sg = b + 34 + 4 * sub;
+        unsigned int qh = b[66 + sub], sc = b[74 + sub];
+        d[0] = dd * (0.5f + (float)(sc & 0xF)) * 0.25f; d[1] = dd * (0.5f + (float)(sc >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) { unsigned long long g = __ldg(&gq_iq2s[qs[l] | ((qh << (8 - 2 * l)) & 0x300)]);
+            for (int j = 0; j < 8; j++) { int v = (int)((g >> (8 * j)) & 0xFF); q[8 * l + j] = (signed char)(((sg[l] >> j) & 1) ? -v : v); } } } break;
+    case 14: { float dd = gq_h(b); const unsigned char* qs = b + 2 + 8 * sub; unsigned int a = gq_u32(b + 66 + 4 * sub);
+        d[0] = d[1] = dd * (0.5f + (float)(a >> 28)) * 0.5f;
+        for (int l = 0; l < 4; l++) { unsigned int sg = __ldg(&gq_ksigns[(a >> (7 * l)) & 127]);
+            unsigned int g1 = __ldg(&gq_iq3xxs[qs[2 * l]]), g2 = __ldg(&gq_iq3xxs[qs[2 * l + 1]]);
+            for (int j = 0; j < 4; j++) { int v1 = (int)((g1 >> (8 * j)) & 0xFF), v2 = (int)((g2 >> (8 * j)) & 0xFF);
+                q[8 * l + j] = (signed char)(((sg >> j) & 1) ? -v1 : v1);
+                q[8 * l + 4 + j] = (signed char)(((sg >> (j + 4)) & 1) ? -v2 : v2); } } } break;
+    case 15: { float dd = gq_h(b); const unsigned char* qs = b + 2 + 8 * sub; unsigned int qh = b[66 + sub];
+        const unsigned char* sg = b + 74 + 4 * sub;
+        d[0] = d[1] = dd * (float)(1 + 2 * ((b[106 + sub / 2] >> (4 * (sub & 1))) & 0xF));
+        for (int l = 0; l < 4; l++) { unsigned int g1 = __ldg(&gq_iq3s[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)]);
+            unsigned int g2 = __ldg(&gq_iq3s[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)]);
+            for (int j = 0; j < 4; j++) { int v1 = (int)((g1 >> (8 * j)) & 0xFF), v2 = (int)((g2 >> (8 * j)) & 0xFF);
+                q[8 * l + j] = (signed char)(((sg[l] >> j) & 1) ? -v1 : v1);
+                q[8 * l + 4 + j] = (signed char)(((sg[l] >> (j + 4)) & 1) ? -v2 : v2); } } } break;
+    case 16: { float dd = gq_h(b); unsigned int qh = gq_u16(b + 34 + 2 * sub);
+        d[0] = d[1] = dd * (float)(2 * ((qh >> 12) & 7) + 1) * 0.125f; int dl = (qh & 0x8000) ? -1 : 1;
+        for (int l = 0; l < 4; l++) { unsigned long long g = __ldg(&gq_iq1s[b[2 + 4 * sub + l] | (((qh >> (3 * l)) & 7) << 8)]);
+            for (int j = 0; j < 8; j++) q[8 * l + j] = (signed char)(8 * (int)(signed char)((g >> (8 * j)) & 0xFF) + dl); } } break;
+    case 17: { unsigned int sc0 = gq_u16(b + 48), sc1 = gq_u16(b + 50), sc2 = gq_u16(b + 52), sc3 = gq_u16(b + 54);
+        unsigned int s16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
+        float dd; { unsigned short u = (unsigned short)s16; asm("cvt.f32.f16 %0, %1;" : "=f"(dd) : "h"(u)); }
+        unsigned int s = gq_u16(b + 48 + 2 * (sub / 2));
+        d[0] = dd * (float)(2 * ((s >> (6 * (sub % 2))) & 7) + 1) * 0.125f; d[1] = dd * (float)(2 * ((s >> (6 * (sub % 2) + 3)) & 7) + 1) * 0.125f;
+        const unsigned char* qs = b + 4 * sub; unsigned int qh0 = b[32 + 2 * sub], qh1 = b[33 + 2 * sub];
+        unsigned int idx[4] = { qs[0] | ((qh0 << 8) & 0x700), qs[1] | ((qh0 << 4) & 0x700), qs[2] | ((qh1 << 8) & 0x700), qs[3] | ((qh1 << 4) & 0x700) };
+        unsigned int db[4] = { qh0 & 0x08, qh0 & 0x80, qh1 & 0x08, qh1 & 0x80 };
+        for (int l = 0; l < 4; l++) { int dl = db[l] ? -1 : 1; unsigned long long g = __ldg(&gq_iq1s[idx[l]]);
+            for (int j = 0; j < 8; j++) q[8 * l + j] = (signed char)(8 * (int)(signed char)((g >> (8 * j)) & 0xFF) + dl); } } break;
+    case 18: case 19: { const unsigned char* qs;
+        if (fmt == 18) { d[0] = d[1] = gq_h(b); qs = b + 2; }
+        else { unsigned int sh = gq_u16(b + 2); int ls = ((b[4 + sub / 2] >> (4 * (sub % 2))) & 0xF) | (((sh >> (2 * sub)) & 3) << 4);
+               d[0] = d[1] = gq_h(b) * (float)(ls - 32); qs = b + 8 + 16 * sub; }
+        for (int j = 0; j < 16; j++) { q[j] = (signed char)gq_iq4nl(qs[j] & 0xF); q[j + 16] = (signed char)gq_iq4nl(qs[j] >> 4); } } break;
+    case 20: { const unsigned char p3[5] = {1, 3, 9, 27, 81}; d[0] = d[1] = gq_h(b + 52);
+        for (int j = 0; j < 32; j++) { int e = 32 * sub + j; unsigned char byte; int n;
+            if (e < 160) { byte = b[e % 32]; n = e / 32; } else if (e < 240) { byte = b[32 + (e - 160) % 16]; n = (e - 160) / 16; }
+            else { byte = b[48 + (e - 240) % 4]; n = (e - 240) / 4; }
+            unsigned char qq = (unsigned char)(byte * p3[n]); q[j] = (signed char)((int)(((unsigned int)qq * 3) >> 8) - 1); } } break;
+    case 21: { d[0] = d[1] = gq_h(b + 64); int ch = sub / 4, l = sub % 4;
+        for (int mm = 0; mm < 32; mm++) q[mm] = (signed char)((int)((b[32 * ch + mm] >> (2 * l)) & 3) - 1); } break;
+    case 22: { d[0] = d[1] = gq_e8m0_half(b[0]);
+        for (int j = 0; j < 16; j++) { q[j] = (signed char)gq_fp4(b[1 + j] & 0xF); q[j + 16] = (signed char)gq_fp4(b[1 + j] >> 4); } } break;
+    case 23: { for (int hf = 0; hf < 2; hf++) { int s = 2 * sub + hf; d[hf] = gq_ue4m3_half(b[s]); const unsigned char* qs = b + 4 + 8 * s;
+            for (int j = 0; j < 8; j++) { q[16 * hf + j] = (signed char)gq_fp4(qs[j] & 0xF); q[16 * hf + j + 8] = (signed char)gq_fp4(qs[j] >> 4); } } } break;
+    case 24: { d[0] = d[1] = gq_h(b);
+        for (int j = 0; j < 32; j++) { int e = 32 * sub + j; q[j] = ((b[2 + e / 8] >> (e % 8)) & 1) ? 1 : -1; } } break;
+    default: { d[0] = d[1] = gq_h(b);
+        for (int j = 0; j < 32; j++) { int e = 32 * sub + j; q[j] = (signed char)((int)((b[2 + e / 4] >> (2 * (e % 4))) & 3) - 1); } } break;
+    }
+    #pragma unroll
+    for (int w = 0; w < 8; w++) q4[w] = gq_pack4(q[4 * w], q[4 * w + 1], q[4 * w + 2], q[4 * w + 3]);
+    return true;
+}
+
 // Weights k0..k0+31 of one row (k0 % 32 == 0). Mirrors ggml_quant::decode32.
 __device__ __forceinline__ void gq_deq32(int fmt, const unsigned char* row, int k0, float* y) {
     if (fmt == @F32) { const float* r = (const float*)row + k0; for (int j = 0; j < 32; j++) y[j] = r[j]; return; }
