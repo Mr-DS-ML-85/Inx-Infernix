@@ -50,7 +50,7 @@ fn int4_kv_attention_close_to_f32() {
     unsafe {
         ctx.stream.launch_builder(&attn).arg(&mut out).arg(&dq).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&pos)
             .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale)
-            .arg(&0i32).arg(&0u64).launch(cfg).unwrap();
+            .arg(&0i32).arg(&0u64).arg(&0f32).arg(&0i32).launch(cfg).unwrap();
     }
     let got = ctx.device_to_host(&out).unwrap();
     let mut err = 0f64; let mut nrm = 0f64;
@@ -116,7 +116,7 @@ fn int4_kv_split_k_matches_single_slice() {
         unsafe {
             ctx.stream.launch_builder(&attn).arg(&mut out).arg(&dq).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&pos)
                 .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale)
-                .arg(&0i32).arg(&pp).launch(cfg).unwrap();
+                .arg(&0i32).arg(&pp).arg(&0f32).arg(&0i32).launch(cfg).unwrap();
             if ns > 1 {
                 let c = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 ctx.stream.launch_builder(&combine).arg(&mut out).arg(&part).arg(&(ns as i32))
@@ -171,7 +171,7 @@ fn int4_kv_decode_bench() {
                     let p = if ns > 1 { pp } else { 0u64 };
                     unsafe {
                         ctx.stream.launch_builder(f).arg(&mut out).arg(&dq).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&pos)
-                            .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale).arg(&kivi).arg(&p).launch(cfg).unwrap();
+                            .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale).arg(&kivi).arg(&p).arg(&0f32).arg(&0i32).launch(cfg).unwrap();
                         if ns > 1 {
                             let c = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                             ctx.stream.launch_builder(&combine).arg(&mut out).arg(&part).arg(&(ns as i32))
@@ -250,7 +250,7 @@ fn kivi_and_k8v4_decode_match_f32() {
                 let c = LaunchConfig { grid_dim: (nh as u32, ns, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
                 unsafe {
                     ctx.stream.launch_builder(&attn).arg(&mut out).arg(&dq).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&pos)
-                        .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale).arg(&kivi).arg(&pp).launch(c).unwrap();
+                        .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&(hd as i32)).arg(&scale).arg(&kivi).arg(&pp).arg(&0f32).arg(&0i32).launch(c).unwrap();
                     if ns > 1 {
                         let cc = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                         ctx.stream.launch_builder(&combine).arg(&mut out).arg(&part).arg(&(ns as i32)).arg(&(hd as i32)).arg(&1i32).launch(cc).unwrap();

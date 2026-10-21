@@ -645,6 +645,7 @@ fn pick_isa(best: CpuIsa) -> CpuIsa {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
+#[cfg(test)]
 fn has_avx512_vnni() -> bool { cpu_isa_detected() == CpuIsa::Avx512Vnni }
 
 /// u8 x i8 dot of four adjacent bytes into each i32 lane, accumulated.
@@ -1770,13 +1771,6 @@ pub fn cpu_gemv_grouped_repacked_q4k(
 use std::sync::atomic::{AtomicU64, AtomicUsize, AtomicBool, AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
-/// A raw pointer wrapper asserting Send+Sync. Used to hand disjoint regions of
-/// an output slice to worker threads; each chunk writes a non-overlapping range
-/// so there is no data race despite the shared base pointer.
-#[derive(Copy, Clone)]
-struct SendPtr<T>(*mut T);
-unsafe impl<T> Send for SendPtr<T> {}
-unsafe impl<T> Sync for SendPtr<T> {}
 
 struct PoolShared {
     /// Bumped by the dispatcher to publish a new job. Workers observe a change

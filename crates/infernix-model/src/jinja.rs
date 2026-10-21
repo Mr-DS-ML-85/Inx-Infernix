@@ -102,18 +102,6 @@ impl Value {
         }
     }
 
-    fn type_name(&self) -> &'static str {
-        match self {
-            Value::Undefined => "undefined",
-            Value::None => "none",
-            Value::Bool(_) => "boolean",
-            Value::Int(_) | Value::Float(_) => "number",
-            Value::Str(_) => "string",
-            Value::List(_) => "sequence",
-            Value::Map(_) => "mapping",
-        }
-    }
-
     /// Attribute / item access (`x.attr`, `x['k']`, `x[i]`).
     fn get(&self, key: &Value) -> Value {
         match self {
@@ -305,7 +293,7 @@ fn lex_raw(src: &str) -> Vec<Raw> {
                 k += 1;
             }
             let close_at = match end { Some(e) => e, None => { // unterminated: treat rest as text
-                out.push(Raw::Text(src[i..].to_string())); i = n; text_start = n; break; } };
+                out.push(Raw::Text(src[i..].to_string())); text_start = n; break; } };
             // explicit right marker is the char immediately before close_at
             let mut content_end = close_at;
             let mut rstrip = false;

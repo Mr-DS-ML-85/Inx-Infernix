@@ -433,6 +433,7 @@ impl StreamParser {
     /// clients branch on it. Two tests referenced this and it did not exist, so
     /// the whole `parsers` test module failed to compile and none of its
     /// coverage — including the tool-call cases — had been running.
+    #[cfg(test)]
     pub fn saw_tool_call(&self) -> bool {
         self.tools && self.buf.contains(TOOL_OPEN)
     }

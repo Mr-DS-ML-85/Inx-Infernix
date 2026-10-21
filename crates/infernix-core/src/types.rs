@@ -139,21 +139,17 @@ pub enum DType {
 }
 
 impl DType {
-    pub fn size_bytes(&self) -> usize {
+    /// Bytes per element, or `None` for a quantized type: those are packed in
+    /// blocks (Q4_K is 144 bytes per 256 elements, Q8_0 34 per 32, ...), so a
+    /// per-element size does not exist and must not be multiplied by a count.
+    /// This used to return 1 for every quantized type, which understated a
+    /// Q8_0 tensor by 6% and overstated a Q4_K tensor by 78%.
+    pub fn size_bytes(&self) -> Option<usize> {
         match self {
-            DType::F32 | DType::I32 => 4,
-            DType::F16 | DType::Bf16 | DType::I16 => 2,
-            DType::F8E4M3 | DType::I8 | DType::U8 => 1,
-            // All quantized types are packed — element size depends on block format
-            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 => 1,
-            DType::Q8_0 | DType::Q8_1 => 1,
-            DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q8_K => 1,
-            DType::IQ2_XXS | DType::IQ2_XS | DType::IQ3_XXS | DType::IQ1_S => 1,
-            DType::IQ4_NL | DType::IQ3_S | DType::IQ2_S | DType::IQ4_XS => 1,
-            DType::IQ1_M | DType::TQ1_0 | DType::TQ2_0 | DType::MXFP4 | DType::NVFP4
-            | DType::Q1_0 | DType::Q2_0 => 1,
-            DType::Q4_0X86 | DType::Q4KM | DType::Q5KM => 1,
-            DType::Q4_K_M | DType::Q4_K_S => 1, // Same block format as Q4_K
+            DType::F32 | DType::I32 => Some(4),
+            DType::F16 | DType::Bf16 | DType::I16 => Some(2),
+            DType::F8E4M3 | DType::I8 | DType::U8 => Some(1),
+            _ => None,
         }
     }
 
@@ -649,4 +645,20 @@ pub fn validate_quant_stack(weight: WeightQuant, kv: KvCacheQuant) -> Vec<String
         ));
     }
     warnings
+}
+
+#[cfg(test)]
+mod dtype_size_tests {
+    use super::DType;
+
+    #[test]
+    fn quantized_types_have_no_per_element_size() {
+        assert_eq!(DType::F32.size_bytes(), Some(4));
+        assert_eq!(DType::Bf16.size_bytes(), Some(2));
+        assert_eq!(DType::U8.size_bytes(), Some(1));
+        for q in [DType::Q4_K, DType::Q8_0, DType::Q6_K, DType::IQ2_XXS, DType::MXFP4] {
+            assert!(q.is_quantized());
+            assert_eq!(q.size_bytes(), None, "{q:?}");
+        }
+    }
 }

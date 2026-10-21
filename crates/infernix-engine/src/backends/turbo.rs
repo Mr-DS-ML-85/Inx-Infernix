@@ -30,19 +30,20 @@ use crate::sampler::{Sampler, SamplingParams};
 pub struct TurboBackend {
     // Arc so a streaming request can run generation on a blocking thread.
     model: std::sync::Arc<std::sync::Mutex<Option<LlamaGpuModel>>>,
-    config: InfernixConfig,
     tokenizer: std::sync::Arc<std::sync::Mutex<Option<TokenizerWrapper>>>,
     loaded: std::sync::atomic::AtomicBool,
+    /// `--parallel N`: the concurrent-serving worker (None = one request at a time).
+    batch: Option<super::turbo_batch::BatchHandle>,
 }
 
 #[cfg(feature = "cuda")]
 impl TurboBackend {
-    pub fn new(config: InfernixConfig) -> Self {
+    pub fn new(_config: InfernixConfig) -> Self {
         Self {
             model: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            config,
             tokenizer: std::sync::Arc::new(std::sync::Mutex::new(None)),
             loaded: std::sync::atomic::AtomicBool::new(false),
+            batch: None,
         }
     }
 }
@@ -86,8 +87,32 @@ impl Backend for TurboBackend {
         // Tokenizer: sidecar if present, otherwise built straight from the GGUF.
         let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
 
+        // `--parallel N`: reserve N KV slots and serve concurrent requests
+        // through batched decode steps.
+        let parallel = std::env::var("INFERNIX_PARALLEL").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)
+            .min(crate::llama_cuda::PREFILL_MAX_N);
+        let mut batch_ok = false;
+        if parallel >= 2 {
+            if !model.batch_decode_capable() {
+                eprintln!("[parallel] --parallel {parallel}: this model/KV setup has no batched decode \
+                           (needs the generic layer stack, f16 paged KV, dense or VRAM-resident MoE); \
+                           serving one request at a time");
+            } else {
+                match model.paged_reserve_slots(parallel) {
+                    Ok(()) => { batch_ok = true; }
+                    Err(e) => eprintln!("[parallel] slots unavailable ({e}); serving one request at a time"),
+                }
+            }
+        }
         *self.model.lock().unwrap() = Some(model);
         *self.tokenizer.lock().unwrap() = Some(tokenizer);
+        if batch_ok {
+            let worker_tok = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
+            self.batch = Some(super::turbo_batch::spawn(self.model.clone(), self.tokenizer.clone(),
+                                                        worker_tok, parallel));
+            eprintln!("[parallel] {parallel} concurrent requests (batched decode, one KV slot each)");
+        }
         self.loaded.store(true, std::sync::atomic::Ordering::Relaxed);
 
         tracing::info!("Turbo backend loaded: {} layers, {} hidden, CUDA", n_layers, hidden);
@@ -117,10 +142,37 @@ impl Backend for TurboBackend {
     }
 
     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+        if let Some(b) = self.batch.as_ref() {
+            // Through the worker, collected.
+            let start = std::time::Instant::now();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            b.submit(super::turbo_batch::Job { req: request.clone(), tx })?;
+            let mut tokens = Vec::new();
+            while let Some(t) = rx.recv().await { tokens.push(t?); }
+            let prompt_tokens = self.tokenizer.lock().unwrap().as_ref()
+                .map(|t| t.encode(&request.prompt, true).map(|v| v.len()).unwrap_or(0)).unwrap_or(0);
+            let completion_tokens = tokens.len();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(GenerationResult {
+                request_id: request.request_id.clone(),
+                model_id: request.model_id.clone(),
+                tokens, prompt_tokens, completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+                time_to_first_token_ms: 0.0, total_time_ms: ms,
+                tokens_per_second: if ms > 0.0 { completion_tokens as f64 / (ms / 1000.0) } else { 0.0 },
+                backend_used: "turbo".to_string(), quant_used: "none".to_string(),
+                finish_reason: if completion_tokens >= request.max_tokens { "length" } else { "stop" }.to_string(),
+            });
+        }
         run_request(&self.model, &self.tokenizer, request, None)
     }
 
     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+        if let Some(b) = self.batch.as_ref() {
+            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            b.submit(super::turbo_batch::Job { req: request.clone(), tx })?;
+            return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+        }
         // Real streaming: generation runs on a blocking thread and each token
         // goes out as soon as it is committed. A closed channel (client gone)
         // stops generation at the next token.
@@ -146,6 +198,17 @@ impl Backend for TurboBackend {
             (0, 0)
         }
     }
+}
+
+/// [`run_request`] for the batch worker's exclusive path.
+#[cfg(feature = "cuda")]
+pub(crate) fn run_request_pub(
+    model_m: &std::sync::Mutex<Option<LlamaGpuModel>>,
+    tok_m: &std::sync::Mutex<Option<TokenizerWrapper>>,
+    request: &RequestContext,
+    on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
+) -> Result<GenerationResult> {
+    run_request(model_m, tok_m, request, on_token)
 }
 
 /// One request end to end. `on_token` (streaming) receives every token as soon
