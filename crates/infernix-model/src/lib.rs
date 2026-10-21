@@ -1,5 +1,6 @@
 //! Infernix Model — GGUF reader, SafeTensors loader, tokenizer wrapper, model registry.
 
+pub mod dns;
 pub mod gguf;
 pub mod safetensors;
 pub mod registry;

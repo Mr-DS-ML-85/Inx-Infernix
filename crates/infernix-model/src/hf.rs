@@ -17,7 +17,6 @@
 //! `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -150,7 +149,7 @@ trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}
 
 fn connect_stream(url: &Url) -> Result<Box<dyn ReadWrite>> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port)).map_err(InfernixError::IoError)?;
+    let tcp = crate::dns::connect(&url.host, url.port).map_err(InfernixError::IoError)?;
     tcp.set_nodelay(true).ok();
     if url.is_https {
         let server_name = rustls::pki_types::ServerName::try_from(url.host.clone())

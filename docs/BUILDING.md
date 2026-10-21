@@ -123,6 +123,19 @@ chmod +x ~/inx
 copy it to `$HOME` first. Alternatively build inside Termux: `pkg install rust` and
 `cargo build --release -p infernix-api`.
 
+### Which Termux
+
+Use **Termux from F-Droid** (or GitHub releases). It starts programs directly, so the
+static builds above run. The Google Play build of Termux starts every program through
+`/system/bin/linker64` (its `termux-exec` documents that statically linked binaries do
+not work there): a static binary dies with a segmentation fault or one of the loader
+errors below. On that build, compile inside Termux (`pkg install rust`) or use an
+NDK (bionic) build.
+
+Name lookups: Android has no `/etc/resolv.conf`, which a static musl binary would use;
+`inx` falls back to querying DNS itself (Termux's `$PREFIX/etc/resolv.conf`, then
+1.1.1.1 / 8.8.8.8), so `inx pull` / `inx run user/repo:Q4_K_M` work on the phone.
+
 ### Termux troubleshooting
 
 | Message | Cause | Fix |
@@ -132,6 +145,8 @@ copy it to `$HOME` first. Alternatively build inside Termux: `pkg install rust` 
 | `has unexpected e_type: 2` | A plain static ELF (EXEC). Android executes only position-independent binaries | Use the static-PIE build above (`inx-android-arm64`); `readelf -h` must say `DYN` |
 | `executable's TLS segment is underaligned: alignment is 8, needs to be at least 64` | Termux launches through bionic's `linker64`, which requires 64-byte TLS alignment on arm64 | Use a build that has this repo's 64-byte TLS fix; `readelf -lW ~/inx \| grep TLS` must show `0x40` |
 | `CANNOT LINK EXECUTABLE ... library "libc.so" not found` or similar | A dynamically linked glibc/musl build | Use the static-PIE musl build (`readelf -d` shows no `NEEDED`) |
+| `Segmentation fault` right at start | Google Play Termux runs it through `linker64` | Use F-Droid Termux, or build inside Termux |
+| `failed to lookup address information: Try again` | A build without the DNS fallback (no `/etc/resolv.conf` on Android) | Use a current build, or download with `curl -L -o model.gguf <url>` |
 | Killed / `Out of memory` while loading | The model plus Android exceed RAM; Android kills large processes early | Use a smaller model or quant (Qwen3.5-0.8B Q4_K_M needs ~0.8 GB); close other apps |
 | Slow, and the bench says `scalar (no dotprod)` | The core lacks the dot-product extension (Cortex-A53/A73 class), or `INX_CPU_ISA=scalar` is set | Expected on those cores; newer phones (A55/A76+) print `NEON+dotprod` |
 
