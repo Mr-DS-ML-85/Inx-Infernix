@@ -88,6 +88,20 @@ cargo build --release -p infernix-api --target aarch64-unknown-linux-musl \
 
 This plain static executable does **not** run on Android (see below).
 
+## 32-bit ARM (ARMv7: older phones, Pi 2/3 on 32-bit OS, 32-bit Android)
+
+```bash
+rustup target add armv7-unknown-linux-musleabihf
+cargo build --release -p infernix-api --target armv7-unknown-linux-musleabihf \
+    --config 'target.armv7-unknown-linux-musleabihf.linker="rust-lld"'
+```
+
+A static 32-bit binary; it runs on F-Droid Termux on 32-bit Android and on 32-bit ARM
+Linux. The NEON dot-product kernels are 64-bit only, so it uses the scalar kernels, and
+a 32-bit process can map roughly 3 GB: use small models (0.5B–1.7B at Q4). On a 64-bit
+phone, use the arm64 build instead (`uname -m` says `aarch64`); `armv7l` / `armv8l`
+means a 32-bit userland that needs this one.
+
 ## Android (Termux), ARM64
 
 Android only executes position-independent binaries; a plain static ELF fails with
