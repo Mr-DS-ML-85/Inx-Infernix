@@ -68,6 +68,13 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     tools: Option<Vec<serde_json::Value>>,
+    /// Extra chat-template variables (vLLM / llama-server
+    /// `chat_template_kwargs`), e.g. `{"enable_thinking": false}`.
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
+    /// OpenAI `reasoning_effort`, passed to templates that read it.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
     /// `"none"` disables tool calling for this request even if `tools` is set
     /// (OpenAI spec). `"auto"`/`"required"`/a specific function are treated as
     /// "tools enabled". May be a string or an object; we only special-case
@@ -609,7 +616,12 @@ async fn chat_completions(
     // the chat template — the model only knows how to emit `<tool_call>` blocks
     // if it was shown the `<tools>` contract. `inject_tools` clones, leaving
     // `req.messages` intact for the RequestContext below.
-    let (prompt, prompt_stable_len) = {
+    let mut tkw = req.chat_template_kwargs.clone().filter(|v| v.is_object());
+    if let Some(e) = req.reasoning_effort.as_ref() {
+        let m = tkw.get_or_insert_with(|| serde_json::json!({}));
+        if m.get("reasoning_effort").is_none() { m["reasoning_effort"] = serde_json::Value::String(e.clone()); }
+    }
+    let (prompt, prompt_stable_len) = infernix_model::chat_template::with_template_kwargs(tkw.as_ref(), || {
         // The model's own template renders the tools, its tool calls and the
         // tool results when it supports them (`render_chat`); otherwise the
         // generic contract is injected. Same call for both renders below.
@@ -636,7 +648,7 @@ async fn chat_completions(
             }
         }
         (full, stable_len)
-    };
+    });
 
     let request = RequestContext {
         model_id: req.model.clone(),

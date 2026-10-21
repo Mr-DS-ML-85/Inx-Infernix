@@ -2551,10 +2551,6 @@ async fn main() -> Result<()> {
                             if !mtp_carry {
                             let plain_t0 = std::time::Instant::now();
                             gpu_model.embed_and_forward_graph(last_tok, pos)?;
-                            // Feed the measured plain-step cost to the MTP gate so
-                            // it can compare tokens/sec instead of acceptance.
-                            gpu_model.set_mtp_plain_step_ms(
-                                plain_t0.elapsed().as_secs_f64() * 1e3);
                             let next = pick_next(
                                 &mut gpu_model,
                                 &sampler,
@@ -2564,6 +2560,13 @@ async fn main() -> Result<()> {
                                     .as_deref_mut()
                                     .map(|g| g as &mut dyn infernix_engine::grammar::GrammarBackend),
                             )?;
+                            // Feed the measured plain-step cost to the MTP gate so
+                            // it can compare tokens/sec instead of acceptance.
+                            // Timed through the logits read: the graph launch
+                            // returns before the GPU finishes, and a round is
+                            // timed through its own logits too.
+                            gpu_model.set_mtp_plain_step_ms(
+                                plain_t0.elapsed().as_secs_f64() * 1e3);
                             if debug {
                                 eprintln!("  [DEBUG] pos={} next={}", pos, next);
                             }

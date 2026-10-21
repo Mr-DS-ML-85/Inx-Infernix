@@ -836,6 +836,226 @@ q6k_dot_512!(vec_dot_q6_k_q8_k_vnni, "avx512f,avx512bw,avx512vl,avx512vnni", dp_
 q6k_dot_512!(vec_dot_q6_k_q8_k_avx512, "avx512f,avx512bw,avx512vl", dp_bw);
 
 // ─────────────────────────────────────────────────────────────────────────
+// Multi-row dots: one weight row against up to MR_MAX activation rows
+// ─────────────────────────────────────────────────────────────────────────
+//
+// A batched forward (prefill chunk, speculative verify) multiplies the same
+// weight row by several token rows. Calling the single-row dot per token
+// streams the weights from DRAM once per token; these kernels unpack each
+// weight block once (nibbles, high bits, scales) and apply it to every row,
+// so the weights are read once per batch and only the cheap per-row integer
+// work repeats. That is what makes a k-token verify cost ~one decode step on
+// a bandwidth-bound host.
+
+/// Most activation rows one multi-row kernel call takes.
+pub const MR_MAX: usize = 8;
+
+macro_rules! q4k_dot_512_mr {
+    ($name:ident, $feat:literal, $dp:ident) => {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = $feat)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn $name(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) { unsafe {
+    use std::arch::x86_64::*;
+    let m = ys.len();
+    assert!(m <= MR_MAX && out.len() >= m && n % QK_K == 0);
+    assert!(vx.len() >= n / QK_K * Q4_K_BYTES);
+    for y in ys { assert!(y.len() >= n / QK_K * Q8_K_BYTES); }
+    let nb = n / QK_K;
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+    let m4 = _mm512_set1_epi8(0x0F);
+    let mut acc = [_mm512_setzero_ps(); MR_MAX];
+    let mut acc_m = [_mm_setzero_ps(); MR_MAX];
+
+    for i in 0..nb {
+        let bx = &vx[i * Q4_K_BYTES..(i + 1) * Q4_K_BYTES];
+        let d_x = f16_to_f32(read_u16_le(bx, 0));
+        let dmin_x = f16_to_f32(read_u16_le(bx, 2));
+        let s0 = u32::from_le_bytes([bx[4], bx[5], bx[6], bx[7]]);
+        let s1 = u32::from_le_bytes([bx[8], bx[9], bx[10], bx[11]]);
+        let s2 = u32::from_le_bytes([bx[12], bx[13], bx[14], bx[15]]);
+        let mut utmp = [s0, s1, s2, 0u32];
+        utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+        let uaux = utmp[1] & KMASK1;
+        utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= KMASK1;
+        let sc = |j: usize| ((utmp[j / 4] >> (8 * (j % 4))) & 0xFF) as i32;
+        let mins = _mm256_extracti128_si256::<1>(_mm256_cvtepu8_epi16(
+            _mm_set_epi32(utmp[3] as i32, utmp[2] as i32, utmp[1] as i32, utmp[0] as i32)));
+        // Weight side, unpacked once for every row.
+        let q4p = bx.as_ptr().add(16);
+        let mut wv = [_mm512_setzero_si512(); 4];
+        let mut sv = [_mm512_setzero_si512(); 4];
+        for c in 0..2usize {
+            let q4 = _mm512_loadu_si512(q4p.add(64 * c) as *const _);
+            wv[2 * c] = _mm512_and_si512(q4, m4);
+            wv[2 * c + 1] = _mm512_and_si512(_mm512_srli_epi16::<4>(q4), m4);
+            sv[2 * c] = split_i32(sc(4 * c), sc(4 * c + 2));
+            sv[2 * c + 1] = split_i32(sc(4 * c + 1), sc(4 * c + 3));
+        }
+        for r in 0..m {
+            let by = &ys[r][i * Q8_K_BYTES..(i + 1) * Q8_K_BYTES];
+            let d_y = f32::from_le_bytes([by[0], by[1], by[2], by[3]]);
+            let q8sums = _mm256_loadu_si256(by.as_ptr().add(4 + QK_K) as *const __m256i);
+            let q8s = _mm_hadd_epi16(_mm256_extracti128_si256::<0>(q8sums),
+                                     _mm256_extracti128_si256::<1>(q8sums));
+            let prod = _mm_madd_epi16(mins, q8s);
+            acc_m[r] = _mm_fmadd_ps(_mm_set1_ps(-d_y * dmin_x), _mm_cvtepi32_ps(prod), acc_m[r]);
+            let q8p = by.as_ptr().add(4);
+            let mut sumi = _mm512_setzero_si512();
+            for c in 0..2usize {
+                let b = 128 * c;
+                let y_lo = load_2x256(q8p.add(b), q8p.add(b + 64));
+                let y_hi = load_2x256(q8p.add(b + 32), q8p.add(b + 96));
+                let p_lo = $dp(_mm512_setzero_si512(), wv[2 * c], y_lo);
+                let p_hi = $dp(_mm512_setzero_si512(), wv[2 * c + 1], y_hi);
+                sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p_lo, sv[2 * c]));
+                sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p_hi, sv[2 * c + 1]));
+            }
+            acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(d_x * d_y), _mm512_cvtepi32_ps(sumi), acc[r]);
+        }
+    }
+    for r in 0..m {
+        let mut am = acc_m[r];
+        am = _mm_add_ps(am, _mm_movehl_ps(am, am));
+        am = _mm_add_ss(am, _mm_movehdup_ps(am));
+        out[r] = _mm512_reduce_add_ps(acc[r]) + _mm_cvtss_f32(am);
+    }
+}}
+    };
+}
+q4k_dot_512_mr!(vec_dot_q4_k_q8_k_vnni_mr, "avx512f,avx512bw,avx512vl,avx512vnni", dp_vnni);
+q4k_dot_512_mr!(vec_dot_q4_k_q8_k_avx512_mr, "avx512f,avx512bw,avx512vl", dp_bw);
+
+macro_rules! q6k_dot_512_mr {
+    ($name:ident, $feat:literal, $dp:ident) => {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = $feat)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn $name(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) { unsafe {
+    use std::arch::x86_64::*;
+    let m = ys.len();
+    assert!(m <= MR_MAX && out.len() >= m && n % QK_K == 0);
+    assert!(vx.len() >= n / QK_K * Q6_K_BYTES);
+    for y in ys { assert!(y.len() >= n / QK_K * Q8_K_BYTES); }
+    let nb = n / QK_K;
+    let m3 = _mm512_set1_epi8(3);
+    let m15 = _mm512_set1_epi8(15);
+    let sh_a = _mm512_inserti64x4::<1>(_mm512_setzero_si512(), _mm256_set1_epi16(2));
+    let sh_b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(_mm256_set1_epi16(4)), _mm256_set1_epi16(6));
+    let rep4 = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let mut acc = [_mm512_setzero_ps(); MR_MAX];
+
+    for i in 0..nb {
+        let bx = &vx[i * Q6_K_BYTES..(i + 1) * Q6_K_BYTES];
+        let d_x = f16_to_f32(read_u16_le(bx, 208));
+        let ql = bx.as_ptr();
+        let qh = bx.as_ptr().add(128);
+        let scales = _mm_loadu_si128(bx.as_ptr().add(192) as *const __m128i);
+        let scales16 = _mm256_cvtepi8_epi16(scales);
+        let mut wv = [_mm512_setzero_si512(); 4];
+        let mut sv = [_mm512_setzero_si512(); 4];
+        for h in 0..2usize {
+            let l = _mm512_loadu_si512(ql.add(64 * h) as *const _);
+            let hb = _mm256_loadu_si256(qh.add(32 * h) as *const __m256i);
+            let hh = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(hb), hb);
+            wv[2 * h] = _mm512_or_si512(_mm512_and_si512(l, m15),
+                _mm512_slli_epi16::<4>(_mm512_and_si512(_mm512_srlv_epi16(hh, sh_a), m3)));
+            wv[2 * h + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16::<4>(l), m15),
+                _mm512_slli_epi16::<4>(_mm512_and_si512(_mm512_srlv_epi16(hh, sh_b), m3)));
+            sv[2 * h] = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(scales,
+                _mm_add_epi8(rep4, _mm_set1_epi8((8 * h) as i8))));
+            sv[2 * h + 1] = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(scales,
+                _mm_add_epi8(rep4, _mm_set1_epi8((8 * h + 4) as i8))));
+        }
+        for r in 0..m {
+            let by = &ys[r][i * Q8_K_BYTES..(i + 1) * Q8_K_BYTES];
+            let d = d_x * f32::from_le_bytes([by[0], by[1], by[2], by[3]]);
+            let q8p = by.as_ptr().add(4);
+            let q8sums = _mm256_loadu_si256(by.as_ptr().add(4 + QK_K) as *const __m256i);
+            let off = _mm256_madd_epi16(q8sums, scales16);
+            let mut sumi = _mm512_setzero_si512();
+            for h in 0..2usize {
+                let y0 = _mm512_loadu_si512(q8p.add(128 * h) as *const _);
+                let y1 = _mm512_loadu_si512(q8p.add(128 * h + 64) as *const _);
+                let p0 = $dp(_mm512_setzero_si512(), wv[2 * h], y0);
+                let p1 = $dp(_mm512_setzero_si512(), wv[2 * h + 1], y1);
+                sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p0, sv[2 * h]));
+                sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p1, sv[2 * h + 1]));
+            }
+            let offz = _mm512_maskz_mov_epi32(0x00FF, _mm512_castsi256_si512(_mm256_slli_epi32::<5>(off)));
+            sumi = _mm512_sub_epi32(sumi, offz);
+            acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), acc[r]);
+        }
+    }
+    for r in 0..m { out[r] = _mm512_reduce_add_ps(acc[r]); }
+}}
+    };
+}
+q6k_dot_512_mr!(vec_dot_q6_k_q8_k_vnni_mr, "avx512f,avx512bw,avx512vl,avx512vnni", dp_vnni);
+q6k_dot_512_mr!(vec_dot_q6_k_q8_k_avx512_mr, "avx512f,avx512bw,avx512vl", dp_bw);
+
+/// `out[r] = <W row, ys[r]>` for every activation row (`ys.len() <= MR_MAX`).
+/// SIMD multi-row kernels for Q4_K / Q6_K on AVX-512; otherwise one
+/// [`dot_product`] per row (the weight row is then still hot in L1).
+pub fn dot_product_mr(fmt: CpuQuantFormat, n: usize, weights: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let isa = cpu_isa();
+        if isa >= CpuIsa::Avx512 && ys.len() > 1 {
+            let vnni = isa == CpuIsa::Avx512Vnni;
+            match fmt {
+                CpuQuantFormat::Q4K => unsafe {
+                    if vnni { vec_dot_q4_k_q8_k_vnni_mr(n, weights, ys, out) }
+                    else { vec_dot_q4_k_q8_k_avx512_mr(n, weights, ys, out) }
+                    return;
+                },
+                CpuQuantFormat::Q6K => unsafe {
+                    if vnni { vec_dot_q6_k_q8_k_vnni_mr(n, weights, ys, out) }
+                    else { vec_dot_q6_k_q8_k_avx512_mr(n, weights, ys, out) }
+                    return;
+                },
+                CpuQuantFormat::Gq(_) => {}
+            }
+        }
+    }
+    for (o, y) in out.iter_mut().zip(ys) { *o = dot_product(fmt, n, weights, y); }
+}
+
+/// Batched GEMM over Q8_K activation rows: `y[t * rows + r] = <W[r,:], x_t>`
+/// for `t in 0..m`, where `xq` holds `m` quantized rows back to back.
+/// Parallel over weight rows; each weight row is read from memory once and
+/// applied to all `m` activation rows, MR_MAX at a time.
+pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
+                     cols: usize, rows: usize, y: &mut [f32]) {
+    let row_bytes = (cols / QK_K) * fmt.bytes_per_qk();
+    let xrow = (cols / QK_K) * Q8_K_BYTES;
+    debug_assert!(weights.len() >= rows * row_bytes && xq.len() >= m * xrow && y.len() >= m * rows);
+    let xs: Vec<&[u8]> = (0..m).map(|t| &xq[t * xrow..(t + 1) * xrow]).collect();
+    use rayon::prelude::*;
+    let nthreads = rayon::current_num_threads().max(1);
+    let chunk = rows.div_ceil(nthreads * 4).max(8);
+    let yp = y.as_mut_ptr() as usize;
+    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+        let mut tmp = [0f32; MR_MAX];
+        for r in ci * chunk..((ci + 1) * chunk).min(rows) {
+            let w = &weights[r * row_bytes..(r + 1) * row_bytes];
+            for g in (0..m).step_by(MR_MAX) {
+                let ge = (g + MR_MAX).min(m);
+                dot_product_mr(fmt, cols, w, &xs[g..ge], &mut tmp[..ge - g]);
+                for t in g..ge {
+                    // SAFETY: (t, r) pairs are disjoint across chunks (r ranges split).
+                    unsafe { *(yp as *mut f32).add(t * rows + r) = tmp[t - g]; }
+                }
+            }
+        }
+    });
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Public dispatch
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -2183,6 +2403,82 @@ mod tests {
                     }
                     if let Some(v) = v {
                         assert!((v - r).abs() <= tol, "{fmt:?} vnni {v} vs scalar {r} (trial {trial})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Timing of the batched GEMM on a 27B FFN-sized Q4_K matrix (ignored:
+    /// run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_gemm_rows() {
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+        let (cols, rows) = (5120usize, 17408usize);
+        let bb = fmt.bytes_per_qk();
+        let rb = cols / QK_K * bb;
+        let mut w = vec![0u8; rows * rb];
+        for (i, b) in w.iter_mut().enumerate() { *b = (i * 2654435761usize >> 7) as u8; }
+        for blk in w.chunks_mut(bb) {
+            let d = half::f16::from_f32(0.001).to_bits().to_le_bytes();
+            if fmt == CpuQuantFormat::Q4K { blk[0..2].copy_from_slice(&d); } else { blk[208..210].copy_from_slice(&d); }
+        }
+        let nmat = (1usize << 30) / w.len() + 1;
+        let ws: Vec<Vec<u8>> = (0..nmat).map(|_| w.clone()).collect();
+        let xrow = cols / QK_K * Q8_K_BYTES;
+        for m in [1usize, 2, 4, 8, 16] {
+            let mut xq = vec![0u8; m * xrow];
+            for t in 0..m {
+                let x: Vec<f32> = (0..cols).map(|i| ((i * 31 + t) % 17) as f32 / 8.0 - 1.0).collect();
+                quantize_row_q8_k(&x, &mut xq[t * xrow..(t + 1) * xrow]);
+            }
+            let mut y = vec![0f32; m * rows];
+            let t0 = std::time::Instant::now();
+            for rep in 0..2 { for wi in 0..nmat {
+                let w = &ws[(wi + rep) % nmat];
+                if m == 1 { cpu_gemv(fmt, w, &xq, cols, rows, &mut y); }
+                else { cpu_gemm_rows(fmt, w, &xq, m, cols, rows, &mut y); }
+            }}
+            let per = t0.elapsed().as_secs_f64() / (2 * nmat) as f64;
+            eprintln!("{fmt:?} m={m:2}: {:.2} ms/matrix ({:.1} GB/s weights, {:.3} ms per row)", per * 1e3, w.len() as f64 / per / 1e9, per * 1e3 / m as f64);
+        }
+        }
+    }
+
+    /// The batched GEMM must equal one single-row dot per (token, row), for
+    /// both SIMD formats and batch sizes that do and do not fill MR_MAX.
+    #[test]
+    fn gemm_rows_matches_per_row_dots() {
+        let (cols, rows) = (1024usize, 37usize);
+        let mut st = 0x1234567u32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st };
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+            let bb = fmt.bytes_per_qk();
+            let mut w: Vec<u8> = (0..rows * cols / QK_K * bb).map(|_| rnd() as u8).collect();
+            for blk in w.chunks_mut(bb) {
+                let d = half::f16::from_f32(0.002).to_bits().to_le_bytes();
+                match fmt {
+                    CpuQuantFormat::Q4K => { blk[0..2].copy_from_slice(&d);
+                        blk[2..4].copy_from_slice(&half::f16::from_f32(0.0005).to_bits().to_le_bytes()); }
+                    _ => blk[208..210].copy_from_slice(&d),
+                }
+            }
+            for m in [1usize, 3, 8, 13] {
+                let xrow = cols / QK_K * Q8_K_BYTES;
+                let mut xq = vec![0u8; m * xrow];
+                for t in 0..m {
+                    let x: Vec<f32> = (0..cols).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+                    quantize_row_q8_k(&x, &mut xq[t * xrow..(t + 1) * xrow]);
+                }
+                let mut y = vec![0f32; m * rows];
+                cpu_gemm_rows(fmt, &w, &xq, m, cols, rows, &mut y);
+                let rb = cols / QK_K * bb;
+                for t in 0..m {
+                    for r in 0..rows {
+                        let e = dot_product(fmt, cols, &w[r * rb..(r + 1) * rb], &xq[t * xrow..(t + 1) * xrow]);
+                        let g = y[t * rows + r];
+                        assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "{fmt:?} m={m} t={t} r={r}: {g} vs {e}");
                     }
                 }
             }

@@ -3211,6 +3211,24 @@ pub struct LlamaGpuModel {
     /// own decode loop (the trunk forward happens outside the engine). Used to
     /// decide whether a speculative round actually paid for itself.
     pub mtp_plain_ms: f64,
+    /// Speculative rounds since the last plain step. Rounds chain without
+    /// plain steps, so every `SPEC_PROBE_ROUNDS` one is forced (the round
+    /// declines) to keep `mtp_plain_ms` a current measurement, not the slow
+    /// first step after the prompt.
+    pub spec_rounds_since_plain: u32,
+    /// Time the last plain step spent filling the drafter's KV slot — an MTP
+    /// cost, not the plain decode the gate compares rounds against.
+    pub mtp_fill_ms: f64,
+    /// Plain steps timed so far. The MTP head stays off for the first
+    /// `SPEC_CALIB_STEPS`, so the gate's baseline is plain decode with
+    /// speculation OFF — a plain step between rounds carries the drafter's
+    /// own overhead (measured 45 ms vs 20 ms on Ornith) and would make losing
+    /// rounds look like wins.
+    pub spec_calib: u32,
+    /// Plain steps since the gate paused the head; at `SPEC_RETRY_STEPS` the
+    /// window is cleared and the head tries again — acceptance moves with the
+    /// text (thinking vs answer, prose vs code), so a pause is not forever.
+    pub mtp_paused_steps: u32,
     /// MTP prefill capture: (pos0, post-final-norm trunk hidden per prompt
     /// position). Filled by the prefill tail when an MTP drafter is loaded;
     /// `mtp_warm_after_prefill` replays it through the module so its KV cache
@@ -5318,6 +5336,15 @@ impl CpuFront {
         let h = m.embed(tokens);
         let out = m.run_layers(h, pos0, tokens.len());
         *self.stash.lock().unwrap() = Some((pos0, tokens.to_vec(), out));
+    }
+
+    /// The next `prepare` is a speculative verify batch.
+    fn begin_verify(&self) { self.model.lock().unwrap().begin_verify(); }
+
+    /// Settle the front to the first `keep` columns of that batch.
+    fn commit_verify(&self, keep: usize, pos0: usize) {
+        self.model.lock().unwrap().commit_verify(keep, pos0);
+        *self.stash.lock().unwrap() = None;
     }
 
     /// Output row for `tok` at `pos`: from the prepared batch when it covers
@@ -7631,7 +7658,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -7803,7 +7830,15 @@ impl LlamaGpuModel {
                     let kv_attn = ctx_len * (dims.n_head_kv * dims.head_dim) as u64 * 4;
                     // Measured on Qwen3.8-27B / 8 GB: a 1.5 GB reserve left 2.9 GB
                     // unused after load; prefill scratch + graph need ~0.7 GB.
-                    let mut budget = (free as u64).saturating_sub(head + (700 << 20));
+                    // The output head is already uploaded (`free` excludes it).
+                    // A requested MTP drafter comes later: reserve its Q8_0 size.
+                    let _ = head;
+                    let mtp_q8: u64 = if crate::mtp::mtp_requested() {
+                        gguf.tensors.values().filter(|t| t.name.contains(".nextn.") ||
+                            t.name.starts_with(&format!("blk.{}.", n_layer_trunk)))
+                            .map(|t| t.n_elements as u64 * 34 / 32).sum()
+                    } else { 0 };
+                    let mut budget = (free as u64).saturating_sub(mtp_q8 + (700 << 20));
                     let mut n = 0usize;
                     for i in (0..n_layer_trunk).rev() {
                         let recr = arch_variant.is_recr_per_layer.get(i).copied().unwrap_or(true);
@@ -7812,6 +7847,8 @@ impl LlamaGpuModel {
                         budget -= need;
                         n += 1;
                     }
+                    eprintln!("[pof] auto: {:.2} GB free, MTP drafter {:.2} GB, {:.2} GB left unplanned",
+                              free as f64 / 1e9, mtp_q8 as f64 / 1e9, budget as f64 / 1e9);
                     n
                 }
             };
@@ -8489,7 +8526,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8883,11 +8920,15 @@ impl LlamaGpuModel {
 
         self.verify_snap_depth = n.saturating_sub(1);
         self.verify_all_logits = true;
+        if let Some(f) = self.cpu_front.as_deref() { f.begin_verify(); }
         // The sub-chunk width must cover the whole verify in ONE pass, otherwise
         // the columns would be split across sweeps and re-read the weights.
         let r = self.forward_qwen35_prefill_chunk(tokens, pos0);
         self.verify_snap_depth = 0;
         self.verify_all_logits = false;
+        if r.is_err() {
+            if let Some(f) = self.cpu_front.as_deref() { f.commit_verify(0, pos0); }
+        }
         r?;
 
         let vbuf = self.verify_logits.as_ref().unwrap();
@@ -9168,6 +9209,7 @@ impl LlamaGpuModel {
             // consuming the last ACCEPTED token.
             self.verify_snap_restore(n_accepted)?;
         }
+        if let Some(f) = self.cpu_front.as_deref() { f.commit_verify(n_accepted + 1, pos0); }
         self.rollback_to(pos0 + n_accepted + 1)
     }
 
@@ -11476,6 +11518,34 @@ impl LlamaGpuModel {
     /// Load a quantized weight tensor with format detection and re-quantization if needed.
     fn load_quant(gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
         Self::load_quant_perm(gguf, ctx, name, None)
+    }
+
+    /// [`Self::load_quant`] for the MTP drafter: half/full-precision matrices
+    /// (Qwen3.8-27B ships its nextn block in BF16, 0.85 GB) are requantized to
+    /// Q8_0 instead of widened to F32. The drafter runs every speculative step,
+    /// so its bytes are both VRAM the trunk could use and per-draft traffic;
+    /// int8 keeps draft acceptance (HyperQwen measured int8 and int4 drafters
+    /// on this model) at a quarter of the F32 footprint.
+    fn load_quant_mtp(gguf: &GgufReader, ctx: &CudaContextWrapper, name: &str)
+        -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        use infernix_core::DType;
+        let Some(t) = gguf.tensors.get(name) else { return Self::load_quant(gguf, ctx, name) };
+        let (rows, cols) = if t.shape.len() >= 2 { (t.shape[1], t.shape[0]) } else { (1, t.n_elements) };
+        if !matches!(t.dtype, DType::F16 | DType::Bf16 | DType::F32) || rows < 2 || cols % 32 != 0
+            || std::env::var("INFERNIX_MTP_F32").is_ok() {
+            return Self::load_quant(gguf, ctx, name);
+        }
+        let x = gguf.load_tensor_f32(name)?;
+        let mut q = Vec::with_capacity(rows * cols / 32 * 34);
+        for b in x.chunks_exact(32) {
+            let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            q.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            q.extend(b.iter().map(|v| (v * id).round().clamp(-127.0, 127.0) as i8 as u8));
+        }
+        let dev = ctx.host_to_device_u8(&q).map_err(InfernixError::BackendError)?;
+        Ok((dev, rows, cols, cols / 32, FfnFormat::Q8_0))
     }
 
     fn load_quant_perm(
@@ -23318,9 +23388,12 @@ impl LlamaGpuModel {
         // `mtp_step` itself is gated on below (resident + verify on + greedy)
         // — the hook must not pay ~3-5ms of host weight reads per token when
         // drafting will never run this turn.
-        self.set_mtp_engaged(self.mtp.is_some()
-            && self.mtp_verify_enabled
-            && sampler.map(|s| s.is_greedy()).unwrap_or(true));
+        // Speculation verifies under the request's sampler (point-mass drafts
+        // make that exact), so it runs for sampling requests too; only a
+        // grammar keeps it off (drafts would bypass the constraint).
+        let spec_on = grammar.is_none()
+            && ((self.mtp.is_some() && self.mtp_verify_enabled) || crate::mtp::lookup_requested());
+        self.set_mtp_engaged(spec_on && self.mtp.is_some());
         // Decode loop. `max_new_tokens - 1` because the first token was already
         // drawn from the PREFILL logits above and pushed. Running the full count
         // here produced `max_tokens + 1` completion tokens on every response
@@ -23330,57 +23403,31 @@ impl LlamaGpuModel {
         let mut pos = tokens.len();
         let end_pos = tokens.len() + decode_steps;
         let holdback = usize::from(stop_active);
+        // True after a speculative round: the last token is its un-forwarded
+        // corrective token and the verify already left the trunk row for the
+        // next draft, so the next round starts directly. Running a plain step
+        // first (as this loop did) paid a full decode per round for nothing.
+        let mut carry = false;
         while pos < end_pos {
             flush(&all_tokens, all_tokens.len() - holdback, &mut emitted, &mut aborted);
             if aborted { break; }
             let t0 = std::time::Instant::now();
+            let mut next_token = u32::MAX;
+            if !carry {
             let tok = *all_tokens.last().unwrap();
             self.embed_and_forward_graph(tok, pos)?;
             // Penalties look at the whole sequence so far (prompt included),
             // windowed by the sampler's repeat_last_n — same as llama.cpp.
-            let next_token = self.pick_next_token(&all_tokens, sampler, &mut grammar)?;
-            let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            next_token = self.pick_next_token(&all_tokens, sampler, &mut grammar)?;
             all_tokens.push(next_token);
             self.total_tokens += 1;
             pos += 1;
-            // ── MTP (NextN) speculative step ──
-            // Draft `k` tokens with the NextN module (trunk hidden state from
-            // the step just executed + the accepted token's embedding), then
-            // verify them with real target steps: each draft token is fed
-            // through the trunk and its argmax must match the draft (greedy
-            // lossless verification, SGLang-style). Mismatch → the corrective
-            // target token is already in hand, so nothing is wasted.
-            if self.mtp.is_some()
-                && self.mtp_verify_enabled
-                && !self.mtp_gate_paused
-                && sampler.map(|s| s.is_greedy()).unwrap_or(true)
-            {
-                match self.mtp_speculative_step(&all_tokens, pos, eos_ids) {
-                    Ok(Some(accepted_tokens)) if !accepted_tokens.is_empty() => {
-                        let mut hit_eos = false;
-                        for t in accepted_tokens {
-                            if all_tokens.len() - 1 >= max_new_tokens + tokens.len() { break; }
-                            // Stop-window decode for the pushed token (same
-                            // bookkeeping the plain path does below).
-                            if let Some(d) = sdec.as_mut() {
-                                tail.push_str(&d.push(t));
-                            }
-                            if stop_active {
-                                let hit = stop.iter().any(|s| tail.contains(s.as_str()));
-                                if hit { break; }
-                            }
-                            all_tokens.push(t);
-                            self.total_tokens += 1;
-                            pos += 1;
-                            if eos_ids.contains(&t) { hit_eos = true; break; }
-                        }
-                        if hit_eos { break; }
-                        continue; // loop back: last pushed token gets forwarded next
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("MTP spec step failed: {e}"),
-                }
+            let plain_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.set_mtp_plain_step_ms(plain_ms);
             }
+            carry = false;
+            let t_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if next_token != u32::MAX {
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 eprintln!("  [GEN] decode[{}] pos={} tok={} {:.3}ms graph={}", pos - tokens.len(), pos, next_token, t_ms, self.graph_captured);
             }
@@ -23412,6 +23459,45 @@ impl LlamaGpuModel {
                     // Never split a char boundary.
                     let cut = (0..=cut).rev().find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
                     tail.drain(..cut);
+                }
+            }
+            }
+            // ── Speculative round (MTP head and/or context lookup) ──
+            // Drafts are verified in one N-column pass under the request's
+            // sampler; the round's last token is left un-forwarded and the
+            // next iteration starts another round from it (`carry`).
+            if spec_on && pos + PREFILL_MAX_N < end_pos
+                && !eos_ids.contains(all_tokens.last().unwrap())
+            {
+                match self.spec_step(&all_tokens, pos, eos_ids, sampler) {
+                    Ok(Some(accepted_tokens)) if !accepted_tokens.is_empty() => {
+                        let n_out = accepted_tokens.len();
+                        let mut pushed = 0usize;
+                        let mut stop_hit = false;
+                        for t in accepted_tokens {
+                            if let Some(d) = sdec.as_mut() { tail.push_str(&d.push(t)); }
+                            if stop_active && stop.iter().any(|s| tail.contains(s.as_str())) {
+                                stop_hit = true;
+                                break;
+                            }
+                            all_tokens.push(t);
+                            self.total_tokens += 1;
+                            pos += 1;
+                            pushed += 1;
+                            if eos_ids.contains(&t) { break; }
+                        }
+                        // The model state already covers every round token, so
+                        // a round cut short (EOS, stop string) ends the turn.
+                        if pushed < n_out || stop_hit || eos_ids.contains(all_tokens.last().unwrap()) { break; }
+                        if stop_active && tail.len() > stop_window * 2 {
+                            let cut = tail.len() - stop_window;
+                            let cut = (0..=cut).rev().find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
+                            tail.drain(..cut);
+                        }
+                        carry = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("spec step failed: {e}"),
                 }
             }
         }
@@ -23808,7 +23894,7 @@ impl LlamaGpuModel {
                 .map_err(|e| InfernixError::BackendError(format!("MTP: {name} upload: {e}")))
         };
         let qw = |name: &str| -> Result<QWeight> {
-            let (buf, rows, cols, blocks, fmt) = Self::load_quant(gguf, ctx, name)?;
+            let (buf, rows, cols, blocks, fmt) = Self::load_quant_mtp(gguf, ctx, name)?;
             Ok(QWeight { buf, rows, cols, blocks, fmt })
         };
 
@@ -24409,10 +24495,38 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         all_tokens: &[u32],
         pos: usize,
         eos_ids: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
     ) -> Result<Option<Vec<u32>>> {
-        if self.mtp.is_none() { return Ok(None); }
-        let depth = self.mtp.as_ref().unwrap().depth.max(1);
+        // Draft sources: context lookup (`--spec-type ngram-simple`) and the
+        // MTP head. A long lookup match drafts alone; a short one only when the
+        // MTP head independently proposes the same first two tokens (HyperQwen's
+        // fusion rule: the head read the hidden state, the lookup read the text,
+        // and two sources agreeing is the cheap confidence signal).
+        const LOOKUP_STRONG: usize = 8;
+        let lookup = crate::mtp::lookup_requested() && self.qwen35_verify_eligible();
+        if self.mtp.is_none() && !lookup { return Ok(None); }
+        let max_drafts = PREFILL_MAX_N - 1;
+        let look = if lookup { crate::ngram_spec::context_lookup(all_tokens, 3, max_drafts) } else { None };
+        let strong = look.as_ref().is_some_and(|(ml, _)| *ml >= LOOKUP_STRONG);
+        // The GPU drafter's KV must cover every position before `pos` (slot
+        // index == position); a paused gate stops the per-token fill, so a
+        // stale cache sits this round out rather than draft from a shifted one.
+        let mtp_in_sync = self.mtp_gpu.as_ref().map_or(true, |g| g.cache_len() >= pos);
+        const SPEC_CALIB_STEPS: u32 = 6;
+        let use_mtp = self.mtp.is_some() && self.mtp_verify_enabled && !self.mtp_gate_paused
+            && !strong && mtp_in_sync && self.spec_calib >= SPEC_CALIB_STEPS;
+        if !use_mtp && look.is_none() { return Ok(None); }
+        // Every SPEC_PROBE_ROUNDS chained rounds, decline once so the caller
+        // runs (and times) a plain step for the gate.
+        const SPEC_PROBE_ROUNDS: u32 = 16;
+        if self.spec_rounds_since_plain >= SPEC_PROBE_ROUNDS { return Ok(None); }
+        self.spec_rounds_since_plain += 1;
+        let depth = self.mtp.as_ref().map(|m| m.depth.max(1)).unwrap_or(0);
         let hidden_size = self.spec.hidden_size;
+        let round_start = std::time::Instant::now();
+        let anchor = *all_tokens.last().unwrap();
+        let mut drafted: Vec<u32> = Vec::with_capacity(max_drafts);
+        if use_mtp {
 
         // ── 1. Trunk hidden state from the step just executed ──
         // Read the POST-final-norm hidden (scratch, what lm_head consumes) —
@@ -24489,8 +24603,6 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         self.qwen35moe.as_ref()
             .ok_or_else(|| InfernixError::BackendError("MTP: no qwen35moe data".into()))?;
         // ── 3. Draft k tokens (module + shared LM head on GPU) ──
-        let anchor = *all_tokens.last().unwrap();
-        let mut drafted: Vec<u32> = Vec::with_capacity(depth);
         let mut cur_hidden = h;
         let mut cur_tok = anchor;
         // Module cache mirrors the committed sequence, exactly like the
@@ -24506,7 +24618,6 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         if let Some(g) = self.mtp_gpu.as_mut() {
             if hard_reset { g.reset(); } else { g.truncate(pos.min(g.cache_len())); }
         }
-        let round_start = std::time::Instant::now();
         for di in 0..depth {
           if self.mtp_gpu.is_some() {
             // Device-resident draft step. di=0 consumes the trunk hidden that
@@ -24560,6 +24671,19 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             cur_hidden = h_normed;
             cur_tok = tok;
         }
+        }
+        let n_mtp_drafted = drafted.len();
+        let mut from_lookup = false;
+        if let Some((ml, ld)) = look {
+            let agree = drafted.len() >= 2 && ld.len() >= 2 && ld[..2] == drafted[..2];
+            // Without an MTP head a lookup needs a longer match to go alone.
+            let alone = self.mtp.is_none() && ml >= 6;
+            if ml >= LOOKUP_STRONG || agree || alone {
+                drafted = ld;
+                from_lookup = true;
+            }
+        }
+        if drafted.is_empty() { return Ok(None); }
         let draft_done = std::time::Instant::now();
 
         // ── 4. Batched verify — one weight sweep for all drafts ──
@@ -24594,31 +24718,31 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(i, _)| i as u32).unwrap_or(0)
         };
+        // Acceptance. Every draft is a point mass (an argmax or a copied
+        // token), and for a point-mass proposal speculative sampling's
+        // accept-with-p(d)-else-resample-the-residual is exactly "sample the
+        // target; keep going while the sample equals the draft" — so a
+        // sampling request is verified losslessly by drawing from each column
+        // with its own sampler, and greedy is the argmax special case.
+        let sampled = sampler.filter(|s| !s.is_greedy());
+        let mut prev: Vec<u32> = if sampled.is_some() { all_tokens.to_vec() } else { Vec::new() };
         let mut n_accepted = 0usize;
-        // One-shot diagnostics: compare draft vs target logits for the first
-        // rounds (top-1 and margin) — removable once acceptance is healthy.
-        if self.mtp_stats_drafted < 2 {
-            for (i, &d_tok) in drafted.iter().enumerate() {
-                let row = &logits_cols[i];
-                let clen = self.mtp.as_ref().map(|m| m.cache_len()).unwrap_or(0);
-                let best = argmax(row);
-                let bv = row[best as usize];
-                let dv = row.get(d_tok as usize).copied().unwrap_or(f32::NAN);
-                tracing::debug!("MTP dbg col{i}: clen={} pos={pos0} draft={d_tok} target={best} target_logit={bv:.3} draft_logit={dv:.3} hnorm={:.3}", clen, cur_hidden.iter().map(|v| v*v).sum::<f32>().sqrt());
+        let mut out: Vec<u32> = Vec::with_capacity(drafted.len() + 1);
+        for i in 0..=drafted.len() {
+            let t = match sampled {
+                Some(sm) => { let mut row = logits_cols[i].clone(); sm.sample(&mut row, &prev) as u32 }
+                None => argmax(&logits_cols[i]),
+            };
+            out.push(t);
+            if i < drafted.len() && t == drafted[i] {
+                n_accepted += 1;
+                if sampled.is_some() { prev.push(t); }
+                if eos_ids.contains(&t) { break; }
+                continue;
             }
+            break;
         }
-        for (i, &d_tok) in drafted.iter().enumerate() {
-            if argmax(&logits_cols[i]) != d_tok { break; }
-            n_accepted += 1;
-            if eos_ids.contains(&d_tok) { break; }
-        }
-        tracing::debug!("MTP round: drafted={} accepted={}", drafted.len(), n_accepted);
-        // Continuation: with a mismatch, the target's token for the next
-        // position is argmax at the first rejected column (free corrective
-        // token). With a full match, the last column's argmax is the next
-        // real token. Either way the caller pushes these after the drafts.
-        let mut out: Vec<u32> = drafted[..n_accepted].to_vec();
-        out.push(argmax(&logits_cols[n_accepted]));
+        tracing::debug!("spec round: drafted={} accepted={} lookup={from_lookup}", drafted.len(), n_accepted);
 
         // Settle recurrence + position to the accepted prefix: state after
         // consuming drafted[..n_accepted], i.e. after column n_accepted.
@@ -24627,11 +24751,11 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             let now = std::time::Instant::now();
             tracing::warn!(
                 "MTP PROF: draft={:.1}ms verify+commit={:.1}ms round_total={:.1}ms \
-                 drafted={} accepted={} tokens_out={}",
+                 drafted={} accepted={} tokens_out={} plain_ms={:.1}",
                 draft_done.duration_since(round_start).as_secs_f64() * 1e3,
                 now.duration_since(draft_done).as_secs_f64() * 1e3,
                 now.duration_since(round_start).as_secs_f64() * 1e3,
-                drafted.len(), n_accepted, n_accepted + 1);
+                drafted.len(), n_accepted, n_accepted + 1, self.mtp_plain_ms);
         }
 
         // ── Module-KV settle (KV completeness) ──
@@ -24643,7 +24767,35 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // Rows come from the verify capture: row i = post-final-norm trunk
         // state AFTER absolute position mtp_warm_pos0+i (contiguous across
         // the capture keyer's extend branch).
-        {
+        if self.mtp_gpu.is_some() {
+            // GPU drafter: keep the anchor's slot (built from the true trunk
+            // row), drop the draft-time slots, and rebuild every committed
+            // position from the verify's captured trunk rows — exact context,
+            // and lookup rounds (which never ran the module) leave no hole.
+            let committed_end = pos0 + n_accepted;
+            let mwp0 = self.mtp_warm_pos0;
+            let rows = self.mtp_warm_capture.len() / hidden_size.max(1);
+            let row_of = |abs: usize| abs.checked_sub(mwp0).filter(|&i| i < rows);
+            if let Some(g) = self.mtp_gpu.as_mut() {
+                let keep = if n_mtp_drafted > 0 && !from_lookup { pos0 + 1 } else { pos0 };
+                g.truncate(keep.min(g.cache_len()));
+            }
+            let start = self.mtp_gpu.as_ref().map_or(committed_end + 1, |g| g.cache_len());
+            if start == pos0 || start == pos0 + 1 {
+                for p in start..=committed_end {
+                    let Some(hi) = p.checked_sub(1).and_then(row_of) else { break };
+                    let tok = if p == pos0 { anchor } else { drafted[p - pos0 - 1] };
+                    let h = self.mtp_warm_capture[hi * hidden_size..(hi + 1) * hidden_size].to_vec();
+                    if let Err(e) = self.mtp_gpu_step_row(&h, tok, p) {
+                        tracing::warn!("MTP drafter refill at {p}: {e}");
+                        break;
+                    }
+                }
+            }
+            self.mtp_slot_h = row_of(committed_end).map(|i| {
+                (committed_end, self.mtp_warm_capture[i * hidden_size..(i + 1) * hidden_size].to_vec())
+            });
+        } else {
             let committed_end = pos0 + n_accepted;
             let next_pos = committed_end + 1;
             if let Some(m) = self.mtp.as_mut() {
@@ -24707,10 +24859,15 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // different experts, so the union of slots is nearly 2x and there is no
         // weight reuse to amortize. That is structural, not a tuning miss.
         //
-        // So: keep the round only while round_ms < accepted * plain_ms. If the
-        // caller never reported a plain step, fall back to the old acceptance
-        // rule rather than disabling something we cannot yet measure.
-        const MTP_GATE_WINDOW: usize = 32;
+        // So: keep the round only while it emits tokens faster than plain
+        // decode: (accepted + 1) / round_ms >= 1 / plain_ms. The +1 is the
+        // corrective token the verify produces for free — a round REPLACES the
+        // plain step that would have produced it (Ornith above: 1.5 tokens in
+        // 55 ms vs 1 in 27 ms, 0.74, paused; Qwen3.8-27B with a host front:
+        // 2.1 in 330 ms vs 1 in 255 ms, 1.6, kept — counting only the accepted
+        // drafts read 0.85 there and paused a 1.6x win). If the caller never
+        // reported a plain step, fall back to the old acceptance rule.
+        const MTP_GATE_WINDOW: usize = 16;
         const MTP_GATE_MIN_ACC: f64 = 0.35;
         {
             const BONUS: f64 = 1.0; // the corrective token each round guarantees
@@ -24718,11 +24875,11 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             let round_ms = std::time::Instant::now().duration_since(round_start)
                 .as_secs_f64() * 1e3;
             // Ratios, not absolutes, so the window is scale-free:
-            //   saved = accepted / round_ms   (tokens the speculation added)
-            //   plain = 1 / plain_ms          (tokens a plain step yields)
+            //   round = (accepted + 1) / round_ms   (tokens the round emitted)
+            //   plain = 1 / plain_ms                (tokens a plain step yields)
             let win = &mut self.mtp_gate_window;
             win.push(if self.mtp_plain_ms > 0.0 && round_ms > 0.0 {
-                (accepted / round_ms) / (1.0 / self.mtp_plain_ms)
+                ((accepted + BONUS) / round_ms) / (1.0 / self.mtp_plain_ms)
             } else {
                 accepted / MTP_GATE_MIN_ACC.max(1e-6)
             });
@@ -24761,10 +24918,25 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         pos: usize,
         eos_ids: &[u32],
     ) -> Result<Option<Vec<u32>>> {
-        if self.mtp.is_none() || !self.mtp_verify_enabled || self.mtp_gate_paused {
+        self.spec_step(tokens, pos, eos_ids, None)
+    }
+
+    /// One speculative round from whichever draft sources are on (MTP head,
+    /// context lookup), verified under `sampler` (None = greedy). Same
+    /// contract as [`Self::mtp_step`]. The MTP gate pauses only the head:
+    /// a lookup match still drafts while it is paused.
+    pub fn spec_step(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        eos_ids: &[u32],
+        sampler: Option<&crate::sampler::Sampler>,
+    ) -> Result<Option<Vec<u32>>> {
+        let lookup = crate::mtp::lookup_requested();
+        if (self.mtp.is_none() || !self.mtp_verify_enabled) && !lookup {
             return Ok(None);
         }
-        self.mtp_speculative_step(tokens, pos, eos_ids)
+        self.mtp_speculative_step(tokens, pos, eos_ids, sampler)
     }
 
     /// Whether a NextN drafter is resident (loaded via `load_mtp_from_gguf`).
@@ -24783,7 +24955,26 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
     /// alone cannot tell you whether speculation pays, because on MoE a second
     /// token routes to *different* experts and buys almost no weight reuse.
     pub fn set_mtp_plain_step_ms(&mut self, ms: f64) {
-        if ms > 0.0 { self.mtp_plain_ms = ms; }
+        let ms = ms - std::mem::take(&mut self.mtp_fill_ms);
+        self.spec_rounds_since_plain = 0;
+        const SPEC_RETRY_STEPS: u32 = 128;
+        if self.mtp_gate_paused {
+            self.mtp_paused_steps += 1;
+            if self.mtp_paused_steps >= SPEC_RETRY_STEPS {
+                self.mtp_gate_paused = false;
+                self.mtp_gate_window.clear();
+                self.mtp_paused_steps = 0;
+            }
+        }
+        if ms <= 0.0 { return; }
+        // Baseline = the fastest recent plain step, drifting up 1% per sample
+        // so a growing context still raises it. Plain steps are only ever
+        // inflated (cold misses, drafter bookkeeping), never deflated, so the
+        // minimum is the honest "speculation off" cost. The first step after a
+        // prompt is skipped (graph capture, cold caches).
+        self.spec_calib += 1;
+        if self.spec_calib < 2 { return; }
+        self.mtp_plain_ms = if self.mtp_plain_ms > 0.0 { (self.mtp_plain_ms * 1.01).min(ms) } else { ms };
     }
 
     pub fn mtp_counters(&self) -> Option<(u64, u64, u64)> {
@@ -24816,6 +25007,12 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
     /// Order: cache-length check FIRST (a same-or-next-slot cache needs no
     /// h at all), then h resolution, then the embedding.
     fn mtp_fill_slot(&mut self, token: u32, pos: usize) {
+        let t0 = std::time::Instant::now();
+        self.mtp_fill_slot_inner(token, pos);
+        self.mtp_fill_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
+
+    fn mtp_fill_slot_inner(&mut self, token: u32, pos: usize) {
         if !self.mtp_engaged
             || self.mtp.is_none()
             || !self.mtp_verify_enabled

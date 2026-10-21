@@ -19,6 +19,43 @@
 /// Token ID.
 pub type TokenId = u32;
 
+/// Prompt-lookup drafting from the request's own history (prompt and output).
+///
+/// Finds the most recent earlier occurrence of the longest suffix of `hist`
+/// (up to 64 tokens) and returns `(match_len, continuation)`, the tokens that
+/// followed it, at most `max_draft` of them. The match may overlap the suffix
+/// it matched, so a repeating pattern (indentation, a list marker, a code
+/// fence) is proposed from its own period. `None` below `min_n` matched tokens.
+///
+/// A coding agent spends much of its output reproducing what it was given
+/// (the file it edits, the command it was shown); those tokens sit verbatim in
+/// the context, and a verify of them costs one weight pass for the whole run.
+/// One backward scan, O(len): cheap next to a decode step at any context.
+pub fn context_lookup(hist: &[TokenId], min_n: usize, max_draft: usize) -> Option<(usize, Vec<TokenId>)> {
+    const MAX_MATCH: usize = 64;
+    let len = hist.len();
+    if len < min_n + 1 || max_draft == 0 { return None; }
+    let last = hist[len - 1];
+    let (mut best_len, mut best_end) = (0usize, 0usize);
+    for j in (0..len - 1).rev() {
+        if hist[j] != last { continue; }
+        let mut l = 1;
+        while l < MAX_MATCH && j >= l && hist[j - l] == hist[len - 1 - l] { l += 1; }
+        if l > best_len { best_len = l; best_end = j; if l >= MAX_MATCH { break; } }
+    }
+    if best_len < min_n { return None; }
+    // Continuation: what followed the match; where it runs into the present,
+    // keep going with the period it implies (len - start), i.e. assume the
+    // repetition continues — the verify rejects it the moment it does not.
+    let start = best_end + 1;
+    let mut cont: Vec<TokenId> = Vec::with_capacity(max_draft);
+    for i in 0..max_draft {
+        let idx = start + i;
+        cont.push(if idx < len { hist[idx] } else { cont[i - (len - start)] });
+    }
+    Some((best_len, cont))
+}
+
 /// Common proposer interface — what the decode loop talks to.
 pub trait Propose {
     /// Feed one newly emitted token.
@@ -440,5 +477,20 @@ mod tests {
     fn test_batch_vs_incremental_agreement_kmp_hash() {
         assert_same_drafts(|| HashProposer::new(2, 4, 3), &[5, 6, 7, 5, 6, 8]);
         assert_same_drafts(|| KmpProposer::new(2, 4, 3), &[5, 6, 7, 5, 6, 8]);
+    }
+
+    #[test]
+    fn context_lookup_finds_longest_recent_match() {
+        // "a b c d e ... a b c" -> continues with "d e".
+        let h = [1, 2, 3, 4, 5, 9, 9, 1, 2, 3];
+        assert_eq!(context_lookup(&h, 3, 4), Some((3, vec![4, 5, 9, 9])));
+        // Runs into the present: continues with the period (1 2 3 | 4 5 9 9 1 2 3 4 ...).
+        assert_eq!(context_lookup(&h, 3, 9).unwrap().1, vec![4, 5, 9, 9, 1, 2, 3, 4, 5]);
+        assert_eq!(context_lookup(&h, 4, 4), None);
+        // Periodic pattern: the match overlaps its own suffix.
+        let p = [7, 8, 7, 8, 7, 8];
+        let (l, c) = context_lookup(&p, 2, 3).unwrap();
+        assert!(l >= 2 && c == vec![7, 8, 7]);
+        assert_eq!(context_lookup(&[1, 2], 3, 4), None);
     }
 }

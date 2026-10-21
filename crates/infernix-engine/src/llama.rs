@@ -21,18 +21,36 @@ enum Mat {
     Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: Vec<u8> },
 }
 
+/// Wall time and weight bytes of `Mat::mm` calls, for `INFERNIX_DBG_Q35_PROF`.
+pub static MM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Mat {
     /// `a [m x k] @ Wᵀ` -> `[m x n]`.
     fn mm(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
+        let t0 = std::time::Instant::now();
+        let r = self.mm_inner(a, m, k, n);
+        MM_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        MM_BYTES.fetch_add(self.bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    fn mm_inner(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
         match self {
             Mat::F32(w) => ops::matmul_transb(a, w, m, k, n),
             Mat::Q { fmt, rows, cols, data } => {
                 debug_assert!(*cols == k && *rows == n);
                 let mut out = vec![0f32; m * n];
-                let mut xq = vec![0u8; (cols / QK_K) * Q8_K_BYTES];
+                let xrow = (cols / QK_K) * Q8_K_BYTES;
+                let mut xq = vec![0u8; m * xrow];
                 for i in 0..m {
-                    cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], &mut xq);
-                    cpu_moe::cpu_gemv(*fmt, data, &xq, *cols, *rows, &mut out[i * n..(i + 1) * n]);
+                    cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], &mut xq[i * xrow..(i + 1) * xrow]);
+                }
+                if m == 1 {
+                    cpu_moe::cpu_gemv(*fmt, data, &xq, *cols, *rows, &mut out);
+                } else {
+                    // One read of the weights for all m rows (prefill, verify).
+                    cpu_moe::cpu_gemm_rows(*fmt, data, &xq, m, *cols, *rows, &mut out);
                 }
                 CpuStorage::from_vec(out)
             }
@@ -554,6 +572,18 @@ impl LlamaModel {
     /// over `seq_len` hidden rows that occupy positions `start_pos..`. The KV
     /// cache is first cut back to `start_pos`, so a caller can re-run from any
     /// earlier position (a new prompt, a prefix reuse, a rejected draft).
+    /// Mark the next `run_layers` as a speculative verify batch (recurrent
+    /// archs keep their pre-batch state; others need nothing).
+    pub fn begin_verify(&mut self) {
+        if let Some(q) = self.q35.as_mut() { q.begin_verify(); }
+    }
+
+    /// Settle to the first `keep` columns of the last verify batch.
+    pub fn commit_verify(&mut self, keep: usize, start_pos: usize) {
+        if let Some(q) = self.q35.as_mut() { q.commit_verify(keep); }
+        self.kv_seq_len = self.kv_seq_len.min(start_pos + keep);
+    }
+
     pub fn run_layers(&mut self, mut h: Vec<f32>, start_pos: usize, seq_len: usize) -> Vec<f32> {
         if let Some(q) = self.q35.as_mut() {
             let out = q.run(h, start_pos, seq_len, &mut self.kv_cache, self.spec.rms_norm_eps);
@@ -736,7 +766,41 @@ mod q35 {
             conv_state: Vec<f32>,
             /// `[h_v][s_k][s_v]` recurrent state.
             ssm_state: Vec<f32>,
+            /// Verify mode: the state after the batch is built here while
+            /// `ssm_state` keeps the state before it, so a rejected draft is
+            /// undone by replaying only the accepted columns.
+            scratch: Vec<f32>,
+            conv0: Vec<f32>,
+            /// Per verify column: raw conv input, normalized q|k|v, (beta, g).
+            log_x: Vec<f32>, log_xc: Vec<f32>, log_bg: Vec<f32>,
         },
+    }
+
+    /// One Gated DeltaNet head step on state `s` (`[s_k][s_v]`):
+    /// S = g*S ; u = S^T k ; delta = b*(v - u) ; S += k delta^T ; o = S^T q*qs.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_head(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], b: f32, g: f32, qs: f32,
+                o: Option<&mut [f32]>, sk: usize) {
+        let mut u = [0f32; 512];
+        let u = &mut u[..sk];
+        for i in 0..sk {
+            let row = &mut s[i * sk..(i + 1) * sk];
+            let ki = k[i];
+            for (val, uj) in row.iter_mut().zip(u.iter_mut()) { *val *= g; *uj += *val * ki; }
+        }
+        for (uj, vj) in u.iter_mut().zip(v) { *uj = b * (vj - *uj); }
+        match o {
+            Some(o) => for i in 0..sk {
+                let row = &mut s[i * sk..(i + 1) * sk];
+                let (ki, qi) = (k[i], q[i] * qs);
+                for ((r, d), oo) in row.iter_mut().zip(u.iter()).zip(o.iter_mut()) { *r += ki * d; *oo += *r * qi; }
+            },
+            None => for i in 0..sk {
+                let row = &mut s[i * sk..(i + 1) * sk];
+                let ki = k[i];
+                for (r, d) in row.iter_mut().zip(u.iter()) { *r += ki * d; }
+            },
+        }
     }
 
     pub struct Layer {
@@ -762,6 +826,11 @@ mod q35 {
         hidden: usize, ffn: usize,
         n_head: usize, n_kv: usize, head_dim: usize, n_rot: usize, theta: f32,
         d_conv: usize, s_k: usize, h_k: usize, h_v: usize,
+        /// Set by `begin_verify`: the next `run` is a speculative batch whose
+        /// recurrent effect `commit_verify` settles to the accepted prefix.
+        verify: bool,
+        /// Columns of the batch run in verify mode (0 = none pending).
+        verify_cols: usize,
     }
 
     impl Q35 {
@@ -799,6 +868,8 @@ mod q35 {
                         ssm_norm: f(format!("{p}.ssm_norm.weight"))?,
                         conv_state: vec![0.0; conv_dim * (d_conv - 1)],
                         ssm_state: vec![0.0; h_v * s_k * s_k],
+                        scratch: Vec::new(), conv0: Vec::new(),
+                        log_x: Vec::new(), log_xc: Vec::new(), log_bg: Vec::new(),
                     }
                 } else {
                     Mixer::Attn {
@@ -819,7 +890,8 @@ mod q35 {
                     mixer,
                 });
             }
-            Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, d_conv, s_k, h_k, h_v })
+            Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, d_conv, s_k, h_k, h_v,
+                      verify: false, verify_cols: 0 })
         }
 
         /// Run the held layers over `n` rows at positions `pos0..`. Position 0
@@ -830,7 +902,11 @@ mod q35 {
                    kv: &mut [super::KvLayerCache], eps: f32) -> Vec<f32> {
             let d = self.hidden;
             let mut x = vec![0f32; n * d];
+            let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok();
+            let t_run = std::time::Instant::now();
+            let (mut t_mix, mut t_ffn) = (0f64, 0f64);
             for (li, layer) in self.layers.iter_mut().enumerate() {
+                let t_l = std::time::Instant::now();
                 rms(&h, &layer.attn_norm, eps, &mut x);
                 let out = match &mut layer.mixer {
                     Mixer::Attn { wqg, wk, wv, wo, q_norm, k_norm } => {
@@ -871,37 +947,39 @@ mod q35 {
                         let kvd = nkv * hd;
                         c.k.truncate(pos0 * kvd); c.v.truncate(pos0 * kvd);
                         c.k.extend_from_slice(&k); c.v.extend_from_slice(&v);
-                        let total = pos0 + n;
                         let scale = 1.0 / (hd as f32).sqrt();
                         let grp = nh / nkv;
                         let mut att = vec![0f32; n * nh * hd];
-                        let mut sc = vec![0f32; total];
-                        for t in 0..n {
+                        let (ck, cv) = (&c.k, &c.v);
+                        // One task per (column, head): causal softmax over pos0+t+1 keys.
+                        use rayon::prelude::*;
+                        att.par_chunks_mut(hd).enumerate().for_each(|(idx, o)| {
+                            let (t, hh) = (idx / nh, idx % nh);
                             let lim = pos0 + t;
-                            for hh in 0..nh {
-                                let kh = hh / grp;
-                                let qv = &q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
-                                let mut mx = f32::NEG_INFINITY;
-                                for j in 0..=lim {
-                                    let kr = &c.k[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                                    let s: f32 = qv.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
-                                    sc[j] = s; if s > mx { mx = s; }
-                                }
-                                let mut sum = 0f32;
-                                for j in 0..=lim { sc[j] = (sc[j] - mx).exp(); sum += sc[j]; }
-                                let o = &mut att[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
-                                for j in 0..=lim {
-                                    let w = sc[j] / sum;
-                                    let vr = &c.v[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                                    for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
-                                }
+                            let kh = hh / grp;
+                            let qv = &q[idx * hd..(idx + 1) * hd];
+                            let mut sc = vec![0f32; lim + 1];
+                            let mut mx = f32::NEG_INFINITY;
+                            for (j, sj) in sc.iter_mut().enumerate() {
+                                let kr = &ck[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
+                                let s: f32 = qv.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                *sj = s; if s > mx { mx = s; }
                             }
-                        }
+                            let mut sum = 0f32;
+                            for sj in sc.iter_mut() { *sj = (*sj - mx).exp(); sum += *sj; }
+                            let inv = 1.0 / sum;
+                            for (j, sj) in sc.iter().enumerate() {
+                                let w = sj * inv;
+                                let vr = &cv[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
+                                for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
+                            }
+                        });
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
                     }
                     Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                                 conv_state, ssm_state } => {
+                                 conv_state, ssm_state, scratch, conv0, log_x, log_xc, log_bg } => {
+                        use rayon::prelude::*;
                         let (sk, hk, hv, dc) = (self.s_k, self.h_k, self.h_v, self.d_conv);
                         let key_dim = hk * sk;
                         let vdim = hv * sk;
@@ -910,16 +988,25 @@ mod q35 {
                             conv_state.iter_mut().for_each(|v| *v = 0.0);
                             ssm_state.iter_mut().for_each(|v| *v = 0.0);
                         }
+                        let vmode = self.verify;
+                        if vmode {
+                            conv0.clear(); conv0.extend_from_slice(conv_state);
+                            scratch.resize(ssm_state.len(), 0.0);
+                            log_x.clear(); log_xc.clear(); log_bg.clear();
+                        }
                         let qkv = wqkv.mm(&x, n, d, conv_dim).as_slice().to_vec();
                         let z = wz.mm(&x, n, d, vdim).as_slice().to_vec();
                         let beta = wbeta.mm(&x, n, d, hv).as_slice().to_vec();
                         let alpha = walpha.mm(&x, n, d, hv).as_slice().to_vec();
                         let mut o_all = vec![0f32; n * vdim];
-                        let mut xc = vec![0f32; conv_dim];
                         let qscale = 1.0 / (sk as f32).sqrt();
+                        // Phase 1, every column: causal depthwise conv over
+                        // [state | x_t] + SiLU, L2-normalized q/k, (beta, g).
+                        let mut xc_all = vec![0f32; n * conv_dim];
+                        let mut bg_all = vec![0f32; n * hv * 2];
                         for t in 0..n {
-                            // Causal depthwise conv over [state | x_t], then SiLU.
                             let xt = &qkv[t * conv_dim..(t + 1) * conv_dim];
+                            let xc = &mut xc_all[t * conv_dim..(t + 1) * conv_dim];
                             for c in 0..conv_dim {
                                 let st = &mut conv_state[c * (dc - 1)..(c + 1) * (dc - 1)];
                                 let w = &conv_w[c * dc..(c + 1) * dc];
@@ -935,32 +1022,40 @@ mod q35 {
                                 let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + eps).sqrt();
                                 v.iter_mut().for_each(|a| *a *= r);
                             }
-                            let (qv, rest) = xc.split_at(key_dim);
-                            let (kvec, vv) = rest.split_at(key_dim);
-                            let o_t = &mut o_all[t * vdim..(t + 1) * vdim];
                             for h in 0..hv {
-                                let kh = h % hk;
-                                let q = &qv[kh * sk..(kh + 1) * sk];
-                                let k = &kvec[kh * sk..(kh + 1) * sk];
-                                let v = &vv[h * sk..(h + 1) * sk];
-                                let b = sigmoid(beta[t * hv + h]);
-                                let g = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
-                                let s = &mut ssm_state[h * sk * sk..(h + 1) * sk * sk];
-                                // S = g*S ; sk = S^T k ; delta = b*(v - sk) ; S += k delta^T ; o = S^T q
-                                let mut skv = vec![0f32; sk];
-                                for i in 0..sk {
-                                    let row = &mut s[i * sk..(i + 1) * sk];
-                                    for (j, val) in row.iter_mut().enumerate() { *val *= g; skv[j] += *val * k[i]; }
-                                }
-                                let delta: Vec<f32> = (0..sk).map(|j| b * (v[j] - skv[j])).collect();
-                                let o = &mut o_t[h * sk..(h + 1) * sk];
-                                for i in 0..sk {
-                                    let row = &mut s[i * sk..(i + 1) * sk];
-                                    let (ki, qi) = (k[i], q[i] * qscale);
-                                    for j in 0..sk { row[j] += ki * delta[j]; o[j] += row[j] * qi; }
-                                }
+                                bg_all[(t * hv + h) * 2] = sigmoid(beta[t * hv + h]);
+                                bg_all[(t * hv + h) * 2 + 1] = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
                             }
                         }
+                        if vmode {
+                            log_x.extend_from_slice(&qkv);
+                            log_xc.extend_from_slice(&xc_all);
+                            log_bg.extend_from_slice(&bg_all);
+                        }
+                        // Phase 2: one task per value head runs every column, so
+                        // its 64 KB state stays in cache and the pool is woken
+                        // once per layer. In verify mode the batch evolves
+                        // `scratch`, seeded from the pre-batch state.
+                        let op = o_all.as_mut_ptr() as usize;
+                        let (xc_all, bg_all) = (&xc_all[..], &bg_all[..]);
+                        let heads = |state: &mut [f32], src: Option<&[f32]>| {
+                            state.par_chunks_mut(sk * sk).enumerate().for_each(|(h, s)| {
+                                if let Some(src) = src { s.copy_from_slice(&src[h * sk * sk..(h + 1) * sk * sk]); }
+                                let kh = h % hk;
+                                for t in 0..n {
+                                    let xc = &xc_all[t * conv_dim..(t + 1) * conv_dim];
+                                    // SAFETY: (t, h) output slices are disjoint across tasks.
+                                    let o = unsafe { std::slice::from_raw_parts_mut(
+                                        (op as *mut f32).add(t * vdim + h * sk), sk) };
+                                    gdn_head(s, &xc[kh * sk..(kh + 1) * sk],
+                                             &xc[key_dim + kh * sk..key_dim + (kh + 1) * sk],
+                                             &xc[2 * key_dim + h * sk..2 * key_dim + (h + 1) * sk],
+                                             bg_all[(t * hv + h) * 2], bg_all[(t * hv + h) * 2 + 1], qscale, Some(o), sk);
+                                }
+                            });
+                        };
+                        if vmode { heads(&mut scratch[..], Some(&ssm_state[..])); }
+                        else { heads(&mut ssm_state[..], None); }
                         // Gated RMSNorm per value head: norm(o) * silu(z).
                         let mut normed = vec![0f32; n * vdim];
                         rms(&o_all, ssm_norm, eps, &mut normed);
@@ -969,6 +1064,8 @@ mod q35 {
                     }
                 };
                 for (a, b) in h.iter_mut().zip(&out) { *a += b; }
+                let t_f = std::time::Instant::now();
+                t_mix += (t_f - t_l).as_secs_f64();
                 // FFN behind post_attention_norm, residual from before it.
                 rms(&h, &layer.post_norm, eps, &mut x);
                 let gate = layer.ffn_gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
@@ -976,8 +1073,121 @@ mod q35 {
                 let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
                 let down = layer.ffn_down.mm(&act, n, self.ffn, d);
                 for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
+                t_ffn += t_f.elapsed().as_secs_f64();
             }
+            if prof {
+                use std::sync::atomic::Ordering::Relaxed;
+                let (ns, by) = (super::MM_NS.swap(0, Relaxed), super::MM_BYTES.swap(0, Relaxed));
+                eprintln!("[q35-prof] n={n} pos0={pos0} total={:.1}ms mixer={:.1}ms ffn={:.1}ms mm={:.1}ms ({:.1} GB/s)",
+                          t_run.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
+                          ns as f64 / 1e6, by as f64 / ns.max(1) as f64);
+            }
+            if self.verify { self.verify = false; self.verify_cols = n; }
             h
         }
+
+        /// The next `run` is a speculative batch: keep the pre-batch recurrent
+        /// state so `commit_verify` can settle to any accepted prefix.
+        pub fn begin_verify(&mut self) { self.verify = true; self.verify_cols = 0; }
+
+        /// Settle the recurrent layers to the first `keep` columns of the last
+        /// verify batch (attention KV is cut by the next run's `pos0`). `keep`
+        /// equal to the batch adopts the evolved state; fewer replays the
+        /// accepted columns from the pre-batch state, without the outputs.
+        pub fn commit_verify(&mut self, keep: usize) {
+            self.verify = false;
+            let n = std::mem::take(&mut self.verify_cols);
+            if n == 0 { return; }
+            let keep = keep.min(n);
+            use rayon::prelude::*;
+            let (sk, hk, hv, dc) = (self.s_k, self.h_k, self.h_v, self.d_conv);
+            let key_dim = hk * sk;
+            let conv_dim = 2 * key_dim + hv * sk;
+            for layer in self.layers.iter_mut() {
+                let Mixer::Gdn { conv_state, ssm_state, scratch, conv0, log_x, log_xc, log_bg, .. } = &mut layer.mixer
+                    else { continue };
+                if keep == n {
+                    std::mem::swap(ssm_state, scratch);
+                    continue;
+                }
+                // Conv: the pre-batch window shifted by the kept raw inputs.
+                conv_state.copy_from_slice(conv0);
+                for t in 0..keep {
+                    let xt = &log_x[t * conv_dim..(t + 1) * conv_dim];
+                    for c in 0..conv_dim {
+                        let st = &mut conv_state[c * (dc - 1)..(c + 1) * (dc - 1)];
+                        for i in 0..dc.saturating_sub(2) { st[i] = st[i + 1]; }
+                        if dc >= 2 { st[dc - 2] = xt[c]; }
+                    }
+                }
+                // Recurrence: replay the kept columns on the pre-batch state.
+                let (xc, bg) = (&log_xc[..], &log_bg[..]);
+                ssm_state.par_chunks_mut(sk * sk).enumerate().for_each(|(h, s)| {
+                    let kh = h % hk;
+                    for t in 0..keep {
+                        let row = &xc[t * conv_dim..(t + 1) * conv_dim];
+                        let k = &row[key_dim + kh * sk..key_dim + (kh + 1) * sk];
+                        let v = &row[2 * key_dim + h * sk..2 * key_dim + (h + 1) * sk];
+                        let (b, g) = (bg[(t * hv + h) * 2], bg[(t * hv + h) * 2 + 1]);
+                        gdn_head(s, &[], k, v, b, g, 0.0, None, sk);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::LlamaModel;
+
+    /// A verify batch settled to its accepted prefix must leave the CPU
+    /// forward exactly where plain one-token steps would have: same hidden
+    /// rows for the next token, after a partial and after a full accept.
+    /// Needs a qwen35 GGUF (`INX_TEST_QWEN35`, default the 0.8B in the cache).
+    #[test]
+    #[ignore]
+    fn q35_verify_commit_matches_plain_steps() {
+        let path = std::env::var("INX_TEST_QWEN35").unwrap_or_else(|_|
+            format!("{}/.infernix/models/unsloth__Qwen3.5-0.8B-MTP-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf",
+                    std::env::var("HOME").unwrap_or_default()));
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).expect("open gguf");
+        let nl = LlamaModel::gguf_layer_count(&g);
+        let load = || LlamaModel::from_gguf_range(&g, 0, nl, true, false, true).expect("load");
+        let prompt: Vec<u32> = vec![151644, 872, 198, 3838, 374, 220, 17, 10, 17, 30, 151645, 198];
+        let (a, b, c, d, x, y) = (785u32, 4226, 374, 220, 9707, 11);
+        let step = |m: &mut LlamaModel, toks: &[u32], pos: usize| { let h = m.embed(toks); m.run_layers(h, pos, toks.len()) };
+        let p = prompt.len();
+
+        let mut r = load();
+        step(&mut r, &prompt, 0);
+        step(&mut r, &[a], p); step(&mut r, &[b], p + 1);
+        let ref_c = step(&mut r, &[c], p + 2);
+        let ref_d = step(&mut r, &[d], p + 3);
+
+        let mut v = load();
+        step(&mut v, &prompt, 0);
+        v.begin_verify();
+        step(&mut v, &[a, b, x, y], p);
+        v.commit_verify(2, p);
+        let got_c = step(&mut v, &[c], p + 2);
+        let diff = |u: &[f32], w: &[f32]| u.iter().zip(w).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        let scale = ref_c.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(diff(&got_c, &ref_c) <= 1e-3 * scale.max(1.0), "partial accept: max diff {} (scale {scale})", diff(&got_c, &ref_c));
+
+        // Full accept of a one-column batch, then a plain step.
+        v.begin_verify();
+        let _ = step(&mut v, &[d], p + 3);
+        v.commit_verify(1, p + 3);
+        let mut w = load();
+        step(&mut w, &prompt, 0);
+        step(&mut w, &[a, b, c], p);
+        let ref_e = step(&mut w, &[d], p + 3);
+        let _ = ref_d;
+        let e = 7u32;
+        let got_e = step(&mut v, &[e], p + 4);
+        let ref_e2 = step(&mut w, &[e], p + 4);
+        let _ = ref_e;
+        assert!(diff(&got_e, &ref_e2) <= 1e-3 * scale.max(1.0), "full accept: max diff {}", diff(&got_e, &ref_e2));
     }
 }
