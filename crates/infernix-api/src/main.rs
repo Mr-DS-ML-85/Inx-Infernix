@@ -349,6 +349,38 @@ struct RuntimeArgs {
     guided_regex: Option<String>,
 }
 
+/// Distributed pipeline (exo-style ring of `inx worker` nodes).
+#[derive(Args, Clone, Debug, Default)]
+struct DistArgs {
+    /// Worker addresses (`host:port`, comma-separated) that join this run's
+    /// layer ring. Layers are split by each node's offered memory.
+    #[arg(long = "peers", value_delimiter = ',', help_heading = "Distributed")]
+    peers: Vec<String>,
+
+    /// Listen this many seconds for workers announcing themselves on the LAN
+    /// (UDP broadcast, port 50051) and add them to the ring.
+    #[arg(long = "discover", help_heading = "Distributed")]
+    discover: Option<f64>,
+
+    /// Shared secret every node must present. Required: a worker computes for
+    /// whoever reaches its port.
+    #[arg(long = "dist-token", help_heading = "Distributed")]
+    dist_token: Option<String>,
+
+    /// Memory this node offers to the ring, in GB (default: available RAM on
+    /// Linux/Android, 4 GB elsewhere).
+    #[arg(long = "dist-mem-gb", help_heading = "Distributed")]
+    dist_mem_gb: Option<f64>,
+}
+
+impl DistArgs {
+    fn active(&self) -> bool { !self.peers.is_empty() || self.discover.is_some() }
+    /// `--dist-token`, else `INX_DIST_TOKEN` (keeps the secret out of `ps`).
+    fn token(&self) -> Option<String> {
+        self.dist_token.clone().or_else(|| std::env::var("INX_DIST_TOKEN").ok()).filter(|t| !t.is_empty())
+    }
+}
+
 /// Interactive-mode knobs (llama.cpp `main` interactive flags).
 #[derive(Args, Clone, Debug, Default)]
 struct InteractiveArgs {
@@ -462,7 +494,7 @@ macro_rules! engine_tunables {
 
 
 engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
-    "zero-copy-experts" => zero_copy_experts = "INX_ZERO_COPY_EXPERTS" : bool => "Decode reads cache-missing experts straight from page-locked host RAM inside the GPU kernels (needs --pin-experts-mb covering all experts), so a token routes with no host sync and runs as one CUDA graph. Wins only when PCIe is fast relative to host RAM (PCIe 5 / x16): measured on Ornith-35B, RTX 4060 PCIe 4.0 x8: 18 tok/s vs 45 with --defer-misses.";
+    "zero-copy-experts" => zero_copy_experts = "INX_ZERO_COPY_EXPERTS" : bool => "Decode reads cache-missing experts straight from page-locked host RAM inside the GPU kernels (needs --pin-experts-mb covering all experts), so a token routes with no host sync. Wins only when PCIe is fast relative to host RAM (PCIe 5 / x16): measured on Ornith-35B, RTX 4060 PCIe 4.0 x8: 18 tok/s vs 45 with --defer-misses.";
     "defer-misses" => defer_misses = "INX_DEFER_MISSES" : bool => "Expert Deferral: compute cache-missing experts on the host from RAM instead of promoting 2 MB over PCIe (PCIe is ~10x slower than DDR5).";
     "expert-q4k" => expert_q4k = "INX_EXPERT_Q4K" : bool => "LOSSY: requantize Q6_K routed experts to Q4_K at load. ~13% less expert traffic and ~15% more resident experts in the same VRAM. Off by default - costs accuracy.";
     "gpu-expert" => gpu_expert = "INX_GPUEXPERT" : bool => "Enable routed-expert offload: stage the top-k experts in VRAM instead of host RAM. Off by default - only helps when the model does not fit in VRAM (measured 1.8x on an 8 GB card with a 35B MoE). Size it with --n-hot-expert.";
@@ -1006,6 +1038,26 @@ enum Commands {
 
         #[command(flatten)]
         speculative: SpeculativeArgs,
+
+        #[command(flatten)]
+        dist: DistArgs,
+    },
+
+    /// Serve one stage of a distributed pipeline (`inx run --peers` / `--discover`
+    /// on the head). The worker keeps its own copy of the GGUF; the head tells it
+    /// which layers to load.
+    Worker {
+        /// Bind address.
+        #[arg(long, default_value = "0.0.0.0:50052")]
+        listen: String,
+        /// Directories searched for the model file the head names.
+        #[arg(long = "model-dir", value_delimiter = ',')]
+        model_dir: Vec<String>,
+        /// Do not announce this worker on the LAN for `--discover`.
+        #[arg(long = "no-announce")]
+        no_announce: bool,
+        #[command(flatten)]
+        dist: DistArgs,
     },
 
     /// Pull a model from the registry
@@ -1518,6 +1570,23 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
+        Commands::Worker { listen, model_dir, no_announce, dist } => {
+            let token = dist.token().ok_or_else(|| anyhow::anyhow!(
+                "inx worker: --dist-token (or INX_DIST_TOKEN) is required"))?;
+            let host = std::env::var("HOSTNAME").ok()
+                .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+                .unwrap_or_else(|| "worker".into());
+            let mut dirs: Vec<std::path::PathBuf> = model_dir.iter().map(std::path::PathBuf::from).collect();
+            if let Some(h) = dirs_next::home_dir() { dirs.push(h.join(".infernix").join("models")); }
+            infernix_engine::dist::worker::serve(infernix_engine::dist::worker::WorkerConfig {
+                listen,
+                token,
+                node: infernix_engine::dist::node::local_node(&host, dist.dist_mem_gb),
+                model_dirs: dirs,
+                announce: !no_announce,
+            })?;
+            return Ok(());
+        }
         Commands::Run {
             model_pos,
             model,
@@ -1529,6 +1598,7 @@ async fn main() -> Result<()> {
             interactive,
             speculative,
             tune,
+            dist,
         } => {
             let model = pick_model("run", model, model_pos)?
                 .ok_or_else(|| anyhow::anyhow!("inx run: no model given (inx run <MODEL> or -m <MODEL>)"))?;
@@ -1598,6 +1668,10 @@ async fn main() -> Result<()> {
 
                 // Resolve the chat template once (Jinja embed / file / inline).
                 let chat_tmpl = resolve_chat_template(&gguf, &template);
+                if dist.active() {
+                    return run_distributed(&path, &gguf, &tokenizer, chat_tmpl.as_ref(), &interactive,
+                                           system.as_deref(), &sampling, &dist);
+                }
                 if chat_tmpl.is_some() {
                     eprintln!("  Chat template: embedded Jinja (pure-Rust renderer)");
                 } else {
@@ -3542,6 +3616,80 @@ fn argmax(v: &[f32]) -> u32 {
 /// the embedded template by default; we now do too. The `--jinja` flag is
 /// kept around so a user can FORCE step 3 to fire and warn loudly if the
 /// GGUF doesn't ship one.
+/// `inx run --peers/--discover`: the prompt through a ring of `inx worker`
+/// stages (pipeline parallel, CPU forward on every node).
+#[allow(clippy::too_many_arguments)]
+fn run_distributed(
+    path: &std::path::Path,
+    gguf: &infernix_model::GgufReader,
+    tokenizer: &infernix_model::TokenizerWrapper,
+    chat_tmpl: Option<&infernix_model::chat_template::ChatTemplate>,
+    interactive: &InteractiveArgs,
+    system: Option<&str>,
+    sampling: &SamplingArgs,
+    dist: &DistArgs,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let token = dist.token().ok_or_else(|| anyhow::anyhow!(
+        "--peers/--discover need --dist-token (or INX_DIST_TOKEN), the secret the workers were started with"))?;
+    let mut peers = dist.peers.clone();
+    if let Some(secs) = dist.discover {
+        eprintln!("[dist] listening {secs:.0}s for workers on the LAN...");
+        for (addr, node) in infernix_engine::dist::node::discover(secs) {
+            eprintln!("[dist]   found {addr} ({} {}, {:.1} GB)", node.node_id, node.os, node.mem_bytes as f64 / 1e9);
+            if !peers.contains(&addr) { peers.push(addr); }
+        }
+    }
+    if peers.is_empty() { anyhow::bail!("no workers: give --peers or start `inx worker` nodes on the LAN"); }
+    let prompt = match (&interactive.prompt, &interactive.file) {
+        (Some(p), _) => p.clone(),
+        (None, Some(f)) => std::fs::read_to_string(f)?,
+        _ => anyhow::bail!("distributed run needs -p/--prompt or -f/--file"),
+    };
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(infernix_core::ChatMessage { role: "system".into(), content: s.into(),
+                                               name: None, tool_calls: None, tool_call_id: None });
+    }
+    msgs.push(infernix_core::ChatMessage { role: "user".into(), content: prompt.clone(),
+                                           name: None, tool_calls: None, tool_call_id: None });
+    let text = if chat_tmpl.is_some() {
+        infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), &msgs, &[], true)
+    } else { prompt };
+    let ids = tokenizer.encode(&text, true)?;
+
+    let head = infernix_engine::dist::node::local_node("head", dist.dist_mem_gb);
+    let t0 = std::time::Instant::now();
+    let mut model = infernix_engine::dist::head::DistModel::build(path, &peers, &token, &head)?;
+    eprintln!("[dist] ring ready in {:.1}s", t0.elapsed().as_secs_f64());
+
+    let sampler = infernix_engine::Sampler::from_params(sampling.to_params());
+    let eos = tokenizer.eos_token_ids();
+    let max_new = sampling.max_tokens().min(4096);
+    let mut all = ids.clone();
+    let t1 = std::time::Instant::now();
+    let mut logits = model.forward(&ids, 0)?;
+    let ttft = t1.elapsed().as_secs_f64();
+    let mut dec = tokenizer.stream_decoder();
+    let mut n_gen = 0usize;
+    let t2 = std::time::Instant::now();
+    for _ in 0..max_new {
+        let t = sampler.sample(&mut logits, &all) as u32;
+        if eos.contains(&t) { break; }
+        all.push(t);
+        n_gen += 1;
+        print!("{}", dec.push(t));
+        let _ = std::io::stdout().flush();
+        logits = model.forward(&[t], all.len() - 1)?;
+    }
+    println!("{}", dec.flush());
+    let dt = t2.elapsed().as_secs_f64();
+    eprintln!("\n  [dist: prompt {} tokens in {:.2}s, {} tokens in {:.2}s, {:.1} tok/s; waiting on remote stages {:.0}%]",
+              ids.len(), ttft, n_gen, dt, n_gen as f64 / dt.max(1e-9),
+              100.0 * model.remote_secs / (ttft + dt).max(1e-9));
+    Ok(())
+}
+
 fn resolve_chat_template(
     gguf: &infernix_model::GgufReader,
     targs: &TemplateArgs,

@@ -48,11 +48,31 @@ pub struct LlamaModel {
     // KV cache for incremental generation
     kv_cache: Vec<KvLayerCache>,
     kv_seq_len: usize,
+    /// Global index of `layers[0]`: a distributed stage holds only the layer
+    /// range `[layer_lo, layer_lo + layers.len())` of the model.
+    pub layer_lo: usize,
 }
 
 impl LlamaModel {
     /// Load a Llama model from a GGUF file.
     pub fn from_gguf(gguf: &GgufReader) -> Result<Self> {
+        Self::from_gguf_range(gguf, 0, usize::MAX, true, true)
+    }
+
+    /// Number of transformer blocks in a GGUF, without loading anything.
+    pub fn gguf_layer_count(gguf: &GgufReader) -> usize {
+        let arch = gguf.architecture();
+        gguf.get_usize(&format!("{arch}.block_count"))
+            .or_else(|| gguf.get_usize(&format!("{arch}.n_layer")))
+            .unwrap_or(32)
+    }
+
+    /// Load only blocks `[lo, hi)` (clamped to the model), plus the token
+    /// embedding when `with_embed` and the final norm + LM head when
+    /// `with_head`. A distributed pipeline stage keeps just its own share of
+    /// the weights in memory.
+    pub fn from_gguf_range(gguf: &GgufReader, lo: usize, hi: usize,
+                           with_embed: bool, with_head: bool) -> Result<Self> {
         let arch = gguf.architecture();
 
         // Read model dimensions from metadata
@@ -82,18 +102,26 @@ impl LlamaModel {
              {hidden_size} hidden, {intermediate_size} intermediate, {vocab_size} vocab"
         );
 
+        let load_embed = || gguf.load_tensor_f32(&format!("{arch}.token_embd.weight"))
+            .or_else(|_| gguf.load_tensor_f32("token_embd.weight"));
         // Load embedding — try with arch prefix first, then without
-        let embed_tokens = gguf.load_tensor_f32(&format!("{arch}.token_embd.weight"))
-            .or_else(|_| gguf.load_tensor_f32("token_embd.weight"))?;
+        let embed_tokens = if with_embed { load_embed()? } else { Vec::new() };
 
         // Load final norm
-        let norm = gguf.load_tensor_f32(&format!("{arch}.output_norm.weight"))
-            .or_else(|_| gguf.load_tensor_f32("output_norm.weight"))?;
+        let norm = if with_head {
+            gguf.load_tensor_f32(&format!("{arch}.output_norm.weight"))
+                .or_else(|_| gguf.load_tensor_f32("output_norm.weight"))?
+        } else { Vec::new() };
 
         // Load lm_head (may be tied to embedding)
-        let lm_head = gguf.load_tensor_f32(&format!("{arch}.output.weight"))
-            .or_else(|_| gguf.load_tensor_f32("output.weight"))
-            .unwrap_or(embed_tokens.clone());
+        let lm_head = if !with_head { Vec::new() } else {
+            match gguf.load_tensor_f32(&format!("{arch}.output.weight"))
+                .or_else(|_| gguf.load_tensor_f32("output.weight")) {
+                Ok(w) => w,
+                Err(_) if with_embed => embed_tokens.clone(),
+                Err(_) => load_embed()?,
+            }
+        };
 
         // Detect prefix: some models use "arch.blk.N." others use just "blk.N."
         let test_name = format!("{arch}.blk.0.attn_q.weight");
@@ -107,8 +135,9 @@ impl LlamaModel {
         tracing::info!("Tensor prefix: {}", if use_arch_prefix { arch } else { "none" });
 
         // Load layers
-        let mut layers = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
+        let (lo, hi) = (lo.min(num_layers), hi.min(num_layers));
+        let mut layers = Vec::with_capacity(hi.saturating_sub(lo));
+        for i in lo..hi {
             let prefix = format!("{layer_prefix}.{i}");
 
             let q_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_q.weight"))?;
@@ -151,12 +180,12 @@ impl LlamaModel {
         };
 
         // Initialize empty KV cache for each layer
-        let kv_cache: Vec<KvLayerCache> = (0..num_layers).map(|_| KvLayerCache {
+        let kv_cache: Vec<KvLayerCache> = (0..layers.len()).map(|_| KvLayerCache {
             k: Vec::new(),
             v: Vec::new(),
         }).collect();
 
-        Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0 })
+        Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo })
     }
 
     /// Forward pass: given token IDs, return logits for the last position.
@@ -352,25 +381,44 @@ impl LlamaModel {
     /// During decode: processes only the new token, appends K/V to cache.
     /// Returns logits for the last token only.
     pub fn forward_incremental(&mut self, token_ids: &[u32], is_prefill: bool) -> Vec<f32> {
+        let start_pos = if is_prefill { 0 } else { self.kv_seq_len };
+        let h = self.embed(token_ids);
+        let h = self.run_layers(h, start_pos, token_ids.len());
+        self.head_logits(&h, token_ids.len())
+    }
+
+    /// Token embedding rows for `token_ids`, `[n x hidden]`.
+    pub fn embed(&self, token_ids: &[u32]) -> Vec<f32> {
+        let hidden = self.spec.hidden_size;
+        let mut h = vec![0.0f32; token_ids.len() * hidden];
+        for (i, &tok) in token_ids.iter().enumerate() {
+            let tok_idx = tok as usize;
+            if tok_idx < self.spec.vocab_size && (tok_idx + 1) * hidden <= self.embed_tokens.len() {
+                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
+                h[i * hidden..(i + 1) * hidden].copy_from_slice(src);
+            }
+        }
+        h
+    }
+
+    /// Run this model's layers (all of them, or a distributed stage's range)
+    /// over `seq_len` hidden rows that occupy positions `start_pos..`. The KV
+    /// cache is first cut back to `start_pos`, so a caller can re-run from any
+    /// earlier position (a new prompt, a prefix reuse, a rejected draft).
+    pub fn run_layers(&mut self, mut h: Vec<f32>, start_pos: usize, seq_len: usize) -> Vec<f32> {
         let hidden = self.spec.hidden_size;
         let num_heads = self.spec.num_heads;
         let num_kv_heads = self.spec.num_kv_heads;
         let head_dim = self.spec.head_dim;
         let kv_dim = num_kv_heads * head_dim;
-        let seq_len = token_ids.len();
-        let start_pos = if is_prefill { 0 } else { self.kv_seq_len };
-
-        // Embedding lookup
-        let mut h = vec![0.0f32; seq_len * hidden];
-        for (i, &tok) in token_ids.iter().enumerate() {
-            let tok_idx = tok as usize;
-            if tok_idx < self.spec.vocab_size {
-                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
-                h[i * hidden..(i + 1) * hidden].copy_from_slice(src);
+        let add_bias = |buf: &mut [f32], bias: &Option<Vec<f32>>, width: usize| {
+            if let Some(bv) = bias {
+                for row in buf.chunks_mut(width) {
+                    for (x, b) in row.iter_mut().zip(bv.iter()) { *x += *b; }
+                }
             }
-        }
+        };
 
-        // Process through transformer layers
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // RMSNorm before attention
             let normed = ops::rms_norm(&h, &layer.attn_norm, self.spec.rms_norm_eps);
@@ -383,7 +431,10 @@ impl LlamaModel {
 
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
-            let v_data = v.as_slice().to_vec();
+            let mut v_data = v.as_slice().to_vec();
+            add_bias(&mut q_data, &layer.q_bias, hidden);
+            add_bias(&mut k_data, &layer.k_bias, kv_dim);
+            add_bias(&mut v_data, &layer.v_bias, kv_dim);
 
             // Apply RoPE to each position
             for i in 0..seq_len {
@@ -394,21 +445,22 @@ impl LlamaModel {
                 ops::rope_inplace(&mut k_data[k_start..k_start + kv_dim], head_dim, pos, self.spec.rope_theta);
             }
 
-            // Store K/V in cache
+            // Store K/V in cache (cut back to start_pos first)
             let cache = &mut self.kv_cache[layer_idx];
-            if is_prefill {
-                cache.k = k_data.clone();
-                cache.v = v_data.clone();
-            } else {
-                cache.k.extend_from_slice(&k_data);
-                cache.v.extend_from_slice(&v_data);
-            }
+            cache.k.truncate(start_pos * kv_dim);
+            cache.v.truncate(start_pos * kv_dim);
+            cache.k.extend_from_slice(&k_data);
+            cache.v.extend_from_slice(&v_data);
 
             // Attention: Q attends to all cached K/V
             let total_len = start_pos + seq_len;
+            // (batch 1, seq_q = the new rows, seq_k = cached + new; the causal
+            // mask offsets by seq_k - seq_q). The old incremental forward passed
+            // these as (batch = seq_len, seq_q = total, seq_k = seq_len), which
+            // indexed past Q for any prompt longer than one token.
             let attn_out = ops::scaled_dot_product_attention(
                 &q_data, &cache.k, &cache.v,
-                seq_len, num_heads, num_kv_heads, total_len, seq_len, head_dim,
+                1, num_heads, num_kv_heads, seq_len, total_len, head_dim,
             );
 
             // Output projection
@@ -435,14 +487,15 @@ impl LlamaModel {
 
         // Update sequence length
         self.kv_seq_len = start_pos + seq_len;
+        h
+    }
 
-        // Final RMSNorm
-        let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
-
-        // Get logits for the last token only
+    /// Final RMSNorm + LM head on the last of `seq_len` hidden rows.
+    pub fn head_logits(&self, h: &[f32], seq_len: usize) -> Vec<f32> {
+        let hidden = self.spec.hidden_size;
+        let h_normed = ops::rms_norm(h, &self.norm, self.spec.rms_norm_eps);
         let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
         let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
-
         logits.as_slice().to_vec()
     }
 

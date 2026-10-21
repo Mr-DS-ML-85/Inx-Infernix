@@ -129,9 +129,10 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
   - *Q4_K experts* (`--expert-q4k`, lossy): Q6_K routed experts requantized to Q4_K at
     load, so ~13% more fit in VRAM: 45.7 → 51.0 tok/s at `-c 131072` (int4 KV).
   - *Zero-copy experts* (`--zero-copy-experts`): the GPU kernels read missing experts
-    straight from page-locked RAM, so a token routes with no host sync and runs as one
-    graph. Bit-identical, but on PCIe 4.0 x8 it reaches 18 tok/s against 45 for
-    `--defer-misses`; it is for PCIe 5 / x16 hosts.
+    straight from page-locked RAM, so a token routes with no host sync per layer. On
+    PCIe 4.0 x8 it reaches 18 tok/s against 45 for `--defer-misses`; it is for PCIe 5 /
+    x16 hosts. It runs without a decode CUDA graph: a captured graph produced corrupt
+    tokens after long prefills.
   - *MTP* (`--spec-type draft-mtp`) is correct (75% acceptance) but does not pay on
     this card: two verified tokens route to ~2× the distinct experts, so a verify
     costs ~1.9× a decode step; the adaptive gate pauses it. It pays where the
@@ -188,6 +189,35 @@ curl -fsS http://127.0.0.1:8080/v1/models | jq
 ./target/release/inx bench falcon-h1-0.5b/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf -p 512 -n 128
 ./target/release/inx perplexity model.gguf -f text.txt -c 2048 --kv-type k8v4
 ```
+
+## 🌐 Distributed inference (pipeline parallel, any OS)
+
+A ring of machines splits the layer stack, exo-style: each node runs a contiguous
+block of layers proportional to the memory it offers, and only one hidden-state row
+per token crosses each hop (3.5 KB on a 0.5B model, 8 KB at 2048-dim).
+
+```bash
+# on every other device (Linux / macOS / Windows / Android): its own copy of the GGUF
+inx worker --dist-token SECRET                  # listens on 0.0.0.0:50052, announces on the LAN
+
+# on the head
+inx run model.gguf -p "..." --peers 192.168.1.20:50052,192.168.1.21:50052 --dist-token SECRET
+inx run model.gguf -p "..." --discover 3 --dist-token SECRET   # find workers by UDP broadcast
+```
+
+- **From exo**: LAN discovery without a coordinator; ring memory-weighted partitioning
+  (`--dist-mem-gb` sets what a node offers; Linux/Android read MemAvailable).
+- **From llama.cpp RPC**: a plain TCP worker per device. Unlike `rpc-server`, a worker
+  holds its layers *and* its KV cache, so a token is one round trip per stage, not per
+  op. A shared `--dist-token` is mandatory, and a worker refuses a model file whose size
+  or tensor count differs from the head's.
+- **RDMA**: the transport is a trait (`dist::proto::Link`); workers report RDMA devices
+  (InfiniBand / RoCE / soft-RoCE `rxe`). Activations use TCP with Nagle off until a verbs
+  transport lands; per-token pipeline traffic is latency-bound, which is where RDMA pays.
+- **Status**: stages run the portable CPU forward (f32 weights, Llama / Qwen2-style
+  dense models); `inx run` only. Verified on Qwen2.5-0.5B: a 3-node ring (8/8/8 layers)
+  and a 2-node ring (12/12) give token-identical greedy output. GPU stages, quantized CPU
+  weights, `serve` and worker reconnection are next.
 
 ## 🏗️ Architecture
 
@@ -425,6 +455,8 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] MTP (DeepSeek-V3 multi-token prediction)
 - [ ] Continuous batching + chunked prefill
 - [ ] Multi-GPU tensor parallel
+- [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — CPU stages
+- [ ] GPU stages, RDMA verbs transport, distributed `serve`
 
 ## 🤝 Design Rules
 
