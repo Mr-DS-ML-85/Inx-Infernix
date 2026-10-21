@@ -2,6 +2,12 @@
 //! and prefix caches, sampling, speculative decoding and grammar support.
 
 pub mod backend;
+
+/// Prompt accounting of the most recent generation, for the server's `usage`
+/// (`prompt_tokens`, `prompt_tokens_details.cached_tokens`): prompt length and
+/// how many of its tokens came from the prefix cache instead of a prefill.
+pub static LAST_PROMPT_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static LAST_PROMPT_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub mod backends;
 pub mod block_allocator;
 pub mod sampler;
