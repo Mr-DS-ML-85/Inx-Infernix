@@ -462,7 +462,9 @@ macro_rules! engine_tunables {
 
 
 engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
+    "zero-copy-experts" => zero_copy_experts = "INX_ZERO_COPY_EXPERTS" : bool => "Decode reads cache-missing experts straight from page-locked host RAM inside the GPU kernels (needs --pin-experts-mb covering all experts), so a token routes with no host sync and runs as one CUDA graph. Wins only when PCIe is fast relative to host RAM (PCIe 5 / x16): measured on Ornith-35B, RTX 4060 PCIe 4.0 x8: 18 tok/s vs 45 with --defer-misses.";
     "defer-misses" => defer_misses = "INX_DEFER_MISSES" : bool => "Expert Deferral: compute cache-missing experts on the host from RAM instead of promoting 2 MB over PCIe (PCIe is ~10x slower than DDR5).";
+    "expert-q4k" => expert_q4k = "INX_EXPERT_Q4K" : bool => "LOSSY: requantize Q6_K routed experts to Q4_K at load. ~13% less expert traffic and ~15% more resident experts in the same VRAM. Off by default - costs accuracy.";
     "gpu-expert" => gpu_expert = "INX_GPUEXPERT" : bool => "Enable routed-expert offload: stage the top-k experts in VRAM instead of host RAM. Off by default - only helps when the model does not fit in VRAM (measured 1.8x on an 8 GB card with a 35B MoE). Size it with --n-hot-expert.";
     "repack" => repack = "INX_REPACK" : bool => "Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only).";
 });

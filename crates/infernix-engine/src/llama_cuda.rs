@@ -1384,6 +1384,64 @@ struct DenseFfn { gate: QWeight, up: QWeight, down: QWeight }
 // shares this one path. Enable with `INX_GPUEXPERT=1` (default off).
 // ═════════════════════════════════════════════════════════════════════════
 
+/// Requantize a Q6_K routed-expert slab to Q4_K, in place.
+///
+/// Opt-in (`--expert-q4k`) because it is lossy. The payoff is twofold and both
+/// matter, because the routed slab is the whole ballgame on a card that cannot
+/// hold the model:
+///
+///   * bytes per miss: Q6_K is 210 B / 256 weights, Q4_K is 144 B — a 31% cut
+///     on the affected role. On Ornith (`down` is Q6_K, gate/up Q4_K) the
+///     per-expert bundle drops 2.04 MB -> 1.77 MB, ~13% less traffic overall.
+///   * residency: a fixed VRAM pool holds proportionally MORE experts, and
+///     hit rate is what measured to bind (63.9% -> 79.3% -> 86.3% tracked the
+///     pool size almost exactly on an 8 GB card).
+///
+/// No new GEMV kernel: Q4_K experts already run through
+/// `gemv_q4k_mmvq_id_q8_1_f32`, which is the path gate/up already take.
+#[cfg(feature = "cuda")]
+fn requantize_slab_q4k(w: &mut HostQWeight3D, n_expert: usize) -> Result<()> {
+    if w.fmt != FfnFormat::Q6_K { return Ok(()); }
+    let (rows, cols, blocks) = (w.rows, w.cols, w.blocks);
+    if blocks == 0 || cols % 256 != 0 {
+        return Err(InfernixError::ModelLoadError(format!(
+            "expert-q4k: cols {cols} not a multiple of 256")));
+    }
+    let elems = rows * cols;
+    let old_stride = w.expert_stride as usize;
+    let nb = elems / 256;
+    let new_stride = nb * 144;
+    let mut out: Vec<u8> = vec![0u8; new_stride * n_expert];
+    {
+        // Experts are independent: requantize them in parallel (single-threaded
+        // this took minutes per model and looked like a hang at load).
+        use rayon::prelude::*;
+        let src = w.data.as_slice();
+        out.par_chunks_mut(new_stride).enumerate().for_each(|(e, dst)| {
+            let seg = &src[e * old_stride..(e + 1) * old_stride];
+            let mut f = vec![0f32; elems];
+            LlamaGpuModel::dequant_to_f32_into(seg, &mut f, elems, FfnFormat::Q6_K);
+            let (_, q) = crate::iq_dequant::quantize_q4_k(&f);
+            dst.copy_from_slice(&q[..new_stride]);
+        });
+    }
+    w.data = HostBytes::owned(out);
+    w.fmt = FfnFormat::Q4_K;
+    w.expert_stride = new_stride as u64;
+    w.pinned = false;
+    w.repacked = false;
+    Ok(())
+}
+
+/// `--expert-q4k` gate: lossy requantization of Q6_K routed experts to Q4_K.
+#[cfg(feature = "cuda")]
+fn expert_q4k_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(
+        std::env::var("INX_EXPERT_Q4K").as_deref(),
+        Ok("1") | Ok("on") | Ok("yes") | Ok("true")))
+}
+
 /// `INX_GPUEXPERT` gate. Read once.
 #[cfg(feature = "cuda")]
 fn gpu_expert_cache_enabled() -> bool {
@@ -1501,6 +1559,14 @@ pub struct GpuExpertCache {
     mx_inter: CudaSlice<f32>,
     mx_q8: CudaSlice<u8>,
     mx_out: CudaSlice<f32>,
+    /// Zero-copy decode (`zc_layer`): per selected expert, its gate/up/down
+    /// weight addresses (pool slot or mapped host slab), [3 x n_used].
+    zc_ptrs: CudaSlice<u64>,
+    /// Set by the decode entry when every routed layer's slabs are mapped and
+    /// `zc_enabled()`: `gpu_moe_cached` then routes on the device, no sync.
+    zc_active: bool,
+    /// Whether every routed layer can run zero-copy (decided on first use).
+    zc_ok: Option<bool>,
     /// The same chain for a verify window of up to `PREFILL_MAX_N` columns
     /// (`gpu_moe_experts_fused_cols`), allocated on the first verify.
     vx: Option<VerifyMoeScratch>,
@@ -1975,6 +2041,9 @@ impl GpuExpertCache {
             mx_inter: ctx.alloc_f32(n_used * gate.rows).map_err(InfernixError::BackendError)?,
             mx_q8: ctx.alloc_u8(n_used * (gate.rows / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
             mx_out: ctx.alloc_f32(n_used * down.rows).map_err(InfernixError::BackendError)?,
+            zc_ptrs: ctx.stream.alloc_zeros::<u64>(3 * n_used).map_err(|e| InfernixError::BackendError(e.to_string()))?,
+            zc_active: false,
+            zc_ok: None,
             vx: None,
             slot_table,
             table_host,
@@ -2265,6 +2334,27 @@ impl Drop for GpuExpertCache {
 /// `--pin-experts-mb N` (0 = off). Slabs are pinned in layer order until the
 /// budget is spent; the rest stay pageable. Returns `(bytes, slabs, ok)` so the
 /// caller can report what it actually got rather than what it asked for.
+/// Host address -> device address of every expert slab pinned with
+/// DEVICEMAP: what the zero-copy decode path reads a non-resident expert from.
+fn zc_map() -> &'static std::sync::Mutex<HashMap<usize, u64>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, u64>>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Device addresses of one layer's three mapped expert slabs, if all are mapped.
+fn zc_layer_ptrs(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D) -> Option<(u64, u64, u64)> {
+    let m = zc_map().lock().unwrap();
+    Some((*m.get(&(gate.data.as_ptr() as usize))?, *m.get(&(up.data.as_ptr() as usize))?,
+          *m.get(&(down.data.as_ptr() as usize))?))
+}
+
+/// Zero-copy MoE decode (`--zero-copy-experts`): misses are read from mapped
+/// host RAM by the GPU kernels instead of a host round trip.
+fn zc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("INX_ZERO_COPY_EXPERTS").as_deref(), Ok("1") | Ok("true")))
+}
+
 fn pin_expert_slabs<'a>(
     ctx: &CudaContextWrapper,
     layers: &'a mut [(&'a mut HostQWeight3D, &'a mut HostQWeight3D, &'a mut HostQWeight3D)],
@@ -2292,6 +2382,9 @@ fn pin_expert_slabs<'a>(
             let ptr = owned.as_ptr() as *mut u8;
             match ctx.host_register_readonly(ptr, owned.len()) {
                 Ok(()) => {
+                    if let Some(d) = ctx.host_device_ptr(ptr) {
+                        zc_map().lock().unwrap().insert(ptr as usize, d);
+                    }
                     // Hand the pinned copy to the slab, so every later promotion
                     // reads from page-locked memory.
                     w.data = HostBytes::owned(owned);
@@ -2367,7 +2460,14 @@ fn maybe_init_gpu_expert_cache<'a>(
     let reserve = if chunk > PREFILL_SUPER_M_GPU {
         ((chunk - PREFILL_SUPER_M_GPU) * prefill_moe_col_bytes(n_expert, n_used, g0.rows, g0.cols)) as u64
     } else { 0 };
-    let budget = (budget_mb << 20).min((free as u64).saturating_sub((512 << 20) + reserve));
+    // The MTP drafter allocates its own expert pool (and its dense weights)
+    // AFTER the trunk's: leave room for it, or `--mtp-expert-mb` finds nothing
+    // free and drafting silently falls back to the 25 ms host proposer.
+    let mtp_reserve: u64 = if label.is_empty() && crate::mtp::mtp_requested() {
+        let mb = std::env::var("INX_MTP_EXPERT_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
+        (mb + 160) << 20
+    } else { 0 };
+    let budget = (budget_mb << 20).min((free as u64).saturating_sub((512 << 20) + reserve + mtp_reserve));
     if budget < budget_mb << 20 {
         eprintln!("[gpuxpert{label}] expert pool clamped: asked {budget_mb} MB, {} MB fits \
                    (free VRAM after weights and KV, minus 512 MB)", budget >> 20);
@@ -6628,13 +6728,24 @@ impl LlamaGpuModel {
                 let first_n: usize = std::env::var("INFERNIX_N_CPU_MOE")
                     .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
                 let on_cpu = (cpu_all || cpu_fused) || (first_n > 0 && i < first_n);
-                let want_fused = cpu_fused || (!cpu_all && first_n > 0);
+                // A GGUF stores each role's experts as one 3D tensor, so the
+                // fused layout is the same bytes; it is the one the batched
+                // prefill (grouped host GEMMs / the expert ring) and the GPU
+                // expert cache read. The per-expert layout stays available for
+                // per-expert dispatch experiments (INFERNIX_CPU_MOE_PER_EXPERT).
+                let want_fused = cpu_fused || first_n > 0
+                    || (cpu_all && std::env::var("INFERNIX_CPU_MOE_PER_EXPERT").is_err());
 
                 if on_cpu {
                     // Load 3D slabs to host RAM (no GPU upload).
-                    let gate = Self::load_quant_3d_host(gguf, &moe_gate_name, n_expert)?;
-                    let up   = Self::load_quant_3d_host(gguf, &format!("{}.ffn_up_exps.weight", p), n_expert)?;
-                    let down = Self::load_quant_3d_host(gguf, &format!("{}.ffn_down_exps.weight", p), n_expert)?;
+                    let mut gate = Self::load_quant_3d_host(gguf, &moe_gate_name, n_expert)?;
+                    let mut up   = Self::load_quant_3d_host(gguf, &format!("{}.ffn_up_exps.weight", p), n_expert)?;
+                    let mut down = Self::load_quant_3d_host(gguf, &format!("{}.ffn_down_exps.weight", p), n_expert)?;
+                    if expert_q4k_enabled() {
+                        requantize_slab_q4k(&mut gate, n_expert)?;
+                        requantize_slab_q4k(&mut up, n_expert)?;
+                        requantize_slab_q4k(&mut down, n_expert)?;
+                    }
                     if down.rows != hidden_dim {
                         return Err(InfernixError::ModelLoadError(format!(
                             "MoE down_exps rows {} != hidden {}", down.rows, hidden_dim
@@ -7623,7 +7734,12 @@ impl LlamaGpuModel {
             }
             let mut gate = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_gate_exps.weight"), dims.n_expert)?;
             let mut up   = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_up_exps.weight"),   dims.n_expert)?;
-            let down = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_down_exps.weight"), dims.n_expert)?;
+            let mut down = Self::load_quant_3d_host(gguf, &format!("{p}.ffn_down_exps.weight"), dims.n_expert)?;
+            if expert_q4k_enabled() {
+                requantize_slab_q4k(&mut gate, dims.n_expert)?;
+                requantize_slab_q4k(&mut up, dims.n_expert)?;
+                requantize_slab_q4k(&mut down, dims.n_expert)?;
+            }
             // Repack Q4_K gate/up into the interleaved 8x8 layout (in place, same
             // size) for the ~2x faster grouped GEMV — the llama.cpp CPU lever.
             // INX_REPACK=0 keeps the per-row path for A/B comparison.
@@ -10610,7 +10726,11 @@ impl LlamaGpuModel {
         //
         // Dense-only capture stays allowed: it has no host-side expert
         // bookkeeping, so there is nothing to replay.
-        if !dense_ok { return false; }
+        // Zero-copy decode has no host work inside a token either (misses are
+        // read from mapped host RAM, promotions happen between tokens), so it
+        // captures without the replay fix-up loop described above.
+        let zc = self.gpu_expert_cache.as_ref().map_or(false, |c| c.zc_active);
+        if !dense_ok && !zc { return false; }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
         if std::env::var("INX_PROF").is_ok() { return false; }
         if std::env::var("INFERNIX_NO_QWEN_GRAPH").is_ok() { return false; }
@@ -13429,6 +13549,12 @@ impl LlamaGpuModel {
             && n_used <= 64;
         let mut admit_mask: u64 = 0;
 
+        if fused_ok && cache.zc_active {
+            if let Some(host) = zc_layer_ptrs(gate, up, down) {
+                return self.gpu_moe_zc(cache, layer_idx, gate, up, down, n_expert, n_used, x, &*ids, w, hidden, host);
+            }
+        }
+
         if cache.graph_mode {
             // [2g] GRAPH MODE (inside a CUDA-graph capture): resolve slots
             // entirely on-device from the per-layer table the host keeps
@@ -14689,6 +14815,77 @@ impl LlamaGpuModel {
             "[validate-moe-batch] per-layer MoE: batched {:.3} ms  serial {:.3} ms  \
              speedup {:.2}x  ({:.1} -> {:.1} tok/layer/s)",
             tb * 1e3, ts * 1e3, ts / tb, n_tok as f64 / ts, n_tok as f64 / tb);
+        Ok(())
+    }
+
+    /// Zero-copy routed experts for one decode token: resolve the top-k ids to
+    /// weight addresses on the device (VRAM slot on a hit, the mapped host
+    /// slab on a miss) and run the fused gate/up -> down -> weighted-sum chain
+    /// through them. No sync, no host work: capture-safe. Misses are recorded
+    /// in `miss_flags` for `zc_after_token`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_zc(&self, cache: &mut GpuExpertCache, layer_idx: usize,
+                  gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+                  n_expert: usize, n_used: usize, x: &CudaSlice<f32>, ids: &CudaSlice<i32>,
+                  w: &CudaSlice<f32>, hidden: &mut CudaSlice<f32>, host: (u64, u64, u64)) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let be = |n: &'static str| move |e: cudarc::driver::DriverError|
+            InfernixError::BackendError(format!("{n}: {e}"));
+        let module = self.ctx.get_module("gemv_q4k_mmvq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
+        let lf = |n: &str| module.load_function(n).map_err(|e| InfernixError::BackendError(format!("{n}: {e}")));
+        let (cols, n_ff, hd) = (gate.cols, gate.rows, down.rows);
+        self.gpu_quantize_q8_1(x, cols)?;
+        let s = &self.ctx.stream;
+        let (gp, up_, dp) = (cache.gate.buf.device_ptr(s).0 as u64, cache.up.buf.device_ptr(s).0 as u64,
+                             cache.down.buf.device_ptr(s).0 as u64);
+        let c = cache as *mut GpuExpertCache;
+        unsafe {
+            let f = lf("moe_resolve_ptrs")?;
+            s.launch_builder(&f)
+                .arg(ids)
+                .arg(&(*c).slot_table).arg(&((layer_idx * n_expert) as i32)).arg(&(n_used as i32))
+                .arg(&(n_expert as i32)).arg(&((*c).n_slots as i32))
+                .arg(&gp).arg(&up_).arg(&dp)
+                .arg(&((*c).g_stride as u64)).arg(&((*c).u_stride as u64)).arg(&((*c).d_stride as u64))
+                .arg(&host.0).arg(&host.1).arg(&host.2)
+                .arg(&(gate.expert_stride as u64)).arg(&(up.expert_stride as u64)).arg(&(down.expert_stride as u64))
+                .arg(&mut (*c).zc_ptrs).arg(&mut (*c).slot_ids).arg(&mut (*c).miss_flags)
+                .arg(&((layer_idx * n_used) as i32))
+                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+                .map_err(be("moe_resolve_ptrs"))?;
+            let act = &*self.q8_1_act_buf.get();
+            let f = lf("moe_gate_up_silu_q4k_ptrs")?;
+            s.launch_builder(&f)
+                .arg(&(*c).zc_ptrs).arg(act).arg(&mut (*c).mx_inter)
+                .arg(&(n_ff as i32)).arg(&((cols / 256) as i32)).arg(&(n_used as i32))
+                .launch(LaunchConfig { grid_dim: (n_ff as u32, n_used as u32, 1),
+                                       block_dim: (32, 2, 1), shared_mem_bytes: 0 })
+                .map_err(be("moe_gate_up_silu_q4k_ptrs"))?;
+            let qmod = self.ctx.get_module("quantize_q8_1")
+                .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
+            let f = qmod.load_function("quantize_q8_1_f32_blocks")
+                .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_f32_blocks: {e}")))?;
+            let total = n_used * n_ff;
+            s.launch_builder(&f)
+                .arg(&(*c).mx_inter).arg(&mut (*c).mx_q8).arg(&(total as i32)).arg(&0u64)
+                .launch(LaunchConfig { grid_dim: ((total / 32) as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+                .map_err(be("zc inter quantize_q8_1"))?;
+            let name = if down.fmt == FfnFormat::Q4_K { "moe_down_q4k_ptrs" } else { "moe_down_q6k_ptrs" };
+            let f = lf(name)?;
+            s.launch_builder(&f)
+                .arg(&(*c).zc_ptrs).arg(&(*c).mx_q8).arg(&mut (*c).mx_out)
+                .arg(&(hd as i32)).arg(&((n_ff / 256) as i32)).arg(&(((n_ff / 32) * 36) as i32)).arg(&(n_used as i32))
+                .launch(LaunchConfig { grid_dim: (hd as u32, n_used as u32, 1),
+                                       block_dim: (32, 2, 1), shared_mem_bytes: 0 })
+                .map_err(be("moe_down_ptrs"))?;
+            let f = lf("moe_weighted_sum_add_f32")?;
+            s.launch_builder(&f)
+                .arg(hidden).arg(&(*c).mx_out).arg(w).arg(&(*c).slot_ids)
+                .arg(&(n_used as i32)).arg(&(hd as i32))
+                .launch(LaunchConfig { grid_dim: (((hd + 255) / 256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(be("moe_weighted_sum_add_f32"))?;
+        }
         Ok(())
     }
 
@@ -18751,6 +18948,22 @@ impl LlamaGpuModel {
         };
         let scale = self.arch_variant.attention_scale_or_default(hd);
         let nh = self.spec.num_heads;
+        // head_dim 128/256: the one-block-per-head kernel (scores computed once).
+        let fa2 = match hd { 128 => Some("prefill_fa2_q_d128"), 256 => Some("prefill_fa2_q_d256"), _ => None }
+            .filter(|_| std::env::var_os("INFERNIX_DBG_FA3").is_none())
+            .and_then(|name| pm.load_function(name).ok());
+        if let Some(f2) = fa2 {
+            unsafe {
+                self.ctx.stream.launch_builder(&f2)
+                    .arg(&mut *out).arg(q).arg(&k_q).arg(k_s).arg(&v_q).arg(v_s)
+                    .arg(pos).arg(&tbl).arg(&has_bt).arg(&bs)
+                    .arg(&(n as i32)).arg(&(nh as i32)).arg(&(self.spec.num_kv_heads as i32))
+                    .arg(&scale).arg(&kvmode).arg(&kivi)
+                    .arg(&self.arch_variant.attn_softcap).arg(&self.attn_win.get())
+                    .launch(LaunchConfig { grid_dim: (n.div_ceil(64) as u32, nh as u32, 1),
+                                           block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| InfernixError::BackendError(format!("prefill_fa2_q: {e}")))?;
+        } else {
         let cfg = LaunchConfig { grid_dim: (n.div_ceil(64) as u32, nh as u32, hd.div_ceil(128) as u32),
                                  block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         unsafe {
@@ -18762,6 +18975,7 @@ impl LlamaGpuModel {
                 .arg(&self.arch_variant.attn_softcap).arg(&self.attn_win.get())
                 .launch(cfg)
         }.map_err(|e| InfernixError::BackendError(format!("prefill_flash_attn_mma_q: {e}")))?;
+        }
         // int4 values were stored Hadamard-rotated (power-of-two head_dim).
         if kvmode != 3 && hd.is_power_of_two() && hd <= 512 {
             let m = self.ctx.get_module("kv_q8")
@@ -22320,6 +22534,77 @@ impl LlamaGpuModel {
     /// starts from `embed_buf` and never sees the token id.
     #[cfg(feature = "cuda")]
     fn embed_and_forward_graph_qwen35(&mut self, token: u32, pos: usize) -> Result<()> {
+        let zc = self.zc_ready();
+        if let Some(c) = self.gpu_expert_cache.as_mut() { c.zc_active = zc; }
+        let r = self.embed_and_forward_graph_qwen35_inner(token, pos);
+        if let Some(c) = self.gpu_expert_cache.as_mut() { c.zc_active = false; }
+        r?;
+        if zc { self.zc_after_token()?; }
+        Ok(())
+    }
+
+    /// Zero-copy decode is on (`zc_enabled`) and every routed layer's expert
+    /// slabs are pinned with a device mapping.
+    fn zc_ready(&mut self) -> bool {
+        if !zc_enabled() { return false; }
+        let Some(d) = self.qwen35moe.as_ref() else { return false };
+        let Some(c) = self.gpu_expert_cache.as_mut() else { return false };
+        if let Some(ok) = c.zc_ok { return ok; }
+        let moe: Vec<usize> = (0..d.n_layer_trunk)
+            .filter(|&l| matches!(d.layers[l].ffn, Qwen35Ffn::Moe { .. })).collect();
+        let ok = !moe.is_empty() && moe.iter().all(|&l| {
+            let r = &d.routed[l];
+            zc_layer_ptrs(&r.gate, &r.up, &r.down).is_some()
+        });
+        eprintln!("[gpuxpert] zero-copy decode {}", if ok { "ON — misses read from mapped host RAM, decode captured as one graph" }
+                                                   else { "unavailable (expert slabs not all pinned with a device mapping; raise --pin-experts-mb)" });
+        c.zc_ok = Some(ok);
+        ok
+    }
+
+    /// After a zero-copy decode token: read back which experts each layer hit
+    /// or missed, refresh LRU/LFU on hits, and promote admitted misses (on the
+    /// compute stream, so the next token's table already points at finished
+    /// copies). At most `ZC_PROMOTE_MAX` promotions per token keep a burst of
+    /// new experts from stalling one token on PCIe.
+    fn zc_after_token(&mut self) -> Result<()> {
+        const ZC_PROMOTE_MAX: usize = 8;
+        let Some(data) = self.qwen35moe.take() else { return Ok(()) };
+        let r = (|| -> Result<()> {
+            let ctx = &self.ctx;
+            let Some(cache) = self.gpu_expert_cache.as_mut() else { return Ok(()) };
+            ctx.memcpy_dtoh_i32(&cache.miss_flags, &mut cache.miss_host)
+                .map_err(|e| InfernixError::BackendError(format!("zc miss d2h: {e}")))?;
+            let n_used = cache.n_used;
+            let mut promoted = 0usize;
+            for i in 0..cache.n_layers.min(data.n_layer_trunk) * n_used {
+                let layer = i / n_used;
+                if !matches!(data.layers[layer].ffn, Qwen35Ffn::Moe { .. }) { continue; }
+                let m = cache.miss_host[i];
+                let r = &data.routed[layer];
+                let key_base = r.gate.data.as_ptr() as usize;
+                if m <= -2 {
+                    let e = (-m - 2) as usize;
+                    if e < cache.n_expert {
+                        cache.slot_for(ctx, (key_base, e as u32), e, &r.gate, &r.up, &r.down, layer)?;
+                    }
+                } else if m >= 0 && (m as usize) < cache.n_expert {
+                    let e = m as usize;
+                    let key = (key_base, e as u32);
+                    if cache.defer_miss(layer, e) && promoted < ZC_PROMOTE_MAX && !cache.resident.contains_key(&key) {
+                        cache.admitted += 1;
+                        cache.install(ctx, key, e, &r.gate, &r.up, &r.down, layer)?;
+                        promoted += 1;
+                    }
+                }
+            }
+            cache.flush_table(ctx)
+        })();
+        self.qwen35moe = Some(data);
+        r
+    }
+
+    fn embed_and_forward_graph_qwen35_inner(&mut self, token: u32, pos: usize) -> Result<()> {
         infernix_tensor::cuda::mitm_phase("decode-replay");
 
         // Steps 1+2: embedding row, pos_buf, pos4, and the pos-0 state reset.
@@ -22542,7 +22827,7 @@ impl LlamaGpuModel {
             g.replay(sh).map_err(|e| InfernixError::BackendError(
                 format!("qwen35 graph replay: {e}")))
         };
-        if self.gpu_expert_cache.is_none() {
+        if self.gpu_expert_cache.as_ref().map_or(true, |c| c.zc_active) {
             return replay(self);
         }
         for round in 0..3 {
@@ -24585,6 +24870,107 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         tracing::info!("MTP module cache warmed over {n} prompt positions (pos0={base})");
     }
 }
+/// Round-trip check for the Q4_K encoder used by the routed-`down`
+/// requantization: encode with `iq_dequant::quantize_q4_k`, decode with the
+/// engine's own `dequant_to_f32_into` (the exact path an expert takes), and
+/// bound the error.
+///
+/// This is deliberately an encoder/decoder *consistency* test rather than a
+/// comparison against hardcoded bytes: both halves are the engine's, so if the
+/// scale/min packing or the `qs` nibble order were wrong the round-trip error
+/// would be garbage rather than Q4_K's few-percent loss.
+#[cfg(test)]
+mod q4k_encoder_tests {
+    use super::*;
+
+    /// Deterministic pseudo-random weights (no rand dependency): a mix of
+    /// magnitudes so the scale/min fit has to do real work.
+    fn synth(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((s >> 8) & 0xffff) as f32 / 65535.0;
+                (u - 0.5) * 2.0 * 3.0
+            })
+            .collect()
+    }
+
+    /// (max absolute error, RMS error).
+    ///
+    /// Absolute, not relative: Q4_K is a 16-level grid, so on data spanning
+    /// [-3, 3] the step is ~0.2 and a value that happens to sit near zero has a
+    /// huge *relative* error while being perfectly well quantized. A relative
+    /// metric with a tiny floor measures the data, not the codec.
+    fn roundtrip_err(x: &[f32], q: &[u8], n: usize) -> (f32, f32) {
+        let mut back = Vec::new();
+        LlamaGpuModel::dequant_to_f32_into(q, &mut back, n, FfnFormat::Q4_K);
+        assert_eq!(back.len(), n, "decoder returned the wrong length");
+        let mut max_abs = 0f32;
+        let mut sum_sq = 0f64;
+        for i in 0..n {
+            let d = (back[i] - x[i]).abs();
+            if d > max_abs { max_abs = d; }
+            sum_sq += (d * d) as f64;
+        }
+        (max_abs, (sum_sq / n as f64).sqrt() as f32)
+    }
+
+    #[test]
+    fn q4k_roundtrip_is_within_quant_error() {
+        let n = 256 * 8;
+        let x = synth(n, 12345);
+        let (nb, q) = crate::iq_dequant::quantize_q4_k(&x);
+        assert_eq!(nb, 8);
+        assert_eq!(q.len(), nb * 144, "Q4_K is 144 bytes per 256 weights");
+        let (max_abs, rms) = roundtrip_err(&x, &q, n);
+        // Bound against the information-theoretic floor for a 16-level uniform
+        // quantizer over this data's own range, rather than magic constants:
+        //   step = range / 15
+        //   best possible RMS ~ step / sqrt(12), worst-case error ~ step / 2
+        // A correct L2-fitted encoder lands at or slightly under the uniform RMS
+        // (it fits scale AND min per sub-block). A mis-packed scale/min or a
+        // wrong nibble order lands far above it — the broken version measured
+        // RMS 0.257 against a 0.115 floor.
+        let lo = x.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = x.iter().cloned().fold(f32::MIN, f32::max);
+        let step = (hi - lo) / 15.0;
+        let rms_floor = step / 12f32.sqrt();
+        assert!(
+            rms < rms_floor * 1.15,
+            "Q4_K RMS {rms:.4} exceeds the uniform-quantizer floor {rms_floor:.4} \
+             (max_abs {max_abs:.4}, step {step:.4})"
+        );
+        assert!(
+            max_abs <= step * 0.55,
+            "Q4_K max_abs {max_abs:.4} exceeds half a grid step ({:.4})", step * 0.5
+        );
+    }
+
+    #[test]
+    fn q4k_constant_block_collapses_cleanly() {
+        // max == min path in make_qkx2_quants: must not divide by zero.
+        let n = 256;
+        let x = vec![0.75f32; n];
+        let (_, q) = crate::iq_dequant::quantize_q4_k(&x);
+        let mut back = Vec::new();
+        LlamaGpuModel::dequant_to_f32_into(&q, &mut back, n, FfnFormat::Q4_K);
+        for (i, v) in back.iter().enumerate().take(n) {
+            assert!((v - 0.75).abs() < 1e-2, "constant block lost value at {i}: {v}");
+        }
+    }
+
+    #[test]
+    fn f16_roundtrip_matches_helpers() {
+        for v in [0.0f32, 1.0, -1.0, 0.5, 63.0, 1e-4, 6.1e-5, 1.0/63.0] {
+            let h = crate::iq_dequant::f32_to_f16(v);
+            let back = crate::iq_dequant::f16_to_f32(h);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-7,
+                    "f16 round-trip {v} -> {back}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod rope_layout_tests {
     use super::{norm_rope_row_perm, permute_rows, RopeType};
