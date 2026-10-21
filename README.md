@@ -105,6 +105,11 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 - **Ornith prefill** streams each layer's routed experts through the VRAM pool once per
   2048-token chunk, so it is PCIe-bound (~20 GB of experts per chunk on an 8 GB card)
   and gets faster per token as prompts get longer.
+- **Long prompts (Ornith, `--prefill-chunk 4096`)**: ~7.6K tokens in 4.2 s, ~30K tokens in
+  19.8 s with an f16 KV cache (24.0 s int4 / int8). Prefill attention is one block per
+  head with a two-stage `cp.async` K/V pipeline and `ldmatrix` V fragments; quantized
+  caches are dequantized into the same f16 shared tiles in the kernel. The DeltaNet
+  layers prefill in 16-token chunks on 3xTF32 tensor cores (WY form of the delta rule).
 - **Correctness**: Llama-3.2-1B and TinyStories match an independent numpy reference
   token for token (`scripts/llama_numpy_ref.py`); batched-vs-per-token prefill logits
   stay inside the kernel noise floor (`INFERNIX_PREFILL_VERIFY=1`).
@@ -121,6 +126,12 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
     resident experts; admitted ones are promoted over PCIe at the same time.
     ~52 tok/s. Host experts use Q8_K activations, so output is close to but not
     bit-identical with the all-GPU path.
+  - *Q4_K experts* (`--expert-q4k`, lossy): Q6_K routed experts requantized to Q4_K at
+    load, so ~13% more fit in VRAM: 45.7 → 51.0 tok/s at `-c 131072` (int4 KV).
+  - *Zero-copy experts* (`--zero-copy-experts`): the GPU kernels read missing experts
+    straight from page-locked RAM, so a token routes with no host sync and runs as one
+    graph. Bit-identical, but on PCIe 4.0 x8 it reaches 18 tok/s against 45 for
+    `--defer-misses`; it is for PCIe 5 / x16 hosts.
   - *MTP* (`--spec-type draft-mtp`) is correct (75% acceptance) but does not pay on
     this card: two verified tokens route to ~2× the distinct experts, so a verify
     costs ~1.9× a decode step; the adaptive gate pauses it. It pays where the
@@ -139,6 +150,17 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 ```
 
 ## 🚀 Quick Start
+
+Ornith-35B / Qwen3.5-MoE on an 8 GB card, as an agent backend (prefix cache on, tools,
+262K context with a 1.6 GB int4 KV cache, experts shared between VRAM and RAM):
+
+```bash
+inx serve Ornith-1.5-35B-Q4_K_M.gguf -c 262000 --kv-type int4 --gpu-expert \
+    --pin-experts-mb 20000 --defer-misses --expert-q4k --prefill-chunk 4096
+```
+
+Do not pass `--no-prefix-cache` to an agent server: every turn would re-prefill the
+whole conversation. `usage.prompt_tokens_details.cached_tokens` reports the reuse.
 
 ```bash
 # Build (CUDA required)

@@ -209,3 +209,225 @@ pub fn dequant_row_iq2_xs(data: &[u8], n: usize) -> Vec<f32> {
     out.truncate(n);
     out
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Q4_K ENCODER
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Ported from ggml `quantize_row_q4_K_ref` (ggml/src/ggml-quants.c) plus its
+// `make_qkx2_quants` / `get_scale_min_k4` / `nearest_int` helpers. Used to
+// requantize routed `down` experts from Q6_K (210 B / 256 weights) to Q4_K
+// (144 B / 256) at load time.
+//
+// Why this is worth it, twice over:
+//   * 13.3% fewer expert bytes per miss (bundle 2.04 MB -> 1.77 MB), and
+//   * a fixed VRAM pool holds ~15% MORE resident experts, which raises the hit
+//     rate that we already measured to be the binding constraint
+//     (63.9% -> 79.3% -> 86.3% tracked pool size almost exactly).
+//
+// No new GEMV kernel is needed: the engine already runs Q4_K experts through
+// `gemv_q4k_mmvq_id_q8_1_f32`, and the load path already requantizes formats
+// its kernels can't read.
+
+const QK_K: usize = 256;
+const Q4_K_BLOCK_BYTES: usize = 144;
+
+/// ggml `nearest_int` — round-half-away-from-zero via the magic-number trick.
+/// Plain `f32::round()` is round-half-away-from-zero too, but matching ggml
+/// exactly keeps the encoder bit-identical to the reference.
+#[inline]
+fn nearest_int(fval: f32) -> i32 {
+    let val = fval + 12582912.0f32;
+    let i = val.to_bits() as i32;
+    (i & 0x007fffff) - 0x00400000
+}
+
+/// ggml `get_scale_min_k4` — unpack the 6-bit scale/min pair for sub-block `j`.
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// ggml `make_qkx2_quants` — weighted least-squares fit for one 32-wide group.
+/// Returns `(scale, min)`; the quantized levels land in `l`.
+fn make_qkx2_quants(
+    n: usize, nmax: i32, x: &[f32], weights: &[f32], l: &mut [u8], laux: &mut [u8],
+) -> (f32, f32) {
+    let mut min = x[0];
+    let mut max = x[0];
+    let mut sum_w = weights[0];
+    let mut sum_x = sum_w * x[0];
+    for i in 1..n {
+        if x[i] < min { min = x[i]; }
+        if x[i] > max { max = x[i]; }
+        let w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if min > 0.0 { min = 0.0; }
+    if max == min {
+        for i in 0..n { l[i] = 0; }
+        return (0.0, -min);
+    }
+    let mut iscale = nmax as f32 / (max - min);
+    let mut scale = 1.0 / iscale;
+    let mut best_error = 0.0f32;
+    for i in 0..n {
+        let li = nearest_int(iscale * (x[i] - min));
+        let li = li.clamp(0, nmax) as u8;
+        l[i] = li;
+        let diff = scale * li as f32 + min - x[i];
+        let w = weights[i];
+        best_error += w * diff * diff;
+    }
+    // nstep = 20, rmin = -1, rdelta = 0.1, use_mad = false (the q4_K call site)
+    let nstep = 20i32;
+    for is in 0..=nstep {
+        iscale = (-1.0f32 + 0.1 * is as f32 + nmax as f32) / (max - min);
+        let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..n {
+            let mut li = nearest_int(iscale * (x[i] - min));
+            li = li.clamp(0, nmax);
+            laux[i] = li as u8;
+            let w = weights[i];
+            sum_l += w * li as f32;
+            sum_l2 += w * (li * li) as f32;
+            sum_xl += w * li as f32 * x[i];
+        }
+        let d = sum_w * sum_l2 - sum_l * sum_l;
+        if d > 0.0 {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / d;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / d;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            let mut cur_error = 0.0f32;
+            for i in 0..n {
+                let diff = this_scale * laux[i] as f32 + this_min - x[i];
+                let w = weights[i];
+                cur_error += w * diff * diff;
+            }
+            if cur_error < best_error {
+                l[..n].copy_from_slice(&laux[..n]);
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    (scale, -min)
+}
+
+/// Quantize `n` (multiple of 256) f32 weights into Q4_K blocks.
+///
+/// Returns `(blocks, packed_bytes)` where `packed_bytes` is
+/// `blocks * 144` — the GGML `block_q4_K` layout: `f16 d`, `f16 dmin`,
+/// `u8 scales[12]`, `u8 qs[128]`.
+pub fn quantize_q4_k(data: &[f32]) -> (usize, Vec<u8>) {
+    let nb = data.len() / QK_K;
+    let mut out = vec![0u8; nb * Q4_K_BLOCK_BYTES];
+    let mut lv = [0u8; QK_K];
+    let mut laux = [0u8; 32];
+    let mut weights = [0f32; 32];
+    let mut mins = [0f32; 32];
+    let mut scales = [0f32; 32];
+
+    for i in 0..nb {
+        let x = &data[i * QK_K..(i + 1) * QK_K];
+        let blk = &mut out[i * Q4_K_BLOCK_BYTES..(i + 1) * Q4_K_BLOCK_BYTES];
+        let mut max_scale = 0.0f32;
+        let mut max_min = 0.0f32;
+        for j in 0..(QK_K / 32) {
+            let mut sum_x2 = 0.0f32;
+            for l in 0..32 { sum_x2 += x[32 * j + l] * x[32 * j + l]; }
+            let av_x = (sum_x2 / 32.0).sqrt();
+            for l in 0..32 { weights[l] = av_x + x[32 * j + l].abs(); }
+            let (s, m) = make_qkx2_quants(32, 15, &x[32 * j..32 * j + 32], &weights,
+                                         &mut lv[32 * j..32 * j + 32], &mut laux);
+            scales[j] = s;
+            mins[j] = m;
+            if s > max_scale { max_scale = s; }
+            if m > max_min { max_min = m; }
+        }
+        let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+        let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+        let mut sc = [0u8; 12];
+        for j in 0..(QK_K / 32) {
+            let ls = nearest_int(inv_scale * scales[j]).clamp(0, 63) as u8;
+            let lm = nearest_int(inv_min * mins[j]).clamp(0, 63) as u8;
+            if j < 4 {
+                sc[j] = ls;
+                sc[j + 4] = lm;
+            } else {
+                // BOTH low nibbles live in scales[j+4]; the high 2 bits of each
+                // go into the top bits of scales[j-4] (scale) and scales[j] (min).
+                // This must mirror get_scale_min_k4 exactly.
+                sc[j + 4] = (ls & 0xF) | ((lm & 0xF) << 4);
+                sc[j - 4] |= (ls >> 4) << 6;
+                sc[j] |= (lm >> 4) << 6;
+            }
+        }
+        blk[0..2].copy_from_slice(&f32_to_f16(max_scale / 63.0).to_le_bytes());
+        blk[2..4].copy_from_slice(&f32_to_f16(max_min / 63.0).to_le_bytes());
+        blk[4..16].copy_from_slice(&sc);
+        for j in 0..QK_K {
+            let (s, m) = get_scale_min_k4(j / 32, &sc);
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * s as f32;
+            if d == 0.0 {
+                lv[j] = 0;
+                continue;
+            }
+            let dm = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) * m as f32;
+            let l = nearest_int((x[j] + dm) / d).clamp(0, 15);
+            lv[j] = l as u8;
+        }
+        // qs: 32 bytes per 64 weights, low nibble then high nibble
+        let qs = &mut blk[16..144];
+        let mut off = 0usize;
+        for j in (0..QK_K).step_by(64) {
+            for l in 0..32 {
+                qs[off + l] = lv[j + l] | (lv[j + l + 32] << 4);
+            }
+            off += 32;
+        }
+    }
+    (nb, out)
+}
+
+/// IEEE binary32 -> binary16, round-to-nearest-even (matches GGML_FP32_TO_FP16
+/// for the finite range these scales occupy).
+#[inline]
+pub fn f32_to_f16(f: f32) -> u16 {
+    let x = f.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let mut exp = ((x >> 23) & 0xff) as i32;
+    let man = (x & 0x7fffff) as u32;
+    if exp == 0xff {
+        // inf / nan
+        return sign | 0x7c00 | if man != 0 { 0x0200 } else { 0 };
+    }
+    exp -= 127;
+    if exp >= 16 { return sign | 0x7c00; }            // overflow -> inf
+    if exp < -25 { return sign; }                       // underflow -> 0
+    if exp < -14 {
+        // subnormal
+        let shift = (-14 - exp) as u32;
+        let m = (man | 0x800000) >> (shift + 13);
+        return sign | (m as u16).min(0x3ff);
+    }
+    let mut h = sign | (((exp + 15) as u16) << 10) | ((man >> 13) as u16);
+    // round to nearest even
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && ((man >> 13) & 1) == 1) {
+        h = h.wrapping_add(1);
+    }
+    h
+}

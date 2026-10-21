@@ -762,7 +762,12 @@ impl CudaContextWrapper {
         // source, which is what turns a host-blocking staged copy into an async
         // stream copy.
         let mut last = cudarc::driver::sys::CUresult::CUDA_SUCCESS;
-        for flags in [CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_READONLY,
+        // DEVICEMAP first: the decode kernels can then read a non-resident
+        // expert straight out of this page-locked copy (zero-copy over PCIe).
+        const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x02;
+        for flags in [CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_READONLY,
+                      CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+                      CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_READONLY,
                       CU_MEMHOSTREGISTER_PORTABLE,
                       0] {
             last = unsafe {
@@ -782,6 +787,16 @@ impl CudaContextWrapper {
             }
         }
         Err(format!("cuMemHostRegister_v2 failed: {last:?}"))
+    }
+
+    /// Device address of a range registered with DEVICEMAP (`None` when it
+    /// was pinned without the mapping, e.g. on a driver that refused the flag).
+    pub fn host_device_ptr(&self, ptr: *const u8) -> Option<u64> {
+        let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+        let rc = unsafe {
+            cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, ptr as *mut core::ffi::c_void, 0)
+        };
+        (rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS && d != 0).then_some(d as u64)
     }
 
     /// Release a page-locked range. The memory MUST stay valid and unmodified
@@ -2591,13 +2606,79 @@ __device__ __forceinline__ void fb_load_tile(
     }
 }
 
+// Quantized K or V tile -> f16 [key][d] shared tile, synchronously (the
+// cache formats of prefill_flash_attn_mma_q: kvmode 1 KIVI int4 K / rotated
+// int4 V, 2 int8 K / rotated int4 V, 3 int8 K / int8 V). `is_k` picks the K
+// or V format; `ok_out` (K only) records which keys exist.
+template <int D>
+__device__ __forceinline__ void fq_load_tile(
+    unsigned short (*T)[D + 8], bool is_k, const unsigned char* __restrict__ cp,
+    const unsigned short* __restrict__ cs, int kvmode, int kivi_res_off, int kivi_done,
+    int j0, int max_pos, const int* __restrict__ bt, int has_bt, int bs, int kv_dim,
+    size_t head_off, int num_kv_heads, int kvh, int tid, unsigned char* ok_out
+) {
+    constexpr int G = D / 32;
+    // 8 dims per thread-step: one 4-byte (int4) or 8-byte (int8) load, one
+    // scale lookup and one 16-byte shared store, instead of four of each.
+    #pragma unroll 2
+    for (int i = tid; i < FB_KT * (D / 8); i += 128) {
+        const int kk = i / (D / 8), d = (i % (D / 8)) * 8, j = j0 + kk;
+        int e = 0;
+        bool ok = j <= max_pos;
+        if (ok && has_bt) { e = bt[j / bs]; ok = e >= 0; }
+        uint4 w = make_uint4(0u, 0u, 0u, 0u);
+        if (ok) {
+            const size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
+            const size_t off = slot * kv_dim + head_off + d;
+            float f[8];
+            if (is_k && kvmode == 1 && j >= kivi_done) {
+                w = *(const uint4*)(cs + kivi_res_off + (size_t)(j & 31) * kv_dim + head_off + d);
+            } else {
+                if (is_k && kvmode == 1) {
+                    const unsigned int b = *(const unsigned int*)(cp + (off >> 1));
+                    const unsigned short* c = cs + ((size_t)(j >> 5) * kv_dim + head_off + d) * 2;
+                    const uint4 c0 = *(const uint4*)c, c1 = *(const uint4*)(c + 8);
+                    const unsigned short* h = (const unsigned short*)&c0;
+                    const unsigned short* h1 = (const unsigned short*)&c1;
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) {
+                        const unsigned short sc = t < 4 ? h[2 * t] : h1[2 * (t - 4)];
+                        const unsigned short mn = t < 4 ? h[2 * t + 1] : h1[2 * (t - 4) + 1];
+                        f[t] = (float)((b >> (4 * t)) & 15u) * pg_h2f(sc) + pg_h2f(mn);
+                    }
+                } else if (is_k || kvmode == 3) {
+                    const float sc = pg_h2f(cs[slot * num_kv_heads + kvh]);
+                    const uint2 q = *(const uint2*)(cp + off);
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        f[t]     = (float)(signed char)((q.x >> (8 * t)) & 255u) * sc;
+                        f[t + 4] = (float)(signed char)((q.y >> (8 * t)) & 255u) * sc;
+                    }
+                } else {
+                    const unsigned int b = *(const unsigned int*)(cp + (off >> 1));
+                    const float sc = pg_h2f(cs[(slot * num_kv_heads + kvh) * G + (d >> 5)]);
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) f[t] = (float)fa3_nib((b >> (4 * t)) & 15u) * sc;
+                }
+                w = make_uint4(pg_pack(f[0], f[1]), pg_pack(f[2], f[3]), pg_pack(f[4], f[5]), pg_pack(f[6], f[7]));
+            }
+        }
+        if (ok_out != nullptr && d == 0) ok_out[kk] = ok;
+        *(uint4*)&T[kk][d] = w;
+    }
+}
+
 template <int D>
 __device__ __forceinline__ void fb_body(
     float* __restrict__ out, const float* __restrict__ q,
-    const unsigned short* __restrict__ kp, const unsigned short* __restrict__ vp,
+    const unsigned char* __restrict__ kb, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vb, const unsigned short* __restrict__ vs,
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
-    int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
+    int n, int num_heads, int num_kv_heads, float scale, float softcap, int window,
+    int kvmode, int kivi_res_off
 ) {
+    const unsigned short* kp = (const unsigned short*)kb;
+    const unsigned short* vp = (const unsigned short*)vb;
     __shared__ __align__(16) unsigned short Ks[FB_KT][D + 8];
     __shared__ __align__(16) unsigned short Vs[FB_KT][D + 8];
     __shared__ unsigned char Kok[FB_KT];
@@ -2613,6 +2694,7 @@ __device__ __forceinline__ void fb_body(
     const int posA = rowA < n ? pos[rowA] : -1;
     const int posB = rowB < n ? pos[rowB] : -1;
     const int max_pos = pos[min(c0 + 64, n) - 1];
+    const int kivi_done = ((pos[n - 1] + 1) >> 5) << 5;
 
     unsigned int qa[D / 16][4];
     #pragma unroll
@@ -2635,15 +2717,23 @@ __device__ __forceinline__ void fb_body(
 
     const int first_pos = pos[c0];
     const int j_start = window > 0 ? (max(0, first_pos - window + 1) / FB_KT) * FB_KT : 0;
-    if (j_start <= max_pos) {
-        fb_load_tile<D>(Ks, kp, j_start, max_pos, bt, has_bt, bs, kv_dim, head_off, tid, Kok);
-        fb_commit();
-    }
+    // f16: cp.async, overlapped with compute. Quantized: dequantized in place
+    // (synchronous), the two-block occupancy hides part of the latency.
+    auto load_k = [&](int jj) {
+        if (kvmode == 0) { fb_load_tile<D>(Ks, kp, jj, max_pos, bt, has_bt, bs, kv_dim, head_off, tid, Kok); fb_commit(); }
+        else fq_load_tile<D>(Ks, true, kb, ks, kvmode, kivi_res_off, kivi_done, jj, max_pos, bt, has_bt, bs,
+                             kv_dim, head_off, num_kv_heads, kvh, tid, Kok);
+    };
+    auto load_v = [&](int jj) {
+        if (kvmode == 0) { fb_load_tile<D>(Vs, vp, jj, max_pos, bt, has_bt, bs, kv_dim, head_off, tid, nullptr); fb_commit(); }
+        else fq_load_tile<D>(Vs, false, vb, vs, kvmode, kivi_res_off, kivi_done, jj, max_pos, bt, has_bt, bs,
+                             kv_dim, head_off, num_kv_heads, kvh, tid, nullptr);
+    };
+    if (j_start <= max_pos) load_k(j_start);
     for (int j0 = j_start; j0 <= max_pos; j0 += FB_KT) {
         fb_wait_all();
         __syncthreads();                       // K_j landed; every warp finished P·V_{j-1}
-        fb_load_tile<D>(Vs, vp, j0, max_pos, bt, has_bt, bs, kv_dim, head_off, tid, nullptr);
-        fb_commit();
+        load_v(j0);
 
         float sc[FB_KT / 8][4];
         #pragma unroll
@@ -2701,10 +2791,7 @@ __device__ __forceinline__ void fb_body(
 
         fb_wait_all();
         __syncthreads();                       // V_j landed; every warp is done with K_j
-        if (j0 + FB_KT <= max_pos) {
-            fb_load_tile<D>(Ks, kp, j0 + FB_KT, max_pos, bt, has_bt, bs, kv_dim, head_off, tid, Kok);
-            fb_commit();
-        }
+        if (j0 + FB_KT <= max_pos) load_k(j0 + FB_KT);
 
         #pragma unroll
         for (int kk = 0; kk < FB_KT / 16; kk++) {
@@ -2742,27 +2829,45 @@ __device__ __forceinline__ void fb_body(
 
 extern "C" __global__ void __launch_bounds__(128) prefill_fa2_f16_d256(
     float* __restrict__ out, const float* __restrict__ q,
-    const unsigned short* __restrict__ kp, const unsigned short* __restrict__ vp,
+    const unsigned char* __restrict__ kp, const unsigned char* __restrict__ vp,
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
     int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
 ) {
-    fb_body<256>(out, q, kp, vp, pos, bt, has_bt, bs, n, num_heads, num_kv_heads, scale, softcap, window);
+    fb_body<256>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, 0, 0);
 }
 extern "C" __global__ void __launch_bounds__(128) prefill_fa2_f16_d128(
     float* __restrict__ out, const float* __restrict__ q,
-    const unsigned short* __restrict__ kp, const unsigned short* __restrict__ vp,
+    const unsigned char* __restrict__ kp, const unsigned char* __restrict__ vp,
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
     int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
 ) {
-    fb_body<128>(out, q, kp, vp, pos, bt, has_bt, bs, n, num_heads, num_kv_heads, scale, softcap, window);
+    fb_body<128>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, 0, 0);
 }
-
-// x[c*len + i] += b[i] for every column c.
-extern "C" __global__ void prefill_add_bias_n(float* __restrict__ x, const float* __restrict__ b,
-                                              int len, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= len * n) return;
-    x[i] += b[i % len];
+// Quantized caches (kvmode 1/2/3, same arguments as prefill_flash_attn_mma_q
+// minus head_dim). Modes 1/2 leave the output in the rotated V basis.
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d256(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
+    float softcap, int window
+) {
+    fb_body<256>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, kvmode, kivi_res_off);
+}
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d128(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
+    float softcap, int window
+) {
+    fb_body<128>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, kvmode, kivi_res_off);
 }
 "#;
 
@@ -10044,6 +10149,112 @@ extern "C" __global__ void moe_weighted_sum_add_f32(
     }
     hidden[i] += s;
 }
+
+// ─── Zero-copy decode MoE ───────────────────────────────────────────────
+// Each selected expert's weights are read through a pointer: its VRAM pool
+// slot when resident, else its slab in page-locked host RAM (mapped into the
+// device address space), read over PCIe by the same kernels. No host sync is
+// needed to route a token, so the whole decode step can run as one graph.
+// ptrs = [gate x n_used | up x n_used | down x n_used]; miss[miss_off + k] =
+// expert id e on a miss (the host promotes between tokens), -(e + 2) on a hit
+// (the host refreshes its LRU/LFU bookkeeping);
+// slots_out[k] = 0 so moe_weighted_sum_add_f32 counts every expert.
+extern "C" __global__ void moe_resolve_ptrs(
+    const int* __restrict__ ids, const int* __restrict__ table, int table_off, int n_used, int n_expert, int n_slots,
+    unsigned long long gpool, unsigned long long upool, unsigned long long dpool,
+    unsigned long long gps, unsigned long long ups, unsigned long long dps,
+    unsigned long long ghost, unsigned long long uhost, unsigned long long dhost,
+    unsigned long long ghs, unsigned long long uhs, unsigned long long dhs,
+    unsigned long long* __restrict__ ptrs, int* __restrict__ slots_out,
+    int* __restrict__ miss, int miss_off
+) {
+    const int k = threadIdx.x;
+    if (k >= n_used) return;
+    int e = ids[k];
+    if (e < 0 || e >= n_expert) e = 0;
+    const int s = table[table_off + e];
+    const bool hit = s > 0 && s < n_slots;
+    ptrs[k]              = hit ? gpool + (unsigned long long)s * gps : ghost + (unsigned long long)e * ghs;
+    ptrs[n_used + k]     = hit ? upool + (unsigned long long)s * ups : uhost + (unsigned long long)e * uhs;
+    ptrs[2 * n_used + k] = hit ? dpool + (unsigned long long)s * dps : dhost + (unsigned long long)e * dhs;
+    miss[miss_off + k] = hit ? -(e + 2) : e;
+    slots_out[k] = 0;
+}
+
+extern "C" __global__ void moe_gate_up_silu_q4k_ptrs(
+    const unsigned long long* __restrict__ ptrs, const char* __restrict__ vy,
+    float* __restrict__ inter, int rows, int num_blocks, int n_used
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 16, kqs = 2 * (tid % 16);
+    const char* gr = (const char*)ptrs[kx] + (long long)row0 * num_blocks * 144;
+    const char* ur = (const char*)ptrs[n_used + kx] + (long long)row0 * num_blocks * 144;
+    float tg = 0.0f, tu = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 4) {
+        const char* a = vy + (long long)(kbx * 8) * 36;
+        tg += vec_dot_q4_K_q8_1_lane(gr, kbx, a, kqs);
+        tu += vec_dot_q4_K_q8_1_lane(ur, kbx, a, kqs);
+    }
+    __shared__ float sg[32], su[32];
+    if (threadIdx.y > 0) { sg[threadIdx.x] = tg; su[threadIdx.x] = tu; }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tg += sg[threadIdx.x]; tu += su[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tg += __shfl_down_sync(0xffffffff, tg, o);
+        tu += __shfl_down_sync(0xffffffff, tu, o);
+    }
+    if (threadIdx.x == 0) inter[(long long)kx * rows + row0] = tg / (1.0f + __expf(-tg)) * tu;
+}
+
+extern "C" __global__ void moe_down_q4k_ptrs(
+    const unsigned long long* __restrict__ ptrs, const char* __restrict__ vy_all,
+    float* __restrict__ out, int rows, int num_blocks, int vy_stride, int n_used
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 16, kqs = 2 * (tid % 16);
+    const char* vr = (const char*)ptrs[2 * n_used + kx] + (long long)row0 * num_blocks * 144;
+    const char* vy = vy_all + (long long)kx * vy_stride;
+    float t = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 4)
+        t += vec_dot_q4_K_q8_1_lane(vr, kbx, vy + (long long)(kbx * 8) * 36, kqs);
+    __shared__ float sm[32];
+    if (threadIdx.y > 0) sm[threadIdx.x] = t;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    t += sm[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
+    if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
+}
+
+extern "C" __global__ void moe_down_q6k_ptrs(
+    const unsigned long long* __restrict__ ptrs, const char* __restrict__ vy_all,
+    float* __restrict__ out, int rows, int num_blocks, int vy_stride, int n_used
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    if (row0 >= rows) return;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 32, kqs = tid % 32;
+    const char* vr = (const char*)ptrs[2 * n_used + kx] + (long long)row0 * num_blocks * 210;
+    const char* vy = vy_all + (long long)kx * vy_stride;
+    float t = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 2)
+        t += vec_dot_q6_K_q8_1_lane(vr, kbx, vy + (long long)(kbx * 8) * 36, kqs);
+    __shared__ float sm[32];
+    if (threadIdx.y > 0) sm[threadIdx.x] = t;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    t += sm[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
+    if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
+}
 "#;
 
 /// Model quantization format — used to select which GEMV kernels to load.
@@ -10386,6 +10597,13 @@ pub fn load_standard_kernels_for_formats(
     Ok(())
 }
 
+static CUDA_INIT_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the last `is_cuda_available` probe failed, if it did.
+pub fn cuda_init_error() -> Option<String> {
+    CUDA_INIT_ERROR.lock().unwrap().clone()
+}
+
 pub fn is_cuda_available() -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -10397,6 +10615,7 @@ pub fn is_cuda_available() -> bool {
             }
             Err(e) => {
                 eprintln!("CUDA INIT FAILED: {:?}", e);
+                *CUDA_INIT_ERROR.lock().unwrap() = Some(format!("{e:?}"));
                 false
             }
         }

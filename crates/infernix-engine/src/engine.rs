@@ -46,6 +46,17 @@ impl InfernixEngine {
             tracing::info!("CUDA detected — using TurboBackend (GPU)");
             (Box::new(TurboBackend::new(config.clone())), "turbo".to_string())
         } else {
+            // A GPU that exists but cannot give us a context is not "no GPU":
+            // falling back to the CPU loader here ended in an unrelated-looking
+            // "Tensor not found: blk.0.attn_q.weight" for GPU-only archs.
+            if let Some(e) = infernix_tensor::cuda::cuda_init_error() {
+                if e.contains("OUT_OF_MEMORY") {
+                    eprintln!("error: the GPU is out of memory before the model even loaded ({e}).\n\
+                               Another process holds it — often a previous `inx serve`. \
+                               Check `nvidia-smi`, stop it, and start again.");
+                    std::process::exit(1);
+                }
+            }
             tracing::info!("CUDA not available — using CpuBackend");
             (Box::new(CpuBackend::new(config.clone())), "cpu".to_string())
         };
