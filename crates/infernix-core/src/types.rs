@@ -420,6 +420,11 @@ pub struct RequestContext {
     /// generation, which is the zero-overhead path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar: Option<GrammarSpec>,
+    /// Byte length of `prompt` without the chat template's generation tail
+    /// (the conversation so far). Lets a hybrid-recurrent model keep a resume
+    /// point the next turn of an agent loop is guaranteed to reproduce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_stable_len: Option<usize>,
 }
 
 impl Default for RequestContext {
@@ -445,6 +450,7 @@ impl Default for RequestContext {
             stream: false,
             lora_adapter: None,
             grammar: None,
+            prompt_stable_len: None,
         }
     }
 }

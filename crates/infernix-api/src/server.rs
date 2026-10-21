@@ -577,21 +577,26 @@ async fn chat_completions(
     // the chat template — the model only knows how to emit `<tool_call>` blocks
     // if it was shown the `<tools>` contract. `inject_tools` clones, leaving
     // `req.messages` intact for the RequestContext below.
-    let prompt = {
-        let rendered = if do_tools {
-            infernix_model::chat_template::inject_tools(
-                &req.messages,
-                req.tools.as_deref().unwrap_or(&[]),
-            )
-        } else {
-            req.messages.clone()
-        };
-        infernix_model::chat_template::render_messages(
-            state.engine.loaded_chat_template(),
-            &arch,
-            &rendered,
-            /*add_generation_prompt=*/ true,
-        )
+    let (prompt, prompt_stable_len) = {
+        // The model's own template renders the tools, its tool calls and the
+        // tool results when it supports them (`render_chat`); otherwise the
+        // generic contract is injected. Same call for both renders below.
+        let tools: &[serde_json::Value] = if do_tools { req.tools.as_deref().unwrap_or(&[]) } else { &[] };
+        let full = infernix_model::chat_template::render_chat(
+            state.engine.loaded_chat_template(), &arch, &req.messages, tools, true);
+        // The same messages without the generation tail: where the next turn
+        // of the conversation is guaranteed to agree with this one.
+        let stable = infernix_model::chat_template::render_chat(
+            state.engine.loaded_chat_template(), &arch, &req.messages, tools, false);
+        let stable_len = (stable.len() < full.len() && full.starts_with(&stable)).then_some(stable.len());
+        if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() && stable_len.is_none() {
+            let common = full.bytes().zip(stable.bytes()).take_while(|(a, b)| a == b).count();
+            eprintln!("  [PREFIX] stable render is not a prefix: full {} stable {} common {}; full tail {:?} stable tail {:?}",
+                full.len(), stable.len(), common,
+                &full[full.floor_char_boundary(common.saturating_sub(40))..full.floor_char_boundary((common + 60).min(full.len()))],
+                &stable[stable.floor_char_boundary(common.saturating_sub(40))..stable.floor_char_boundary((common + 60).min(stable.len()))]);
+        }
+        (full, stable_len)
     };
 
     let request = RequestContext {
@@ -614,6 +619,7 @@ async fn chat_completions(
         stop: req.stop,
         stream: req.stream,
         grammar,
+        prompt_stable_len,
         ..Default::default()
     };
 
@@ -623,6 +629,9 @@ async fn chat_completions(
         let model = req.model.clone();
         let request_id = request.request_id.clone();
         let max_tokens = request.max_tokens;
+        // A template that opens the thought in the prompt (`...assistant\n<think>\n`)
+        // means the reply starts INSIDE the reasoning block, with no opener.
+        let opens_in_reasoning = request.prompt.trim_end().ends_with(crate::parsers::THINK_OPEN);
 
         let stream = async_stream::stream! {
             // Role delta first (OpenAI opens with a chunk that only sets
@@ -639,6 +648,7 @@ async fn chat_completions(
             // single `tool_calls` delta — a half-built arguments string is
             // useless to a client, and OpenAI assembles calls from the index.
             let mut sp = crate::parsers::StreamParser::new(do_reasoning, do_tools);
+            if do_reasoning && opens_in_reasoning { sp.start_in_reasoning(); }
             let mut had_error = false;
             // Tokens received; reaching max_tokens means finish_reason "length".
             let mut n_tokens = 0usize;

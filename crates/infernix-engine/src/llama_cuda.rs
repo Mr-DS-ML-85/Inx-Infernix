@@ -22,7 +22,6 @@ use infernix_tensor::cuda::{CudaContextWrapper, CudaGraph, load_standard_kernels
 use std::collections::HashMap;
 
 #[cfg(feature = "cuda")]
-use crate::flags::EngineFlags;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1456,6 +1455,8 @@ pub struct GpuExpertCache {
     window: Option<usize>,
     /// Last prefetch request not yet waited on by the compute stream.
     prefetch_pending: u64,
+    /// Per slot: prefetcher request still filling it (0 = ready); decode waits per slot (`slot_ready`).
+    slot_seq: Vec<u64>,
     pred_logits: CudaSlice<f32>,
     pred_ids: CudaSlice<i32>,
     pred_w: CudaSlice<f32>,
@@ -1546,6 +1547,13 @@ struct VerifyMoeScratch {
     inter: CudaSlice<f32>,
     q8: CudaSlice<u8>,
     out: CudaSlice<f32>,
+}
+
+/// Promote admitted misses off the compute stream (INFERNIX_ASYNC_PROMOTE=0 disables).
+#[cfg(feature = "cuda")]
+fn async_promote_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("INFERNIX_ASYNC_PROMOTE").as_deref(), Ok("0") | Ok("off") | Ok("false")))
 }
 
 /// Background expert prefetcher.
@@ -1787,6 +1795,49 @@ unsafe impl Sync for NextLayerHint {}
 impl GpuExpertCache {
     /// Make the compute stream wait for outstanding prefetch copies. Call
     /// before any launch that reads the pool.
+    /// Make the compute stream wait for the copy still filling `slot` only.
+    fn slot_ready(&mut self, ctx: &CudaContextWrapper, slot: i32) -> Result<()> {
+        if slot < 0 { return Ok(()); }
+        let seq = self.slot_seq[slot as usize];
+        if seq != 0 {
+            if let Some(pf) = self.prefetcher.as_ref() { pf.wait_one(seq, &ctx.stream)?; }
+            self.slot_seq[slot as usize] = 0;
+        }
+        Ok(())
+    }
+
+    /// Promote expert `e` on the prefetcher's copy stream (after every queued
+    /// kernel) instead of the compute stream; the first later launch reading
+    /// the slot waits for exactly that copy. The missing token is served from
+    /// host RAM, so no layer waits on PCIe. Falls back to `install`.
+    fn promote_async(&mut self, ctx: &CudaContextWrapper, key: (usize, u32), e: usize,
+                     gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+                     layer: usize) -> Result<i32> {
+        if self.prefetcher.is_none() || !async_promote_enabled() {
+            return self.install(ctx, key, e, gate, up, down, layer);
+        }
+        let slot = self.claim_slot(key, e, gate, up, down, layer)?;
+        let (gl, ul, dl) = (gate.expert_stride as usize, up.expert_stride as usize, down.expert_stride as usize);
+        let (gbase, ubase, dbase) = {
+            use cudarc::driver::DevicePtr;
+            let st = &ctx.stream;
+            (self.gate.buf.device_ptr(st).0, self.up.buf.device_ptr(st).0, self.down.buf.device_ptr(st).0)
+        };
+        let sl = slot as u64;
+        let parts = [
+            (gate.data[e * gl..].as_ptr() as usize, gl, gbase + sl * self.g_stride as u64),
+            (up.data[e * ul..].as_ptr() as usize, ul, ubase + sl * self.u_stride as u64),
+            (down.data[e * dl..].as_ptr() as usize, dl, dbase + sl * self.d_stride as u64),
+        ];
+        let after = ctx.stream.record_event(None)
+            .map_err(|e| InfernixError::BackendError(format!("promote event: {e}")))?;
+        let pinned = gate.pinned && up.pinned && down.pinned;
+        let seq = self.prefetcher.as_mut().unwrap().submit_ex(std::sync::Arc::new(after), parts, pinned)?;
+        self.slot_seq[slot as usize] = seq;
+        self.prefetch_pending = self.prefetch_pending.max(seq);
+        Ok(slot)
+    }
+
     fn wait_prefetch(&mut self, ctx: &CudaContextWrapper) -> Result<()> {
         if self.prefetch_pending != 0 {
             let seq = std::mem::take(&mut self.prefetch_pending);
@@ -1833,6 +1884,7 @@ impl GpuExpertCache {
             let after = ctx.stream.record_event(None).map_err(be)?;
             let seq = self.prefetcher.as_mut().unwrap().submit(after, parts)?;
             self.prefetch_pending = seq;
+            self.slot_seq[slot as usize] = seq;
             self.prefetched += 1;
         }
         Ok(())
@@ -1906,6 +1958,7 @@ impl GpuExpertCache {
             prefetcher: Prefetcher::new(ctx, g + u + d)
                 .map_err(|e| tracing::warn!("expert prefetch disabled: {e}")).ok(),
             prefetch_pending: 0,
+            slot_seq: vec![0; n_slots],
             window: None,
             pred_logits: ctx.alloc_f32(n_expert).map_err(InfernixError::BackendError)?,
             pred_ids: ctx.alloc_i32(PREFETCH_K).map_err(InfernixError::BackendError)?,
@@ -2948,6 +3001,16 @@ pub struct LlamaGpuModel {
     cache_snap_prompt: Option<RecurrentSnapshot>,
     /// Length of the last prompt — the position `cache_snap_prompt` belongs to.
     cache_prompt_len: usize,
+    /// Third resume point: the end of the conversation's last message, before
+    /// the chat template's generation tail (`<|im_start|>assistant\n<think>`).
+    /// An agent's next prompt re-renders the assistant turn (reasoning
+    /// stripped, tool calls reformatted), so it extends neither the reply nor
+    /// the previous prompt — but it always extends the previous messages.
+    cache_snap_msg: Option<RecurrentSnapshot>,
+    cache_msg_len: usize,
+    /// Token length of the prompt without its generation tail, set by the
+    /// serving layer for the next `prefill_prompt_cached` (consumed by it).
+    prompt_boundary: Option<usize>,
     /// Off switch for the prefix cache (`--no-prefix-cache`), for A/B only.
     pub prefix_cache_disabled: bool,
     /// Multi-entry radix prefix cache over paged KV (`--radix-cache`).
@@ -3185,7 +3248,6 @@ pub struct LlamaGpuModel {
     pub spec: ModelSpec,
     pub total_tokens: u64,
     pub total_time_ms: f64,
-    pub flags: EngineFlags,
     pub debug: bool,
 
     /// Per-arch feature flags. Mirrors llama.cpp's hparams + build_*_layer choices
@@ -7323,7 +7385,7 @@ impl LlamaGpuModel {
             verify_snap: None, verify_snap_depth: 0, vg: None, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
-            cache_snap_prompt: None, cache_prompt_len: 0,
+            cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
                 Ok("1") | Ok("true") | Ok("on") | Ok("yes")),
             radix: None,
@@ -7362,7 +7424,7 @@ impl LlamaGpuModel {
             mamba_xin_buf, mamba_zx_buf, mamba_xc_buf, mamba_y_buf, mamba_o_buf, mamba_xdb_buf,
             k_cache, v_cache, k_cache_f16, v_cache_f16, kv_f16, kv_dim, max_seq_len,
             spec, total_tokens: 0, total_time_ms: 0.0,
-            flags: EngineFlags::default(), debug: false,
+            debug: false,
             arch_variant,
             qwen35moe: None,
             qwen_token: 0,
@@ -8027,8 +8089,17 @@ impl LlamaGpuModel {
             // Tensor-core prefill (sm_80+): 256-column sub-chunks whose
             // projections run on the int8/f16 GEMMs. Otherwise the dp4a
             // N-column kernels cap a sub-chunk at PREFILL_MAX_N.
+            // A compile failure here silently cost ~8x prefill speed once
+            // (a kernel template that no longer built): say why, loudly.
             let gemm = ctx.has_module("prefill")
-                || ctx.load_ptx("prefill", &infernix_tensor::cuda::prefill_kernel_source()).is_ok();
+                || match ctx.load_ptx("prefill", &infernix_tensor::cuda::prefill_kernel_source()) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        eprintln!("[prefill] tensor-core prefill kernels failed to build ({e}); \
+                                   falling back to {PREFILL_MAX_N}-column prefill (much slower)");
+                        false
+                    }
+                };
             let n = if gemm { PREFILL_GEMM_N } else { PREFILL_MAX_N };
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let hd_h2 = dims.head_dim * dims.n_head * 2;
@@ -8081,7 +8152,7 @@ impl LlamaGpuModel {
             verify_snap: None, verify_snap_depth: 0, vg: None, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
-            cache_snap_prompt: None, cache_prompt_len: 0,
+            cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
                 Ok("1") | Ok("true") | Ok("on") | Ok("yes")),
             radix: None,
@@ -8126,7 +8197,7 @@ impl LlamaGpuModel {
             k_cache_f16, v_cache_f16,
             kv_f16, kv_dim: dims.kv_dim, max_seq_len,
             spec, total_tokens: 0, total_time_ms: 0.0,
-            flags: EngineFlags::default(), debug: false,
+            debug: false,
             arch_variant,
             qwen35moe: Some(Box::new(data)),
             qwen_token: 0,
@@ -8883,6 +8954,47 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    /// Save (`save`) or restore the message-boundary recurrent snapshot.
+    #[cfg(feature = "cuda")]
+    fn cache_state_msg(&mut self, save: bool) -> Result<()> {
+        if !self.has_recurrent_state() { return Ok(()); }
+        if self.cache_snap_msg.is_none() {
+            if !save {
+                return Err(InfernixError::BackendError(
+                    "prefix cache: no message-boundary snapshot to resume from".into()));
+            }
+            let n_layer = self.conv_state.len();
+            let (mut conv, mut ssm) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
+            let (mut cl_v, mut sl_v) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
+            for il in 0..n_layer {
+                let (cl, sl) = (self.conv_state[il].len(), self.ssm_state[il].len());
+                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
+                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
+                cl_v.push(cl); sl_v.push(sl);
+            }
+            self.cache_snap_msg = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v });
+        }
+        for il in 0..self.conv_state.len() {
+            // SAFETY: live state and snapshot are disjoint allocations, one stream.
+            let snap = unsafe { &mut *(self.cache_snap_msg.as_mut().unwrap() as *mut RecurrentSnapshot) };
+            let r = if save {
+                self.ctx.stream.memcpy_dtod(&self.conv_state[il], &mut snap.conv[il])
+                    .and_then(|_| self.ctx.stream.memcpy_dtod(&self.ssm_state[il], &mut snap.ssm[il]))
+            } else {
+                self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
+                    .and_then(|_| self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il]))
+            };
+            r.map_err(|e| InfernixError::BackendError(format!("prefix msg snapshot: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// The serving layer's hint for the next prompt: `n` tokens of it are the
+    /// conversation, the rest is the template's generation tail.
+    pub fn set_prompt_boundary(&mut self, n: Option<usize>) {
+        self.prompt_boundary = n;
+    }
+
     // ── Radix prefix cache (SGLang RadixAttention over paged KV) ──────────────
 
     /// A free checkpoint slot: reuse, grow up to the budget, else take the
@@ -9020,6 +9132,36 @@ impl LlamaGpuModel {
     pub fn prefix_cache_clear(&mut self) {
         self.cache_tokens.clear();
         self.cache_prompt_len = 0;
+        self.cache_msg_len = 0;
+    }
+
+    /// Prefill `tokens[start..]` (positions `start..`), stopping once at the
+    /// message boundary to snapshot the recurrent state there (aligned down to
+    /// a 32-token KIVI group, the only place int4 keys can resume). Keeps the
+    /// previous message snapshot only while this prompt still extends it.
+    fn prefill_split(&mut self, tokens: &[u32], start: usize, boundary: Option<usize>) -> Result<()> {
+        let rec = self.has_recurrent_state() && !self.prefix_cache_disabled && self.oe.is_none();
+        // No boundary from the caller: still keep a resume point at the last
+        // KIVI-aligned position, or int4 keys could never resume a prompt whose
+        // length is not a multiple of 32 (the prompt checkpoint is unaligned).
+        let b = boundary.or((self.kivi_res_off > 0).then_some(tokens.len()))
+            .map(|b| if self.kivi_res_off > 0 { b / 32 * 32 } else { b });
+        match b {
+            Some(b) if rec && b > start && b < tokens.len() => {
+                self.prefill_prompt(&tokens[start..b], start)?;
+                self.cache_state_msg(true)?;
+                self.cache_msg_len = b;
+                self.prefill_prompt(&tokens[b..], b)
+            }
+            _ => {
+                if self.cache_msg_len > start
+                    || self.cache_tokens.get(..self.cache_msg_len) != tokens.get(..self.cache_msg_len)
+                {
+                    self.cache_msg_len = 0;
+                }
+                self.prefill_prompt(&tokens[start..], start)
+            }
+        }
     }
 
     /// Prefill `tokens`, reusing whatever prefix is already resident.
@@ -9047,6 +9189,8 @@ impl LlamaGpuModel {
         if self.radix.is_some() && !self.prefix_cache_disabled { return self.radix_prefill(tokens); }
         let mut reuse = 0usize;
         let mut from_prompt_ckpt = false;
+        let mut from_msg_ckpt = false;
+        let boundary = self.prompt_boundary.take();
         // Prefix cache and OpusEdge are alternative KV modes: evicted or
         // ghosted tokens make the cached KV inexact, so OpusEdge never reuses.
         if !self.prefix_cache_disabled && self.oe.is_none() && !self.cache_tokens.is_empty() {
@@ -9070,24 +9214,22 @@ impl LlamaGpuModel {
                 // total miss — measured: 921-token prompt, 48 generated, so the
                 // resident was 968 while the next prompt was 938, and the strict
                 // "lcp == resident length" rule reused nothing at all.
+                // Third: the message boundary (`cache_msg_len`), which an
+                // agent's re-rendered history still reproduces. Take the
+                // longest checkpoint the new prompt covers; a checkpoint past
+                // `cap` or off a KIVI group boundary cannot be resumed.
                 let gen_ckpt = self.cache_tokens.len();
                 let prompt_ckpt = self.cache_prompt_len;
-                if lcp >= gen_ckpt {
-                    gen_ckpt.min(cap)
-                } else if prompt_ckpt > 0 && lcp >= prompt_ckpt {
-                    from_prompt_ckpt = true;
-                    prompt_ckpt.min(cap)
-                } else { 0 }
+                let msg_ckpt = self.cache_msg_len;
+                let kivi = self.kivi_res_off > 0;
+                let ok = |c: usize| c > 0 && c <= lcp && c <= cap && (!kivi || c % 32 == 0);
+                if ok(gen_ckpt) { gen_ckpt }
+                else if ok(prompt_ckpt) { from_prompt_ckpt = true; prompt_ckpt }
+                else if ok(msg_ckpt) { from_msg_ckpt = true; msg_ckpt }
+                else { 0 }
             } else {
                 lcp.min(cap)
             };
-            // `min(cap)` can pull the resume point below its checkpoint, and a
-            // recurrent state is only valid AT the checkpoint. Give up rather
-            // than resume from a state that belongs to a later position.
-            if self.has_recurrent_state() {
-                let ckpt = if from_prompt_ckpt { self.cache_prompt_len } else { self.cache_tokens.len() };
-                if reuse != ckpt { reuse = 0; }
-            }
             // KIVI int4 keys: only whole 32-token groups are reusable (the open
             // group's ring belongs to the previous sequence's last group).
             if self.kivi_res_off > 0 && reuse % 32 != 0 {
@@ -9096,24 +9238,27 @@ impl LlamaGpuModel {
         }
 
         if reuse > 0 {
-            if from_prompt_ckpt { self.cache_state_restore_prompt()?; }
+            if from_msg_ckpt { self.cache_state_msg(false)?; }
+            else if from_prompt_ckpt { self.cache_state_restore_prompt()?; }
             else { self.cache_state_restore()?; }
             self.rollback_to(reuse)?;
             if DEBUG_TOKENS.load(Ordering::Relaxed) {
                 eprintln!("  [PREFIX] reused {reuse}/{} prompt tokens ({} to compute)",
                     tokens.len(), tokens.len() - reuse);
             }
-            self.prefill_prompt(&tokens[reuse..], reuse)?;
+            self.prefill_split(tokens, reuse, boundary)?;
         } else {
             if DEBUG_TOKENS.load(Ordering::Relaxed) && !self.cache_tokens.is_empty() {
-                eprintln!("  [PREFIX] miss — full prefill of {} tokens", tokens.len());
+                let lcp = self.cache_tokens.iter().zip(tokens.iter()).take_while(|(a, b)| a == b).count();
+                eprintln!("  [PREFIX] miss — full prefill of {} tokens (lcp {lcp}, ckpts gen {} prompt {} msg {}, boundary {:?})",
+                    tokens.len(), self.cache_tokens.len(), self.cache_prompt_len, self.cache_msg_len, boundary);
             }
             // Fresh sequence from position 0: rewind pos AND zero recurrent
             // state (conv/ssm). Without this, any earlier generation (warmup,
             // previous request) leaves cumulative SSM state behind and the new
             // sequence starts mid-stream — the falcon-h1 incoherence bug.
             self.rollback_to(0)?;
-            self.prefill_prompt(tokens, 0)?;
+            self.prefill_split(tokens, 0, boundary)?;
         }
         // Resident through the whole prompt now. Take the PROMPT checkpoint here,
         // before any generation runs — this is the resume point that survives a
@@ -13303,7 +13448,8 @@ impl LlamaGpuModel {
             cache.flush_table(&self.ctx)?;
         }
 
-        cache.wait_prefetch(&self.ctx)?;
+        if cache.graph_mode { cache.wait_prefetch(&self.ctx)?; }
+        else { for kx in 0..n_used { let s = cache.slot_host[kx]; cache.slot_ready(&self.ctx, s)?; } }
         // [4] Per-call weight views: real pool buffers + THIS layer's
         // fmt/blocks (pool pitch may be padded past this layer's stride).
         let gview = WtView { buf: &cache.gate.buf, rows: gate.rows, cols: gate.cols,
@@ -13460,13 +13606,17 @@ impl LlamaGpuModel {
         let mut host_exp: Vec<usize> = Vec::with_capacity(n_used);
         let mut host_kx: Vec<usize> = Vec::with_capacity(n_used);
         let mut promote: Vec<(usize, usize)> = Vec::new(); // (kx, expert)
+        let mut later: Vec<usize> = Vec::new();            // admitted, promoted in the background
         for kx in 0..n_used {
             let s = cache.slot_host[kx];
             if s >= 0 { continue; }
             let e = (-s - 1) as usize;
             cache.slot_host[kx] = 0;
-            if admit_mask & (1u64 << kx) != 0 { promote.push((kx, e)); }
-            else { host_exp.push(e); host_kx.push(kx); }
+            if admit_mask & (1u64 << kx) != 0 && !async_promote_enabled() { promote.push((kx, e)); }
+            else {
+                host_exp.push(e); host_kx.push(kx);
+                if admit_mask & (1u64 << kx) != 0 { later.push(e); }
+            }
         }
         let host_w: Vec<f32> = host_kx.iter().map(|&kx| w_h[kx]).collect();
         let xq_stride = (cols / QK_K) * Q8_K_BYTES;
@@ -13489,10 +13639,18 @@ impl LlamaGpuModel {
             };
             cache.slot_host[kx] = slot;
         }
+        for kx in 0..n_used { let s = cache.slot_host[kx]; if s > 0 { cache.slot_ready(&self.ctx, s)?; } }
         self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids).map_err(|e| be("slot h2d", e))?;
         cache.flush_table(&self.ctx)?;
         self.gpu_quantize_q8_1(x, cols)?;
         self.gpu_moe_experts_fused(cache, ffn, cols, hd, down.fmt, n_used, w, hidden)?;
+        for e in later {
+            let key = (key_base, e as u32);
+            if !cache.resident.contains_key(&key) {
+                cache.admitted += 1;
+                cache.promote_async(&self.ctx, key, e, gate, up, down, layer_idx)?;
+            }
+        }
         // Next layer's predicted experts go over PCIe while the host task runs.
         if let Some(h) = cache.next_hint.take() { unsafe { cache.prefetch(&self.ctx, h)?; } }
 
@@ -13653,6 +13811,7 @@ impl LlamaGpuModel {
             self.gpu_moe_experts_fused_cols(cache, m, ffn, cols, hd, down.fmt, n_used,
                 &*norm, &(*mo).w, &slots, hidden)?;
         } else {
+            cache.wait_prefetch(&self.ctx)?;
             for c in 0..m {
                 let (o, o2) = (c * cols, (c + 1) * cols);
                 self.ctx.stream.memcpy_dtod(&(*norm).slice(o..o2), x_col).map_err(|e| be("x cp", e.to_string()))?;
@@ -13879,7 +14038,7 @@ impl LlamaGpuModel {
     fn gpu_moe_experts_fused(&self, cache: &mut GpuExpertCache, n_ff: usize, cols: usize,
                              hidden_dim: usize, down_fmt: FfnFormat, n_used: usize,
                              w: &CudaSlice<f32>, hidden: &mut CudaSlice<f32>) -> Result<()> {
-        cache.wait_prefetch(&self.ctx)?;
+        // callers make slots ready
         let (gs, us, ds) = (cache.g_stride as u64, cache.u_stride as u64, cache.d_stride as u64);
         let c = cache as *mut GpuExpertCache;
         unsafe {
@@ -17161,13 +17320,8 @@ impl LlamaGpuModel {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // PUBLIC API — generate, forward_gpu, set_flags
+    // PUBLIC API — generate, forward_gpu
     // ═══════════════════════════════════════════════════════════
-
-    /// Set engine flags (call before inference to control optimization behavior).
-    pub fn set_flags(&mut self, flags: EngineFlags) {
-        self.flags = flags;
-    }
 
     // ═══════════════════════════════════════════════════════════
     // CUDA GRAPH DECODE — capture decode forward, replay with 1 CPU call
@@ -21220,11 +21374,28 @@ impl LlamaGpuModel {
                 let step = if dense { gemm_w.unwrap_or_else(prefill_width) }
                            else if gpu_tier { prefill_chunk_gpu() } else { PREFILL_SUPER_M };
                 let step = step.min(self.oe_prefill_cap());
+                // `--prefill-verify`: the per-token forward over the same prompt
+                // is the reference; the batched chunker then recomputes it from
+                // a reset state (pos0 == 0 zeroes the recurrent layers in both
+                // paths) and owns the final KV/state, as the fast path would.
+                let verify = pos0 == 0 && std::env::var("INFERNIX_PREFILL_VERIFY").is_ok();
+                let reference = if verify {
+                    for (i, &tok) in tokens.iter().enumerate() {
+                        self.qwen_token = tok;
+                        self.forward(pos0 + i)?;
+                    }
+                    Some(self.ctx.device_to_host(&self.logits_buf).map_err(InfernixError::BackendError)?)
+                } else { None };
                 let mut i = 0usize;
                 while i < tokens.len() {
                     let end = (i + step).min(tokens.len());
                     self.forward_qwen35_prefill_chunk(&tokens[i..end], pos0 + i)?;
                     i = end;
+                }
+                if let Some(r) = reference {
+                    let batched = self.ctx.device_to_host(&self.logits_buf).map_err(InfernixError::BackendError)?;
+                    report_logit_delta(&r, &batched, tokens.len(),
+                                       &format!("qwen35 per-token vs batched (chunk {step})"));
                 }
                 self.mtp_warm_after_prefill(tokens, pos0);
                 return Ok(());

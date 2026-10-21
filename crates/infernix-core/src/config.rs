@@ -17,7 +17,6 @@ pub struct InfernixConfig {
     pub openvino: OpenVinoConfig,
     pub security: SecurityConfig,
     pub observability: ObservabilityConfig,
-    pub experimental: ExperimentalConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,16 +122,6 @@ pub struct ObservabilityConfig {
     pub log_requests: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExperimentalConfig {
-    pub dflash_enabled: bool,
-    pub dflash_mode: String,
-    pub dflash_draft_model: String,
-    pub dflash_draft_steps: usize,
-    pub dflash_accept_thresh: f64,
-    pub dflash_fallback: bool,
-}
-
 impl Default for InfernixConfig {
     fn default() -> Self {
         Self {
@@ -216,14 +205,6 @@ impl Default for InfernixConfig {
                 metrics_enabled: true,
                 tracing_enabled: false,
                 log_requests: true,
-            },
-            experimental: ExperimentalConfig {
-                dflash_enabled: false,
-                dflash_mode: "standard".into(),
-                dflash_draft_model: String::new(),
-                dflash_draft_steps: 5,
-                dflash_accept_thresh: 0.9,
-                dflash_fallback: true,
             },
         }
     }

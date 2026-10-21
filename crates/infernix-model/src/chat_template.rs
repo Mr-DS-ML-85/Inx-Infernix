@@ -61,6 +61,26 @@ impl ChatTemplate {
     /// Render messages to a prompt string. Returns `Err` if the template calls
     /// `raise_exception(...)` or hits an internal limit.
     pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool) -> Result<String, String> {
+        self.render_ext(messages, None, add_generation_prompt)
+    }
+
+    /// Whether the template renders an OpenAI `tools` list itself (Qwen3,
+    /// Qwen3-Coder, Hermes, Llama-3.1, ...). Such a template carries the
+    /// model's TRAINED tool contract, which beats any generic injected one.
+    pub fn handles_tools(&self) -> bool {
+        self.source.contains("tools") && self.source.contains("tool_call")
+    }
+
+    /// Whether the template renders assistant `tool_calls` and `tool`-role
+    /// results natively (so they must not be flattened to plain text).
+    pub fn handles_tool_messages(&self) -> bool {
+        self.source.contains("tool_calls")
+            && (self.source.contains("\"tool\"") || self.source.contains("'tool'"))
+    }
+
+    /// `render` with the request's `tools` in the template context.
+    pub fn render_ext(&self, messages: &[ChatMessage], tools: Option<&[serde_json::Value]>,
+                      add_generation_prompt: bool) -> Result<String, String> {
         let msg_values: Vec<Value> = messages.iter().map(|m| {
             match serde_json::to_value(m) {
                 Ok(j) => jinja::from_json(&j),
@@ -75,6 +95,9 @@ impl ChatTemplate {
         let mut ctx = BTreeMap::new();
         ctx.insert("messages".into(), Value::List(msg_values));
         ctx.insert("add_generation_prompt".into(), Value::Bool(add_generation_prompt));
+        if let Some(t) = tools.filter(|t| !t.is_empty()) {
+            ctx.insert("tools".into(), jinja::from_json(&serde_json::Value::Array(t.to_vec())));
+        }
         ctx.insert("bos_token".into(), Value::Str(self.bos.clone()));
         ctx.insert("eos_token".into(), Value::Str(self.eos.clone()));
         jinja::render_template(&self.source, ctx)
@@ -141,6 +164,56 @@ pub fn inject_tools(
         }
     }
     out
+}
+
+/// Render a chat request whose `tools` (possibly empty) the model may call.
+///
+/// A template that knows tools renders them, the assistant `tool_calls` and the
+/// `tool` results in the model's own trained format (Qwen3-Coder's XML
+/// `<function=..>` calls, Hermes JSON, ...). OpenAI clients send
+/// `tool_calls[].function.arguments` as a JSON STRING, while such templates
+/// iterate it as a mapping, so arguments are decoded first (as vLLM and
+/// llama.cpp do). Anything else — no template, a template without tool
+/// support, or a render error — falls back to the generic contract
+/// (`inject_tools` + flattened tool turns).
+pub fn render_chat(
+    template: Option<&ChatTemplate>,
+    arch: &str,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+    add_generation_prompt: bool,
+) -> String {
+    let has_tool_turns = messages.iter().any(|m| m.tool_calls.is_some() || m.role == "tool");
+    if let Some(t) = template {
+        let native = (tools.is_empty() || t.handles_tools())
+            && (!has_tool_turns || t.handles_tool_messages());
+        if native && (!tools.is_empty() || has_tool_turns) {
+            let msgs: Vec<ChatMessage> = messages.iter().map(decode_tool_call_args).collect();
+            if let Ok(s) = t.render_ext(&msgs, Some(tools), add_generation_prompt) {
+                return s;
+            }
+        }
+    }
+    let msgs = if tools.is_empty() { messages.to_vec() } else { inject_tools(messages, tools) };
+    render_messages(template, arch, &msgs, add_generation_prompt)
+}
+
+/// Copy of `m` with every `tool_calls[].function.arguments` JSON string decoded
+/// to an object; anything that does not parse is left as it was.
+fn decode_tool_call_args(m: &ChatMessage) -> ChatMessage {
+    let mut m = m.clone();
+    if let Some(calls) = m.tool_calls.as_mut() {
+        for c in calls.iter_mut() {
+            if let Some(f) = c.get_mut("function") {
+                let parsed = f.get("arguments").and_then(|a| a.as_str())
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                if let (Some(v), Some(obj)) = (parsed, f.as_object_mut()) {
+                    obj.insert("arguments".into(), v);
+                }
+            }
+        }
+    }
+    m
 }
 
 /// Top-level helper: render via a Jinja [`ChatTemplate`] when available,

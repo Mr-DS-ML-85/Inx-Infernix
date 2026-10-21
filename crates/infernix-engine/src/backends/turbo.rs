@@ -233,6 +233,18 @@ mut on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
     // Tokenize prompt
     let prompt_ids = tokenizer.encode(&request.prompt, true)?;
     let prompt_tokens = prompt_ids.len();
+    // Conversation/generation-tail boundary in TOKENS, trusted only when the
+    // stable text tokenizes to an exact prefix of the full prompt.
+    let boundary = request.prompt_stable_len
+        .filter(|&n| request.prompt.is_char_boundary(n))
+        .and_then(|n| tokenizer.encode(&request.prompt[..n], true).ok())
+        .filter(|p| !p.is_empty() && p.len() < prompt_ids.len() && prompt_ids.starts_with(p))
+        .map(|p| p.len());
+    if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() {
+        eprintln!("  [PREFIX] stable_len {:?} of {} bytes -> boundary {:?} of {} tokens",
+                  request.prompt_stable_len, request.prompt.len(), boundary, prompt_ids.len());
+    }
+    model.set_prompt_boundary(boundary);
     // OpusEdge CAL: the integrity tier follows what the request is.
     model.opusedge_set_prompt(&request.prompt);
 

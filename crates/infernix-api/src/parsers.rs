@@ -247,6 +247,9 @@ pub fn parse_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
 /// SDK gives up. Recovering it here is what makes tool calling work with
 /// anything short of a frontier model.
 fn parse_one_tool_call(body: &str) -> Option<ToolCall> {
+    if body.trim_start().starts_with("<function=") {
+        return parse_xml_tool_call(body);
+    }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
             // `arguments` may arrive as an object (normal) or already a string.
@@ -264,6 +267,56 @@ fn parse_one_tool_call(body: &str) -> Option<ToolCall> {
         }
     }
     salvage_tool_call(body)
+}
+
+/// Qwen3-Coder / Qwen3.5 XML call body (what those models are trained to emit):
+///
+/// ```text
+/// <function=read_file>
+/// <parameter=path>
+/// src/main.rs
+/// </parameter>
+/// </function>
+/// ```
+///
+/// Each parameter value is kept as JSON when it parses as a number, bool,
+/// null, array or object, otherwise as a string — the template renders
+/// non-string arguments with `tojson`, so this round-trips. An unterminated
+/// tail (generation stopped mid-call) keeps what was complete.
+fn parse_xml_tool_call(body: &str) -> Option<ToolCall> {
+    let b = body.trim_start();
+    let name_start = b.find("<function=")? + "<function=".len();
+    let name_end = name_start + b[name_start..].find('>')?;
+    let name = b[name_start..name_end].trim().to_string();
+    if name.is_empty() { return None; }
+    let mut args = serde_json::Map::new();
+    let mut rest = &b[name_end + 1..];
+    while let Some(p) = rest.find("<parameter=") {
+        let k0 = p + "<parameter=".len();
+        let Some(k1) = rest[k0..].find('>').map(|i| k0 + i) else { break };
+        let key = rest[k0..k1].trim().to_string();
+        let vstart = k1 + 1;
+        let (raw, next) = match rest[vstart..].find("</parameter>") {
+            Some(e) => (&rest[vstart..vstart + e], vstart + e + "</parameter>".len()),
+            None => match rest[vstart..].find("</function>") {
+                Some(e) => (&rest[vstart..vstart + e], rest.len()),
+                None => (&rest[vstart..], rest.len()),
+            },
+        };
+        let v = raw.strip_prefix('\n').unwrap_or(raw);
+        let v = v.strip_suffix('\n').unwrap_or(v);
+        let val = match serde_json::from_str::<serde_json::Value>(v.trim()) {
+            Ok(j) if !j.is_string() => j,
+            _ => serde_json::Value::String(v.to_string()),
+        };
+        args.insert(key, val);
+        rest = &rest[next..];
+    }
+    Some(ToolCall {
+        id: new_tool_call_id(),
+        kind: "function".into(),
+        function: FunctionCall { name, arguments: serde_json::Value::Object(args).to_string() },
+    })
 }
 
 /// Best-effort recovery from a tool-call body `serde_json` rejected.
@@ -424,6 +477,13 @@ impl StreamParser {
             tools,
             content_started: false,
         }
+    }
+
+    /// The prompt already opened the thought (the chat template ended it with
+    /// `<think>`), so the reply begins inside the reasoning block and only its
+    /// `</think>` will appear in the generated text.
+    pub fn start_in_reasoning(&mut self) {
+        if matches!(self.phase, Phase::Detect) { self.phase = Phase::Reasoning; }
     }
 
     /// Whether a `<tool_call>` opener has been seen in this turn.
@@ -758,6 +818,19 @@ mod tests {
 
 #[cfg(test)]
 mod reasoning_filter_tests {
+
+    #[test]
+    fn qwen3_coder_xml_tool_call() {
+        let text = "Let me look.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>";
+        let (calls, content) = crate::parsers::parse_tool_calls(text);
+        assert_eq!(content.trim(), "Let me look.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "read_file");
+        let a: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(a["path"], "src/main.rs");
+        assert_eq!(a["limit"], 20);
+    }
+
     use super::{ReasoningFilter, THINK_CLOSE};
 
     fn run(chunks: &[&str]) -> String {
