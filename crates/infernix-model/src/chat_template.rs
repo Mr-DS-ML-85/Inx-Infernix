@@ -100,6 +100,11 @@ impl ChatTemplate {
         }
         ctx.insert("bos_token".into(), Value::Str(self.bos.clone()));
         ctx.insert("eos_token".into(), Value::Str(self.eos.clone()));
+        TEMPLATE_KWARGS.with(|k| {
+            if let Some(serde_json::Value::Object(m)) = k.borrow().as_ref() {
+                for (key, v) in m { ctx.insert(key.clone(), jinja::from_json(v)); }
+            }
+        });
         jinja::render_template(&self.source, ctx)
     }
 }
@@ -164,6 +169,22 @@ pub fn inject_tools(
         }
     }
     out
+}
+
+thread_local! {
+    static TEMPLATE_KWARGS: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with extra template variables in scope for every render on this
+/// thread — the request's `chat_template_kwargs` (vLLM / llama-server), e.g.
+/// `{"enable_thinking": false}` or `{"reasoning_effort": "low"}` for the
+/// Qwen3.x templates. Restored afterwards, so one request never leaks into
+/// the next.
+pub fn with_template_kwargs<R>(kwargs: Option<&serde_json::Value>, f: impl FnOnce() -> R) -> R {
+    let prev = TEMPLATE_KWARGS.with(|k| k.replace(kwargs.cloned()));
+    let r = f();
+    TEMPLATE_KWARGS.with(|k| *k.borrow_mut() = prev);
+    r
 }
 
 /// Render a chat request whose `tools` (possibly empty) the model may call.

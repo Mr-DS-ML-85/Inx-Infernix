@@ -41,6 +41,15 @@ pub fn mtp_requested() -> bool {
         .unwrap_or(false)
 }
 
+/// Context-lookup drafting (`--spec-type ngram-simple`, llama.cpp's name for
+/// prompt lookup): drafts copied from the request's own history, verified in
+/// the same N-column pass as MTP drafts and combined with them.
+pub fn lookup_requested() -> bool {
+    std::env::var("INFERNIX_SPEC_TYPE")
+        .map(|s| s.split(',').any(|t| matches!(t.trim(), "ngram-simple" | "lookup")))
+        .unwrap_or(false)
+}
+
 /// One MTP module's weights (all f32, row-major).
 #[derive(Debug, Clone, Default)]
 pub struct MtpWeights {
@@ -152,10 +161,13 @@ impl MtpWeights {
                 self.num_heads
             )));
         }
-        if n_kv % self.num_heads != 0 {
+        // GQA: K/V hold n_kv / head_dim heads, each shared by a group of query
+        // heads (Qwen3.8-27B: 24 query heads over 4 KV heads of 256).
+        let hd = if self.head_dim == 0 { n_q / self.num_heads } else { self.head_dim };
+        if hd == 0 || n_kv % hd != 0 || self.num_heads % (n_kv / hd).max(1) != 0 {
             return Err(InfernixError::BackendError(format!(
-                "MTP: n_kv_dim={n_kv} not divisible by num_heads={}",
-                self.num_heads
+                "MTP: n_kv_dim={n_kv} is not a whole number of KV heads of {hd} \
+                 dividing num_heads={}", self.num_heads
             )));
         }
         if let Some(r) = &self.routed {
