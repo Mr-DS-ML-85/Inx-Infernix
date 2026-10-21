@@ -13,11 +13,9 @@ use crate::backend::{Backend, TokenStream};
 use crate::backends::CpuBackend;
 #[cfg(feature = "cuda")]
 use crate::backends::TurboBackend;
-use crate::flags::{EngineFlags, FlagOverrides};
 
 pub struct InfernixEngine {
     pub config: InfernixConfig,
-    pub flags: EngineFlags,
     backend: Box<dyn Backend>,
     tokenizer: Option<TokenizerWrapper>,
     backend_name: String,
@@ -37,12 +35,6 @@ pub struct InfernixEngine {
     /// falling back to an arch-specific built-in. Exposed via
     /// `loaded_chat_template()` for the server request handler.
     loaded_chat_template: Option<infernix_model::chat_template::ChatTemplate>,
-    /// CLI/config overrides captured by `apply_flag_overrides`, kept so
-    /// `load_model` can re-apply them after `EngineFlags::auto_detect`
-    /// overwrites `self.flags`. `serve` applies overrides BEFORE loading the
-    /// model (main.rs), so without this the assignment at the auto-detect site
-    /// silently discarded every flag the user passed on the command line.
-    flag_overrides: Option<FlagOverrides>,
 }
 
 impl InfernixEngine {
@@ -65,7 +57,6 @@ impl InfernixEngine {
 
         Self {
             config,
-            flags: EngineFlags::default(),
             backend,
             tokenizer: None,
             backend_name,
@@ -74,7 +65,6 @@ impl InfernixEngine {
             loaded_model_arch: None,
             loaded_model_created: 0,
             loaded_chat_template: None,
-            flag_overrides: None,
         }
     }
 
@@ -83,7 +73,6 @@ impl InfernixEngine {
 
         Self {
             config,
-            flags: EngineFlags::default(),
             backend,
             tokenizer: None,
             backend_name: name,
@@ -92,7 +81,6 @@ impl InfernixEngine {
             loaded_model_arch: None,
             loaded_model_created: 0,
             loaded_chat_template: None,
-            flag_overrides: None,
         }
     }
 
@@ -145,45 +133,8 @@ impl InfernixEngine {
         // Load via backend
         self.backend.load_model(&spec).await?;
 
-        // Auto-detect engine flags from model metadata.
-        // VRAM budget: use config value if set, otherwise assume 8GB for RTX 4060.
-        let vram_mb = if self.config.memory.max_gpu_memory_mb > 0 {
-            self.config.memory.max_gpu_memory_mb
-        } else {
-            8192
-        };
-        self.flags = EngineFlags::auto_detect(&spec, vram_mb);
-        // Re-apply CLI overrides. `serve` calls `apply_flag_overrides` BEFORE
-        // `load_model`, so the assignment above would otherwise discard every
-        // flag the user passed on the command line. Auto-detect first (model +
-        // hardware baseline), then explicit overrides win; `None` fields leave
-        // the detected default alone.
-        if let Some(ref ov) = self.flag_overrides {
-            self.flags.apply_overrides(ov);
-        }
-
-        tracing::info!("Engine flags: {}", self.flags.summary());
-
         tracing::info!("Model loaded via {} backend", self.backend_name);
         Ok(())
-    }
-
-    /// Apply CLI flag overrides after construction.
-    ///
-    /// The overrides are also STASHED, because `serve` applies them before
-    /// `load_model` runs and `load_model` reassigns `self.flags` from
-    /// `EngineFlags::auto_detect`. Re-applying after auto-detect is what makes
-    /// `serve --dflash` etc. actually take effect: auto-detect supplies the
-    /// model/hardware-derived baseline, then the explicit overrides win.
-    pub fn apply_flag_overrides(&mut self, overrides: &FlagOverrides) {
-        self.flag_overrides = Some(overrides.clone());
-        self.flags.apply_overrides(overrides);
-        tracing::info!("Flags after overrides: {}", self.flags.summary());
-    }
-
-    /// Get current engine flags (read-only).
-    pub fn flags(&self) -> &EngineFlags {
-        &self.flags
     }
 
     /// Generate tokens (non-streaming).

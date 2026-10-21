@@ -20,6 +20,7 @@ pub mod multimodal;
 pub mod models;
 pub mod pipeline;
 pub mod llama;
+#[cfg(feature = "cuda")]
 pub mod llama_cuda;
 pub mod gpt2_gpu;
 pub mod arch_registry;
@@ -37,12 +38,10 @@ pub mod grammar;
 pub mod radix_cache;
 pub mod spec_decode;
 pub mod engine;
-pub mod flags;
 
 pub use engine::InfernixEngine;
 pub use backend::Backend;
 pub use backends::CpuBackend;
-pub use flags::{EngineFlags, FlagOverrides};
 pub use mtp::{MtpProposer, MtpWeights, MtpStats};
 pub use distributed::{DistributedCoordinator, DistributedConfig, RdmaManager, CommBackend};
 pub use sampler::{Sampler, SamplingParams};

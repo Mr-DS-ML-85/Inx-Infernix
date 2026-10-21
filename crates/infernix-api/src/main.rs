@@ -499,7 +499,7 @@ engine_tunables!(MtpFlags, "MTP / NextN drafter", {
 });
 
 engine_tunables!(MtpArgs, "MTP / NextN drafter", {
-    "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4). Only useful for a MULTI-LAYER nextn: a single-layer module chained on its own output collapses acceptance to ~35%.";
+    "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4). Each extra draft chains the module on its own post-norm output; measured on Ornith-35B: 0.63-0.79 / 0.71-0.84 / 0.84-0.94 accepted per round at depth 1 / 2 / 3.";
     "spec-draft-n-max" => spec_draft_n_max = "INFERNIX_SPEC_DRAFT_N_MAX" : usize => "Max drafts per n-gram chain verify.";
 });
 #[derive(Args, Clone, Debug, Default)]
@@ -1389,6 +1389,20 @@ async fn main() -> Result<()> {
                 // Empty tokenizer path → backend builds it from GGUF metadata.
                 let t = tok_path.clone().unwrap_or_default();
                 engine.load_model(m, &t).await?;
+                // The model's own chat template (GGUF / --chat-template-file /
+                // --chat-template), resolved exactly as `run` does. Without it
+                // every request fell back to a generic built-in format: the
+                // model never saw its native tool-call contract or thinking
+                // markers.
+                match infernix_model::GgufReader::open(m) {
+                    Ok(gguf) => {
+                        let tmpl = resolve_chat_template(&gguf, &template);
+                        eprintln!("[serve] chat template: {}",
+                                  if tmpl.is_some() { "model's own (Jinja)" } else { "none in GGUF - built-in format" });
+                        engine.set_loaded_chat_template(tmpl);
+                    }
+                    Err(e) => eprintln!("[serve] chat template: GGUF unreadable ({e}) - built-in format"),
+                }
 
                 // Warm up BEFORE listening.
                 //
@@ -3134,12 +3148,6 @@ async fn main() -> Result<()> {
                     }
                 );
                 println!(
-                    "  TurboQuant      : NOT wired  (3-bit KV pending — task #17 P2.3 follow-up)"
-                );
-                println!(
-                    "  MoE Stackable   : NOT wired  (sparse expert KV pending — task #3 T-Batch)"
-                );
-                println!(
                     "  PagedAttention  : {}",
                     if paged_on {
                         "wired  (--paged-kv, block-table indirection)"
@@ -3148,7 +3156,7 @@ async fn main() -> Result<()> {
                     }
                 );
                 println!(
-                    "  FA-3 / WMMA     : NOT wired  (tensor-core attn pending — task #2 T-FA)"
+                    "  Tensor-core attn: prefill (f16 + int8/int4 KV, head_dim <= 256); decode is split-K"
                 );
                 println!("  Spec decode (n2): wired (INFERNIX_SPEC=1; n-gram draft, batched FFN when Q4_K-uniform)");
                 println!(
