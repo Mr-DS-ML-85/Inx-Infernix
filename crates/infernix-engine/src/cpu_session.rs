@@ -45,8 +45,8 @@ impl CpuSession {
     pub fn load(gguf: &GgufReader) -> Result<Self> {
         let n = LlamaModel::gguf_layer_count(gguf);
         let model = LlamaModel::from_gguf_range(gguf, 0, n, true, true, true)?;
-        tracing::info!("CPU backend: {} layers, {:.2} GB of weights in RAM, kernels {:?}",
-                       n, model.weight_bytes() as f64 / 1e9, crate::cpu_moe::cpu_isa());
+        tracing::info!("CPU backend: {} layers, {:.2} GB of weights in RAM, kernels {}",
+                       n, model.weight_bytes() as f64 / 1e9, crate::cpu_moe::cpu_kernels_label());
         Ok(CpuSession { model, history: Vec::new(), prompt_snap: None, boundary: None })
     }
 

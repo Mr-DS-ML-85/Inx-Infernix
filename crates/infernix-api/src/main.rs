@@ -3689,8 +3689,8 @@ fn run_cpu(
     use std::io::{BufRead, Write};
     let t0 = std::time::Instant::now();
     let mut sess = infernix_engine::cpu_session::CpuSession::load(gguf)?;
-    eprintln!("[cpu] {:.2} GB of weights, {:?} kernels, loaded in {:.1}s",
-              sess.model.weight_bytes() as f64 / 1e9, infernix_engine::cpu_moe::cpu_isa(), t0.elapsed().as_secs_f64());
+    eprintln!("[cpu] {:.2} GB of weights, {} kernels, loaded in {:.1}s",
+              sess.model.weight_bytes() as f64 / 1e9, infernix_engine::cpu_moe::cpu_kernels_label(), t0.elapsed().as_secs_f64());
     let sampler = infernix_engine::Sampler::from_params(sampling.to_params());
     let eos = tokenizer.eos_token_ids();
     let max_new = sampling.max_tokens();
@@ -3788,7 +3788,7 @@ fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, outp
     let pp = ids.len() as f64 / pp_s.max(1e-9);
     let tg = n_gen as f64 / tg_s.max(1e-9);
     let gb = sess.model.weight_bytes() as f64 / 1e9;
-    let isa = format!("{:?}", infernix_engine::cpu_moe::cpu_isa());
+    let isa = infernix_engine::cpu_moe::cpu_kernels_label();
     if output == "json" {
         println!("{}", serde_json::json!({"backend": "cpu", "isa": isa, "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             "model": path.display().to_string(), "weights_gb": gb, "load_s": load_s,

@@ -101,6 +101,14 @@ unsafe fn dot_mr_avx2(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
 }
 
 fn dot_mr(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_neon::has_dotprod() {
+            // SAFETY: dotprod presence checked at runtime; rows <= MR == cpu_neon::MR.
+            unsafe { crate::cpu_neon::q8_0_dot_mr(nb, w, rows, out) };
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
