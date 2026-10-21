@@ -78,6 +78,7 @@ fn session(cfg: &WorkerConfig, link: &mut TcpLink) -> Result<()> {
     proto::send_json(link, Kind::Hello, &serde_json::json!({"version": proto::VERSION, "node": cfg.node}))?;
 
     let mut stage: Option<LlamaModel> = None;
+    let mut experts: Option<super::experts::ExpertStore> = None;
     loop {
         let (k, b) = match link.recv() { Ok(x) => x, Err(_) => return Ok(()) };
         match k {
@@ -96,10 +97,14 @@ fn session(cfg: &WorkerConfig, link: &mut TcpLink) -> Result<()> {
                         return Err(InfernixError::BackendError("tensor count differs from the head's model".into()));
                     }
                     eprintln!("[worker] loading layers {}..{} of {}", req.lo, req.hi, path.display());
-                    LlamaModel::from_gguf_range(&gguf, req.lo, req.hi, false, false)
+                    LlamaModel::from_gguf_range(&gguf, req.lo, req.hi, false, false, true)
                 })();
                 match r {
-                    Ok(m) => { stage = Some(m); proto::send_json(link, Kind::Ok, &serde_json::json!({}))?; }
+                    Ok(m) => {
+                        eprintln!("[worker] stage ready: {:.2} GB of weights", m.weight_bytes() as f64 / 1e9);
+                        stage = Some(m);
+                        proto::send_json(link, Kind::Ok, &serde_json::json!({}))?;
+                    }
                     Err(e) => proto::send_json(link, Kind::Err, &serde_json::json!({"error": e.to_string()}))?,
                 }
             }
@@ -115,6 +120,42 @@ fn session(cfg: &WorkerConfig, link: &mut TcpLink) -> Result<()> {
                 }
                 let out = m.run_layers(rows, pos0, n);
                 link.send(Kind::Hidden, &proto::f32_bytes(&out))?;
+            }
+            Kind::LoadExperts => {
+                let req: super::experts::LoadExperts = proto::parse_json(&b)?;
+                let r = (|| -> Result<super::experts::ExpertStore> {
+                    let path = find_model(cfg, &req.model).ok_or_else(|| InfernixError::BackendError(
+                        format!("model '{}' not found on this node (searched {:?})", req.model, cfg.model_dirs)))?;
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if size != req.file_size {
+                        return Err(InfernixError::BackendError(format!(
+                            "{} is {size} bytes here, {} on the head: not the same model file", path.display(), req.file_size)));
+                    }
+                    let gguf = infernix_model::GgufReader::open(&path)?;
+                    if gguf.tensors.len() != req.n_tensors {
+                        return Err(InfernixError::BackendError("tensor count differs from the head's model".into()));
+                    }
+                    let n: usize = req.assignment.iter().map(|(_, e)| e.len()).sum();
+                    eprintln!("[worker] loading {n} experts over {} layers of {}", req.assignment.len(), path.display());
+                    let st = super::experts::ExpertStore::load(&gguf, &req.assignment)?;
+                    eprintln!("[worker] {:.2} GB of experts resident", st.bytes as f64 / 1e9);
+                    Ok(st)
+                })();
+                match r {
+                    Ok(st) => { experts = Some(st); proto::send_json(link, Kind::Ok, &serde_json::json!({}))?; }
+                    Err(e) => proto::send_json(link, Kind::Err, &serde_json::json!({"error": e.to_string()}))?,
+                }
+            }
+            Kind::Experts => {
+                let r = (|| -> Result<Vec<f32>> {
+                    let st = experts.as_ref().ok_or_else(|| InfernixError::BackendError("no experts loaded".into()))?;
+                    let (layer, items, x) = super::experts::parse_experts(&b)?;
+                    st.compute(layer, &x, &items)
+                })();
+                match r {
+                    Ok(out) => link.send(Kind::Hidden, &proto::f32_bytes(&out))?,
+                    Err(e) => proto::send_json(link, Kind::Err, &serde_json::json!({"error": e.to_string()}))?,
+                }
             }
             other => {
                 proto::send_json(link, Kind::Err, &serde_json::json!({"error": format!("unexpected {other:?}")}))?;

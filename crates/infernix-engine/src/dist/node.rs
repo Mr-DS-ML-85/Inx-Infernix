@@ -13,9 +13,25 @@ pub const DISCOVERY_PORT: u16 = 50051;
 pub const WORKER_PORT: u16 = 50052;
 
 /// Bytes of memory this node can offer: `--dist-mem-gb` when given, else the
-/// kernel's MemAvailable (Linux / Android), else 4 GB (macOS / Windows without
-/// an explicit value — std has no portable query).
+/// kernel's MemAvailable (Linux / Android), else 70% of physical RAM (macOS:
+/// `sysctl hw.memsize`; Windows: free physical memory from CIM), else 4 GB.
 pub fn available_mem_bytes(override_gb: Option<f64>) -> u64 {
+    if let Some(g) = override_gb { return (g * 1e9) as u64; }
+    let run = |cmd: &str, args: &[&str]| -> Option<u64> {
+        let o = std::process::Command::new(cmd).args(args).output().ok()?;
+        String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()
+    };
+    if cfg!(target_os = "macos") {
+        if let Some(b) = run("sysctl", &["-n", "hw.memsize"]) { return b / 10 * 7; }
+    }
+    if cfg!(target_os = "windows") {
+        if let Some(kb) = run("powershell", &["-NoProfile", "-Command",
+            "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"]) { return kb * 1024; }
+    }
+    available_mem_bytes_linux(override_gb)
+}
+
+fn available_mem_bytes_linux(override_gb: Option<f64>) -> u64 {
     if let Some(g) = override_gb { return (g * 1e9) as u64; }
     if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
         for line in s.lines() {

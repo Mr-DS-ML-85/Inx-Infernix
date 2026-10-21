@@ -32,13 +32,17 @@ pub enum Kind {
     Ok = 5,
     /// either way: `{"error": "..."}`; the sender keeps the connection open.
     Err = 6,
+    /// head -> worker: `experts::LoadExperts` JSON; reply `Ok` / `Err`.
+    LoadExperts = 7,
+    /// head -> worker: `experts::experts_frame`; reply `Hidden` (the weighted sum).
+    Experts = 8,
 }
 
 impl Kind {
     fn from_u8(b: u8) -> Result<Kind> {
         Ok(match b {
             1 => Kind::Hello, 2 => Kind::Load, 3 => Kind::Forward, 4 => Kind::Hidden,
-            5 => Kind::Ok, 6 => Kind::Err,
+            5 => Kind::Ok, 6 => Kind::Err, 7 => Kind::LoadExperts, 8 => Kind::Experts,
             _ => return Err(InfernixError::BackendError(format!("dist: unknown frame kind {b}"))),
         })
     }

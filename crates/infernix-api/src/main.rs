@@ -362,22 +362,16 @@ struct DistArgs {
     #[arg(long = "discover", help_heading = "Distributed")]
     discover: Option<f64>,
 
-    /// Shared secret every node must present. Required: a worker computes for
-    /// whoever reaches its port.
-    #[arg(long = "dist-token", help_heading = "Distributed")]
-    dist_token: Option<String>,
-
-    /// Memory this node offers to the ring, in GB (default: available RAM on
-    /// Linux/Android, 4 GB elsewhere).
-    #[arg(long = "dist-mem-gb", help_heading = "Distributed")]
-    dist_mem_gb: Option<f64>,
 }
 
 impl DistArgs {
     fn active(&self) -> bool { !self.peers.is_empty() || self.discover.is_some() }
-    /// `--dist-token`, else `INX_DIST_TOKEN` (keeps the secret out of `ps`).
+    /// `--dist-token` / `INX_DIST_TOKEN` (the flag lives in the shared tunables).
     fn token(&self) -> Option<String> {
-        self.dist_token.clone().or_else(|| std::env::var("INX_DIST_TOKEN").ok()).filter(|t| !t.is_empty())
+        std::env::var("INX_DIST_TOKEN").ok().filter(|t| !t.is_empty())
+    }
+    fn mem_gb(&self) -> Option<f64> {
+        std::env::var("INX_DIST_MEM_GB").ok().and_then(|v| v.parse().ok())
     }
 }
 
@@ -504,6 +498,9 @@ engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
 engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM.";
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
+    "expert-peers" => expert_peers = "INX_EXPERT_PEERS" : String => "Expert parallelism over the network: comma-separated `inx worker` addresses that each hold a memory-weighted share of every MoE layer's routed experts. A miss on a remote expert sends its 8 KB activation and gets the weighted result back; the GPU trunk and hot-expert cache are unchanged. Implies --defer-misses. Needs --dist-token.";
+    "dist-token" => dist_token = "INX_DIST_TOKEN" : String => "Shared secret for distributed nodes (--peers, --discover, --expert-peers, inx worker). Prefer the INX_DIST_TOKEN env var to keep it out of `ps`.";
+    "dist-mem-gb" => dist_mem_gb = "INX_DIST_MEM_GB" : f64 => "Memory (GB) this node offers to a distributed ring (default: MemAvailable on Linux/Android, total RAM on macOS/Windows).";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
     "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
     "parallel" => parallel = "INFERNIX_PARALLEL" : usize => "serve: concurrent requests (llama-server -np), 2..8. Each gets its own paged KV slot and all active ones advance together through one batched decode step per token. Needs f16 paged KV (--paged-kv) and the generic layer stack; otherwise serve stays one request at a time.";
@@ -1056,8 +1053,12 @@ enum Commands {
         /// Do not announce this worker on the LAN for `--discover`.
         #[arg(long = "no-announce")]
         no_announce: bool,
-        #[command(flatten)]
-        dist: DistArgs,
+        /// Shared secret the head must present (or INX_DIST_TOKEN).
+        #[arg(long = "dist-token")]
+        dist_token: Option<String>,
+        /// Memory (GB) this worker offers (default: detected).
+        #[arg(long = "dist-mem-gb")]
+        dist_mem_gb: Option<f64>,
     },
 
     /// Pull a model from the registry
@@ -1324,9 +1325,18 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Run { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        _ => {}
+    }
+    match &cli.command {
         Commands::Bench { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         Commands::Perplexity { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         _ => {}
+    }
+    // Remote experts are computed where they live, never promoted into VRAM
+    // from this host: that is Expert Deferral's split, so turn it on.
+    if std::env::var("INX_EXPERT_PEERS").map(|v| !v.is_empty()).unwrap_or(false)
+        && std::env::var("INX_DEFER_MISSES").is_err() {
+        std::env::set_var("INX_DEFER_MISSES", "true");
     }
 
     // Top-level flag propagation.
@@ -1570,9 +1580,9 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Worker { listen, model_dir, no_announce, dist } => {
-            let token = dist.token().ok_or_else(|| anyhow::anyhow!(
-                "inx worker: --dist-token (or INX_DIST_TOKEN) is required"))?;
+        Commands::Worker { listen, model_dir, no_announce, dist_token, dist_mem_gb } => {
+            let token = dist_token.or_else(|| std::env::var("INX_DIST_TOKEN").ok()).filter(|t| !t.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("inx worker: --dist-token (or INX_DIST_TOKEN) is required"))?;
             let host = std::env::var("HOSTNAME").ok()
                 .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
                 .unwrap_or_else(|| "worker".into());
@@ -1581,7 +1591,7 @@ async fn main() -> Result<()> {
             infernix_engine::dist::worker::serve(infernix_engine::dist::worker::WorkerConfig {
                 listen,
                 token,
-                node: infernix_engine::dist::node::local_node(&host, dist.dist_mem_gb),
+                node: infernix_engine::dist::node::local_node(&host, dist_mem_gb),
                 model_dirs: dirs,
                 announce: !no_announce,
             })?;
@@ -1603,6 +1613,17 @@ async fn main() -> Result<()> {
             let model = pick_model("run", model, model_pos)?
                 .ok_or_else(|| anyhow::anyhow!("inx run: no model given (inx run <MODEL> or -m <MODEL>)"))?;
             export_speculative_env(&speculative);
+            // Distributed pipeline: CPU stages everywhere, so no CUDA needed on
+            // the head either (a Mac, a Windows box or a phone can drive the ring).
+            if dist.active() {
+                export_sampling_env(&sampling);
+                let path = resolve_or_pull(&model, load.hf_repo.as_deref(), load.hf_file.as_deref())?;
+                let gguf = infernix_model::GgufReader::open(&path)?;
+                let tokenizer = infernix_model::TokenizerWrapper::load_auto(&gguf, None)?;
+                let chat_tmpl = resolve_chat_template(&gguf, &template);
+                return run_distributed(&path, &gguf, &tokenizer, chat_tmpl.as_ref(), &interactive,
+                                       system.as_deref(), &sampling, &dist);
+            }
             #[cfg(feature = "cuda")]
             {
                 // Propagate every load/runtime/interactive knob BEFORE the
@@ -1668,10 +1689,7 @@ async fn main() -> Result<()> {
 
                 // Resolve the chat template once (Jinja embed / file / inline).
                 let chat_tmpl = resolve_chat_template(&gguf, &template);
-                if dist.active() {
-                    return run_distributed(&path, &gguf, &tokenizer, chat_tmpl.as_ref(), &interactive,
-                                           system.as_deref(), &sampling, &dist);
-                }
+
                 if chat_tmpl.is_some() {
                     eprintln!("  Chat template: embedded Jinja (pure-Rust renderer)");
                 } else {
@@ -3658,7 +3676,7 @@ fn run_distributed(
     } else { prompt };
     let ids = tokenizer.encode(&text, true)?;
 
-    let head = infernix_engine::dist::node::local_node("head", dist.dist_mem_gb);
+    let head = infernix_engine::dist::node::local_node("head", dist.mem_gb());
     let t0 = std::time::Instant::now();
     let mut model = infernix_engine::dist::head::DistModel::build(path, &peers, &token, &head)?;
     eprintln!("[dist] ring ready in {:.1}s", t0.elapsed().as_secs_f64());

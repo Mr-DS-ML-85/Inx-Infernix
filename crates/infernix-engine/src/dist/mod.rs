@@ -17,6 +17,8 @@
 //! Stages run the portable CPU forward (`LlamaModel`), so any OS Rust targets
 //! (Linux, macOS, Windows, Android) can join a ring.
 
+pub mod experts;
+pub mod expert_peers;
 pub mod head;
 pub mod node;
 pub mod proto;

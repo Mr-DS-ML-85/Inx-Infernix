@@ -96,32 +96,35 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
 | Mistral-7B-Instruct-v0.3 | Q4_K_M | 52 | 87% | 1,114 | 1,025 |
 | Qwen3.5-2B (DeltaNet hybrid) | Q4_K_M | 155 | 82% | 3,690 | 3,290 |
 | OLMoE-1B-7B (MoE 8/64) | Q4_K_M | 283 | 92% | 4,190 | 3,815 |
-| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 49 / 52¹ | — | 235 | 430 |
+| Ornith-1.5-35B (MoE 8/256, VRAM expert cache) | Q4_K_M | 45–52² | — | ≈1,800 (7.6K-token prompt)³ | ≈1,500 (30K)³ |
 
 - **Prefill** runs on int8 tensor cores (`mma.m16n8k32`, MMQ-style: Q8_1 activations ×
   int8-unpacked GGUF weights, scales applied per 32 MACs) with FlashAttention-2-shaped
   causal attention. Qwen3.5 runs the DeltaNet recurrence as a batched scan; MoE prefill
   groups (token, expert) pairs per expert into 64-row tiles of one grouped GEMM.
 - **Ornith prefill** streams each layer's routed experts through the VRAM pool once per
-  2048-token chunk, so it is PCIe-bound (~20 GB of experts per chunk on an 8 GB card)
-  and gets faster per token as prompts get longer.
-- **Long prompts (Ornith, `--prefill-chunk 4096`)**: ~7.6K tokens in 4.2 s, ~30K tokens in
-  19.8 s with an f16 KV cache (24.0 s int4 / int8). Prefill attention is one block per
+  prompt chunk (`--prefill-chunk`), so short prompts are PCIe-bound (~20 GB of experts per
+  chunk on an 8 GB card) and long prompts get faster per token.
+- ³ **Long prompts (Ornith, `--prefill-chunk 4096`)**: ~7.6K tokens in 4.2 s, ~30K tokens in
+  19.8 s with an f16 KV cache (24.0 s int4 / int8; token counts estimated from the text
+  size). Prefill attention is one block per
   head with a two-stage `cp.async` K/V pipeline and `ldmatrix` V fragments; quantized
   caches are dequantized into the same f16 shared tiles in the kernel. The DeltaNet
   layers prefill in 16-token chunks on 3xTF32 tensor cores (WY form of the delta rule).
 - **Correctness**: Llama-3.2-1B and TinyStories match an independent numpy reference
   token for token (`scripts/llama_numpy_ref.py`); batched-vs-per-token prefill logits
   stay inside the kernel noise floor (`INFERNIX_PREFILL_VERIFY=1`).
-- **Ornith on 8 GB** decode is bound by expert-cache misses. Two mechanisms attack
-  them (measured as the mean over 4 chat prompts × 200 generated tokens, since the
-  synthetic `inx bench` decode is a degenerate repeat loop whose hit rate swings with
-  any numeric change):
+- ² **Ornith on 8 GB** decode is bound by expert-cache misses: about 20% of the experts fit
+  in VRAM and 13–18% of lookups miss. Measured on a coding prompt, 512 tokens: 35.8 tok/s
+  at `-c 262000` int4 with the plain cache, 43.7 with `--defer-misses`, 51.0 with
+  `--defer-misses --expert-q4k` at `-c 131072`. The mechanisms (earlier numbers are the
+  mean over 4 chat prompts × 200 tokens; the synthetic `inx bench` decode is a degenerate
+  repeat loop whose hit rate swings with any numeric change):
   - *Next-layer prefetch* (always on, bit-exact): the next layer's router applied to
     this layer's FFN input predicts its top-8 with 81% overlap; up to 2 predicted
     experts per layer are staged through a pinned ring and DMA'd on a background
     thread while the current layer computes. Hit rate 77% → 87%, 45.1 → ~49 tok/s.
-  - ¹ *Shared CPU/GPU experts* (`--defer-misses`): misses the admission filter does
+  - *Shared CPU/GPU experts* (`--defer-misses`): misses the admission filter does
     not want in VRAM are computed on the host from RAM while the GPU runs the
     resident experts; admitted ones are promoted over PCIe at the same time.
     ~52 tok/s. Host experts use Q8_K activations, so output is close to but not
@@ -133,10 +136,11 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
     PCIe 4.0 x8 it reaches 18 tok/s against 45 for `--defer-misses`; it is for PCIe 5 /
     x16 hosts. It runs without a decode CUDA graph: a captured graph produced corrupt
     tokens after long prefills.
-  - *MTP* (`--spec-type draft-mtp`) is correct (75% acceptance) but does not pay on
-    this card: two verified tokens route to ~2× the distinct experts, so a verify
-    costs ~1.9× a decode step; the adaptive gate pauses it. It pays where the
-    experts fit in VRAM.
+  - *MTP* (`--spec-type draft-mtp`, `--mtp-shared`) is correct (0.8–0.94 accepted per
+    round) but does not pay on this card: two verified tokens route to ~2× the distinct
+    experts, so a verify costs ~1.9× a decode step; the adaptive gate pauses it. It pays
+    where the experts fit in VRAM. The drafter's own expert pool (`--mtp-expert-mb`) is
+    reserved before the trunk pool is sized.
 
 ## 🎯 Goals
 
@@ -190,34 +194,85 @@ curl -fsS http://127.0.0.1:8080/v1/models | jq
 ./target/release/inx perplexity model.gguf -f text.txt -c 2048 --kv-type k8v4
 ```
 
-## 🌐 Distributed inference (pipeline parallel, any OS)
+## 🤖 Serving for agents (OpenAI-compatible)
 
-A ring of machines splits the layer stack, exo-style: each node runs a contiguous
-block of layers proportional to the memory it offers, and only one hidden-state row
-per token crosses each hop (3.5 KB on a 0.5B model, 8 KB at 2048-dim).
+`inx serve` is meant to sit behind coding agents (opencode, Cline, Claude-Code-style
+harnesses) as well as chat clients:
+
+- **Chat templates** are the model's own Jinja, rendered in Rust. `tojson` matches HF /
+  Python byte for byte (insertion-ordered keys, `", "` / `": "`), so tool schemas reach
+  the model in the layout it was trained on.
+- **Tokenizers** use llama.cpp's full `tokenizer.ggml.pre` → split-regex table; an unknown
+  name is a loud warning, never a silent GPT-2 fallback. (Qwen3.5 / Ornith declare
+  `qwen35`; the fallback once split `list_dir` into `list`,`_`,`dir`, and the model wrote
+  tool names like `list_Dir`.)
+- **Tool calls**: Hermes `<tool_call>{json}` and Qwen3-Coder XML (`<function=..>
+  <parameter=..>`), streamed as OpenAI `tool_calls`, parallel calls included;
+  `reasoning_content` is split from `content`.
+- **Prefix cache**: each turn reuses the previous turn's KV and recurrent state (message
+  checkpoints for hybrid models). `usage.prompt_tokens_details.cached_tokens` reports the
+  reuse; `stream_options.include_usage` adds a usage chunk to streams.
+- `max_completion_tokens` and `max_tokens` are both accepted.
+- `INFERNIX_DEBUG_PROMPT=<file>` appends every rendered prompt to a file.
+
+Measured with an opencode-shaped harness (8K tokens of tool definitions, real file tools):
+8 steps with 0 malformed calls and 90–98% of each turn's prompt from the cache (first token
+in 0.5–3.5 s instead of ~38 s); a fact from the system prompt recalled at 35K and 70K
+tokens.
+
+## 🌐 Distributed inference (any OS: Linux, macOS, Windows, Android)
+
+Two ways to pool machines, both driven by `inx worker` nodes that keep their own copy of
+the GGUF and a shared `--dist-token` (or `INX_DIST_TOKEN`):
 
 ```bash
-# on every other device (Linux / macOS / Windows / Android): its own copy of the GGUF
-inx worker --dist-token SECRET                  # listens on 0.0.0.0:50052, announces on the LAN
+# every other device
+inx worker --dist-token SECRET            # 0.0.0.0:50052, announces itself on the LAN
+```
 
-# on the head
-inx run model.gguf -p "..." --peers 192.168.1.20:50052,192.168.1.21:50052 --dist-token SECRET
+**1. MoE across machines — expert parallelism (`--expert-peers`).** For models like
+Ornith-35B, or a MoE larger than the head's RAM: the CUDA head keeps the trunk
+(attention, DeltaNet, router, shared experts) and its VRAM hot-expert cache with every
+usual flag; each worker holds a memory-weighted share of every MoE layer's routed experts,
+still quantized. A miss on a remote expert sends the 8 KB activation and gets the 8 KB
+weighted result back, while the head computes its own misses (Expert Deferral, implied).
+
+```bash
+inx serve Ornith-1.5-35B-Q4_K_M.gguf --gpu-expert --kv-type int4 -c 131072 \
+    --expert-peers 192.168.1.20:50052,192.168.1.21:50052 --dist-token SECRET
+```
+
+Measured on one machine (head + a local worker holding experts 128..255 of every layer,
+9.75 GB): 13.8 tok/s against 13.3 single-node with the same flags, and the same reasoning
+for the first ~70 greedy tokens before a summation-order difference flips a near-tie. Over
+a real network each MoE layer adds one round trip per token for layers whose misses land
+remotely, so wired Ethernet matters. Prefill still reads every expert through the head's
+memory map.
+
+**2. Dense models — pipeline parallelism (`inx run --peers` / `--discover`).** exo-style:
+the layer stack is split across the ring in proportion to each node's memory; one hidden
+row per token crosses each hop.
+
+```bash
+inx run model.gguf -p "..." --peers 192.168.1.20:50052 --dist-token SECRET
 inx run model.gguf -p "..." --discover 3 --dist-token SECRET   # find workers by UDP broadcast
 ```
 
-- **From exo**: LAN discovery without a coordinator; ring memory-weighted partitioning
-  (`--dist-mem-gb` sets what a node offers; Linux/Android read MemAvailable).
-- **From llama.cpp RPC**: a plain TCP worker per device. Unlike `rpc-server`, a worker
-  holds its layers *and* its KV cache, so a token is one round trip per stage, not per
-  op. A shared `--dist-token` is mandatory, and a worker refuses a model file whose size
-  or tensor count differs from the head's.
-- **RDMA**: the transport is a trait (`dist::proto::Link`); workers report RDMA devices
-  (InfiniBand / RoCE / soft-RoCE `rxe`). Activations use TCP with Nagle off until a verbs
-  transport lands; per-token pipeline traffic is latency-bound, which is where RDMA pays.
-- **Status**: stages run the portable CPU forward (f32 weights, Llama / Qwen2-style
-  dense models); `inx run` only. Verified on Qwen2.5-0.5B: a 3-node ring (8/8/8 layers)
-  and a 2-node ring (12/12) give token-identical greedy output. GPU stages, quantized CPU
-  weights, `serve` and worker reconnection are next.
+Stages keep their weights in GGUF block form (Q4_K / Q6_K / ... with Q8_K activations,
+f32 only where a row is not a multiple of 256), so a 0.5B stage is 0.36 GB. Qwen2.5-0.5B:
+3-node (8/8/8 layers) and 2-node rings give identical greedy output, 11 tok/s on one host.
+A worker that drops is reconnected (with backoff) and the history re-prefilled.
+
+**Design notes.** From exo: coordinator-free LAN discovery and memory-weighted
+partitioning (`--dist-mem-gb`; MemAvailable on Linux/Android, `sysctl` on macOS, CIM on
+Windows). From llama.cpp RPC: a plain TCP worker per device — but stateful (its layers or
+experts stay resident), so a token is one round trip per stage/layer, not per op; plus an
+authenticated handshake and a model-fingerprint check, which upstream RPC lacks. RDMA: the
+transport is a trait (`dist::proto::Link`) and workers report InfiniBand / RoCE / soft-RoCE
+devices; activations use TCP with Nagle off until a verbs transport lands.
+
+**Not yet**: `inx serve` driving the dense pipeline ring (expert peers work in `serve`),
+GPU pipeline stages, an RDMA transport, NEON kernels for ARM workers (scalar fallback today).
 
 ## 🏗️ Architecture
 
@@ -225,7 +280,8 @@ inx run model.gguf -p "..." --discover 3 --dist-token SECRET   # find workers by
 infernix-core      ←  shared types + error
 infernix-tensor    ←  CUDA wrapper + 30+ custom NVRTC kernels
 infernix-model     ←  GGUF reader, SPM/BPE tokenizers, HF downloader
-infernix-engine    ←  forward(), KV cache, MoE, Mamba2, ArchVariant
+infernix-engine    ←  forward(), KV cache, MoE + expert cache, Mamba2, DeltaNet, ArchVariant,
+                      OpusEdge, dist/ (workers, pipeline + expert parallelism)
 infernix-api       ←  CLI + OpenAI-compatible REST server
 infernix-py        ←  optional Python bindings (feature-gated)
 ```
@@ -369,15 +425,16 @@ Each row is a port from upstream into this repo:
 | `ggml/src/ggml-quants.c` `dequantize_row_*` (all 25 weight types) | `tensor/src/ggml_quant.rs` (CPU) + `gq_deq32` (CUDA) | ✅ checked vs gguf-py |
 | `ggml/src/ggml-cuda/vecdotq.cuh` `get_int_b2` (unaligned int read) | `tensor/src/cuda.rs` inline `get_int_b2` | ✅ |
 | `src/llama-vocab.cpp` `llm_tokenizer_spm` + session | `model/src/tokenizer.rs` `SpmTokenizer` | ✅ ported |
-| `src/llama-vocab.cpp` pre-tokenizer regex table | `model/src/tokenizer.rs` `pretokenizer_regex` | ✅ |
+| `src/llama-vocab.cpp` pre-tokenizer name → regex table (all families) | `model/src/tokenizer.rs` `pretokenizer_regexes` | ✅ |
 | `src/models/falcon-h1.cpp` | wired in `forward()` | ✅ |
 | `src/models/mamba-base.cpp` (mamba2 build) | wired in `forward()` | ✅ |
 | `src/models/qwen3.cpp` per-head Q/K norm | `arch_variant.qk_norm_per_head` + `gpu_rms_norm_per_head` | ✅ wired |
-| `src/models/gemma2.cpp` (sandwich norm + softcap + ISWA) | `arch_variant` flags set, **wiring in forward() pending** | 🟡 |
+| `src/models/gemma2.cpp` (sandwich norm + softcap + ISWA) | `arch_variant` flags, wired in `forward()` | ✅ |
 | `src/models/phi3.cpp` longrope | `arch_variant.rope_long_factors` set, **wiring pending** | 🟡 |
-| `src/models/qwen35moe.cpp` (gated DeltaNet) | clean Phase-9 reject | ⏳ |
+| `src/models/qwen35moe.cpp` (gated DeltaNet + MoE) | `engine/src/llama_cuda.rs` qwen35 path (Ornith) | ✅ |
+| `ggml/src/ggml-cuda/gated-delta-net-mma.cu` (chunked DeltaNet, algorithm) | `cuda.rs` `gdn_chunk_tf32_qwen35` (16-token chunks, 3xTF32) | ✅ |
 | `src/models/deepseek2.cpp` (MLA) | clean Phase-9 reject | ⏳ |
-| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` (FA-3 + WMMA) | bigrows persistent FA decode | 🟡 partial |
+| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` (2-stage cp.async, ldmatrix) | `cuda.rs` `prefill_fa2_f16_*` / `prefill_fa2_q_*` (prefill) | ✅ prefill; decode 🟡 |
 | `common/sampling.cpp` (top-k/p, min-p, repeat, typical) | `api/src/main.rs` `SamplingArgs` | ✅ basics |
 | `common/grammar.cpp` (GBNF) | — | ⏳ |
 | `common/arg.cpp` (409 CLI flags) | CLI clap structs (~30 of 409 flags) | 🟡 |
@@ -409,6 +466,10 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 | `gemv_bigrows_256_*` | Many-rows-per-warp persistent GEMV | ~30% peak (fallback) |
 | `lm_head_persistent` | LM head specialized | 70-88% peak |
 | `flash_attn_decode_pos_f32` | Flash-attn decode (graph-compatible) | — |
+| `prefill_fa2_f16_d{128,256}` / `prefill_fa2_q_d{128,256}` | Prefill attention: one block per head, cp.async K/V pipeline, `ldmatrix.trans` V; int4 / k8v4 / int8 dequantized in-kernel | — |
+| `gdn_chunk_tf32_qwen35` | DeltaNet prefill, 16-token chunks on 3xTF32 MMA | — |
+| `moe_gate_up_silu_q4k_ids` / `moe_down_q{4,6}k_ids` | All routed experts of a layer per launch | — |
+| `moe_resolve_ptrs` + `*_ptrs` | Zero-copy experts (VRAM slot or mapped host slab per expert) | — |
 | `flash_attn_decode_q4kv` / `_k8v4` | int4 KIVI / k8v4 decode, warp per position | k8v4 ≈ DRAM-bound |
 | `attn_split_combine_{q,f16}` | Merge split-K decode slices (undoes V rotation) | — |
 | `gemv_dq8_f32_<fmt>` / `gemv_dq8_id_f32_<fmt>` | dp4a GEMV for every other GGML type (dense / MoE) | — |
@@ -440,6 +501,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] KV cache int8 / k8v4 / int4 (`--kv-type`, `-ctk/-ctv`), rotated int4
 - [x] PagedAttention block table (`--paged-kv`), radix prefix cache (`--radix-cache`)
 - [x] OpusEdge KV eviction with int4 ghost tier (`--kv-cache opusedge`)
+- [x] Tensor-core prefill attention for f16 / int8 / k8v4 / int4 caches
 - [ ] FA-3 / WMMA tensor-core attention decode
 
 ### Phase 4 — Arch coverage (ONGOING)
@@ -452,11 +514,12 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 
 ### Phase 5 — Beyond 800 tok/s
 - [ ] EAGLE-3 speculative
-- [ ] MTP (DeepSeek-V3 multi-token prediction)
+- [x] MTP (NextN drafter, `--spec-type draft-mtp` / `--mtp-shared`) — correct; gated off where it does not pay
 - [ ] Continuous batching + chunked prefill
 - [ ] Multi-GPU tensor parallel
-- [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — CPU stages
-- [ ] GPU stages, RDMA verbs transport, distributed `serve`
+- [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — quantized CPU stages, reconnect
+- [x] MoE expert parallelism over the network (`--expert-peers`) with the GPU expert cache
+- [ ] GPU pipeline stages, RDMA verbs transport, `serve` on the dense pipeline ring, NEON workers
 
 ## 🤝 Design Rules
 
@@ -472,8 +535,11 @@ MIT — see [LICENSE](LICENSE).
 
 ## 🙏 Built On
 
-This is a Rust port of:
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) — kernel patterns, mmvq template, GGUF
+Algorithms are ported, not code copied. References:
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — kernel patterns, mmvq template, GGUF, tokenizer tables, RPC
+- [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) — the chunked (WY) delta-rule algorithm
+- [exo](https://github.com/exo-explore/exo) — LAN discovery and memory-weighted ring partitioning
+- Strata — verify-window graph with a doorbell, streamed MoE prefill ring
 - [vLLM](https://github.com/vllm-project/vllm) — PagedAttention, continuous batching
 - [cudarc](https://github.com/coreylowman/cudarc) — pure-Rust CUDA driver bindings
 - [tokenizers](https://github.com/huggingface/tokenizers) — sidecar `tokenizer.json` BPE

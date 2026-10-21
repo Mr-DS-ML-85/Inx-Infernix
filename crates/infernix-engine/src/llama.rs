@@ -7,14 +7,65 @@
 use infernix_core::{ModelSpec, Result};
 use infernix_model::GgufReader;
 use infernix_tensor::ops;
+use infernix_tensor::cpu::CpuStorage;
+
+use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
+
+/// A weight matrix `[n out rows x k in cols]` (GGUF order): dequantized f32,
+/// or kept in its GGUF block format and multiplied against Q8_K activations by
+/// the host MoE kernels. Distributed stages keep the quantized form, so a
+/// phone holds a Q4_K layer in ~1/7 of the f32 memory.
+enum Mat {
+    F32(Vec<f32>),
+    Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: Vec<u8> },
+}
+
+impl Mat {
+    /// `a [m x k] @ Wᵀ` -> `[m x n]`.
+    fn mm(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
+        match self {
+            Mat::F32(w) => ops::matmul_transb(a, w, m, k, n),
+            Mat::Q { fmt, rows, cols, data } => {
+                debug_assert!(*cols == k && *rows == n);
+                let mut out = vec![0f32; m * n];
+                let mut xq = vec![0u8; (cols / QK_K) * Q8_K_BYTES];
+                for i in 0..m {
+                    cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], &mut xq);
+                    cpu_moe::cpu_gemv(*fmt, data, &xq, *cols, *rows, &mut out[i * n..(i + 1) * n]);
+                }
+                CpuStorage::from_vec(out)
+            }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } => data.len() }
+    }
+}
+
+/// Load `name` quantized when asked and the format/shape allow it (2D,
+/// columns a multiple of 256, a block format the CPU kernels decode), else f32.
+fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
+    if quant {
+        if let Some(info) = gguf.tensors.get(name) {
+            if info.shape.len() == 2 && info.shape[0] % QK_K == 0 {
+                if let Some(fmt) = crate::dist::experts::cpu_fmt(info.dtype) {
+                    let data = gguf.tensor_bytes(name)?.to_vec();
+                    return Ok(Mat::Q { fmt, rows: info.shape[1], cols: info.shape[0], data });
+                }
+            }
+        }
+    }
+    Ok(Mat::F32(gguf.load_tensor_f32(name)?))
+}
 
 /// A single transformer layer's weights.
 struct LayerWeights {
     // Attention
-    q_proj: Vec<f32>,      // (hidden, hidden)
-    k_proj: Vec<f32>,      // (hidden, num_kv_heads * head_dim)
-    v_proj: Vec<f32>,
-    o_proj: Vec<f32>,      // (hidden, hidden)
+    q_proj: Mat,      // (hidden, hidden)
+    k_proj: Mat,      // (hidden, num_kv_heads * head_dim)
+    v_proj: Mat,
+    o_proj: Mat,      // (hidden, hidden)
     attn_norm: Vec<f32>,   // (hidden,)
     // Optional Qwen2-style biases (None for Llama/Mistral).
     q_bias: Option<Vec<f32>>,
@@ -22,9 +73,9 @@ struct LayerWeights {
     v_bias: Option<Vec<f32>>,
 
     // FFN
-    gate_proj: Vec<f32>,   // (hidden, intermediate)
-    up_proj: Vec<f32>,
-    down_proj: Vec<f32>,   // (intermediate, hidden)
+    gate_proj: Mat,   // (hidden, intermediate)
+    up_proj: Mat,
+    down_proj: Mat,   // (intermediate, hidden)
     ffn_norm: Vec<f32>,    // (hidden,)
 }
 
@@ -38,7 +89,7 @@ struct KvLayerCache {
 pub struct LlamaModel {
     // Embedding / output
     embed_tokens: Vec<f32>,     // (vocab_size, hidden)
-    lm_head: Vec<f32>,          // (vocab_size, hidden) — often tied to embed
+    lm_head: Mat,               // (vocab_size, hidden) — often tied to embed
     norm: Vec<f32>,             // (hidden,)
 
     layers: Vec<LayerWeights>,
@@ -54,9 +105,18 @@ pub struct LlamaModel {
 }
 
 impl LlamaModel {
+    /// Bytes of weights this model (or stage) holds.
+    pub fn weight_bytes(&self) -> usize {
+        self.embed_tokens.len() * 4 + self.norm.len() * 4 + self.lm_head.bytes()
+            + self.layers.iter().map(|l| l.q_proj.bytes() + l.k_proj.bytes() + l.v_proj.bytes()
+                + l.o_proj.bytes() + l.gate_proj.bytes() + l.up_proj.bytes() + l.down_proj.bytes()).sum::<usize>()
+    }
+}
+
+impl LlamaModel {
     /// Load a Llama model from a GGUF file.
     pub fn from_gguf(gguf: &GgufReader) -> Result<Self> {
-        Self::from_gguf_range(gguf, 0, usize::MAX, true, true)
+        Self::from_gguf_range(gguf, 0, usize::MAX, true, true, false)
     }
 
     /// Number of transformer blocks in a GGUF, without loading anything.
@@ -71,8 +131,9 @@ impl LlamaModel {
     /// embedding when `with_embed` and the final norm + LM head when
     /// `with_head`. A distributed pipeline stage keeps just its own share of
     /// the weights in memory.
+    /// `quant` keeps the projections in their GGUF block format (see `Mat`).
     pub fn from_gguf_range(gguf: &GgufReader, lo: usize, hi: usize,
-                           with_embed: bool, with_head: bool) -> Result<Self> {
+                           with_embed: bool, with_head: bool, quant: bool) -> Result<Self> {
         let arch = gguf.architecture();
 
         // Read model dimensions from metadata
@@ -114,12 +175,13 @@ impl LlamaModel {
         } else { Vec::new() };
 
         // Load lm_head (may be tied to embedding)
-        let lm_head = if !with_head { Vec::new() } else {
-            match gguf.load_tensor_f32(&format!("{arch}.output.weight"))
-                .or_else(|_| gguf.load_tensor_f32("output.weight")) {
-                Ok(w) => w,
-                Err(_) if with_embed => embed_tokens.clone(),
-                Err(_) => load_embed()?,
+        let lm_head = if !with_head { Mat::F32(Vec::new()) } else {
+            let head_name = [format!("{arch}.output.weight"), "output.weight".to_string()]
+                .into_iter().find(|n| gguf.tensor_exists(n));
+            match head_name {
+                Some(n) => load_mat(gguf, &n, quant)?,
+                None if with_embed => Mat::F32(embed_tokens.clone()),
+                None => Mat::F32(load_embed()?),
             }
         };
 
@@ -140,15 +202,15 @@ impl LlamaModel {
         for i in lo..hi {
             let prefix = format!("{layer_prefix}.{i}");
 
-            let q_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_q.weight"))?;
-            let k_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_k.weight"))?;
-            let v_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_v.weight"))?;
-            let o_proj = gguf.load_tensor_f32(&format!("{prefix}.attn_output.weight"))?;
+            let q_proj = load_mat(gguf, &format!("{prefix}.attn_q.weight"), quant)?;
+            let k_proj = load_mat(gguf, &format!("{prefix}.attn_k.weight"), quant)?;
+            let v_proj = load_mat(gguf, &format!("{prefix}.attn_v.weight"), quant)?;
+            let o_proj = load_mat(gguf, &format!("{prefix}.attn_output.weight"), quant)?;
             let attn_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_norm.weight"))?;
 
-            let gate_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_gate.weight"))?;
-            let up_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_up.weight"))?;
-            let down_proj = gguf.load_tensor_f32(&format!("{prefix}.ffn_down.weight"))?;
+            let gate_proj = load_mat(gguf, &format!("{prefix}.ffn_gate.weight"), quant)?;
+            let up_proj = load_mat(gguf, &format!("{prefix}.ffn_up.weight"), quant)?;
+            let down_proj = load_mat(gguf, &format!("{prefix}.ffn_down.weight"), quant)?;
             let ffn_norm = gguf.load_tensor_f32(&format!("{prefix}.ffn_norm.weight"))?;
 
             let q_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_q.bias")).ok();
@@ -252,9 +314,9 @@ impl LlamaModel {
             // Q, K, V projections
             // GGUF weights are stored as [out_features, in_features], need transposed matmul
             // C = A @ B^T where B is [out, in], so we do matmul_transb
-            let q = ops::matmul_transb(normed, &layer.q_proj, seq_len, hidden, hidden);
-            let k = ops::matmul_transb(normed, &layer.k_proj, seq_len, hidden, num_kv_heads * head_dim);
-            let v = ops::matmul_transb(normed, &layer.v_proj, seq_len, hidden, num_kv_heads * head_dim);
+            let q = layer.q_proj.mm(normed, seq_len, hidden, hidden);
+            let k = layer.k_proj.mm(normed, seq_len, hidden, num_kv_heads * head_dim);
+            let v = layer.v_proj.mm(normed, seq_len, hidden, num_kv_heads * head_dim);
 
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
@@ -315,7 +377,7 @@ impl LlamaModel {
             cap(&format!("layer{}.attn_out", _li), attn_out.as_slice(), hidden);
 
             // Output projection (GGUF weights are [out, in])
-            let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
+            let attn_proj = layer.o_proj.mm(attn_out.as_slice(), seq_len, hidden, hidden);
             stat!("o_proj", attn_proj.as_slice());
             cap(&format!("layer{}.o_proj", _li), attn_proj.as_slice(), hidden);
 
@@ -330,8 +392,8 @@ impl LlamaModel {
             cap(&format!("layer{}.ffn_norm", _li), normed2, hidden);
 
             // FFN: SiLU gated (GGUF weights are [out, in])
-            let gate = ops::matmul_transb(normed2, &layer.gate_proj, seq_len, hidden, self.spec.intermediate_size);
-            let up = ops::matmul_transb(normed2, &layer.up_proj, seq_len, hidden, self.spec.intermediate_size);
+            let gate = layer.gate_proj.mm(normed2, seq_len, hidden, self.spec.intermediate_size);
+            let up = layer.up_proj.mm(normed2, seq_len, hidden, self.spec.intermediate_size);
             let silu_gate = ops::silu(gate.as_slice());
             let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
             stat!("gate", gate.as_slice());
@@ -346,7 +408,7 @@ impl LlamaModel {
                 let (mi, mv) = g.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|(i, v)| (i, *v)).unwrap_or((0, 0.0));
                 eprintln!("  [CPU-TRACE] down_in argmax_col={} val={:.2}", mi, mv);
             }
-            let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
+            let ffn_out = layer.down_proj.mm(gated.as_slice(), seq_len, self.spec.intermediate_size, hidden);
             stat!("ffn_norm", normed2);
             stat!("ffn_out", ffn_out.as_slice());
             cap(&format!("layer{}.down_proj", _li), ffn_out.as_slice(), hidden);
@@ -370,7 +432,7 @@ impl LlamaModel {
 
         // Get logits for the last token only (GGUF lm_head is [vocab, hidden])
         let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
-        let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
+        let logits = self.lm_head.mm(last_hidden, 1, hidden, self.spec.vocab_size);
 
         if crate::mitm::enabled() { crate::mitm::capture("logits", logits.as_slice()); }
         logits.as_slice().to_vec()
@@ -425,9 +487,9 @@ impl LlamaModel {
             let normed = normed.as_slice();
 
             // Q, K, V projections (only for new tokens)
-            let q = ops::matmul_transb(normed, &layer.q_proj, seq_len, hidden, hidden);
-            let k = ops::matmul_transb(normed, &layer.k_proj, seq_len, hidden, kv_dim);
-            let v = ops::matmul_transb(normed, &layer.v_proj, seq_len, hidden, kv_dim);
+            let q = layer.q_proj.mm(normed, seq_len, hidden, hidden);
+            let k = layer.k_proj.mm(normed, seq_len, hidden, kv_dim);
+            let v = layer.v_proj.mm(normed, seq_len, hidden, kv_dim);
 
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
@@ -464,7 +526,7 @@ impl LlamaModel {
             );
 
             // Output projection
-            let attn_proj = ops::matmul_transb(attn_out.as_slice(), &layer.o_proj, seq_len, hidden, hidden);
+            let attn_proj = layer.o_proj.mm(attn_out.as_slice(), seq_len, hidden, hidden);
 
             // Residual connection
             let h_attn = ops::add(&h, attn_proj.as_slice());
@@ -475,11 +537,11 @@ impl LlamaModel {
             let normed2 = normed2.as_slice();
 
             // FFN: SiLU gated
-            let gate = ops::matmul_transb(normed2, &layer.gate_proj, seq_len, hidden, self.spec.intermediate_size);
-            let up = ops::matmul_transb(normed2, &layer.up_proj, seq_len, hidden, self.spec.intermediate_size);
+            let gate = layer.gate_proj.mm(normed2, seq_len, hidden, self.spec.intermediate_size);
+            let up = layer.up_proj.mm(normed2, seq_len, hidden, self.spec.intermediate_size);
             let silu_gate = ops::silu(gate.as_slice());
             let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
-            let ffn_out = ops::matmul_transb(gated.as_slice(), &layer.down_proj, seq_len, self.spec.intermediate_size, hidden);
+            let ffn_out = layer.down_proj.mm(gated.as_slice(), seq_len, self.spec.intermediate_size, hidden);
 
             // Residual
             h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
@@ -495,7 +557,7 @@ impl LlamaModel {
         let hidden = self.spec.hidden_size;
         let h_normed = ops::rms_norm(h, &self.norm, self.spec.rms_norm_eps);
         let last_hidden = &h_normed.as_slice()[(seq_len - 1) * hidden..seq_len * hidden];
-        let logits = ops::matmul_transb(last_hidden, &self.lm_head, 1, hidden, self.spec.vocab_size);
+        let logits = self.lm_head.mm(last_hidden, 1, hidden, self.spec.vocab_size);
         logits.as_slice().to_vec()
     }
 

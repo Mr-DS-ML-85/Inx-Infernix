@@ -7794,6 +7794,12 @@ impl LlamaGpuModel {
             }
         }
         ctx.sync().map_err(|e| InfernixError::BackendError(format!("load sync: {e}")))?;
+        // `--expert-peers`: hand the other nodes their share of the routed experts.
+        if crate::dist::expert_peers::requested() {
+            let moe: Vec<usize> = (0..n_layer_trunk)
+                .filter(|&l| matches!(layers[l].ffn, Qwen35Ffn::Moe { .. })).collect();
+            crate::dist::expert_peers::init(&gguf.path, &moe, n_layer_trunk, dims.n_expert)?;
+        }
 
         let mut data = Qwen35MoeData {
             tok_host, tok_fmt, tok_row_bytes,
@@ -13836,15 +13842,28 @@ impl LlamaGpuModel {
         let mut host_kx: Vec<usize> = Vec::with_capacity(n_used);
         let mut promote: Vec<(usize, usize)> = Vec::new(); // (kx, expert)
         let mut later: Vec<usize> = Vec::new();            // admitted, promoted in the background
+        // Experts another node owns (`--expert-peers`) are computed there and
+        // never promoted: their bytes need not be in this host's RAM at all.
+        let peers = crate::dist::expert_peers::get();
+        let mut remote: Vec<Vec<(usize, f32)>> = vec![Vec::new(); peers.map_or(1, |p| p.n_nodes())];
         for kx in 0..n_used {
             let s = cache.slot_host[kx];
             if s >= 0 { continue; }
             let e = (-s - 1) as usize;
             cache.slot_host[kx] = 0;
+            let node = peers.map_or(0, |p| p.owner(layer_idx, e));
+            if node > 0 { remote[node].push((e, w_h[kx])); continue; }
             if admit_mask & (1u64 << kx) != 0 && !async_promote_enabled() { promote.push((kx, e)); }
             else {
                 host_exp.push(e); host_kx.push(kx);
                 if admit_mask & (1u64 << kx) != 0 { later.push(e); }
+            }
+        }
+        // Requests go out first, so the workers compute while this host does
+        // its own experts, the promotions and the GPU launch.
+        if let Some(p) = peers {
+            for (node, items) in remote.iter().enumerate() {
+                if node > 0 && !items.is_empty() { p.send(node, layer_idx, items, &x_h[..cols])?; }
             }
         }
         let host_w: Vec<f32> = host_kx.iter().map(|&kx| w_h[kx]).collect();
@@ -13883,8 +13902,16 @@ impl LlamaGpuModel {
         // Next layer's predicted experts go over PCIe while the host task runs.
         if let Some(h) = cache.next_hint.take() { unsafe { cache.prefetch(&self.ctx, h)?; } }
 
-        if let Some(t) = task {
-            t.join()?;
+        let any_remote = remote.iter().skip(1).any(|r| !r.is_empty());
+        if let Some(t) = task { t.join()?; }
+        if let Some(p) = peers {
+            for (node, items) in remote.iter().enumerate() {
+                if node == 0 || items.is_empty() { continue; }
+                let part = p.recv(node)?;
+                for (a, v) in acc.iter_mut().zip(part) { *a += v; }
+            }
+        }
+        if !host_exp.is_empty() || any_remote {
             self.ctx.memcpy_htod_f32(&acc, eout).map_err(|e| be("acc h2d", e))?;
             self.gpu_add_into_v(&mut hidden.as_view_mut(), &*eout, hd)?;
         }
