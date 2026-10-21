@@ -23,6 +23,7 @@ pub mod opusedge;
 pub mod iq_dequant;
 pub mod distributed;
 pub mod dist;
+pub mod rope_type;
 pub mod multimodal;
 pub mod models;
 pub mod pipeline;

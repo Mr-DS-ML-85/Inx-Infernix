@@ -15,6 +15,7 @@ use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
 /// or kept in its GGUF block format and multiplied against Q8_K activations by
 /// the host MoE kernels. Distributed stages keep the quantized form, so a
 /// phone holds a Q4_K layer in ~1/7 of the f32 memory.
+#[derive(Clone)]
 enum Mat {
     F32(Vec<f32>),
     Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: Vec<u8> },
@@ -41,6 +42,40 @@ impl Mat {
     fn bytes(&self) -> usize {
         match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } => data.len() }
     }
+
+    fn is_empty(&self) -> bool { self.bytes() == 0 }
+
+    /// Row `r` as f32 (`width` columns): a slice copy, or one row decoded from
+    /// its blocks — the token-embedding lookup without an f32 copy of the table.
+    fn row(&self, r: usize, width: usize) -> Option<Vec<f32>> {
+        match self {
+            Mat::F32(w) => w.get(r * width..(r + 1) * width).map(|x| x.to_vec()),
+            Mat::Q { fmt, rows, cols, data } => {
+                if r >= *rows { return None; }
+                use infernix_tensor::ggml_quant::QFmt;
+                let q = match fmt { CpuQuantFormat::Q4K => QFmt::Q4_K, CpuQuantFormat::Q6K => QFmt::Q6_K,
+                                    CpuQuantFormat::Gq(q) => *q };
+                let rb = q.row_bytes(*cols);
+                Some(infernix_tensor::ggml_quant::decode(q, &data[r * rb..(r + 1) * rb], *cols))
+            }
+        }
+    }
+}
+
+/// Load a 2D tensor quantized whatever its width (embedding tables: rows are
+/// decoded one at a time, so the 256-column rule of `mm` does not apply).
+fn load_table(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
+    if quant {
+        if let Some(info) = gguf.tensors.get(name) {
+            if info.shape.len() == 2 {
+                if let Some(fmt) = crate::dist::experts::cpu_fmt(info.dtype) {
+                    let data = gguf.tensor_bytes(name)?.to_vec();
+                    return Ok(Mat::Q { fmt, rows: info.shape[1], cols: info.shape[0], data });
+                }
+            }
+        }
+    }
+    Ok(Mat::F32(gguf.load_tensor_f32(name)?))
 }
 
 /// Load `name` quantized when asked and the format/shape allow it (2D,
@@ -67,6 +102,9 @@ struct LayerWeights {
     v_proj: Mat,
     o_proj: Mat,      // (hidden, hidden)
     attn_norm: Vec<f32>,   // (hidden,)
+    // Optional Qwen3-style per-head Q/K RMSNorm weights (head_dim each).
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
     // Optional Qwen2-style biases (None for Llama/Mistral).
     q_bias: Option<Vec<f32>>,
     k_bias: Option<Vec<f32>>,
@@ -88,7 +126,7 @@ struct KvLayerCache {
 /// Full Llama model with all weights loaded into memory.
 pub struct LlamaModel {
     // Embedding / output
-    embed_tokens: Vec<f32>,     // (vocab_size, hidden)
+    embed_tokens: Mat,          // (vocab_size, hidden)
     lm_head: Mat,               // (vocab_size, hidden) — often tied to embed
     norm: Vec<f32>,             // (hidden,)
 
@@ -102,12 +140,47 @@ pub struct LlamaModel {
     /// Global index of `layers[0]`: a distributed stage holds only the layer
     /// range `[layer_lo, layer_lo + layers.len())` of the model.
     pub layer_lo: usize,
+    /// RoPE pairs adjacent elements (llama family) instead of split halves.
+    rope_adjacent: bool,
+    /// Llama-3.1+ `rope_freqs`: per-pair divisor of the rotation frequency.
+    rope_freqs: Option<Vec<f32>>,
+    /// Qwen3.5 / 3.6 / 3.8 hybrid (Gated DeltaNet + gated attention) layers,
+    /// used instead of `layers` when the arch is `qwen35`.
+    q35: Option<q35::Q35>,
+}
+
+/// Rotate one row of heads in place: NEOX (split halves) or NORM (adjacent
+/// pairs), with optional per-pair frequency factors.
+fn rope_row(x: &mut [f32], head_dim: usize, pos: usize, theta: f32, adjacent: bool, ff: Option<&[f32]>) {
+    let half = head_dim / 2;
+    for i in 0..half {
+        let mut freq = 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32);
+        if let Some(f) = ff { if i < f.len() && f[i] > 0.0 { freq /= f[i]; } }
+        let (s, c) = (pos as f32 * freq).sin_cos();
+        for h in x.chunks_mut(head_dim) {
+            let (a, b) = if adjacent { (2 * i, 2 * i + 1) } else { (i, i + half) };
+            let (u, v) = (h[a], h[b]);
+            h[a] = u * c - v * s;
+            h[b] = u * s + v * c;
+        }
+    }
+}
+
+/// Per-head RMSNorm (Qwen3 Q/K norm) in place.
+fn rms_heads(x: &mut [f32], w: &[f32], eps: f32) {
+    let d = w.len();
+    for h in x.chunks_mut(d) {
+        let ms = h.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let r = 1.0 / (ms + eps).sqrt();
+        for (v, g) in h.iter_mut().zip(w) { *v *= r * g; }
+    }
 }
 
 impl LlamaModel {
     /// Bytes of weights this model (or stage) holds.
     pub fn weight_bytes(&self) -> usize {
-        self.embed_tokens.len() * 4 + self.norm.len() * 4 + self.lm_head.bytes()
+        self.embed_tokens.bytes() + self.norm.len() * 4 + self.lm_head.bytes()
+            + self.q35.as_ref().map_or(0, |q| q.layers.iter().map(|l| l.bytes()).sum::<usize>())
             + self.layers.iter().map(|l| l.q_proj.bytes() + l.k_proj.bytes() + l.v_proj.bytes()
                 + l.o_proj.bytes() + l.gate_proj.bytes() + l.up_proj.bytes() + l.down_proj.bytes()).sum::<usize>()
     }
@@ -135,8 +208,20 @@ impl LlamaModel {
     pub fn from_gguf_range(gguf: &GgufReader, lo: usize, hi: usize,
                            with_embed: bool, with_head: bool, quant: bool) -> Result<Self> {
         let arch = gguf.architecture();
-
-        // Read model dimensions from metadata
+        // The CPU forward implements the plain decoder (RMSNorm, GQA attention
+        // with RoPE, SwiGLU, optional QKV bias and per-head Q/K norm). Anything
+        // else is refused here instead of producing wrong text.
+        use crate::rope_type::RopeType;
+        let rope = RopeType::for_arch(arch);
+        let is_q35 = arch == "qwen35";
+        let supported = is_q35 || matches!(arch, "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" | "granite"
+                                 | "internlm2" | "minicpm" | "seed_oss");
+        if !supported || (!is_q35 && !matches!(rope, Some(RopeType::Norm) | Some(RopeType::Neox))) {
+            return Err(infernix_core::InfernixError::ModelLoadError(format!(
+                "the CPU forward does not implement the '{arch}' architecture yet \
+                 (supported: llama, mistral, qwen2, qwen3 and similar dense decoders)")));
+        }
+        let rope_adjacent = rope == Some(RopeType::Norm);
         let num_layers = gguf.get_usize(&format!("{arch}.block_count"))
             .or_else(|| gguf.get_usize(&format!("{arch}.n_layer")))
             .unwrap_or(32);
@@ -148,7 +233,7 @@ impl LlamaModel {
             .unwrap_or(4096);
         let intermediate_size = gguf.get_usize(&format!("{arch}.feed_forward_length"))
             .unwrap_or(11008);
-        let head_dim = hidden_size / num_heads;
+        let head_dim = gguf.get_usize(&format!("{arch}.attention.key_length")).unwrap_or(hidden_size / num_heads);
         let vocab_size = gguf.vocab_size();
         let context_length = gguf.context_length();
         let rms_norm_eps = gguf.metadata.get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
@@ -163,10 +248,11 @@ impl LlamaModel {
              {hidden_size} hidden, {intermediate_size} intermediate, {vocab_size} vocab"
         );
 
-        let load_embed = || gguf.load_tensor_f32(&format!("{arch}.token_embd.weight"))
-            .or_else(|_| gguf.load_tensor_f32("token_embd.weight"));
+        let embed_name = [format!("{arch}.token_embd.weight"), "token_embd.weight".to_string()]
+            .into_iter().find(|n| gguf.tensor_exists(n)).unwrap_or_else(|| "token_embd.weight".into());
+        let load_embed = || load_table(gguf, &embed_name, quant);
         // Load embedding — try with arch prefix first, then without
-        let embed_tokens = if with_embed { load_embed()? } else { Vec::new() };
+        let embed_tokens = if with_embed { load_embed()? } else { Mat::F32(Vec::new()) };
 
         // Load final norm
         let norm = if with_head {
@@ -180,8 +266,8 @@ impl LlamaModel {
                 .into_iter().find(|n| gguf.tensor_exists(n));
             match head_name {
                 Some(n) => load_mat(gguf, &n, quant)?,
-                None if with_embed => Mat::F32(embed_tokens.clone()),
-                None => Mat::F32(load_embed()?),
+                None if with_embed => embed_tokens.clone(),
+                None => load_embed()?,
             }
         };
 
@@ -197,9 +283,12 @@ impl LlamaModel {
         tracing::info!("Tensor prefix: {}", if use_arch_prefix { arch } else { "none" });
 
         // Load layers
+        // MTP / NextN blocks sit after the trunk and are not part of it.
+        let num_layers = num_layers.saturating_sub(gguf.get_usize(&format!("{arch}.nextn_predict_layers")).unwrap_or(0));
         let (lo, hi) = (lo.min(num_layers), hi.min(num_layers));
+        let q35 = if is_q35 { Some(q35::Q35::load(gguf, lo, hi, quant)?) } else { None };
         let mut layers = Vec::with_capacity(hi.saturating_sub(lo));
-        for i in lo..hi {
+        for i in (lo..hi).filter(|_| !is_q35) {
             let prefix = format!("{layer_prefix}.{i}");
 
             let q_proj = load_mat(gguf, &format!("{prefix}.attn_q.weight"), quant)?;
@@ -213,13 +302,15 @@ impl LlamaModel {
             let down_proj = load_mat(gguf, &format!("{prefix}.ffn_down.weight"), quant)?;
             let ffn_norm = gguf.load_tensor_f32(&format!("{prefix}.ffn_norm.weight"))?;
 
+            let q_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_q_norm.weight")).ok();
+            let k_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_k_norm.weight")).ok();
             let q_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_q.bias")).ok();
             let k_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_k.bias")).ok();
             let v_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_v.bias")).ok();
 
             layers.push(LayerWeights {
                 q_proj, k_proj, v_proj, o_proj, attn_norm,
-                q_bias, k_bias, v_bias,
+                q_norm, k_norm, q_bias, k_bias, v_bias,
                 gate_proj, up_proj, down_proj, ffn_norm,
             });
         }
@@ -247,7 +338,12 @@ impl LlamaModel {
             v: Vec::new(),
         }).collect();
 
-        Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo })
+        let rope_freqs = gguf.load_tensor_f32("rope_freqs.weight").ok();
+        let kv_cache: Vec<KvLayerCache> = if is_q35 {
+            (lo..hi).map(|_| KvLayerCache { k: Vec::new(), v: Vec::new() }).collect()
+        } else { kv_cache };
+        Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo,
+                  rope_adjacent, rope_freqs, q35 })
     }
 
     /// Forward pass: given token IDs, return logits for the last position.
@@ -269,14 +365,7 @@ impl LlamaModel {
         let _head_ratio = num_heads / num_kv_heads;
 
         // Embedding lookup
-        let mut h = vec![0.0f32; seq_len * hidden];
-        for (pos, &tok) in token_ids.iter().enumerate() {
-            let tok_idx = tok as usize;
-            if tok_idx < self.spec.vocab_size {
-                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
-                h[pos * hidden..(pos + 1) * hidden].copy_from_slice(src);
-            }
-        }
+        let mut h = self.embed(token_ids);
 
         // MITM correctness capture: store each op's LAST-position slice under a
         // label matching the GPU `mitm_check!` labels. The GPU path then compares
@@ -454,10 +543,8 @@ impl LlamaModel {
         let hidden = self.spec.hidden_size;
         let mut h = vec![0.0f32; token_ids.len() * hidden];
         for (i, &tok) in token_ids.iter().enumerate() {
-            let tok_idx = tok as usize;
-            if tok_idx < self.spec.vocab_size && (tok_idx + 1) * hidden <= self.embed_tokens.len() {
-                let src = &self.embed_tokens[tok_idx * hidden..(tok_idx + 1) * hidden];
-                h[i * hidden..(i + 1) * hidden].copy_from_slice(src);
+            if let Some(r) = self.embed_tokens.row(tok as usize, hidden) {
+                h[i * hidden..(i + 1) * hidden].copy_from_slice(&r);
             }
         }
         h
@@ -468,11 +555,17 @@ impl LlamaModel {
     /// cache is first cut back to `start_pos`, so a caller can re-run from any
     /// earlier position (a new prompt, a prefix reuse, a rejected draft).
     pub fn run_layers(&mut self, mut h: Vec<f32>, start_pos: usize, seq_len: usize) -> Vec<f32> {
+        if let Some(q) = self.q35.as_mut() {
+            let out = q.run(h, start_pos, seq_len, &mut self.kv_cache, self.spec.rms_norm_eps);
+            self.kv_seq_len = start_pos + seq_len;
+            return out;
+        }
         let hidden = self.spec.hidden_size;
         let num_heads = self.spec.num_heads;
         let num_kv_heads = self.spec.num_kv_heads;
         let head_dim = self.spec.head_dim;
         let kv_dim = num_kv_heads * head_dim;
+        let q_dim = num_heads * head_dim;
         let add_bias = |buf: &mut [f32], bias: &Option<Vec<f32>>, width: usize| {
             if let Some(bv) = bias {
                 for row in buf.chunks_mut(width) {
@@ -487,24 +580,25 @@ impl LlamaModel {
             let normed = normed.as_slice();
 
             // Q, K, V projections (only for new tokens)
-            let q = layer.q_proj.mm(normed, seq_len, hidden, hidden);
+            let q = layer.q_proj.mm(normed, seq_len, hidden, q_dim);
             let k = layer.k_proj.mm(normed, seq_len, hidden, kv_dim);
             let v = layer.v_proj.mm(normed, seq_len, hidden, kv_dim);
 
             let mut q_data = q.as_slice().to_vec();
             let mut k_data = k.as_slice().to_vec();
             let mut v_data = v.as_slice().to_vec();
-            add_bias(&mut q_data, &layer.q_bias, hidden);
+            add_bias(&mut q_data, &layer.q_bias, q_dim);
             add_bias(&mut k_data, &layer.k_bias, kv_dim);
             add_bias(&mut v_data, &layer.v_bias, kv_dim);
 
+            if let Some(w) = &layer.q_norm { rms_heads(&mut q_data, w, self.spec.rms_norm_eps); }
+            if let Some(w) = &layer.k_norm { rms_heads(&mut k_data, w, self.spec.rms_norm_eps); }
             // Apply RoPE to each position
+            let ff = self.rope_freqs.as_deref();
             for i in 0..seq_len {
                 let pos = start_pos + i;
-                let q_start = i * hidden;
-                let k_start = i * kv_dim;
-                ops::rope_inplace(&mut q_data[q_start..q_start + hidden], head_dim, pos, self.spec.rope_theta);
-                ops::rope_inplace(&mut k_data[k_start..k_start + kv_dim], head_dim, pos, self.spec.rope_theta);
+                rope_row(&mut q_data[i * q_dim..(i + 1) * q_dim], head_dim, pos, self.spec.rope_theta, self.rope_adjacent, ff);
+                rope_row(&mut k_data[i * kv_dim..(i + 1) * kv_dim], head_dim, pos, self.spec.rope_theta, self.rope_adjacent, ff);
             }
 
             // Store K/V in cache (cut back to start_pos first)
@@ -526,7 +620,7 @@ impl LlamaModel {
             );
 
             // Output projection
-            let attn_proj = layer.o_proj.mm(attn_out.as_slice(), seq_len, hidden, hidden);
+            let attn_proj = layer.o_proj.mm(attn_out.as_slice(), seq_len, q_dim, hidden);
 
             // Residual connection
             let h_attn = ops::add(&h, attn_proj.as_slice());
@@ -608,5 +702,282 @@ impl LlamaModel {
         }
 
         all_ids
+    }
+}
+
+/// Qwen3.5 / 3.6 / 3.8 hybrid decoder on the CPU (GGUF arch `qwen35`): Gated
+/// DeltaNet layers with one gated full-attention layer every
+/// `full_attention_interval`, each followed by a SwiGLU FFN behind
+/// `post_attention_norm`. Same math as the CUDA qwen35 path and llama.cpp's
+/// `qwen35.cpp` / `delta-net-base.cpp` (algorithm only).
+mod q35 {
+    use super::{load_mat, Mat};
+    use infernix_core::Result;
+    use infernix_model::GgufReader;
+
+    fn rms(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+        let d = w.len();
+        for (row, o) in x.chunks(d).zip(out.chunks_mut(d)) {
+            let ms = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
+            let r = 1.0 / (ms + eps).sqrt();
+            for ((v, g), y) in row.iter().zip(w).zip(o.iter_mut()) { *y = v * r * g; }
+        }
+    }
+    fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+    fn silu(x: f32) -> f32 { x * sigmoid(x) }
+    fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+
+    pub enum Mixer {
+        Attn { wqg: Mat, wk: Mat, wv: Mat, wo: Mat, q_norm: Vec<f32>, k_norm: Vec<f32> },
+        Gdn {
+            wqkv: Mat, wz: Mat, wbeta: Mat, walpha: Mat, wout: Mat,
+            conv_w: Vec<f32>, dt_bias: Vec<f32>, ssm_a: Vec<f32>, ssm_norm: Vec<f32>,
+            /// Last `d_conv - 1` inputs per channel, oldest first.
+            conv_state: Vec<f32>,
+            /// `[h_v][s_k][s_v]` recurrent state.
+            ssm_state: Vec<f32>,
+        },
+    }
+
+    pub struct Layer {
+        attn_norm: Vec<f32>,
+        post_norm: Vec<f32>,
+        ffn_gate: Mat, ffn_up: Mat, ffn_down: Mat,
+        mixer: Mixer,
+    }
+
+    impl Layer {
+        pub fn bytes(&self) -> usize {
+            let m = match &self.mixer {
+                Mixer::Attn { wqg, wk, wv, wo, .. } => wqg.bytes() + wk.bytes() + wv.bytes() + wo.bytes(),
+                Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, .. } =>
+                    wqkv.bytes() + wz.bytes() + wbeta.bytes() + walpha.bytes() + wout.bytes(),
+            };
+            m + self.ffn_gate.bytes() + self.ffn_up.bytes() + self.ffn_down.bytes()
+        }
+    }
+
+    pub struct Q35 {
+        pub layers: Vec<Layer>,
+        hidden: usize, ffn: usize,
+        n_head: usize, n_kv: usize, head_dim: usize, n_rot: usize, theta: f32,
+        d_conv: usize, s_k: usize, h_k: usize, h_v: usize,
+    }
+
+    impl Q35 {
+        pub fn load(g: &GgufReader, lo: usize, hi: usize, quant: bool) -> Result<Self> {
+            let a = "qwen35";
+            let u = |k: &str, d: usize| g.get_usize(&format!("{a}.{k}")).unwrap_or(d);
+            let hidden = u("embedding_length", 4096);
+            let n_head = u("attention.head_count", 16);
+            let n_kv = u("attention.head_count_kv", 2);
+            let head_dim = u("attention.key_length", 256);
+            let n_rot = u("rope.dimension_count", head_dim / 4);
+            let theta = g.metadata.get(&format!("{a}.rope.freq_base")).and_then(|v| v.as_f32()).unwrap_or(1e7);
+            let d_conv = u("ssm.conv_kernel", 4);
+            let s_k = u("ssm.state_size", 128);
+            let h_k = u("ssm.group_count", 16);
+            let h_v = u("ssm.time_step_rank", 32);
+            let interval = u("full_attention_interval", 4);
+            let ffn = u("feed_forward_length", 4 * hidden);
+            let f = |n: String| g.load_tensor_f32(&n);
+            let mut layers = Vec::new();
+            for i in lo..hi {
+                let p = format!("blk.{i}");
+                let recurrent = (i + 1) % interval != 0;
+                let mixer = if recurrent {
+                    let conv_dim = 2 * h_k * s_k + h_v * s_k;
+                    Mixer::Gdn {
+                        wqkv: load_mat(g, &format!("{p}.attn_qkv.weight"), quant)?,
+                        wz: load_mat(g, &format!("{p}.attn_gate.weight"), quant)?,
+                        wbeta: load_mat(g, &format!("{p}.ssm_beta.weight"), quant)?,
+                        walpha: load_mat(g, &format!("{p}.ssm_alpha.weight"), quant)?,
+                        wout: load_mat(g, &format!("{p}.ssm_out.weight"), quant)?,
+                        conv_w: f(format!("{p}.ssm_conv1d.weight"))?,
+                        dt_bias: f(format!("{p}.ssm_dt.bias"))?,
+                        ssm_a: f(format!("{p}.ssm_a"))?,
+                        ssm_norm: f(format!("{p}.ssm_norm.weight"))?,
+                        conv_state: vec![0.0; conv_dim * (d_conv - 1)],
+                        ssm_state: vec![0.0; h_v * s_k * s_k],
+                    }
+                } else {
+                    Mixer::Attn {
+                        wqg: load_mat(g, &format!("{p}.attn_q.weight"), quant)?,
+                        wk: load_mat(g, &format!("{p}.attn_k.weight"), quant)?,
+                        wv: load_mat(g, &format!("{p}.attn_v.weight"), quant)?,
+                        wo: load_mat(g, &format!("{p}.attn_output.weight"), quant)?,
+                        q_norm: f(format!("{p}.attn_q_norm.weight"))?,
+                        k_norm: f(format!("{p}.attn_k_norm.weight"))?,
+                    }
+                };
+                layers.push(Layer {
+                    attn_norm: f(format!("{p}.attn_norm.weight"))?,
+                    post_norm: f(format!("{p}.post_attention_norm.weight"))?,
+                    ffn_gate: load_mat(g, &format!("{p}.ffn_gate.weight"), quant)?,
+                    ffn_up: load_mat(g, &format!("{p}.ffn_up.weight"), quant)?,
+                    ffn_down: load_mat(g, &format!("{p}.ffn_down.weight"), quant)?,
+                    mixer,
+                });
+            }
+            Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, d_conv, s_k, h_k, h_v })
+        }
+
+        /// Run the held layers over `n` rows at positions `pos0..`. Position 0
+        /// clears the recurrent state; attention KV is cut back to `pos0`. A
+        /// recurrent layer cannot rewind, so callers continue a sequence or
+        /// restart it at 0.
+        pub fn run(&mut self, mut h: Vec<f32>, pos0: usize, n: usize,
+                   kv: &mut [super::KvLayerCache], eps: f32) -> Vec<f32> {
+            let d = self.hidden;
+            let mut x = vec![0f32; n * d];
+            for (li, layer) in self.layers.iter_mut().enumerate() {
+                rms(&h, &layer.attn_norm, eps, &mut x);
+                let out = match &mut layer.mixer {
+                    Mixer::Attn { wqg, wk, wv, wo, q_norm, k_norm } => {
+                        let (nh, nkv, hd) = (self.n_head, self.n_kv, self.head_dim);
+                        let qg = wqg.mm(&x, n, d, nh * hd * 2).as_slice().to_vec();
+                        let mut k = wk.mm(&x, n, d, nkv * hd).as_slice().to_vec();
+                        let v = wv.mm(&x, n, d, nkv * hd).as_slice().to_vec();
+                        let mut q = vec![0f32; n * nh * hd];
+                        let mut gate = vec![0f32; n * nh * hd];
+                        for t in 0..n {
+                            for hh in 0..nh {
+                                let src = &qg[(t * nh + hh) * 2 * hd..];
+                                q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd].copy_from_slice(&src[..hd]);
+                                gate[(t * nh + hh) * hd..(t * nh + hh + 1) * hd].copy_from_slice(&src[hd..2 * hd]);
+                            }
+                        }
+                        let qn = q.clone(); rms(&qn, q_norm, eps, &mut q);
+                        let kn = k.clone(); rms(&kn, k_norm, eps, &mut k);
+                        // Partial NEOX RoPE on the first n_rot dims of every head
+                        // (text positions: every mRoPE section uses the same pos).
+                        let half = self.n_rot / 2;
+                        for t in 0..n {
+                            let pos = (pos0 + t) as f32;
+                            for i in 0..half {
+                                let fr = self.theta.powf(-2.0 * i as f32 / self.n_rot as f32);
+                                let (sn, cs) = (pos * fr).sin_cos();
+                                for (buf, heads) in [(&mut q, nh), (&mut k, nkv)] {
+                                    for hh in 0..heads {
+                                        let b = (t * heads + hh) * hd;
+                                        let (a0, a1) = (buf[b + i], buf[b + i + half]);
+                                        buf[b + i] = a0 * cs - a1 * sn;
+                                        buf[b + i + half] = a0 * sn + a1 * cs;
+                                    }
+                                }
+                            }
+                        }
+                        let c = &mut kv[li];
+                        let kvd = nkv * hd;
+                        c.k.truncate(pos0 * kvd); c.v.truncate(pos0 * kvd);
+                        c.k.extend_from_slice(&k); c.v.extend_from_slice(&v);
+                        let total = pos0 + n;
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        let grp = nh / nkv;
+                        let mut att = vec![0f32; n * nh * hd];
+                        let mut sc = vec![0f32; total];
+                        for t in 0..n {
+                            let lim = pos0 + t;
+                            for hh in 0..nh {
+                                let kh = hh / grp;
+                                let qv = &q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
+                                let mut mx = f32::NEG_INFINITY;
+                                for j in 0..=lim {
+                                    let kr = &c.k[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
+                                    let s: f32 = qv.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                    sc[j] = s; if s > mx { mx = s; }
+                                }
+                                let mut sum = 0f32;
+                                for j in 0..=lim { sc[j] = (sc[j] - mx).exp(); sum += sc[j]; }
+                                let o = &mut att[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
+                                for j in 0..=lim {
+                                    let w = sc[j] / sum;
+                                    let vr = &c.v[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
+                                    for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
+                                }
+                            }
+                        }
+                        for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
+                        wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
+                    }
+                    Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, conv_w, dt_bias, ssm_a, ssm_norm,
+                                 conv_state, ssm_state } => {
+                        let (sk, hk, hv, dc) = (self.s_k, self.h_k, self.h_v, self.d_conv);
+                        let key_dim = hk * sk;
+                        let vdim = hv * sk;
+                        let conv_dim = 2 * key_dim + vdim;
+                        if pos0 == 0 {
+                            conv_state.iter_mut().for_each(|v| *v = 0.0);
+                            ssm_state.iter_mut().for_each(|v| *v = 0.0);
+                        }
+                        let qkv = wqkv.mm(&x, n, d, conv_dim).as_slice().to_vec();
+                        let z = wz.mm(&x, n, d, vdim).as_slice().to_vec();
+                        let beta = wbeta.mm(&x, n, d, hv).as_slice().to_vec();
+                        let alpha = walpha.mm(&x, n, d, hv).as_slice().to_vec();
+                        let mut o_all = vec![0f32; n * vdim];
+                        let mut xc = vec![0f32; conv_dim];
+                        let qscale = 1.0 / (sk as f32).sqrt();
+                        for t in 0..n {
+                            // Causal depthwise conv over [state | x_t], then SiLU.
+                            let xt = &qkv[t * conv_dim..(t + 1) * conv_dim];
+                            for c in 0..conv_dim {
+                                let st = &mut conv_state[c * (dc - 1)..(c + 1) * (dc - 1)];
+                                let w = &conv_w[c * dc..(c + 1) * dc];
+                                let mut acc = xt[c] * w[dc - 1];
+                                for i in 0..dc - 1 { acc += st[i] * w[i]; }
+                                for i in 0..dc.saturating_sub(2) { st[i] = st[i + 1]; }
+                                if dc >= 2 { st[dc - 2] = xt[c]; }
+                                xc[c] = silu(acc);
+                            }
+                            // L2-normalize q and k per head: x / sqrt(sum x^2 + eps).
+                            for hh in 0..2 * hk {
+                                let v = &mut xc[hh * sk..(hh + 1) * sk];
+                                let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + eps).sqrt();
+                                v.iter_mut().for_each(|a| *a *= r);
+                            }
+                            let (qv, rest) = xc.split_at(key_dim);
+                            let (kvec, vv) = rest.split_at(key_dim);
+                            let o_t = &mut o_all[t * vdim..(t + 1) * vdim];
+                            for h in 0..hv {
+                                let kh = h % hk;
+                                let q = &qv[kh * sk..(kh + 1) * sk];
+                                let k = &kvec[kh * sk..(kh + 1) * sk];
+                                let v = &vv[h * sk..(h + 1) * sk];
+                                let b = sigmoid(beta[t * hv + h]);
+                                let g = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
+                                let s = &mut ssm_state[h * sk * sk..(h + 1) * sk * sk];
+                                // S = g*S ; sk = S^T k ; delta = b*(v - sk) ; S += k delta^T ; o = S^T q
+                                let mut skv = vec![0f32; sk];
+                                for i in 0..sk {
+                                    let row = &mut s[i * sk..(i + 1) * sk];
+                                    for (j, val) in row.iter_mut().enumerate() { *val *= g; skv[j] += *val * k[i]; }
+                                }
+                                let delta: Vec<f32> = (0..sk).map(|j| b * (v[j] - skv[j])).collect();
+                                let o = &mut o_t[h * sk..(h + 1) * sk];
+                                for i in 0..sk {
+                                    let row = &mut s[i * sk..(i + 1) * sk];
+                                    let (ki, qi) = (k[i], q[i] * qscale);
+                                    for j in 0..sk { row[j] += ki * delta[j]; o[j] += row[j] * qi; }
+                                }
+                            }
+                        }
+                        // Gated RMSNorm per value head: norm(o) * silu(z).
+                        let mut normed = vec![0f32; n * vdim];
+                        rms(&o_all, ssm_norm, eps, &mut normed);
+                        for (y, zz) in normed.iter_mut().zip(&z) { *y *= silu(*zz); }
+                        wout.mm(&normed, n, vdim, d).as_slice().to_vec()
+                    }
+                };
+                for (a, b) in h.iter_mut().zip(&out) { *a += b; }
+                // FFN behind post_attention_norm, residual from before it.
+                rms(&h, &layer.post_norm, eps, &mut x);
+                let gate = layer.ffn_gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                let up = layer.ffn_up.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+                let down = layer.ffn_down.mm(&act, n, self.ffn, d);
+                for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
+            }
+            h
+        }
     }
 }
