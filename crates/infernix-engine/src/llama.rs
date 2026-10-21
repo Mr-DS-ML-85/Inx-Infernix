@@ -285,11 +285,16 @@ impl LlamaModel {
     }
 
     /// Number of transformer blocks in a GGUF, without loading anything.
+    /// Trunk blocks only: `block_count` also counts trailing NextN / MTP draft
+    /// blocks (`nextn_predict_layers`, e.g. Qwen3.5/3.8's last block), which the
+    /// forward does not run — a pipeline split that handed one to a worker gave
+    /// it nothing to do.
     pub fn gguf_layer_count(gguf: &GgufReader) -> usize {
         let arch = gguf.architecture();
-        gguf.get_usize(&format!("{arch}.block_count"))
+        let n = gguf.get_usize(&format!("{arch}.block_count"))
             .or_else(|| gguf.get_usize(&format!("{arch}.n_layer")))
-            .unwrap_or(32)
+            .unwrap_or(32);
+        n.saturating_sub(gguf.get_usize(&format!("{arch}.nextn_predict_layers")).unwrap_or(0))
     }
 
     /// Load only blocks `[lo, hi)` (clamped to the model), plus the token

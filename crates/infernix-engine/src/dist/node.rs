@@ -56,13 +56,23 @@ pub fn rdma_devices() -> Vec<String> {
 pub fn local_node(node_id: &str, mem_gb: Option<f64>) -> NodeInfo {
     NodeInfo {
         node_id: node_id.to_string(),
-        os: std::env::consts::OS.to_string(),
+        os: host_os(),
         arch: std::env::consts::ARCH.to_string(),
         backend: "cpu".into(),
         threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         mem_bytes: available_mem_bytes(mem_gb),
         rdma: rdma_devices(),
     }
+}
+
+/// OS name for the node report. A static musl build reports "linux" on a
+/// phone too; Android is recognized by its system partition.
+pub fn host_os() -> String {
+    if std::env::consts::OS == "android" || std::env::var_os("ANDROID_ROOT").is_some()
+        || std::path::Path::new("/system/build.prop").exists() {
+        return "android".into();
+    }
+    std::env::consts::OS.to_string()
 }
 
 /// exo's ring memory-weighted partitioning: node `i` runs a contiguous block
