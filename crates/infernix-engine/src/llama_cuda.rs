@@ -2282,6 +2282,28 @@ impl GpuExpertCache {
         }
     }
 
+    /// Before a zero-copy token: finish every in-flight pool copy (prefetches,
+    /// async promotions) and rebuild the device table from `resident`, the
+    /// authority. The eager path checks both per expert (`slot_ready`,
+    /// `slot_for`'s write-through); the zero-copy kernels trust the table
+    /// blindly, so a slot still filling or a stale row would be read as the
+    /// wrong expert.
+    fn zc_settle(&mut self, ctx: &CudaContextWrapper) -> Result<()> {
+        self.wait_prefetch(ctx)?;
+        for s in 0..self.n_slots {
+            if self.slot_seq[s] != 0 { self.slot_ready(ctx, s as i32)?; }
+        }
+        let mut t = vec![-1i32; self.table_host.len()];
+        for (&(base, e), &s) in &self.resident {
+            if let Some(&l) = self.key_to_layer.get(&base) {
+                let i = l * self.n_expert + e as usize;
+                if i < t.len() { t[i] = s; }
+            }
+        }
+        if t != self.table_host { self.table_host = t; self.table_dirty = true; }
+        self.flush_table(ctx)
+    }
+
     /// H2D the host table mirror if any row changed since the last flush.
     /// Whole table (n_layers * n_expert i32 = 40 KB on Ornith) — one memcpy,
     /// only on change, never inside a capture region.
@@ -10726,11 +10748,11 @@ impl LlamaGpuModel {
         //
         // Dense-only capture stays allowed: it has no host-side expert
         // bookkeeping, so there is nothing to replay.
-        // Zero-copy decode has no host work inside a token either (misses are
-        // read from mapped host RAM, promotions happen between tokens), so it
-        // captures without the replay fix-up loop described above.
-        let zc = self.gpu_expert_cache.as_ref().map_or(false, |c| c.zc_active);
-        if !dense_ok && !zc { return false; }
+        // Zero-copy decode has no host work inside a token either, but a graph
+        // captured over it produced corrupt tokens after long prefills (agent
+        // harness: tools never called, repeated calls), while the same path run
+        // live was correct. It runs live until that is understood.
+        if !dense_ok { return false; }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
         if std::env::var("INX_PROF").is_ok() { return false; }
         if std::env::var("INFERNIX_NO_QWEN_GRAPH").is_ok() { return false; }
@@ -22535,6 +22557,10 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn embed_and_forward_graph_qwen35(&mut self, token: u32, pos: usize) -> Result<()> {
         let zc = self.zc_ready();
+        if zc {
+            let ctx = &self.ctx;
+            if let Some(c) = self.gpu_expert_cache.as_mut() { c.zc_settle(ctx)?; }
+        }
         if let Some(c) = self.gpu_expert_cache.as_mut() { c.zc_active = zc; }
         let r = self.embed_and_forward_graph_qwen35_inner(token, pos);
         if let Some(c) = self.gpu_expert_cache.as_mut() { c.zc_active = false; }
@@ -22556,7 +22582,7 @@ impl LlamaGpuModel {
             let r = &d.routed[l];
             zc_layer_ptrs(&r.gate, &r.up, &r.down).is_some()
         });
-        eprintln!("[gpuxpert] zero-copy decode {}", if ok { "ON — misses read from mapped host RAM, decode captured as one graph" }
+        eprintln!("[gpuxpert] zero-copy decode {}", if ok { "ON — misses read from mapped host RAM, no host sync per layer" }
                                                    else { "unavailable (expert slabs not all pinned with a device mapping; raise --pin-experts-mb)" });
         c.zc_ok = Some(ok);
         ok

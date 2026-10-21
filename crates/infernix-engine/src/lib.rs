@@ -22,6 +22,7 @@ pub(crate) mod x8_cache;
 pub mod opusedge;
 pub mod iq_dequant;
 pub mod distributed;
+pub mod dist;
 pub mod multimodal;
 pub mod models;
 pub mod pipeline;

@@ -2869,6 +2869,14 @@ extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d128(
     fb_body<128>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
                  scale, softcap, window, kvmode, kivi_res_off);
 }
+
+// x[c*len + i] += b[i] for every column c.
+extern "C" __global__ void prefill_add_bias_n(float* __restrict__ x, const float* __restrict__ b,
+                                              int len, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len * n) return;
+    x[i] += b[i % len];
+}
 "#;
 
 /// **Phi-3/3.5/4 longrope** — separate PTX module so we only NVRTC-compile
