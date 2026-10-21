@@ -175,7 +175,7 @@ impl EagleProposer {
     pub fn verify(
         &self,
         draft: &DraftTree,
-        target_logits: &[f32],
+        _target_logits: &[f32],
     ) -> VerificationResult {
         // Simplified verification — accept first N tokens
         // In production, this checks target logits against draft probs

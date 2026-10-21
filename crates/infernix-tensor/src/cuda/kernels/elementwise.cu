@@ -1,36 +1,11 @@
 // Element-wise CUDA kernels: SiLU, add, mul.
 
-// SiLU activation: x * sigmoid(x) = x / (1 + exp(-x))
-extern "C" __global__ void
-silu_f32(float* __restrict__ output, const float* __restrict__ input, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    float x = input[idx];
-    output[idx] = x / (1.0f + expf(-x));
-}
-
 // Element-wise add: output = a + b
 extern "C" __global__ void
 add_f32(float* __restrict__ output, const float* __restrict__ a, const float* __restrict__ b, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     output[idx] = a[idx] + b[idx];
-}
-
-// Element-wise mul: output = a * b
-extern "C" __global__ void
-mul_f32(float* __restrict__ output, const float* __restrict__ a, const float* __restrict__ b, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    output[idx] = a[idx] * b[idx];
-}
-
-// Scale: output = input * scale
-extern "C" __global__ void
-scale_f32(float* __restrict__ output, const float* __restrict__ input, float scale, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    output[idx] = input[idx] * scale;
 }
 
 // Copy one row from embedding table: output = embed[token_id, :]

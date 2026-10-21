@@ -456,10 +456,6 @@ macro_rules! engine_tunables {
                        std::env::set_var($env, self.$field.as_ref().unwrap().to_string());
                    } )*
             }
-            fn describe(&self) -> Vec<(&'static str, String)> {
-                vec![ $( ($env, self.$field.as_ref().map(|v| v.to_string())
-                            .unwrap_or_else(|| "<unset>".into())) ),* ]
-            }
         }
     };
 }
@@ -475,6 +471,9 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM.";
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
+    "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
+    "parallel" => parallel = "INFERNIX_PARALLEL" : usize => "serve: concurrent requests (llama-server -np), 2..8. Each gets its own paged KV slot and all active ones advance together through one batched decode step per token. Needs f16 paged KV (--paged-kv) and the generic layer stack; otherwise serve stays one request at a time.";
+    "prefill-chunk" => prefill_chunk = "INFERNIX_PREFILL_CHUNK" : usize => "Prompt chunk (tokens) for routed-MoE prefill with --gpu-expert; default 2048. Each chunk streams every expert layer once, so wider chunks move fewer bytes per prompt, but each extra token of width reserves ~130 KB of VRAM from the expert pool.";
     "moe-threads" => moe_threads = "INX_MOE_THREADS" : usize => "Rayon threads for the host MoE GEMV; 0 = all cores.";
     "cpu-isa" => cpu_isa = "INX_CPU_ISA" : String => "Instruction set for the host MoE kernels: auto (default, best this CPU has) | scalar | avx2 | avx512 (AVX-512BW, no VNNI) | avx512-vnni. A tier the CPU lacks falls back to the best one below it.";
     "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
@@ -488,12 +487,6 @@ pub(crate) struct ExpertTune {
 }
 impl ExpertTune {
     fn apply_env(&self) { self.expertflags.apply_env(); self.expertargs.apply_env(); }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.expertflags.describe());
-        v.extend(self.expertargs.describe());
-        v
-    }
 }
 engine_tunables!(MtpFlags, "MTP / NextN drafter", {
     "mtp-shared" => mtp_shared = "INX_MTP_SHARED" : bool => "Shared GPU/CPU MTP: implies --spec-type draft-mtp, --mtp-gpu and --defer-misses. GPU drafts and verifies the anchor column plus every VRAM-resident expert; the CPU computes the draft columns' expert misses from RAM concurrently (no speculative PCIe promotion) and does the acceptance bookkeeping.";
@@ -527,12 +520,6 @@ impl MtpTune {
             std::env::set_var("INX_DEFER_MISSES", "true");
         }
     }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.mtpflags.describe());
-        v.extend(self.mtpargs.describe());
-        v
-    }
 }
 engine_tunables!(KvFlags, "KV cache", {
     "paged-shuffle" => paged_shuffle = "INFERNIX_PAGED_SHUFFLE" : bool => "Shuffle paged block order to spread physical pages.";
@@ -565,12 +552,6 @@ pub(crate) struct KvTune {
 }
 impl KvTune {
     fn apply_env(&self) { self.kvflags.apply_env(); self.kvargs.apply_env(); }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.kvflags.describe());
-        v.extend(self.kvargs.describe());
-        v
-    }
 }
 engine_tunables!(KernelFlags, "Kernel selection / numerics", {
     "no-graph" => no_graph = "INFERNIX_NO_GRAPH" : bool => "Never capture or replay CUDA graphs (bisect harness).";
@@ -607,12 +588,6 @@ pub(crate) struct KernelTune {
 }
 impl KernelTune {
     fn apply_env(&self) { self.kernelflags.apply_env(); self.kernelargs.apply_env(); }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.kernelflags.describe());
-        v.extend(self.kernelargs.describe());
-        v
-    }
 }
 engine_tunables!(DiagFlags, "Diagnostics", {
     "debug-tokens" => debug_tokens = "INFERNIX_DEBUG_TOKENS" : bool => "Verbose token and layer tracing.";
@@ -639,11 +614,6 @@ pub(crate) struct DiagTune {
 }
 impl DiagTune {
     fn apply_env(&self) { self.diagflags.apply_env(); }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.diagflags.describe());
-        v
-    }
 }
 
 /// Every engine tunable, grouped. Flattened into the model-loading commands so
@@ -671,15 +641,6 @@ impl Tunables {
         self.kv.apply_env();
         self.kernel.apply_env();
         self.diag.apply_env();
-    }
-    fn describe(&self) -> Vec<(&'static str, String)> {
-        let mut v = Vec::new();
-        v.extend(self.expert.describe());
-        v.extend(self.mtp.describe());
-        v.extend(self.kv.describe());
-        v.extend(self.kernel.describe());
-        v.extend(self.diag.describe());
-        v
     }
 }
 
@@ -869,7 +830,7 @@ impl ModelLoadArgs {
             ("cpu_moe", self.cpu_moe || self.cpu_moe_fused),
         ];
         let ignored: Vec<String> = {
-            let mut v = Vec::new();
+            let v = Vec::new();
             if let Some(n) = self.gpu_layers {
                 if n == 0 {
                     // llama.cpp -ngl 0 means CPU-only; this engine cannot honour
@@ -1300,7 +1261,14 @@ async fn main() -> Result<()> {
     // `OnceLock` at load time, so setting them later would be silently ignored.
     // Every subcommand that loads a model carries a `ModelLoadArgs`.
     match &cli.command {
-        Commands::Serve { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        Commands::Serve { load, tune, .. } => {
+            load.apply_env(); tune.apply_env();
+            // --parallel N needs one paged KV block table per request.
+            let par = std::env::var("INFERNIX_PARALLEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+            if par >= 2 && std::env::var("INFERNIX_PAGED_KV").is_err() {
+                std::env::set_var("INFERNIX_PAGED_KV", "1");
+            }
+        }
         Commands::Run { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         Commands::Bench { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         Commands::Perplexity { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
@@ -1334,7 +1302,7 @@ async fn main() -> Result<()> {
             runtime,
             speculative,
             server_extra,
-            tune,
+            tune: _,
         } => {
             export_speculative_env(&speculative);
             export_server_extra_env(&server_extra);
@@ -1456,8 +1424,14 @@ async fn main() -> Result<()> {
         }
 
         Commands::Init => {
-            InfernixConfig::write_default("infernix.toml")?;
-            println!("Wrote infernix.toml");
+            // Write where every other command reads (`--config`, default
+            // `inx.toml`); it used to write `infernix.toml`, which nothing loads.
+            let path = cli.config.as_str();
+            if std::path::Path::new(path).exists() {
+                anyhow::bail!("{path} already exists; remove it or pass --config <other path>");
+            }
+            InfernixConfig::write_default(path)?;
+            println!("Wrote {path}");
         }
 
         Commands::List => {
@@ -1754,12 +1728,13 @@ async fn main() -> Result<()> {
                 // Reasoning models emit a `<think>` block (often only the CLOSING
                 // tag, since the chat template injects the opener) that must not
                 // reach the terminal. Reset per turn below.
-                let mut rfilter = crate::parsers::ReasoningFilter::new();
+                // Assigned per turn (below) before the first token is printed.
+                let mut rfilter: crate::parsers::ReasoningFilter;
                 // Incremental detokenizer — decodes each token against the ones
                 // already printed, so SPM word spaces and multi-token UTF-8
                 // characters come out exactly as a whole-sequence decode would.
                 // Reset per turn alongside `rfilter`.
-                let mut sdec = tokenizer.stream_decoder();
+                let mut sdec: infernix_model::tokenizer::StreamDecoder<'_>;
 
                 // Print only the part of a streamed chunk that is known not to be
                 // reasoning; the filter holds text back until the opening/closing
@@ -2811,7 +2786,7 @@ async fn main() -> Result<()> {
             output: _,
             load,
             speculative,
-            tune,
+            tune: _,
         } => {
             let ctx_size = load.ctx_size;
             // Speculative knobs (`--spec-type draft-mtp`) reach bench_gpu
@@ -3363,7 +3338,7 @@ async fn main() -> Result<()> {
             against,
             api_key,
             load,
-            tune,
+            tune: _,
         } => {
             load.export_env();
 
@@ -3963,7 +3938,7 @@ async fn bench_external_openai_endpoint(
 
     // Identify the implementation behind the endpoint by hitting /v1/models.
     let mut impl_name = "unknown-openai-compat".to_string();
-    let mut impl_version = "unknown".to_string();
+    let impl_version = "unknown".to_string();
     let models_url = endpoint.replace("/v1/chat/completions", "/v1/models");
     if let Ok(r) = client
         .get(&models_url)
@@ -4442,7 +4417,6 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
                 }
                 Ok(_) => { carry = false; }
                 Err(e) => {
-                    carry = false;
                     // Drafting state may be half-settled after a verify
                     // error — stop rather than report a pass that mixed
                     // MTP and plain steps.

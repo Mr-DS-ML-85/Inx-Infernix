@@ -1,9 +1,9 @@
 //! Infernix Engine — central orchestrator.
 //!
-//! Wires together: Backend, Scheduler, KV Cache, Sampler, DFlash, MoE Stackable.
+//! Wires together the backend (for CUDA: `TurboBackend` over the same
+//! `LlamaGpuModel` that `inx run`/`inx bench` drive), the tokenizer and the
+//! engine flags.
 
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 use infernix_core::*;
 use infernix_core::error::Result;
@@ -13,29 +13,13 @@ use crate::backend::{Backend, TokenStream};
 use crate::backends::CpuBackend;
 #[cfg(feature = "cuda")]
 use crate::backends::TurboBackend;
-use crate::block_allocator::BlockAllocator;
-use crate::dflash::{DFlashEngine, DFlashConfig};
 use crate::flags::{EngineFlags, FlagOverrides};
-use crate::kv_cache::KvCacheManager;
-use crate::mla::{MlaAttention, MlaConfig, MlaKvCache};
-use crate::mtp::{MtpProposer, MtpWeights};
-use crate::moe_stackable::MoeStackableCache;
-use crate::scheduler::{Scheduler, SchedulerStats};
 
 pub struct InfernixEngine {
     pub config: InfernixConfig,
     pub flags: EngineFlags,
     backend: Box<dyn Backend>,
     tokenizer: Option<TokenizerWrapper>,
-    scheduler: Arc<Mutex<Scheduler>>,
-    kv_cache: Option<KvCacheManager>,
-    dflash: Option<DFlashEngine>,
-    /// DeepSeek MTP (NextN) drafter — populated when the model carries
-    /// `nextn.*` tensors AND --spec-type draft-mtp is requested.
-    mtp: Option<MtpProposer>,
-    moe_cache: Option<MoeStackableCache>,
-    mla_attention: Option<MlaAttention>,
-    mla_kv_cache: Option<MlaKvCache>,
     backend_name: String,
     start_time: std::time::Instant,
 
@@ -63,16 +47,6 @@ pub struct InfernixEngine {
 
 impl InfernixEngine {
     pub fn new(config: InfernixConfig) -> Self {
-        let mode = match config.scheduler.mode.as_str() {
-            "interactive" => SchedulerMode::Interactive,
-            "throughput" => SchedulerMode::Throughput,
-            _ => SchedulerMode::Balanced,
-        };
-        let scheduler = Scheduler::new(
-            mode,
-            config.scheduler.max_batch_size,
-            config.scheduler.max_queue_size,
-        );
 
         // Auto-detect CUDA and use TurboBackend if available
         #[cfg(feature = "cuda")]
@@ -94,13 +68,6 @@ impl InfernixEngine {
             flags: EngineFlags::default(),
             backend,
             tokenizer: None,
-            scheduler: Arc::new(Mutex::new(scheduler)),
-            kv_cache: None,
-            dflash: None,
-            mtp: None,
-            moe_cache: None,
-            mla_attention: None,
-            mla_kv_cache: None,
             backend_name,
             start_time: std::time::Instant::now(),
             loaded_model_path: None,
@@ -113,29 +80,12 @@ impl InfernixEngine {
 
     /// Create engine with a specific backend.
     pub fn with_backend(config: InfernixConfig, backend: Box<dyn Backend>, name: String) -> Self {
-        let mode = match config.scheduler.mode.as_str() {
-            "interactive" => SchedulerMode::Interactive,
-            "throughput" => SchedulerMode::Throughput,
-            _ => SchedulerMode::Balanced,
-        };
-        let scheduler = Scheduler::new(
-            mode,
-            config.scheduler.max_batch_size,
-            config.scheduler.max_queue_size,
-        );
 
         Self {
             config,
             flags: EngineFlags::default(),
             backend,
             tokenizer: None,
-            scheduler: Arc::new(Mutex::new(scheduler)),
-            kv_cache: None,
-            dflash: None,
-            mtp: None,
-            moe_cache: None,
-            mla_attention: None,
-            mla_kv_cache: None,
             backend_name: name,
             start_time: std::time::Instant::now(),
             loaded_model_path: None,
@@ -148,8 +98,10 @@ impl InfernixEngine {
 
     /// Load a model via the backend.
     ///
-    /// Auto-detects engine flags from model metadata, then initializes
-    /// DFlash, MoE Stackable, and MLA based on those flags.
+    /// Loads the tokenizer and hands the model to the backend — for CUDA the
+    /// same `LlamaGpuModel` that `inx run` and `inx bench` drive, so serve
+    /// decodes on the identical path. Engine flags are auto-detected for
+    /// reporting.
     pub async fn load_model(&mut self, model_path: &str, tokenizer_path: &str) -> Result<()> {
         tracing::info!("Loading model from: {model_path}");
 
@@ -212,114 +164,6 @@ impl InfernixEngine {
 
         tracing::info!("Engine flags: {}", self.flags.summary());
 
-        // Initialize KV cache
-        let block_size = self.config.cache.block_size;
-        let num_blocks = 256; // Default, configurable via scheduler.max_batch_size
-        let num_layers = spec.num_layers;
-        let num_heads = spec.num_kv_heads;
-        let head_dim = spec.head_dim;
-
-        let allocator = BlockAllocator::new(num_blocks, block_size, num_layers, num_heads, head_dim);
-        let kv_cache = KvCacheManager::new(allocator);
-        self.kv_cache = Some(kv_cache);
-
-        // Initialize DFlash if enabled via flags or config
-        if self.flags.dflash || self.config.experimental.dflash_enabled {
-            let dflash_config = DFlashConfig::default();
-            let mut dflash = DFlashEngine::new(dflash_config);
-            dflash.load_draft_model(model_path, spec.vocab_size, spec.hidden_size)?;
-            self.dflash = Some(dflash);
-            tracing::info!("DFlash speculative decoding enabled");
-        }
-
-        // Initialize MTP (DeepSeek NextN) drafter when the model carries
-        // nextn.* tensors AND the spec-type requests it (INFERNIX_SPEC_TYPE,
-        // set by `serve --spec-type draft-mtp`). No-ops silently otherwise —
-        // models without NextN weights simply don't get a drafter.
-        if let Ok(gguf) = infernix_model::GgufReader::open(model_path) {
-            let spec_type = std::env::var("INFERNIX_SPEC_TYPE").unwrap_or_default();
-            let wants_mtp = spec_type.split(',').any(|s| s.trim() == "draft-mtp")
-                || crate::mtp::mtp_shared();
-            // The turbo/CUDA backend loads NextN weights into the model itself
-            // (dims derived from the GGUF tensors, which handles converters
-            // whose MTP head differs from the trunk). Only fall back to this
-            // engine-level loader when the backend did not install one.
-            if wants_mtp && self.mtp.is_none() {
-                match load_mtp_weights(&gguf, &spec) {
-                    Ok(weights) => {
-                        let eps = gguf.get_f32("deepseek_v3.attention.layer_norm_rms_epsilon")
-                            .or_else(|| gguf.get_f32("deepseek_v2.attention.layer_norm_rms_epsilon"))
-                            .unwrap_or(1e-6);
-                        let depth = std::env::var("INFERNIX_MTP_DEPTH")
-                            .ok().and_then(|d| d.parse::<usize>().ok())
-                            .unwrap_or(1).clamp(1, 4);
-                        match MtpProposer::new(weights, eps, depth) {
-                            Ok(proposer) => {
-                                tracing::info!(
-                                    "MTP (NextN) speculative decoding enabled: depth={depth} eps={eps}"
-                                );
-                                self.mtp = Some(proposer);
-                            }
-                            Err(e) => tracing::warn!("MTP weights rejected, drafting disabled: {e}"),
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "--spec-type draft-mtp but no usable nextn.* tensors in this GGUF: {e}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Initialize MoE Stackable if flag is active and model is MoE
-        if self.flags.moe_stackable && (spec.is_moe || spec.num_experts > 1) {
-            let moe_cache = MoeStackableCache::new(
-                spec.num_experts,
-                spec.num_active_experts,
-                1, // shared experts
-                spec.num_layers,
-                spec.num_kv_heads,
-                spec.head_dim,
-                self.flags.kv_quant_bits as usize,
-            );
-            self.moe_cache = Some(moe_cache);
-            tracing::info!("MoE Stackable compression enabled for {} experts ({} active)",
-                spec.num_experts, spec.num_active_experts);
-        }
-
-        // Initialize MLA if flag is active and model supports it
-        if self.flags.mla && (spec.supports_mla || spec.architecture.to_lowercase().contains("deepseek")) {
-            let d_c = if spec.d_c > 0 { spec.d_c } else { 512 };
-            let d_rope = if spec.d_rope > 0 { spec.d_rope } else { 64 };
-            let d_content = spec.head_dim.saturating_sub(d_rope);
-
-            let mla_config = MlaConfig {
-                d_model: spec.hidden_size,
-                num_heads: spec.num_heads,
-                num_kv_heads: spec.num_kv_heads,
-                head_dim: spec.head_dim,
-                d_c,
-                d_rope,
-                d_content,
-                num_layers: spec.num_layers,
-                use_absorption: true,
-            };
-
-            let mla_attention = MlaAttention::new(mla_config.clone());
-            let mla_kv_cache = MlaKvCache::new(d_c, d_rope, spec.num_kv_heads, spec.num_layers);
-
-            self.mla_attention = Some(mla_attention);
-            self.mla_kv_cache = Some(mla_kv_cache);
-
-            let compression = (2.0 * spec.head_dim as f64 * spec.num_kv_heads as f64)
-                / (d_c as f64 + spec.num_kv_heads as f64 * d_rope as f64);
-            tracing::info!(
-                "MLA enabled: d_c={}, d_rope={}, d_content={}, {:.1}x KV compression",
-                d_c, d_rope, d_content, compression
-            );
-        }
-
         tracing::info!("Model loaded via {} backend", self.backend_name);
         Ok(())
     }
@@ -379,143 +223,10 @@ impl InfernixEngine {
         self.backend.stream_tokens(request).await
     }
 
-    /// Generate with continuous batching via the scheduler.
-    ///
-    /// This is the high-throughput path:
-    /// 1. Submit request to scheduler
-    /// 2. Scheduler batches with other requests
-    /// 3. Execute batch via backend
-    /// 4. Return stream of tokens
-    pub async fn generate_batched(&mut self, request: RequestContext) -> Result<TokenStream> {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-
-        // Create sequence group for the scheduler
-        let seq = SequenceGroup::new(request.clone());
-        let group_id = seq.group_id.clone();
-
-        // Submit to scheduler
-        let mut scheduler = self.scheduler.lock().await;
-        scheduler.submit(seq)
-            .map_err(|e| InfernixError::SchedulerError(e))?;
-        drop(scheduler);
-
-        // Generate via backend using the scheduled request. On ANY outcome —
-        // success, backend error, or client abort — the sequence must be marked
-        // finished and one scheduler step must run: `Scheduler::step` is the
-        // only place that frees a finished sequence's blocks, and a sequence
-        // that never releases its blocks holds a running slot forever,
-        // deadlocking future submissions once the pool drains (NEW-028).
-        let result = match self.backend.generate(&request).await {
-            Ok(r) => r,
-            Err(e) => {
-                let mut scheduler = self.scheduler.lock().await;
-                for seq in scheduler.get_running_mut() {
-                    if seq.group_id == group_id {
-                        seq.is_finished = true;
-                        break;
-                    }
-                }
-                drop(scheduler);
-                return Err(e);
-            }
-        };
-
-        // Mark sequence as finished in scheduler
-        let mut scheduler = self.scheduler.lock().await;
-        for seq in scheduler.get_running_mut() {
-            if seq.group_id == group_id {
-                seq.is_finished = true;
-                break;
-            }
-        }
-        // One step to release the finished sequence's blocks immediately
-        // instead of waiting for an unrelated step that may never come.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        if let Some(ref mut kv) = self.kv_cache {
-            scheduler.step(&mut kv.allocator, now);
-        }
-        drop(scheduler);
-
-        // Stream tokens
-        tokio::spawn(async move {
-            for tok in result.tokens {
-                if tx.send(Ok(tok)).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
-    }
-
-    /// Run one scheduler step — for use in a continuous batching loop.
-    pub async fn scheduler_step(&mut self, now: f64) -> Result<SchedulerOutput> {
-        let mut scheduler = self.scheduler.lock().await;
-        match self.kv_cache {
-            Some(ref mut kv) => Ok(scheduler.step(&mut kv.allocator, now)),
-            None => Err(InfernixError::BackendError("No KV cache initialized".into())),
-        }
-    }
-
-    /// Get scheduler statistics.
-    pub async fn scheduler_stats(&self) -> SchedulerStats {
-        let scheduler = self.scheduler.lock().await;
-        scheduler.stats()
-    }
-
-    /// Get MoE Stackable statistics (if enabled).
-    pub fn moe_stats(&self) -> Option<crate::moe_stackable::MoeStackableStats> {
-        self.moe_cache.as_ref().map(|c| c.stats())
-    }
-
-    /// Get DFlash statistics (if enabled).
-    pub fn dflash_stats(&self) -> Option<crate::dflash::DFlashStats> {
-        self.dflash.as_ref().map(|d| d.stats.clone())
-    }
-
-    /// MTP drafter handle — None when the model has no NextN weights or
-    /// --spec-type draft-mtp was not requested.
-    pub fn mtp(&mut self) -> Option<&mut MtpProposer> {
-        self.mtp.as_mut()
-    }
-
-    pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
-    }
-
-    pub fn mtp_stats(&self) -> Option<crate::mtp::MtpStats> {
-        self.mtp.as_ref().map(|m| m.stats.clone())
-    }
-
     /// Aggregated speculative-decode counters (accepted, drafted, steps)
     /// from the active backend — surfaced in /health.
     pub fn spec_decode_stats(&self) -> Option<(u64, u64, u64)> {
         self.backend.spec_decode_stats()
-    }
-
-    /// Get MLA statistics (if enabled).
-    pub fn mla_stats(&self) -> Option<crate::mla::MlaStats> {
-        match (&self.mla_attention, &self.mla_kv_cache) {
-            (Some(attn), Some(cache)) => Some(attn.stats(cache)),
-            _ => None,
-        }
-    }
-
-    /// Get the MLA attention module (if enabled).
-    pub fn mla_attention(&self) -> Option<&MlaAttention> {
-        self.mla_attention.as_ref()
-    }
-
-    /// Get the MLA KV cache (if enabled).
-    pub fn mla_kv_cache(&self) -> Option<&MlaKvCache> {
-        self.mla_kv_cache.as_ref()
-    }
-
-    /// Get mutable MLA KV cache (if enabled).
-    pub fn mla_kv_cache_mut(&mut self) -> Option<&mut MlaKvCache> {
-        self.mla_kv_cache.as_mut()
     }
 
     /// Get backend name.
@@ -597,102 +308,3 @@ impl InfernixEngine {
 // MTP (NextN) weight loading from GGUF
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// Load DeepSeek MTP module weights from a GGUF that carries `blk.{i}.nextn.*`
-/// tensors (llama.cpp NEXTN convention). Returns an error naming the first
-/// missing tensor so the caller can fall back to no-draft cleanly.
-///
-/// GGUF stores shapes [columns, rows] (llama.cpp convention) while our dense
-/// matvecs take row-major [rows, cols] — every 2D tensor is read transposed.
-/// For eh_proj, GGUF shape is [d_model, 2*d_model] = (2*d_model rows x d_model
-/// cols) in our row-major convention, loaded as-is.
-fn load_mtp_weights(
-    gguf: &infernix_model::gguf::GgufReader,
-    spec: &infernix_core::types::ModelSpec,
-) -> Result<MtpWeights> {
-    use infernix_core::InfernixError;
-
-    let arch = gguf.architecture().to_string();
-    let d = spec.hidden_size;
-    if d == 0 {
-        return Err(InfernixError::BackendError("MTP: model hidden_size=0".into()));
-    }
-
-    // Find the nextn block index — it sits at blk.{n_layer_trunk} (the first
-    // index past the trunk). Scan for any nextn tensor to discover the index.
-    let prefix = (0..spec.num_layers + 2)
-        .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
-        .ok_or_else(|| InfernixError::BackendError(
-            "MTP: no blk.*.nextn.eh_proj.weight in GGUF".to_string(),
-        ))?;
-    let p = format!("blk.{prefix}.nextn");
-
-    // 2D loader: GGUF shape [a, b] means b rows x a cols row-major GGUF-order,
-    // but GGUF writes row-major of shape [b, a] (rows=b, cols=a) reversed:
-    // llama.cpp names dimensions ne=[cols, rows]; memory layout is rows-major
-    // over ne[1] x ne[0]. Our row-major matvec wants [rows, cols] contiguous —
-    // which is exactly the GGUF memory order for shape [cols, rows] interpreted
-    // as rows=ne[1], cols=ne[0]. So: read flat, then verify element count.
-    let load2d = |name: &str, rows: usize, cols: usize| -> Result<Vec<f32>> {
-        let info = gguf.tensors.get(name).ok_or_else(|| {
-            InfernixError::BackendError(format!("MTP: missing tensor {name}"))
-        })?;
-        if info.n_elements != rows * cols {
-            return Err(InfernixError::BackendError(format!(
-                "MTP: {name} has {} elements, expected {rows}x{cols}={}",
-                info.n_elements, rows * cols
-            )));
-        }
-        gguf.load_tensor_f32(name)
-    };
-    let load1d = |name: &str, n: usize| -> Result<Vec<f32>> {
-        let v = gguf.load_tensor_f32(name)?;
-        if v.len() != n {
-            return Err(InfernixError::BackendError(format!(
-                "MTP: {name} has {} elements, expected {n}", v.len()
-            )));
-        }
-        Ok(v)
-    };
-
-    // Head count for the MTP block: GGUF blk.{i}.attention.head_count for the
-    // nextn block if present, else the model's kv-head count.
-    let num_heads = gguf
-        .get_usize(&format!("{arch}.attention.head_count_kv"))
-        .or_else(|| gguf.get_usize(&format!("{arch}.attention.head_count")))
-        .unwrap_or(spec.num_heads)
-        .max(1);
-    let d_ffn = gguf
-        .get_usize(&format!("{arch}.feed_forward_length"))
-        .unwrap_or(4 * d);
-
-    let weights = MtpWeights {
-        enorm: load1d(&format!("{p}.enorm.weight"), d)?,
-        hnorm: load1d(&format!("{p}.hnorm.weight"), d)?,
-        // GGUF: [n_embd, 2*n_embd] → 2*d rows, d cols row-major
-        eh_proj: load2d(&format!("{p}.eh_proj.weight"), 2 * d, d)?,
-        w_q: load2d(&format!("{p}.attn_q.weight"), d, d)?,
-        w_k: load2d(&format!("{p}.attn_k.weight"), d, d)?,
-        w_v: load2d(&format!("{p}.attn_v.weight"), d, d)?,
-        w_o: load2d(&format!("{p}.attn_o.weight"), d, d)?,
-        w_gate: load2d(&format!("{p}.ffn_gate.weight"), d_ffn, d)?,
-        w_up: load2d(&format!("{p}.ffn_up.weight"), d_ffn, d)?,
-        w_down: load2d(&format!("{p}.ffn_down.weight"), d, d_ffn)?,
-        input_layernorm: load1d(&format!("{p}.attn_norm.weight"), d)?,
-        post_attn_layernorm: load1d(&format!("{p}.ffn_norm.weight"), d)?,
-        w_q_gate: load2d(&format!("{p}.attn_q.weight"), 2 * d, d)?,
-        q_norm: Vec::new(),
-        k_norm: Vec::new(),
-        shexp_gate: Vec::new(),
-        shared_head_norm: vec![1.0; d],
-        head_dim: d / num_heads.max(1),
-        rope_dim: d / num_heads.max(1),
-        rope_freq_base: 10_000_000.0,
-        d_model: d,
-        num_heads,
-        n_kv_dim: d,
-        n_q_dim: d,
-        d_ffn,
-        routed: None,
-    };
-    Ok(weights)
-}

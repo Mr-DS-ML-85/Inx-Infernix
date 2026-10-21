@@ -12,47 +12,8 @@
 .target sm_89
 .address_size 64
 
-	// .globl	silu_f32
-
-.visible .entry silu_f32(
-	.param .u64 silu_f32_param_0,
-	.param .u64 silu_f32_param_1,
-	.param .u32 silu_f32_param_2
-)
-{
-	.reg .pred 	%p<2>;
-	.reg .f32 	%f<6>;
-	.reg .b32 	%r<6>;
-	.reg .b64 	%rd<8>;
-
-
-	ld.param.u64 	%rd1, [silu_f32_param_0];
-	ld.param.u64 	%rd2, [silu_f32_param_1];
-	ld.param.u32 	%r2, [silu_f32_param_2];
-	mov.u32 	%r3, %ctaid.x;
-	mov.u32 	%r4, %ntid.x;
-	mov.u32 	%r5, %tid.x;
-	mad.lo.s32 	%r1, %r3, %r4, %r5;
-	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB0_2;
-
-	cvta.to.global.u64 	%rd3, %rd2;
-	mul.wide.s32 	%rd4, %r1, 4;
-	add.s64 	%rd5, %rd3, %rd4;
-	ld.global.nc.f32 	%f1, [%rd5];
-	mul.ftz.f32 	%f2, %f1, 0fBFB8AA3B;
-	ex2.approx.ftz.f32 	%f3, %f2;
-	add.ftz.f32 	%f4, %f3, 0f3F800000;
-	div.approx.ftz.f32 	%f5, %f1, %f4;
-	cvta.to.global.u64 	%rd6, %rd1;
-	add.s64 	%rd7, %rd6, %rd4;
-	st.global.f32 	[%rd7], %f5;
-
-$L__BB0_2:
-	ret;
-
-}
 	// .globl	add_f32
+
 .visible .entry add_f32(
 	.param .u64 add_f32_param_0,
 	.param .u64 add_f32_param_1,
@@ -75,7 +36,7 @@ $L__BB0_2:
 	mov.u32 	%r5, %tid.x;
 	mad.lo.s32 	%r1, %r3, %r4, %r5;
 	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB1_2;
+	@%p1 bra 	$L__BB0_2;
 
 	cvta.to.global.u64 	%rd4, %rd2;
 	mul.wide.s32 	%rd5, %r1, 4;
@@ -89,86 +50,7 @@ $L__BB0_2:
 	add.s64 	%rd10, %rd9, %rd5;
 	st.global.f32 	[%rd10], %f3;
 
-$L__BB1_2:
-	ret;
-
-}
-	// .globl	mul_f32
-.visible .entry mul_f32(
-	.param .u64 mul_f32_param_0,
-	.param .u64 mul_f32_param_1,
-	.param .u64 mul_f32_param_2,
-	.param .u32 mul_f32_param_3
-)
-{
-	.reg .pred 	%p<2>;
-	.reg .f32 	%f<4>;
-	.reg .b32 	%r<6>;
-	.reg .b64 	%rd<11>;
-
-
-	ld.param.u64 	%rd1, [mul_f32_param_0];
-	ld.param.u64 	%rd2, [mul_f32_param_1];
-	ld.param.u64 	%rd3, [mul_f32_param_2];
-	ld.param.u32 	%r2, [mul_f32_param_3];
-	mov.u32 	%r3, %ctaid.x;
-	mov.u32 	%r4, %ntid.x;
-	mov.u32 	%r5, %tid.x;
-	mad.lo.s32 	%r1, %r3, %r4, %r5;
-	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB2_2;
-
-	cvta.to.global.u64 	%rd4, %rd2;
-	mul.wide.s32 	%rd5, %r1, 4;
-	add.s64 	%rd6, %rd4, %rd5;
-	cvta.to.global.u64 	%rd7, %rd3;
-	add.s64 	%rd8, %rd7, %rd5;
-	ld.global.nc.f32 	%f1, [%rd8];
-	ld.global.nc.f32 	%f2, [%rd6];
-	mul.ftz.f32 	%f3, %f2, %f1;
-	cvta.to.global.u64 	%rd9, %rd1;
-	add.s64 	%rd10, %rd9, %rd5;
-	st.global.f32 	[%rd10], %f3;
-
-$L__BB2_2:
-	ret;
-
-}
-	// .globl	scale_f32
-.visible .entry scale_f32(
-	.param .u64 scale_f32_param_0,
-	.param .u64 scale_f32_param_1,
-	.param .f32 scale_f32_param_2,
-	.param .u32 scale_f32_param_3
-)
-{
-	.reg .pred 	%p<2>;
-	.reg .f32 	%f<4>;
-	.reg .b32 	%r<6>;
-	.reg .b64 	%rd<8>;
-
-
-	ld.param.u64 	%rd1, [scale_f32_param_0];
-	ld.param.u64 	%rd2, [scale_f32_param_1];
-	ld.param.f32 	%f1, [scale_f32_param_2];
-	ld.param.u32 	%r2, [scale_f32_param_3];
-	mov.u32 	%r3, %ctaid.x;
-	mov.u32 	%r4, %ntid.x;
-	mov.u32 	%r5, %tid.x;
-	mad.lo.s32 	%r1, %r3, %r4, %r5;
-	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB3_2;
-
-	cvta.to.global.u64 	%rd3, %rd2;
-	mul.wide.s32 	%rd4, %r1, 4;
-	add.s64 	%rd5, %rd3, %rd4;
-	ld.global.nc.f32 	%f2, [%rd5];
-	mul.ftz.f32 	%f3, %f2, %f1;
-	cvta.to.global.u64 	%rd6, %rd1;
-	add.s64 	%rd7, %rd6, %rd4;
-	st.global.f32 	[%rd7], %f3;
-
-$L__BB3_2:
+$L__BB0_2:
 	ret;
 
 }
@@ -195,7 +77,7 @@ $L__BB3_2:
 	mov.u32 	%r6, %tid.x;
 	mad.lo.s32 	%r1, %r4, %r5, %r6;
 	setp.ge.s32 	%p1, %r1, %r3;
-	@%p1 bra 	$L__BB4_2;
+	@%p1 bra 	$L__BB1_2;
 
 	cvta.to.global.u64 	%rd3, %rd2;
 	mul.wide.s32 	%rd4, %r1, 4;
@@ -207,46 +89,7 @@ $L__BB3_2:
 	add.s64 	%rd8, %rd6, %rd7;
 	st.global.f32 	[%rd8], %f1;
 
-$L__BB4_2:
-	ret;
-
-}
-	// .globl	scaled_add_f32
-.visible .entry scaled_add_f32(
-	.param .u64 scaled_add_f32_param_0,
-	.param .u64 scaled_add_f32_param_1,
-	.param .f32 scaled_add_f32_param_2,
-	.param .u32 scaled_add_f32_param_3
-)
-{
-	.reg .pred 	%p<2>;
-	.reg .f32 	%f<5>;
-	.reg .b32 	%r<6>;
-	.reg .b64 	%rd<8>;
-
-
-	ld.param.u64 	%rd1, [scaled_add_f32_param_0];
-	ld.param.u64 	%rd2, [scaled_add_f32_param_1];
-	ld.param.f32 	%f1, [scaled_add_f32_param_2];
-	ld.param.u32 	%r2, [scaled_add_f32_param_3];
-	mov.u32 	%r3, %ctaid.x;
-	mov.u32 	%r4, %ntid.x;
-	mov.u32 	%r5, %tid.x;
-	mad.lo.s32 	%r1, %r3, %r4, %r5;
-	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB5_2;
-
-	cvta.to.global.u64 	%rd3, %rd2;
-	mul.wide.s32 	%rd4, %r1, 4;
-	add.s64 	%rd5, %rd3, %rd4;
-	ld.global.nc.f32 	%f2, [%rd5];
-	cvta.to.global.u64 	%rd6, %rd1;
-	add.s64 	%rd7, %rd6, %rd4;
-	ld.global.f32 	%f3, [%rd7];
-	fma.rn.ftz.f32 	%f4, %f2, %f1, %f3;
-	st.global.f32 	[%rd7], %f4;
-
-$L__BB5_2:
+$L__BB1_2:
 	ret;
 
 }
@@ -271,7 +114,7 @@ $L__BB5_2:
 	mov.u32 	%r5, %tid.x;
 	mad.lo.s32 	%r1, %r3, %r4, %r5;
 	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB6_2;
+	@%p1 bra 	$L__BB2_2;
 
 	cvta.to.global.u64 	%rd2, %rd1;
 	mul.wide.s32 	%rd3, %r1, 4;
@@ -280,7 +123,7 @@ $L__BB5_2:
 	mul.ftz.f32 	%f3, %f2, %f1;
 	st.global.f32 	[%rd4], %f3;
 
-$L__BB6_2:
+$L__BB2_2:
 	ret;
 
 }
@@ -305,7 +148,7 @@ $L__BB6_2:
 	mov.u32 	%r5, %tid.x;
 	mad.lo.s32 	%r1, %r3, %r4, %r5;
 	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB7_2;
+	@%p1 bra 	$L__BB3_2;
 
 	cvta.to.global.u64 	%rd2, %rd1;
 	mul.wide.s32 	%rd3, %r1, 4;
@@ -317,7 +160,7 @@ $L__BB6_2:
 	mul.ftz.f32 	%f6, %f5, %f1;
 	st.global.f32 	[%rd4], %f6;
 
-$L__BB7_2:
+$L__BB3_2:
 	ret;
 
 }
@@ -344,7 +187,7 @@ $L__BB7_2:
 	mov.u32 	%r5, %tid.x;
 	mad.lo.s32 	%r1, %r4, %r3, %r5;
 	setp.ge.s32 	%p1, %r1, %r2;
-	@%p1 bra 	$L__BB8_2;
+	@%p1 bra 	$L__BB4_2;
 
 	cvta.to.global.u64 	%rd4, %rd1;
 	cvta.to.global.u64 	%rd5, %rd3;
@@ -364,7 +207,7 @@ $L__BB7_2:
 	add.ftz.f32 	%f6, %f4, %f5;
 	st.global.f32 	[%rd12], %f6;
 
-$L__BB8_2:
+$L__BB4_2:
 	ret;
 
 }

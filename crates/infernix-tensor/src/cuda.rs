@@ -332,20 +332,7 @@ pub const KERNEL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda/kern
 /// source without updating this line fails the test.
 #[cfg(feature = "cuda")]
 pub const OPTIONAL_PTX_ARTIFACTS: &[(&str, &str, &str)] = &[
-    ("dequant_q4_k", "dequant_q4_k.ptx", "dequant_q4_k_f32:3"),
-    ("softmax", "softmax.ptx", "softmax_f32:4"),
     ("gemv_f32", "gemv_f32.ptx", "gemv_f32:5"),
-    (
-        "fused_ops",
-        "fused_ops.ptx",
-        "fused_residual_add:3 fused_residual_norm_rope:15 fused_silu_mul:4 rms_norm_f32:6",
-    ),
-    ("fused_ffn", "fused_ffn.ptx", "fused_swiglu_ffn:9 tiled_gemm_f32:6"),
-    (
-        "persistent_ffn",
-        "persistent_ffn.ptx",
-        "batched_persistent_ffn:9 persistent_ffn_swiglu:9 persistent_gemv_k8:4",
-    ),
 ];
 
 #[cfg(feature = "cuda")]
@@ -954,64 +941,6 @@ impl CudaContextWrapper {
     }
 }
 
-/// Softmax kernel source.
-#[cfg(feature = "cuda")]
-pub const SOFTMAX_KERNEL: &str = r#"
-extern "C" __global__ void softmax_f32(
-    float* __restrict__ out,
-    const float* __restrict__ inp,
-    int N, int C
-) {
-    int row = blockIdx.x;
-    if (row >= N) return;
-    const float* x = inp + row * C;
-    float* y = out + row * C;
-
-    float maxval = -1e30f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x)
-        maxval = fmaxf(maxval, x[i]);
-    for (int offset = 16; offset > 0; offset >>= 1)
-        maxval = fmaxf(maxval, __shfl_down_sync(0xffffffff, maxval, offset));
-
-    __shared__ float shared_max[32];
-    int warp_id = threadIdx.x / 32;
-    int lane_id = threadIdx.x % 32;
-    if (lane_id == 0) shared_max[warp_id] = maxval;
-    __syncthreads();
-    if (warp_id == 0) {
-        maxval = (lane_id < (blockDim.x + 31) / 32) ? shared_max[lane_id] : -1e30f;
-        for (int offset = 16; offset > 0; offset >>= 1)
-            maxval = fmaxf(maxval, __shfl_down_sync(0xffffffff, maxval, offset));
-        if (lane_id == 0) shared_max[0] = maxval;
-    }
-    __syncthreads();
-    maxval = shared_max[0];
-
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        float e = expf(x[i] - maxval);
-        y[i] = e;
-        sum += e;
-    }
-    for (int offset = 16; offset > 0; offset >>= 1)
-        sum += __shfl_down_sync(0xffffffff, sum, offset);
-    __shared__ float shared_sum[32];
-    if (lane_id == 0) shared_sum[warp_id] = sum;
-    __syncthreads();
-    if (warp_id == 0) {
-        sum = (lane_id < (blockDim.x + 31) / 32) ? shared_sum[lane_id] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        if (lane_id == 0) shared_sum[0] = sum;
-    }
-    __syncthreads();
-    sum = shared_sum[0];
-
-    float inv_sum = 1.0f / sum;
-    for (int i = threadIdx.x; i < C; i += blockDim.x)
-        y[i] *= inv_sum;
-}
-"#;
 
 /// RMSNorm kernel source.
 #[cfg(feature = "cuda")]
@@ -1762,8 +1691,17 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
     const unsigned char* __restrict__ pool, const int* __restrict__ x_index,
     const int* __restrict__ tile_slot, const int* __restrict__ tile_p0,
     const int* __restrict__ tile_np, unsigned long long expert_stride,
-    int rows, int cols, int row_bytes, int fmt, int y_stride, int accumulate
+    int rows, int cols, int row_bytes, int fmt, int y_stride, int accumulate,
+    const int* __restrict__ tile_range
 ) {
+    // tile_range (optional, device): this launch covers tiles [lo, hi); the
+    // grid is an upper bound and the blocks past hi exit (device-grouped MoE,
+    // no host readback of the routing).
+    int tile = blockIdx.y;
+    if (tile_range != nullptr) {
+        tile += tile_range[0];
+        if (tile >= tile_range[1]) return;
+    }
     __shared__ __align__(16) signed char Wq[64 * MQ_LD];
     __shared__ __align__(16) signed char Xs[64 * MQ_LD];
     __shared__ float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
@@ -1776,8 +1714,8 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
     // Xq row x_index[p0 + r] (identity when x_index is null); output rows are
     // pair-major. The weights are that expert's slab: pool + slot * stride.
     const int m_blk = blockIdx.x * 64, n_blk = 0;
-    const int p0 = tile_p0[blockIdx.y], n = tile_np[blockIdx.y];
-    const unsigned char* __restrict__ W = pool + (size_t)tile_slot[blockIdx.y] * expert_stride;
+    const int p0 = tile_p0[tile], n = tile_np[tile];
+    const unsigned char* __restrict__ W = pool + (size_t)tile_slot[tile] * expert_stride;
     const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
     const int xrow_bytes = (cols / 32) * 36;
     const bool q6 = (fmt == 4);
@@ -1960,6 +1898,74 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
 // MoE prefill combine: hidden[t][i] += sum_k w[t*k+kx] * eout[pair(t,kx)][i],
 // pair(t,kx) = tok_pairs[t*k+kx]. Deterministic (fixed kx order, no atomics);
 // a non-finite contribution is dropped, as in moe_scale_accum_f32.
+// hidden[c][i] += down[c][i] * sigmoid(gate[c]) for the m columns of a
+// prefill chunk: the shared expert's gated residual add, batched.
+extern "C" __global__ void prefill_shexp_add_f32(
+    float* __restrict__ hidden, const float* __restrict__ down,
+    const float* __restrict__ gate, const int n, const int m
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * m) return;
+    const float g = 1.0f / (1.0f + expf(-gate[i / n]));
+    hidden[i] += down[i] * g;
+}
+
+// Device-side MoE grouping (Strata's fused path: no host readback of the
+// routing). One block, n_expert <= 1024. ids: p = n_tok * k routed ids.
+// e2slot[e]: the expert's weight slot (cache or ring), -1 = not on the GPU.
+// e_batch[e]: its compute batch (non-decreasing in e, every batch non-empty).
+// Writes the pair tables, the tiles (<= 64 pairs, one expert each) and
+// batch_tiles[b] = first tile of batch b, batch_tiles[n_batches] = total.
+extern "C" __global__ void __launch_bounds__(1024) moe_group_dev(
+    const int* __restrict__ ids, int p, int k, int n_expert,
+    const int* __restrict__ e2slot, const int* __restrict__ e_batch, int n_batches,
+    int* __restrict__ pair_tok, int* __restrict__ tok_pairs,
+    int* __restrict__ tile_slot, int* __restrict__ tile_p0, int* __restrict__ tile_np,
+    int* __restrict__ batch_tiles
+) {
+    __shared__ int cnt[1024], start[1024], tst[1024], fill[1024];
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        const int e = ids[j];
+        if (e >= 0 && e < n_expert) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int s = 0, ts = 0, b = 0;
+        for (int i = 0; i <= n_batches; i++) batch_tiles[i] = -1;
+        for (int e = 0; e < n_expert; e++) {
+            start[e] = s; s += cnt[e];
+            tst[e] = ts;
+            const int eb = e_batch[e];
+            if (eb >= 0 && eb < n_batches && batch_tiles[eb] < 0) batch_tiles[eb] = ts;
+            if (e2slot[e] >= 0 && cnt[e] > 0) ts += (cnt[e] + 63) / 64;
+            b = eb;
+        }
+        batch_tiles[n_batches] = ts;
+        for (int i = n_batches - 1; i >= 0; i--) if (batch_tiles[i] < 0) batch_tiles[i] = batch_tiles[i + 1];
+        (void)b;
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        const int e = ids[j];
+        if (e < 0 || e >= n_expert) { tok_pairs[j] = 0; continue; }
+        const int q = start[e] + atomicAdd(&fill[e], 1);
+        pair_tok[q] = j / k;
+        tok_pairs[j] = q;
+    }
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        const int sl = e2slot[e], c = cnt[e];
+        if (sl < 0 || c == 0) continue;
+        for (int t = 0; t * 64 < c; t++) {
+            const int idx = tst[e] + t;
+            tile_slot[idx] = sl;
+            tile_p0[idx] = start[e] + t * 64;
+            tile_np[idx] = min(64, c - t * 64);
+        }
+    }
+}
+
 extern "C" __global__ void moe_combine_pairs_f32(
     float* __restrict__ hidden, const float* __restrict__ eout, const float* __restrict__ w,
     const int* __restrict__ tok_pairs, int k, int dim, int n
@@ -2324,6 +2330,224 @@ extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_f16(
             oB[0] = o[dt][2] * iB; oB[1] = o[dt][3] * iB;
         }
     }
+}
+
+// Tensor-core causal prefill attention for head_dim up to 256, over an f16
+// or a quantized KV cache. Same FlashAttention-2 shape as
+// prefill_flash_attn_mma_f16 (64 query rows per block, 32-key tiles, m16n8k16
+// mma), with two changes:
+//  - the output is split into 128-dim chunks across blockIdx.z, so Q (all of
+//    head_dim, for the scores) and O (one chunk) fit in registers at hd=256;
+//    the scores are recomputed per chunk;
+//  - the K/V tile loader dequantizes the cache into the f16 shared tiles.
+// kvmode: 0 f16 K/V; 1 int4 KIVI K + rotated int4 V; 2 int8 K + rotated int4 V
+// (k8v4); 3 int8 K + int8 V. Modes 1/2 leave the output in the rotated V
+// basis: the caller applies kvrot_inverse_rows afterwards.
+// KIVI groups count as closed relative to the last stored position pos[n-1].
+#define FA3_KT 32
+__device__ __forceinline__ int fa3_nib(unsigned int v) { return (int)v - (int)((v & 8u) << 1); }
+template <int MAXD, int DO>
+__device__ __forceinline__ void fa3_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale,
+    int kvmode, int kivi_res_off, float softcap, int window
+) {
+    __shared__ __align__(16) unsigned short Ks[FA3_KT][MAXD + 8];
+    __shared__ __align__(16) unsigned short Vt[DO][FA3_KT + 8];
+    __shared__ unsigned char Kok[FA3_KT];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int c0 = blockIdx.x * 64, h = blockIdx.y, dc = blockIdx.z * DO;
+    const int kvh = h / (num_heads / num_kv_heads);
+    const int q_rows = num_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+    const size_t head_off = (size_t)kvh * head_dim;
+    const int ksteps = head_dim / 16, dtiles = min(DO, head_dim - dc) / 8;
+    const int G = head_dim / 32;
+
+    const int rowA = c0 + warp * 16 + g, rowB = rowA + 8;
+    const int posA = rowA < n ? pos[rowA] : -1;
+    const int posB = rowB < n ? pos[rowB] : -1;
+    const int last = min(c0 + 64, n) - 1;
+    const int max_pos = pos[last];
+    const int kivi_done = ((pos[n - 1] + 1) >> 5) << 5;
+
+    unsigned int qa[MAXD / 16][4];
+    for (int k = 0; k < ksteps; k++) {
+        int d0 = k * 16 + 2 * t;
+        const float* qA = q + (size_t)rowA * q_rows + h * head_dim;
+        const float* qB = q + (size_t)rowB * q_rows + h * head_dim;
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (rowA < n) { a0 = qA[d0]; a1 = qA[d0 + 1]; a2 = qA[d0 + 8]; a3 = qA[d0 + 9]; }
+        if (rowB < n) { b0 = qB[d0]; b1 = qB[d0 + 1]; b2 = qB[d0 + 8]; b3 = qB[d0 + 9]; }
+        qa[k][0] = pg_pack(a0 * scale, a1 * scale);
+        qa[k][1] = pg_pack(b0 * scale, b1 * scale);
+        qa[k][2] = pg_pack(a2 * scale, a3 * scale);
+        qa[k][3] = pg_pack(b2 * scale, b3 * scale);
+    }
+    float o[DO / 8][4];
+    for (int i = 0; i < DO / 8; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float mA = -1e30f, mB = -1e30f, lA = 0.0f, lB = 0.0f;
+
+    // Sliding window: query p sees keys (p - window, p]. Tiles wholly before
+    // the first query row's window are skipped.
+    const int first_pos = pos[c0];
+    const int j_start = window > 0 ? (max(0, first_pos - window + 1) / FA3_KT) * FA3_KT : 0;
+    for (int j0 = j_start; j0 <= max_pos; j0 += FA3_KT) {
+        __syncthreads();
+        // K tile [key][d], all of head_dim.
+        for (int i = tid; i < FA3_KT * (head_dim / 2); i += 128) {
+            const int kk = i / (head_dim / 2), d = (i % (head_dim / 2)) * 2, j = j0 + kk;
+            const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            unsigned int kv = 0;
+            if (j <= max_pos && e >= 0) {
+                const size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
+                const size_t off = slot * kv_dim + head_off + d;
+                if (kvmode == 0) {
+                    kv = *(const unsigned int*)((const unsigned short*)kp + off);
+                } else if (kvmode == 1) {
+                    if (j >= kivi_done) {
+                        kv = *(const unsigned int*)(ks + kivi_res_off + (size_t)(j & 31) * kv_dim + head_off + d);
+                    } else {
+                        const unsigned int b = kp[off >> 1];
+                        const unsigned short* cs = ks + ((size_t)(j >> 5) * kv_dim + head_off + d) * 2;
+                        kv = pg_pack((float)(b & 15u) * pg_h2f(cs[0]) + pg_h2f(cs[1]),
+                                     (float)(b >> 4) * pg_h2f(cs[2]) + pg_h2f(cs[3]));
+                    }
+                } else {
+                    const float sk = pg_h2f(ks[slot * num_kv_heads + kvh]);
+                    kv = pg_pack((float)(signed char)kp[off] * sk, (float)(signed char)kp[off + 1] * sk);
+                }
+            }
+            if (d == 0) Kok[kk] = (j <= max_pos) && e >= 0;
+            *(unsigned int*)&Ks[kk][d] = kv;
+        }
+        // V tile [d][key], this block's output chunk only.
+        for (int i = tid; i < FA3_KT * (DO / 2); i += 128) {
+            const int kk = i / (DO / 2), dl = (i % (DO / 2)) * 2, d = dc + dl, j = j0 + kk;
+            const int e = (has_bt && j <= max_pos) ? bt[j / bs] : 0;
+            float v0 = 0.0f, v1 = 0.0f;
+            if (d < head_dim && j <= max_pos && e >= 0) {
+                const size_t slot = has_bt ? ((size_t)e * bs + (j % bs)) : (size_t)j;
+                const size_t off = slot * kv_dim + head_off + d;
+                if (kvmode == 0) {
+                    const unsigned int vv = *(const unsigned int*)((const unsigned short*)vp + off);
+                    v0 = pg_h2f((unsigned short)(vv & 0xFFFF)); v1 = pg_h2f((unsigned short)(vv >> 16));
+                } else if (kvmode == 3) {
+                    const float sv = pg_h2f(vs[slot * num_kv_heads + kvh]);
+                    v0 = (float)(signed char)vp[off] * sv; v1 = (float)(signed char)vp[off + 1] * sv;
+                } else {
+                    const unsigned int b = vp[off >> 1];
+                    const float sv = pg_h2f(vs[(slot * num_kv_heads + kvh) * G + (d >> 5)]);
+                    v0 = (float)fa3_nib(b & 15u) * sv; v1 = (float)fa3_nib(b >> 4) * sv;
+                }
+            }
+            Vt[dl][kk] = pg_f2h(v0);
+            Vt[dl + 1][kk] = pg_f2h(v1);
+        }
+        __syncthreads();
+
+        float sc[FA3_KT / 8][4];
+        #pragma unroll
+        for (int nt = 0; nt < FA3_KT / 8; nt++) {
+            sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
+            for (int k = 0; k < ksteps; k++) {
+                unsigned int b[2];
+                b[0] = *(const unsigned int*)&Ks[nt * 8 + g][k * 16 + 2 * t];
+                b[1] = *(const unsigned int*)&Ks[nt * 8 + g][k * 16 + 8 + 2 * t];
+                pg_mma(sc[nt], qa[k], b);
+            }
+        }
+        float tmA = -1e30f, tmB = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < FA3_KT / 8; nt++) {
+            int j = j0 + nt * 8 + 2 * t;
+            const bool ok0 = Kok[nt * 8 + 2 * t], ok1 = Kok[nt * 8 + 2 * t + 1];
+            if (softcap > 0.0f) {
+                #pragma unroll
+                for (int r = 0; r < 4; r++) sc[nt][r] = softcap * tanhf(sc[nt][r] / softcap);
+            }
+            const int loA = window > 0 ? posA - window + 1 : -1, loB = window > 0 ? posB - window + 1 : -1;
+            if (j     > posA || j     < loA || !ok0) sc[nt][0] = -1e30f;
+            if (j + 1 > posA || j + 1 < loA || !ok1) sc[nt][1] = -1e30f;
+            if (j     > posB || j     < loB || !ok0) sc[nt][2] = -1e30f;
+            if (j + 1 > posB || j + 1 < loB || !ok1) sc[nt][3] = -1e30f;
+            tmA = fmaxf(tmA, fmaxf(sc[nt][0], sc[nt][1]));
+            tmB = fmaxf(tmB, fmaxf(sc[nt][2], sc[nt][3]));
+        }
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 1));
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 2));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 1));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 2));
+        float mnA = fmaxf(mA, tmA), mnB = fmaxf(mB, tmB);
+        float alA = __expf(mA - mnA), alB = __expf(mB - mnB);
+        float psA = 0.0f, psB = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < FA3_KT / 8; nt++) {
+            sc[nt][0] = sc[nt][0] <= -1e29f ? 0.0f : __expf(sc[nt][0] - mnA);
+            sc[nt][1] = sc[nt][1] <= -1e29f ? 0.0f : __expf(sc[nt][1] - mnA);
+            sc[nt][2] = sc[nt][2] <= -1e29f ? 0.0f : __expf(sc[nt][2] - mnB);
+            sc[nt][3] = sc[nt][3] <= -1e29f ? 0.0f : __expf(sc[nt][3] - mnB);
+            psA += sc[nt][0] + sc[nt][1];
+            psB += sc[nt][2] + sc[nt][3];
+        }
+        psA += __shfl_xor_sync(0xffffffff, psA, 1);
+        psA += __shfl_xor_sync(0xffffffff, psA, 2);
+        psB += __shfl_xor_sync(0xffffffff, psB, 1);
+        psB += __shfl_xor_sync(0xffffffff, psB, 2);
+        lA = lA * alA + psA; lB = lB * alB + psB;
+        mA = mnA; mB = mnB;
+        for (int i = 0; i < dtiles; i++) {
+            o[i][0] *= alA; o[i][1] *= alA; o[i][2] *= alB; o[i][3] *= alB;
+        }
+        #pragma unroll
+        for (int kk = 0; kk < FA3_KT / 16; kk++) {
+            unsigned int pa[4];
+            pa[0] = pg_pack(sc[2 * kk][0], sc[2 * kk][1]);
+            pa[1] = pg_pack(sc[2 * kk][2], sc[2 * kk][3]);
+            pa[2] = pg_pack(sc[2 * kk + 1][0], sc[2 * kk + 1][1]);
+            pa[3] = pg_pack(sc[2 * kk + 1][2], sc[2 * kk + 1][3]);
+            for (int dt = 0; dt < dtiles; dt++) {
+                unsigned int b[2];
+                b[0] = *(const unsigned int*)&Vt[dt * 8 + g][kk * 16 + 2 * t];
+                b[1] = *(const unsigned int*)&Vt[dt * 8 + g][kk * 16 + 8 + 2 * t];
+                pg_mma(o[dt], pa, b);
+            }
+        }
+    }
+    float iA = lA > 0.0f ? 1.0f / lA : 0.0f, iB = lB > 0.0f ? 1.0f / lB : 0.0f;
+    for (int dt = 0; dt < dtiles; dt++) {
+        int d = dc + dt * 8 + 2 * t;
+        if (rowA < n) {
+            float* oA = out + (size_t)rowA * q_rows + h * head_dim + d;
+            oA[0] = o[dt][0] * iA; oA[1] = o[dt][1] * iA;
+        }
+        if (rowB < n) {
+            float* oB = out + (size_t)rowB * q_rows + h * head_dim + d;
+            oB[0] = o[dt][2] * iB; oB[1] = o[dt][3] * iB;
+        }
+    }
+}
+
+// grid ((n+63)/64, num_heads, ceil(head_dim/128)), 128 threads. head_dim % 16
+// == 0, <= 256.
+extern "C" __global__ void __launch_bounds__(128) prefill_flash_attn_mma_q(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, int head_dim, float scale,
+    int kvmode, int kivi_res_off, float softcap, int window
+) {
+    if (head_dim <= 128)
+        fa3_body<128, 128>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                           head_dim, scale, kvmode, kivi_res_off, softcap, window);
+    else
+        fa3_body<256, 128>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                           head_dim, scale, kvmode, kivi_res_off, softcap, window);
 }
 
 // x[c*len + i] += b[i] for every column c.
@@ -3140,102 +3364,14 @@ extern "C" __global__ void l2_norm_qk_batch_f32(
 }
 "#;
 
-/// Dequant Q4_K_M kernel source (CUDA C).
-#[cfg(feature = "cuda")]
-pub const DEQUANT_Q4_K_KERNEL: &str = r#"
-__device__ __forceinline__ void get_scale_min_k4(int j, const unsigned char* q, unsigned char& sc, unsigned char& m) {
-    if (j < 4) {
-        sc = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        sc = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
-}
-
-extern "C" __global__ void dequant_q4_k_f32(
-    const unsigned char* __restrict__ data,
-    float* __restrict__ output,
-    int num_blocks
-) {
-    int block_id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (block_id >= num_blocks) return;
-
-    int off = block_id * 144;
-
-    // f16 to f32
-    auto f16_to_f32 = [](unsigned short h) -> float {
-        int sign = (h >> 15) & 1;
-        int exp = (h >> 10) & 0x1F;
-        int mant = h & 0x3FF;
-        float f;
-        if (exp == 0) {
-            f = (mant == 0) ? 0.0f : mant * (1.0f / 16384.0f);
-        } else if (exp == 31) {
-            f = (mant == 0) ? 1.0f / 0.0f : 0.0f / 0.0f;
-        } else {
-            f = (1.0f + mant / 1024.0f) * powf(2.0f, exp - 15);
-        }
-        return sign ? -f : f;
-    };
-
-    unsigned short d_bits = *(const unsigned short*)(data + off);
-    unsigned short dmin_bits = *(const unsigned short*)(data + off + 2);
-    float d_val = f16_to_f32(d_bits);
-    float dmin_val = f16_to_f32(dmin_bits);
-
-    const unsigned char* scales = data + off + 4;
-    const unsigned char* qs = data + off + 16;
-    int out_base = block_id * 256;
-
-    for (int is = 0; is < 8; is += 2) {
-        unsigned char sc0, m0, sc1, m1;
-        get_scale_min_k4(is, scales, sc0, m0);
-        get_scale_min_k4(is + 1, scales, sc1, m1);
-
-        float d1 = d_val * sc0;
-        float m1v = dmin_val * m0;
-        float d2 = d_val * sc1;
-        float m2v = dmin_val * m1;
-
-        int q_off = (is / 2) * 32;
-        int out0 = out_base + (is / 2) * 64;
-
-        for (int l = 0; l < 32; l++) {
-            unsigned char packed = qs[q_off + l];
-            output[out0 + l] = d1 * (packed & 0x0F) - m1v;
-            output[out0 + 32 + l] = d2 * (packed >> 4) - m2v;
-        }
-    }
-}
-"#;
 
 /// Element-wise CUDA kernels.
 #[cfg(feature = "cuda")]
 pub const ELEMENTWISE_KERNEL: &str = r#"
-extern "C" __global__ void silu_f32(float* __restrict__ output, const float* __restrict__ input, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    float x = input[idx];
-    output[idx] = x / (1.0f + expf(-x));
-}
-
 extern "C" __global__ void add_f32(float* __restrict__ output, const float* __restrict__ a, const float* __restrict__ b, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     output[idx] = a[idx] + b[idx];
-}
-
-extern "C" __global__ void mul_f32(float* __restrict__ output, const float* __restrict__ a, const float* __restrict__ b, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    output[idx] = a[idx] * b[idx];
-}
-
-extern "C" __global__ void scale_f32(float* __restrict__ output, const float* __restrict__ input, float scale, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    output[idx] = input[idx] * scale;
 }
 
 // Store a vector into KV cache at a given offset.
@@ -3244,13 +3380,6 @@ extern "C" __global__ void store_to_cache_f32(float* __restrict__ cache, const f
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     cache[offset + idx] = src[idx];
-}
-
-// Scaled accumulate: output += scale * src (for MoE weighted sum)
-extern "C" __global__ void scaled_add_f32(float* __restrict__ output, const float* __restrict__ src, float scale, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    output[idx] += src[idx] * scale;
 }
 
 // Gemma-family input embedding scale: embed_buf[i] *= scale.
@@ -3912,163 +4041,7 @@ extern "C" __global__ void flash_attn_decode_paged_f32(
 }
 "#;
 
-/// Fused kernel source — residual add + RMSNorm + RoPE in one launch.
-#[cfg(feature = "cuda")]
-pub const FUSED_OPS_KERNEL: &str = r#"
-extern "C" __global__ void fused_residual_norm_rope(
-    float* __restrict__ hidden_out,
-    float* __restrict__ q_rotated,
-    float* __restrict__ k_rotated,
-    const float* __restrict__ hidden,
-    const float* __restrict__ residual,
-    const float* __restrict__ norm_weight,
-    const float* __restrict__ q_in,
-    const float* __restrict__ k_in,
-    int seq_len, int hidden_dim, int num_heads, int num_kv_heads, int head_dim,
-    float rms_norm_eps, float freq_base
-) {
-    int token_idx = blockIdx.x;
-    if (token_idx >= seq_len) return;
-    int tid = threadIdx.x;
-    int half_dim = head_dim / 2;
 
-    // Step 1: Residual add
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        int idx = token_idx * hidden_dim + d;
-        hidden_out[idx] = hidden[idx] + residual[idx];
-    }
-    __syncthreads();
-
-    // Step 2: RMSNorm
-    float ss = 0.0f;
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        float val = hidden_out[token_idx * hidden_dim + d];
-        ss += val * val;
-    }
-    for (int offset = 16; offset > 0; offset >>= 1)
-        ss += __shfl_down_sync(0xffffffff, ss, offset);
-    __shared__ float shared_ss[32];
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
-    if (lane_id == 0) shared_ss[warp_id] = ss;
-    __syncthreads();
-    if (warp_id == 0) {
-        ss = (lane_id < (blockDim.x + 31) / 32) ? shared_ss[lane_id] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1)
-            ss += __shfl_down_sync(0xffffffff, ss, offset);
-        if (lane_id == 0) shared_ss[0] = ss;
-    }
-    __syncthreads();
-    float rms = rsqrtf(shared_ss[0] / (float)hidden_dim + rms_norm_eps);
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        int idx = token_idx * hidden_dim + d;
-        hidden_out[idx] = hidden_out[idx] * rms * norm_weight[d];
-    }
-    __syncthreads();
-
-    // Step 3: RoPE on Q
-    int q_total = num_heads * half_dim;
-    for (int i = tid; i < q_total; i += blockDim.x) {
-        int d = i % half_dim;
-        int head_idx = i / half_dim;
-        float theta = (float)token_idx * powf(freq_base, -2.0f * (float)d / (float)head_dim);
-        float cos_val, sin_val;
-        sincosf(theta, &sin_val, &cos_val);
-        int base = token_idx * num_heads * head_dim + head_idx * head_dim + d;
-        float q0 = q_in[base];
-        float q1 = q_in[base + half_dim];
-        q_rotated[base]            = q0 * cos_val - q1 * sin_val;
-        q_rotated[base + half_dim] = q0 * sin_val + q1 * cos_val;
-    }
-
-    // Step 4: RoPE on K
-    int k_total = num_kv_heads * half_dim;
-    for (int i = tid; i < k_total; i += blockDim.x) {
-        int d = i % half_dim;
-        int head_idx = i / half_dim;
-        float theta = (float)token_idx * powf(freq_base, -2.0f * (float)d / (float)head_dim);
-        float cos_val, sin_val;
-        sincosf(theta, &sin_val, &cos_val);
-        int base = token_idx * num_kv_heads * head_dim + head_idx * head_dim + d;
-        float k0 = k_in[base];
-        float k1 = k_in[base + half_dim];
-        k_rotated[base]            = k0 * cos_val - k1 * sin_val;
-        k_rotated[base + half_dim] = k0 * sin_val + k1 * cos_val;
-    }
-}
-
-extern "C" __global__ void fused_silu_mul(
-    float* __restrict__ output,
-    const float* __restrict__ gate,
-    const float* __restrict__ up,
-    int n
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    float g = gate[idx];
-    float u = up[idx];
-    output[idx] = (g / (1.0f + expf(-g))) * u;
-}
-
-extern "C" __global__ void fused_residual_add(
-    float* __restrict__ hidden,
-    const float* __restrict__ residual,
-    int n
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    hidden[idx] += residual[idx];
-}
-"#;
-
-/// Persistent FFN kernel source — optimized for tall-skinny matmul [N, K] x [K, 8].
-#[cfg(feature = "cuda")]
-pub const PERSISTENT_FFN_KERNEL: &str = r#"
-extern "C" __global__ void persistent_ffn_swiglu(
-    float* __restrict__ output,
-    const float* __restrict__ input,
-    const float* __restrict__ gate_w,
-    const float* __restrict__ up_w,
-    const float* __restrict__ down_w,
-    const float* __restrict__ residual,
-    int seq_len, int hidden_dim, int intermediate_dim
-) {
-    int token_idx = blockIdx.x;
-    if (token_idx >= seq_len) return;
-    int tid = threadIdx.x;
-    int block_size = blockDim.x;
-
-    const float* x = input + token_idx * hidden_dim;
-    const float* res = residual + token_idx * hidden_dim;
-    float* out = output + token_idx * hidden_dim;
-
-    extern __shared__ float smem[];
-    float* s_gate = smem;
-
-    // Phase 1: Gate + Up projections with SwiGLU
-    for (int i = tid; i < intermediate_dim; i += block_size) {
-        float gate_sum = 0.0f;
-        float up_sum = 0.0f;
-        for (int j = 0; j < hidden_dim; j++) {
-            float xj = x[j];
-            gate_sum += xj * gate_w[i * hidden_dim + j];
-            up_sum += xj * up_w[i * hidden_dim + j];
-        }
-        float silu_gate = gate_sum / (1.0f + expf(-gate_sum));
-        s_gate[i] = silu_gate * up_sum;
-    }
-    __syncthreads();
-
-    // Phase 2: Down projection + residual
-    for (int h = tid; h < hidden_dim; h += block_size) {
-        float sum = 0.0f;
-        for (int i = 0; i < intermediate_dim; i++) {
-            sum += s_gate[i] * down_w[h * intermediate_dim + i];
-        }
-        out[h] = sum + res[h];
-    }
-}
-"#;
 
 /// Q4_K quantized GEMV kernel — optimized with multi-row processing and shared Q8.
 ///
@@ -4822,7 +4795,7 @@ __device__ __forceinline__ bool attn_split_store(float* part, const float* s_m, 
     return true;
 }
 
-__device__ __forceinline__ void flash_decode_q8kv_body(
+__device__ __forceinline__ void flash_decode_q8kv_body_v1(
     float*             __restrict__ out,
     const float*       __restrict__ q,
     const signed char* __restrict__ k_q,
@@ -4955,6 +4928,16 @@ __device__ __forceinline__ void flash_decode_q8kv_body(
     }
 }
 
+// Defined after the warp-cooperative template below (int8 K and V through it).
+__device__ void flash_decode_q8kv_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const signed char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const signed char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale, float* __restrict__ part, const float softcap, const int window);
+
 extern "C" __global__ void flash_attn_decode_q8kv(
     float* __restrict__ out, const float* __restrict__ q,
     const signed char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
@@ -4963,9 +4946,11 @@ extern "C" __global__ void flash_attn_decode_q8kv(
     const int num_heads, const int num_kv_heads, const int head_dim, const float scale
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale, part);
+                           num_heads, num_kv_heads, head_dim, scale, part, softcap, window);
 }
 
 extern "C" __global__ void flash_attn_decode_q8kv_paged(
@@ -4977,10 +4962,12 @@ extern "C" __global__ void flash_attn_decode_q8kv_paged(
     const int num_heads, const int num_kv_heads, const int head_dim, const float scale
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q8kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale, part);
+                           num_heads, num_kv_heads, head_dim, scale, part, softcap, window);
 }
 
 // ─── INT4 KV ────────────────────────────────────────────────────────────────
@@ -5159,6 +5146,38 @@ extern "C" __global__ void store_k_kivi(
     int num_kv_heads, int head_dim, int res_off
 ) {
     store_k_kivi_body(quant, ks, src, pos_buf, nullptr, 0, num_kv_heads, head_dim, res_off);
+}
+
+// Batched stores for a prefill chunk: `n` columns (src column c at
+// src + c*kv_dim, position pos[c]); block_table may be null (contiguous).
+// int8 / rotated-int4 values: grid (num_kv_heads, n).
+extern "C" __global__ void store_to_cache_q8_n(
+    signed char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos,
+    const int* __restrict__ block_table, int block_size, int num_kv_heads, int head_dim
+) {
+    store_kv_q8_body(quant, scale, src, pos, block_table, block_size, num_kv_heads, head_dim, blockIdx.y);
+}
+extern "C" __global__ void store_to_cache_q4_n(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ scale,
+    const float* __restrict__ src, const int* __restrict__ pos,
+    const int* __restrict__ block_table, int block_size, int num_kv_heads, int head_dim
+) {
+    store_kv_q4_body(quant, scale, src, pos, block_table, block_size, num_kv_heads, head_dim, blockIdx.y);
+}
+// KIVI keys for `n` consecutive columns: grid (num_kv_heads). Each thread owns
+// the same channel pairs in every column, so walking the columns in order
+// inside one block keeps the 32-token ring dependency with no barrier.
+extern "C" __global__ void store_k_kivi_n(
+    unsigned char* __restrict__ quant, unsigned short* __restrict__ ks,
+    const float* __restrict__ src, const int* __restrict__ pos,
+    const int* __restrict__ block_table, int block_size,
+    int num_kv_heads, int head_dim, int res_off, int n
+) {
+    const int kv_dim = num_kv_heads * head_dim;
+    for (int c = 0; c < n; c++)
+        store_k_kivi_body(quant, ks, src + (size_t)c * kv_dim, pos + c, block_table, block_size,
+                          num_kv_heads, head_dim, res_off);
 }
 
 extern "C" __global__ void store_k_kivi_paged(
@@ -5366,13 +5385,23 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
     const int* __restrict__ pos_buf, const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim,
-    const float scale, const bool k8, const int kivi_res_off, float* __restrict__ part
+    const float scale, const bool k8, const int kivi_res_off, const bool v8, float* __restrict__ part,
+    const bool f16kv = false, const float softcap = 0.0f, const int window = 0
 ) {
+    // softcap > 0: Gemma-2 logit softcap, s = cap * tanh(s / cap) after scale.
+    // window > 0: sliding-window layer, only the last `window` positions.
+    // v8: int8 values with one scale per (slot, kv head), unrotated (the int8 cache).
+    // f16kv: plain f16 K and V rows (k_q / v_q hold the f16 caches); other flags ignored.
     constexpr int P = 4;
     const int bh = blockIdx.x;
     const int batch_idx = bh / num_heads, head_idx = bh % num_heads;
     const int kv_len = pos_buf[batch_idx] + 1;
-    int jb, je; attn_split_range(kv_len, jb, je);
+    // Window: start at kv_len - window, rounded down to a 32-position
+    // group (KIVI groups and the warp layout are 32-aligned); the positions
+    // before the exact start are masked below.
+    const int w_lo = window > 0 ? max(0, kv_len - window) : 0;
+    int jb, je; attn_split_range(kv_len - (w_lo & ~31), jb, je);
+    jb += (w_lo & ~31); je += (w_lo & ~31);
     const int* seq_bt = (block_table == nullptr) ? nullptr : block_table + (size_t)batch_idx * max_blocks_per_seq;
     const int kvh = head_idx / (num_heads / num_kv_heads);
     const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE;
@@ -5404,7 +5433,7 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
     // A warp owns whole 32-token groups (slice starts are multiples of 256),
     // so KIVI's per-channel scales load once per 32 positions.
     for (int g0 = jb + warp_id * 32; g0 < je; g0 += num_warps * 32) {
-        const bool closed = !k8 && g0 + 32 <= kivi_done;
+        const bool closed = !f16kv && !k8 && g0 + 32 <= kivi_done;
         if (closed) {
             unsigned int w[NW];
             ldvec<4 * EPL>(k_s + ((size_t)(g0 >> 5) * kv_dim + head_off + d0) * 2, w);
@@ -5422,13 +5451,18 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
         #pragma unroll
         for (int p = 0; p < P; p++) {
             const int j = j0 + p;
-            const int slot = (j >= gend) ? -1 : (seq_bt == nullptr) ? j : oe_slot_q(seq_bt, block_size, j);
+            const int slot = (j >= gend || j < w_lo) ? -1 : (seq_bt == nullptr) ? j : oe_slot_q(seq_bt, block_size, j);
             ok[p] = slot >= 0;            // warp-uniform: every lane has the same j
             sc[p] = 0.0f;
             if (!ok[p]) continue;
             const size_t row = (size_t)slot * kv_dim + head_off + d0;
             float dot = 0.0f;
-            if (k8) {
+            if (f16kv) {
+                unsigned int w[NW];
+                ldvec<2 * EPL>((const unsigned short*)k_q + row, w);
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) dot += qr[i] * f16_to_f32_q8(whalf(w, i));
+            } else if (k8) {
                 unsigned int w[NW];
                 ldvec<EPL>(k_q + row, w);
                 #pragma unroll
@@ -5451,13 +5485,25 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
             }
             sc[p] = dot;
             unsigned int w[NW];
-            ldvec<EPL / 2>(v_q + (row >> 1), w);
-            vsc[p] = f16_to_f32_q8(v_s[((size_t)slot * num_kv_heads + kvh) * G + vg]);
-            #pragma unroll
-            for (int i = 0; i < EPL / 2; i++) {
-                const unsigned int b = wbyte(w, i);
-                vv[p][2*i]     = (float)nib_to_int(b & 0xFu);
-                vv[p][2*i + 1] = (float)nib_to_int((b >> 4) & 0xFu);
+            if (f16kv) {
+                ldvec<2 * EPL>((const unsigned short*)v_q + row, w);
+                vsc[p] = 1.0f;
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) vv[p][i] = f16_to_f32_q8(whalf(w, i));
+            } else if (v8) {
+                ldvec<EPL>(v_q + row, w);
+                vsc[p] = f16_to_f32_q8(v_s[(size_t)slot * num_kv_heads + kvh]);
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) vv[p][i] = (float)(signed char)wbyte(w, i);
+            } else {
+                ldvec<EPL / 2>(v_q + (row >> 1), w);
+                vsc[p] = f16_to_f32_q8(v_s[((size_t)slot * num_kv_heads + kvh) * G + vg]);
+                #pragma unroll
+                for (int i = 0; i < EPL / 2; i++) {
+                    const unsigned int b = wbyte(w, i);
+                    vv[p][2*i]     = (float)nib_to_int(b & 0xFu);
+                    vv[p][2*i + 1] = (float)nib_to_int((b >> 4) & 0xFu);
+                }
             }
         }
         #pragma unroll
@@ -5467,7 +5513,11 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
         }
         float m_new = m;
         #pragma unroll
-        for (int p = 0; p < P; p++) { sc[p] *= scale; if (ok[p]) m_new = fmaxf(m_new, sc[p]); }
+        for (int p = 0; p < P; p++) {
+            sc[p] *= scale;
+            if (softcap > 0.0f) sc[p] = softcap * tanhf(sc[p] / softcap);
+            if (ok[p]) m_new = fmaxf(m_new, sc[p]);
+        }
         const float alpha = expf(m - m_new);
         l *= alpha;
         #pragma unroll
@@ -5496,7 +5546,7 @@ __device__ __forceinline__ void flash_decode_q4kv_v2_body(
     float gden = 0.0f;
     for (int w = 0; w < num_warps; w++) gden += expf(s_m[w] - gm) * s_l[w];
     const float inv = (gden > 0.0f) ? 1.0f / gden : 0.0f;
-    const bool rot = KVROT && kvrot_ok(head_dim);   // V stored rotated
+    const bool rot = !f16kv && !v8 && KVROT && kvrot_ok(head_dim);   // int4 V stored rotated
     for (int d = tid; d < head_dim; d += NUM_THREADS) {
         float num = 0.0f;
         for (int w = 0; w < num_warps; w++) num += expf(s_m[w] - gm) * s_O[w * head_dim + d];
@@ -5516,11 +5566,13 @@ __device__ __forceinline__ void flash_decode_q4kv_body(
     const int* __restrict__ pos_buf, const int* __restrict__ block_table,
     const int block_size, const int max_blocks_per_seq,
     const int num_heads, const int num_kv_heads, const int head_dim,
-    const float scale, const bool k8, const int kivi_res_off, float* __restrict__ part
+    const float scale, const bool k8, const int kivi_res_off, float* __restrict__ part,
+    const float softcap = 0.0f, const int window = 0
 ) {
     if (k8 || kivi_res_off > 0) {
         #define Q4V2(E) flash_decode_q4kv_v2_body<E>(out, q, k_q, k_s, v_q, v_s, pos_buf, block_table, \
-            block_size, max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, k8, kivi_res_off, part)
+            block_size, max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, k8, kivi_res_off, false, part, \
+            false, softcap, window)
         if (head_dim == 64)  { Q4V2(2); return; }
         if (head_dim == 128) { Q4V2(4); return; }
         if (head_dim == 256) { Q4V2(8); return; }
@@ -5539,9 +5591,11 @@ extern "C" __global__ void flash_attn_decode_q4kv(
     const int kivi_res_off
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part);
+                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part, softcap, window);
 }
 
 extern "C" __global__ void flash_attn_decode_k8v4(
@@ -5553,9 +5607,11 @@ extern "C" __global__ void flash_attn_decode_k8v4(
     const int /*kivi_res_off: K is int8 here*/
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf, nullptr, 0, 0,
-                           num_heads, num_kv_heads, head_dim, scale, true, 0, part);
+                           num_heads, num_kv_heads, head_dim, scale, true, 0, part, softcap, window);
 }
 
 extern "C" __global__ void flash_attn_decode_q4kv_paged(
@@ -5568,10 +5624,12 @@ extern "C" __global__ void flash_attn_decode_q4kv_paged(
     const int kivi_res_off
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part);
+                           num_heads, num_kv_heads, head_dim, scale, false, kivi_res_off, part, softcap, window);
 }
 
 extern "C" __global__ void flash_attn_decode_k8v4_paged(
@@ -5584,10 +5642,269 @@ extern "C" __global__ void flash_attn_decode_k8v4_paged(
     const int /*kivi_res_off: K is int8 here*/
 ,
     float* __restrict__ part
+,
+    const float softcap, const int window
 ) {
     flash_decode_q4kv_body(out, q, k_q, k_s, v_q, v_s, pos_buf,
                            block_table, block_size, max_blocks_per_seq,
-                           num_heads, num_kv_heads, head_dim, scale, true, 0, part);
+                           num_heads, num_kv_heads, head_dim, scale, true, 0, part, softcap, window);
+}
+
+
+__device__ void flash_decode_q8kv_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const signed char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const signed char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim,
+    const float scale, float* __restrict__ part, const float softcap, const int window
+) {
+    const unsigned char* kq = (const unsigned char*)k_q;
+    const unsigned char* vq = (const unsigned char*)v_q;
+    #define Q8V2(E) flash_decode_q4kv_v2_body<E>(out, q, kq, k_s, vq, v_s, pos_buf, block_table, \
+        block_size, max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, true, 0, true, part, \
+        false, softcap, window)
+    if (head_dim == 64)  { Q8V2(2); return; }
+    if (head_dim == 128) { Q8V2(4); return; }
+    if (head_dim == 256) { Q8V2(8); return; }
+    #undef Q8V2
+    flash_decode_q8kv_body_v1(out, q, k_q, k_s, v_q, v_s, pos_buf, block_table, block_size,
+        max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, part);
+}
+
+// Prefill attention over a quantized cache (int8, k8v4, int4/KIVI). The
+// chunk's K/V are stored first; then one block takes one query head and TQ
+// consecutive query columns, so every K/V row is read once per tile instead of
+// once per column. Scores: each lane owns one position of a 32-token group and
+// dots its whole K row against the TQ queries held in shared memory (no
+// shuffle reductions). Softmax: once per group and query. Values: lanes span
+// head_dim, the group's probabilities come from shared memory. Each column is
+// masked causally by its own position. KIVI groups count as closed relative to
+// the LAST stored position (`pos[n_cols-1]`).
+template <int EPL, int TQ>
+__device__ __forceinline__ void prefill_qkv_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos, const int* __restrict__ block_table, const int block_size,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const bool k8, const bool v8, const int kivi_res_off, const int n_cols
+) {
+    const int head_idx = blockIdx.x;
+    const int c0 = blockIdx.y * TQ;
+    const int nq = min(TQ, n_cols - c0);
+    const int kvh = head_idx / (num_heads / num_kv_heads);
+    const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE;
+    const int num_warps = NUM_THREADS / WARP_SIZE;
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t head_off = (size_t)kvh * head_dim;
+    const int d0 = lane_id * EPL;
+    const int q_stride = num_heads * head_dim;
+    const int G = head_dim / 32, vg = d0 >> 5;
+    const int kivi_done = ((pos[n_cols - 1] + 1) >> 5) << 5;
+    constexpr int NW = (EPL * 4 + 3) / 4;
+
+    extern __shared__ float smem[];
+    float* Qs  = smem;                          // [TQ][head_dim]
+    float* Ps  = Qs + TQ * head_dim;            // [num_warps][32][TQ]
+    float* s_m = Ps + num_warps * 32 * TQ;      // [num_warps][TQ]
+    float* s_l = s_m + num_warps * TQ;
+    float* s_x = s_l + num_warps * TQ;          // [head_dim]
+    float* s_O = s_x + head_dim;                // [num_warps][TQ][head_dim]
+    for (int e = tid; e < TQ * head_dim; e += NUM_THREADS) {
+        const int t = e / head_dim, d = e % head_dim;
+        Qs[e] = (t < nq) ? q[(size_t)(c0 + t) * q_stride + (size_t)head_idx * head_dim + d] : 0.0f;
+    }
+    int qp[TQ];
+    int je = 0;
+    float m[TQ], l[TQ], o[TQ][EPL];
+    #pragma unroll
+    for (int t = 0; t < TQ; t++) {
+        qp[t] = (t < nq) ? pos[c0 + t] : -1;
+        je = max(je, qp[t] + 1);
+        m[t] = -1e30f; l[t] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < EPL; i++) o[t][i] = 0.0f;
+    }
+    __syncthreads();
+    float* Pw = Ps + warp_id * 32 * TQ;
+
+    for (int g0 = warp_id * 32; g0 < je; g0 += num_warps * 32) {
+        const bool closed = !k8 && g0 + 32 <= kivi_done;
+        const int j = g0 + lane_id;
+        const int slot = (j >= je) ? -1 : (block_table == nullptr) ? j : oe_slot_q(block_table, block_size, j);
+        float sc[TQ];
+        #pragma unroll
+        for (int t = 0; t < TQ; t++) sc[t] = 0.0f;
+        float ks = 1.0f;
+        if (slot >= 0) {
+            const size_t row = (size_t)slot * kv_dim + head_off;
+            const unsigned short* cs = k_s + ((size_t)(g0 >> 5) * kv_dim + head_off) * 2;
+            const unsigned short* rr = k_s + kivi_res_off + (size_t)(j & 31) * kv_dim + head_off;
+            for (int d = 0; d < head_dim; d += 8) {
+                float kf[8];
+                unsigned int w[4];
+                if (k8) {
+                    ldvec<8>(k_q + row + d, w);
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) kf[i] = (float)(signed char)wbyte(w, i);
+                } else if (!closed) {
+                    ldvec<16>(rr + d, w);
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) kf[i] = f16_to_f32_q8(whalf(w, i));
+                } else {
+                    unsigned int sw[8];
+                    ldvec<4>(k_q + ((row + d) >> 1), w);
+                    ldvec<32>(cs + 2 * d, sw);    // same address in every lane: broadcast
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const unsigned int b = wbyte(w, i >> 1);
+                        const float n = (float)((i & 1) ? (b >> 4) : (b & 0xFu));
+                        kf[i] = n * f16_to_f32_q8(whalf(sw, 2*i)) + f16_to_f32_q8(whalf(sw, 2*i + 1));
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < TQ; t++) {
+                    const float4 qa = *(const float4*)(Qs + t * head_dim + d);
+                    const float4 qb = *(const float4*)(Qs + t * head_dim + d + 4);
+                    sc[t] += qa.x * kf[0] + qa.y * kf[1] + qa.z * kf[2] + qa.w * kf[3]
+                           + qb.x * kf[4] + qb.y * kf[5] + qb.z * kf[6] + qb.w * kf[7];
+                }
+            }
+            if (k8) ks = f16_to_f32_q8(k_s[(size_t)slot * num_kv_heads + kvh]);
+        }
+        // One online-softmax step per query for the whole group.
+        #pragma unroll
+        for (int t = 0; t < TQ; t++) {
+            const float s = (slot >= 0 && j <= qp[t]) ? sc[t] * ks * scale : -1e30f;
+            float gmax = s;
+            #pragma unroll
+            for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+                gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffff, gmax, off));
+            const float mn = fmaxf(m[t], gmax);
+            const float p = (s > -1e29f) ? expf(s - mn) : 0.0f;
+            float psum = p;
+            #pragma unroll
+            for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+                psum += __shfl_xor_sync(0xffffffff, psum, off);
+            const float a = expf(m[t] - mn);
+            l[t] = l[t] * a + psum;
+            #pragma unroll
+            for (int i = 0; i < EPL; i++) o[t][i] *= a;
+            m[t] = mn;
+            Pw[lane_id * TQ + t] = p;
+        }
+        __syncwarp();
+        const int gend = min(32, je - g0);
+        for (int jj = 0; jj < gend; jj++) {
+            const int sl = __shfl_sync(0xffffffff, slot, jj);
+            if (sl < 0) continue;
+            const size_t row = (size_t)sl * kv_dim + head_off + d0;
+            float vf[EPL], vs;
+            unsigned int w[NW];
+            if (v8) {
+                ldvec<EPL>(v_q + row, w);
+                vs = f16_to_f32_q8(v_s[(size_t)sl * num_kv_heads + kvh]);
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) vf[i] = (float)(signed char)wbyte(w, i);
+            } else {
+                ldvec<EPL / 2>(v_q + (row >> 1), w);
+                vs = f16_to_f32_q8(v_s[((size_t)sl * num_kv_heads + kvh) * G + vg]);
+                #pragma unroll
+                for (int i = 0; i < EPL / 2; i++) {
+                    const unsigned int b = wbyte(w, i);
+                    vf[2*i] = (float)nib_to_int(b & 0xFu); vf[2*i + 1] = (float)nib_to_int((b >> 4) & 0xFu);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < TQ; t++) {
+                const float pv = Pw[jj * TQ + t] * vs;
+                #pragma unroll
+                for (int i = 0; i < EPL; i++) o[t][i] += pv * vf[i];
+            }
+        }
+        __syncwarp();
+    }
+
+    #pragma unroll
+    for (int t = 0; t < TQ; t++) {
+        if (lane_id == 0) { s_m[warp_id * TQ + t] = m[t]; s_l[warp_id * TQ + t] = l[t]; }
+        #pragma unroll
+        for (int i = 0; i < EPL; i++) s_O[((size_t)warp_id * TQ + t) * head_dim + d0 + i] = o[t][i];
+    }
+    __syncthreads();
+    const bool rot = !v8 && KVROT && kvrot_ok(head_dim);
+    for (int t = 0; t < nq; t++) {
+        float gm = -1e30f, gden = 0.0f;
+        for (int w = 0; w < num_warps; w++) gm = fmaxf(gm, s_m[w * TQ + t]);
+        for (int w = 0; w < num_warps; w++) gden += expf(s_m[w * TQ + t] - gm) * s_l[w * TQ + t];
+        const float inv = gden > 0.0f ? 1.0f / gden : 0.0f;
+        for (int d = tid; d < head_dim; d += NUM_THREADS) {
+            float num = 0.0f;
+            for (int w = 0; w < num_warps; w++)
+                num += expf(s_m[w * TQ + t] - gm) * s_O[((size_t)w * TQ + t) * head_dim + d];
+            s_x[d] = num * inv;
+        }
+        __syncthreads();
+        if (rot) kvrot_inverse(s_x, head_dim);
+        float* orow = out + (size_t)(c0 + t) * q_stride + (size_t)head_idx * head_dim;
+        for (int d = tid; d < head_dim; d += NUM_THREADS) orow[d] = s_x[d];
+        __syncthreads();
+    }
+}
+
+// Warp-cooperative f16-KV decode (head_dim 64/128/256), contiguous when
+// block_table is null, paged otherwise. Same grid/smem/split-K contract as
+// flash_attn_decode_q4kv. OpusEdge ghost/mass decode stays on the
+// graph_attn_f16 kernels.
+extern "C" __global__ void flash_attn_decode_f16kv_v3(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ k, const unsigned short* __restrict__ v,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    const int block_size, const int max_blocks_per_seq,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    float* __restrict__ part, const float softcap, const int window
+) {
+    const unsigned char* kb = (const unsigned char*)k;
+    const unsigned char* vb = (const unsigned char*)v;
+    #define F16V3(E) flash_decode_q4kv_v2_body<E>(out, q, kb, nullptr, vb, nullptr, pos_buf, block_table, \
+        block_size, max_blocks_per_seq, num_heads, num_kv_heads, head_dim, scale, false, 0, false, part, true, \
+        softcap, window)
+    if (head_dim == 64) F16V3(2);
+    else if (head_dim == 128) F16V3(4);
+    else if (head_dim == 256) F16V3(8);
+    #undef F16V3
+}
+
+// grid (num_heads, ceil(n_cols / TQ)), 256 threads, TQ = 4 for head_dim 256
+// else 8; smem = (TQ*hd + 8*32*TQ + 2*8*TQ + hd + 8*TQ*hd) floats.
+// head_dim must be 64, 128 or 256.
+extern "C" __global__ void flash_attn_prefill_qkv(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ k_q, const unsigned short* __restrict__ k_s,
+    const unsigned char* __restrict__ v_q, const unsigned short* __restrict__ v_s,
+    const int* __restrict__ pos, const int* __restrict__ block_table, const int block_size,
+    const int num_heads, const int num_kv_heads, const int head_dim, const float scale,
+    const int k8, const int v8, const int kivi_res_off, const int n_cols
+) {
+    #define PQ(E, T) prefill_qkv_body<E, T>(out, q, k_q, k_s, v_q, v_s, pos, block_table, block_size, \
+        num_heads, num_kv_heads, head_dim, scale, k8 != 0, v8 != 0, kivi_res_off, n_cols)
+    if (head_dim == 64) PQ(2, 8);
+    else if (head_dim == 128) PQ(4, 8);
+    else if (head_dim == 256) PQ(8, 4);
+    #undef PQ
+}
+
+// Undo the int4-V Hadamard rotation on `rows` attention outputs in place
+// (one block per row; after the tensor-core prefill attention).
+extern "C" __global__ void kvrot_inverse_rows(float* __restrict__ x, const int head_dim) {
+    __shared__ float r[KVROT_MAX];
+    float* row = x + (size_t)blockIdx.x * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) r[d] = row[d];
+    __syncthreads();
+    kvrot_inverse(r, head_dim);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) row[d] = r[d];
 }
 
 extern "C" __global__ void attn_split_combine_q(
@@ -6211,109 +6528,7 @@ extern "C" __global__ void rope_and_store_cache_f32(
 }
 "#;
 
-/// Fused QKV GEMV — single kernel writes Q, K, V to three separate output buffers.
-/// Replaces 3 separate gemv_f32 launches with 1. Reads input once instead of 3 times.
-/// Grid: (ceil(total_rows / rows_per_block), 1, 1), Block: (256, 1, 1)
-/// total_rows = q_dim + kv_dim + kv_dim
-#[cfg(feature = "cuda")]
-pub const FUSED_QKV_GEMV_KERNEL: &str = r#"
-extern "C" __global__ void gemv_f32_fused_qkv(
-    float* __restrict__ q_out,
-    float* __restrict__ k_out,
-    float* __restrict__ v_out,
-    const float* __restrict__ input,
-    const float* __restrict__ qkv_weight,
-    int q_dim, int kv_dim, int cols
-) {
-    int total = q_dim + 2 * kv_dim;
-    int rows_per_block = 4;
-    int row_start = blockIdx.x * rows_per_block;
-    int tid = threadIdx.x;
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
-    int num_warps = blockDim.x / 32;
 
-    for (int r = 0; r < rows_per_block; r++) {
-        int row = row_start + r;
-        if (row >= total) return;
-
-        float sum = 0.0f;
-        const float* w = qkv_weight + (size_t)row * cols;
-        for (int j = tid; j < cols; j += blockDim.x)
-            sum += input[j] * w[j];
-
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        __shared__ float shared[32];
-        if (lane_id == 0) shared[warp_id] = sum;
-        __syncthreads();
-        if (warp_id == 0) {
-            sum = (lane_id < num_warps) ? shared[lane_id] : 0.0f;
-            for (int offset = 16; offset > 0; offset >>= 1)
-                sum += __shfl_down_sync(0xffffffff, sum, offset);
-            if (lane_id == 0) {
-                if (row < q_dim)
-                    q_out[row] = sum;
-                else if (row < q_dim + kv_dim)
-                    k_out[row - q_dim] = sum;
-                else
-                    v_out[row - q_dim - kv_dim] = sum;
-            }
-        }
-        __syncthreads();
-    }
-}
-"#;
-
-/// Fused Gate+Up GEMV — single kernel writes gate and up projections to two buffers.
-/// Replaces 2 separate gemv_f32 launches with 1. Reads input once instead of 2 times.
-/// Grid: (ceil(2*intermediate / rows_per_block), 1, 1), Block: (256, 1, 1)
-#[cfg(feature = "cuda")]
-pub const FUSED_GATE_UP_GEMV_KERNEL: &str = r#"
-extern "C" __global__ void gemv_f32_fused_gate_up(
-    float* __restrict__ gate_out,
-    float* __restrict__ up_out,
-    const float* __restrict__ input,
-    const float* __restrict__ gate_up_weight,
-    int intermediate_dim, int cols
-) {
-    int total = 2 * intermediate_dim;
-    int rows_per_block = 4;
-    int row_start = blockIdx.x * rows_per_block;
-    int tid = threadIdx.x;
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
-    int num_warps = blockDim.x / 32;
-
-    for (int r = 0; r < rows_per_block; r++) {
-        int row = row_start + r;
-        if (row >= total) return;
-
-        float sum = 0.0f;
-        const float* w = gate_up_weight + (size_t)row * cols;
-        for (int j = tid; j < cols; j += blockDim.x)
-            sum += input[j] * w[j];
-
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        __shared__ float shared[32];
-        if (lane_id == 0) shared[warp_id] = sum;
-        __syncthreads();
-        if (warp_id == 0) {
-            sum = (lane_id < num_warps) ? shared[lane_id] : 0.0f;
-            for (int offset = 16; offset > 0; offset >>= 1)
-                sum += __shfl_down_sync(0xffffffff, sum, offset);
-            if (lane_id == 0) {
-                if (row < intermediate_dim)
-                    gate_out[row] = sum;
-                else
-                    up_out[row - intermediate_dim] = sum;
-            }
-        }
-        __syncthreads();
-    }
-}
-"#;
 
 /// Fused Residual Add + RMSNorm — single kernel does both in one pass over hidden_dim.
 /// Replaces 2 kernel launches (add_f32 + rms_norm_f32) with 1.
@@ -7066,6 +7281,54 @@ impl CudaGraph {
     }
 }
 
+/// Page-locked host memory the device addresses directly (`cuMemHostAlloc`
+/// with DEVICEMAP): kernels read and write it over PCIe while the host reads
+/// and writes it in place. The verify window's doorbell words and per-layer
+/// routing rows live here.
+#[cfg(feature = "cuda")]
+pub struct MappedHost {
+    host: *mut u8,
+    dev: u64,
+    bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+unsafe impl Send for MappedHost {}
+#[cfg(feature = "cuda")]
+unsafe impl Sync for MappedHost {}
+
+#[cfg(feature = "cuda")]
+impl MappedHost {
+    /// Zeroed. The context must be current on this thread.
+    pub fn new(ctx: &Arc<CudaContext>, bytes: usize) -> Result<Self, String> {
+        use cudarc::driver::sys;
+        ctx.bind_to_thread().map_err(|e| format!("mapped alloc bind: {e}"))?;
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(64),
+            sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE) };
+        if r != sys::CUresult::CUDA_SUCCESS { return Err(format!("cuMemHostAlloc({bytes}): {r:?}")); }
+        let mut d: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut d, p, 0) };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            unsafe { sys::cuMemFreeHost(p); }
+            return Err(format!("cuMemHostGetDevicePointer: {r:?}"));
+        }
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes.max(64)); }
+        Ok(Self { host: p as *mut u8, dev: d as u64, bytes })
+    }
+    pub fn host_ptr(&self) -> *mut u8 { self.host }
+    pub fn dev_ptr(&self) -> u64 { self.dev }
+    pub fn len(&self) -> usize { self.bytes }
+    pub fn is_empty(&self) -> bool { self.bytes == 0 }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for MappedHost {
+    fn drop(&mut self) {
+        unsafe { cudarc::driver::sys::cuMemFreeHost(self.host as *mut core::ffi::c_void); }
+    }
+}
+
 /// Synchronize ALL CUDA streams on the device. Resolves cross-stream dependencies.
 /// Call before cuStreamBeginCapture to avoid CUDA 900 errors.
 #[cfg(feature = "cuda")]
@@ -7093,211 +7356,7 @@ impl Drop for CudaGraph {
 // Fused WHT + Lloyd-Max quantization for KV cache compression.
 // One block per KV vector (d=64..256), shared memory butterfly.
 
-/// Fused Walsh-Hadamard Transform + Lloyd-Max quantization.
-/// Each block processes one KV vector: rotates via WHT, then quantizes to nearest centroid.
-/// Grid: (num_vectors,), Block: (d,)
-/// Shared memory: d * sizeof(f32) + n_levels * sizeof(f32) for codebook LUT
-#[cfg(feature = "cuda")]
-pub const TURBOQUANT_ROTATE_QUANTIZE_KERNEL: &str = r#"
-extern "C" __global__ void turboquant_rotate_quantize(
-    unsigned char* __restrict__ out_indices,  // [num_vectors, d * bits / 8] packed indices
-    const float* __restrict__ in_data,        // [num_vectors, d] f32 input
-    const float* __restrict__ codebook,       // [n_levels] precomputed centroids
-    const int d,                              // vector dimension (power of 2)
-    const int n_levels,                       // number of quantization levels (e.g., 8 for 3-bit)
-    const int bits,                           // bits per index (e.g., 3)
-    const int num_vectors                     // number of vectors to process
-) {
-    int vec_idx = blockIdx.x;
-    if (vec_idx >= num_vectors) return;
 
-    int tid = threadIdx.x;
-    if (tid >= d) return;
-
-    extern __shared__ float smem[];
-    float* s_data = smem;                    // [d] for WHT butterfly
-    float* s_codebook = smem + d;            // [n_levels] codebook LUT
-
-    // Load codebook into shared memory (first n_levels threads)
-    if (tid < n_levels) {
-        s_codebook[tid] = codebook[tid];
-    }
-    __syncthreads();
-
-    // Load input into shared memory
-    int vec_offset = vec_idx * d;
-    s_data[tid] = in_data[vec_offset + tid];
-    __syncthreads();
-
-    // ═══ Walsh-Hadamard Transform (butterfly in shared memory) ═══
-    for (int stride = 1; stride < d; stride <<= 1) {
-        int pos = tid & (stride - 1);
-        int group = tid / stride;
-        int idx0 = group * 2 * stride + pos;
-        int idx1 = idx0 + stride;
-
-        if (idx1 < d) {
-            float a = s_data[idx0];
-            float b = s_data[idx1];
-            __syncthreads();
-            s_data[idx0] = a + b;
-            s_data[idx1] = a - b;
-            __syncthreads();
-        }
-    }
-
-    // Normalize by 1/sqrt(d)
-    float inv_sqrt_d = rsqrtf((float)d);
-    float rotated = s_data[tid] * inv_sqrt_d;
-
-    // ═══ Lloyd-Max Quantization (nearest centroid lookup) ═══
-    int best = 0;
-    float best_dist = fabsf(rotated - s_codebook[0]);
-    for (int i = 1; i < n_levels; i++) {
-        float dist = fabsf(rotated - s_codebook[i]);
-        if (dist < best_dist) {
-            best_dist = dist;
-            best = i;
-        }
-    }
-
-    // ═══ Bit-pack the index ═══
-    int global_idx = vec_idx * d + tid;
-    int bit_offset = global_idx * bits;
-    int byte_idx = bit_offset / 8;
-    int bit_pos = bit_offset % 8;
-
-    // Pack bits (handle cross-byte boundary)
-    unsigned int val = (unsigned int)best;
-    atomicOr((unsigned int*)(out_indices + byte_idx), val << bit_pos);
-    if (bit_pos + bits > 8) {
-        int overflow = bit_pos + bits - 8;
-        atomicOr((unsigned int*)(out_indices + byte_idx + 1), val >> (bits - overflow));
-    }
-}
-"#;
-
-/// Fused dequant + attention kernel for TurboQuant-compressed KV cache.
-/// Reads uint8 packed indices + codebook, computes attention without materializing f32 keys.
-/// Grid: (batch * num_heads,), Block: (256,)
-#[cfg(feature = "cuda")]
-pub const TURBOQUANT_FUSED_ATTN_KERNEL: &str = r#"
-#define WARP_SIZE 32
-#define NUM_THREADS 256
-
-extern "C" __global__ void turboquant_fused_attn_decode(
-    float* __restrict__ out,
-    const float* __restrict__ q,              // [batch, num_heads, head_dim] query
-    const unsigned char* __restrict__ k_idx,   // [batch, kv_len, d] packed key indices
-    const unsigned char* __restrict__ v_idx,   // [batch, kv_len, d] packed value indices
-    const float* __restrict__ codebook,        // [n_levels] centroids
-    const int kv_len,
-    const int num_heads,
-    const int num_kv_heads,
-    const int head_dim,
-    const float scale,
-    const int n_levels,
-    const int bits
-) {
-    const int bh = blockIdx.x;
-    const int batch_idx = bh / num_heads;
-    const int head_idx = bh % num_heads;
-    const int group_size = num_heads / num_kv_heads;
-    const int kv_head_idx = head_idx / group_size;
-
-    const int tid = threadIdx.x;
-    const int warp_id = tid / WARP_SIZE;
-    const int lane_id = tid % WARP_SIZE;
-    const int num_warps = NUM_THREADS / WARP_SIZE;
-
-    extern __shared__ float smem[];
-    float* Q_smem = smem;
-    float* codebook_smem = smem + head_dim;
-
-    // Load query into shared memory
-    int q_base = batch_idx * num_heads * head_dim + head_idx * head_dim;
-    for (int d = tid; d < head_dim; d += NUM_THREADS)
-        Q_smem[d] = q[q_base + d];
-
-    // Load codebook into shared memory
-    for (int i = tid; i < n_levels; i += NUM_THREADS)
-        codebook_smem[i] = codebook[i];
-    __syncthreads();
-
-    float m_running = -1e30f;
-    float l_running = 0.0f;
-
-    int dims_per_warp = (head_dim + num_warps - 1) / num_warps;
-    int d_start = warp_id * dims_per_warp;
-    int d_end = min(d_start + dims_per_warp, head_dim);
-
-    float O_reg[64];
-    for (int i = 0; i < 64; i++) O_reg[i] = 0.0f;
-
-    float* warp_smem = smem + head_dim + n_levels;
-
-    for (int j = 0; j < kv_len; j++) {
-        // Dequantize key on-the-fly from packed indices
-        int k_vec_offset = (batch_idx * kv_len + j) * num_kv_heads * head_dim + kv_head_idx * head_dim;
-
-        float partial = 0.0f;
-        for (int d = tid; d < head_dim; d += NUM_THREADS) {
-            int global_idx = k_vec_offset + d;
-            int bit_offset = global_idx * bits;
-            int byte_idx = bit_offset / 8;
-            int bit_pos = bit_offset % 8;
-            unsigned int packed = *(unsigned int*)(k_idx + byte_idx);
-            int index = (packed >> bit_pos) & ((1 << bits) - 1);
-            float k_val = codebook_smem[index];
-            partial += Q_smem[d] * k_val;
-        }
-
-        // Warp + cross-warp reduction
-        #pragma unroll
-        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-            partial += __shfl_down_sync(0xffffffff, partial, off);
-
-        if (lane_id == 0) warp_smem[warp_id] = partial;
-        __syncthreads();
-        if (warp_id == 0) {
-            float val = (lane_id < num_warps) ? warp_smem[lane_id] : 0.0f;
-            #pragma unroll
-            for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
-                val += __shfl_down_sync(0xffffffff, val, off);
-            if (lane_id == 0) warp_smem[0] = val;
-        }
-        __syncthreads();
-        float s_j = warp_smem[0] * scale;
-
-        // Online softmax
-        float m_new = fmaxf(m_running, s_j);
-        float alpha = expf(m_running - m_new);
-        float p_j = expf(s_j - m_new);
-
-        l_running = alpha * l_running + p_j;
-        for (int i = 0; i < (d_end - d_start); i++) O_reg[i] *= alpha;
-        m_running = m_new;
-
-        // Dequantize value on-the-fly and accumulate
-        int v_vec_offset = (batch_idx * kv_len + j) * num_kv_heads * head_dim + kv_head_idx * head_dim;
-        for (int i = 0; i < (d_end - d_start); i++) {
-            int global_idx = v_vec_offset + d_start + i;
-            int bit_offset = global_idx * bits;
-            int byte_idx = bit_offset / 8;
-            int bit_pos = bit_offset % 8;
-            unsigned int packed = *(unsigned int*)(v_idx + byte_idx);
-            int index = (packed >> bit_pos) & ((1 << bits) - 1);
-            float v_val = codebook_smem[index];
-            O_reg[i] += p_j * v_val;
-        }
-    }
-
-    float inv_l = 1.0f / l_running;
-    int out_base = batch_idx * num_heads * head_dim + head_idx * head_dim;
-    for (int i = 0; i < (d_end - d_start); i++)
-        out[out_base + d_start + i] = O_reg[i] * inv_l;
-}
-"#;
 
 /// Unified quantized GEMV kernel — supports Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K.
 /// All use dp4a for direct integer dot product (no dequantization to f32).
@@ -9417,6 +9476,106 @@ extern "C" __global__ void moe_down_q6k_ids(
     if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
 }
 
+// Verify-window form: grid.y = m * n_per_col (column, slot) pairs; pair kx
+// reads column kx / n_per_col of the Q8_1 activations at vy_col_stride bytes.
+// Each pair's dot products are moe_gate_up_silu_q4k_ids's, so every column is
+// bit-identical to the single-token decode step.
+extern "C" __global__ void moe_gate_up_silu_q4k_ids_cols(
+    const char* __restrict__ gate_pool, const char* __restrict__ up_pool,
+    const char* __restrict__ vy_all, const int* __restrict__ slots,
+    unsigned long long g_stride, unsigned long long u_stride,
+    float* __restrict__ inter, int rows, int num_blocks, int n_per_col, long long vy_col_stride
+) {
+    const int kx = blockIdx.y, row0 = blockIdx.x;
+    const int slot = slots[kx];
+    if (slot < 0 || row0 >= rows) return;
+    const char* vy = vy_all + (long long)(kx / n_per_col) * vy_col_stride;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const int kbx_init = tid / 16, kqs = 2 * (tid % 16);
+    const char* gr = gate_pool + (unsigned long long)slot * g_stride + (long long)row0 * num_blocks * 144;
+    const char* ur = up_pool   + (unsigned long long)slot * u_stride + (long long)row0 * num_blocks * 144;
+    float tg = 0.0f, tu = 0.0f;
+    for (int kbx = kbx_init; kbx < num_blocks; kbx += 4) {
+        const char* a = vy + (long long)(kbx * 8) * 36;
+        tg += vec_dot_q4_K_q8_1_lane(gr, kbx, a, kqs);
+        tu += vec_dot_q4_K_q8_1_lane(ur, kbx, a, kqs);
+    }
+    __shared__ float sg[32], su[32];
+    if (threadIdx.y > 0) { sg[threadIdx.x] = tg; su[threadIdx.x] = tu; }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    tg += sg[threadIdx.x]; tu += su[threadIdx.x];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tg += __shfl_down_sync(0xffffffff, tg, o);
+        tu += __shfl_down_sync(0xffffffff, tu, o);
+    }
+    if (threadIdx.x == 0) inter[(long long)kx * rows + row0] = tg / (1.0f + __expf(-tg)) * tu;
+}
+
+// Verify-window weighted sum: blockIdx.y = column c, its pairs are
+// [c*n_used, (c+1)*n_used). Same rule as moe_weighted_sum_add_f32.
+extern "C" __global__ void moe_weighted_sum_add_cols_f32(
+    float* __restrict__ hidden, const float* __restrict__ eout, const float* __restrict__ w,
+    const int* __restrict__ slots, int n_used, int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c = blockIdx.y;
+    if (i >= n) return;
+    float s = 0.0f;
+    for (int k = 0; k < n_used; k++) {
+        const int kx = c * n_used + k;
+        if (slots[kx] < 0) continue;
+        const float a = w[kx] * eout[(long long)kx * n + i];
+        s += isfinite(a) ? a : 0.0f;
+    }
+    hidden[(long long)c * n + i] += s;
+}
+
+// ─── Verify-window doorbell (Strata core/verify.cpp) ─────────────────────
+// Inside ONE captured graph, each MoE layer publishes its routing to mapped
+// host memory and rings a sequence word; a host thread computes the misses
+// and raises a flag the GPU spins on. No stream sync, no relaunch per layer.
+
+// slots[i] = VRAM slot of expert ids[i] in this layer, or -1 (a miss).
+extern "C" __global__ void vg_resolve_slots(const int* __restrict__ ids, const int* __restrict__ table,
+                                            int table_off, int n_expert, int* __restrict__ slots, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int e = ids[i];
+    slots[i] = (e >= 0 && e < n_expert) ? table[table_off + e] : -1;
+}
+
+// Copy n_x floats of x and n_p (ids, w, slots) to the mapped region, then
+// make them visible to the host before the ring kernel that follows.
+extern "C" __global__ void vg_publish(const float* __restrict__ x, int n_x,
+                                      const int* __restrict__ ids, const float* __restrict__ w,
+                                      const int* __restrict__ slots, int n_p,
+                                      float* hx, int* hids, float* hw, int* hslots) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_x) hx[i] = x[i];
+    if (i < n_p) { hids[i] = ids[i]; hw[i] = w[i]; hslots[i] = slots[i]; }
+    __threadfence_system();
+}
+
+extern "C" __global__ void vg_ring(volatile unsigned int* seq, unsigned int v) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) { __threadfence_system(); *seq = v; __threadfence_system(); }
+}
+
+// Spin until the host raised `flag` to at least v.
+extern "C" __global__ void vg_wait(const volatile unsigned int* flag, unsigned int v) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (*flag < v) { __nanosleep(2000); }
+    }
+    __threadfence_system();
+}
+
+// hidden[i] += acc[i], acc in mapped host memory (the host's expert sum).
+extern "C" __global__ void vg_add_mapped(float* __restrict__ hidden, const volatile float* acc, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) hidden[i] += acc[i];
+}
+
 // hidden[i] += sum_kx w[kx] * eout[kx*n + i] over GPU-resident experts, with
 // moe_scale_accum_f32's rule: a non-finite contribution is dropped.
 extern "C" __global__ void moe_weighted_sum_add_f32(
@@ -10011,8 +10170,7 @@ mod tests {
     /// The lazy-binding path itself: the first `has_module` / `get_module` of
     /// an optional name reads the artifact, checks its manifest against the
     /// pin, and only then puts a module in the map. This is what turns the
-    /// checked-in `.ptx` files with no always-load site (softmax, gemv_f32,
-    /// fused_ops, …) into bound kernels instead of dead bytes, and it is the
+    /// checked-in `.ptx` files with no always-load site (gemv_f32) into bound kernels instead of dead bytes, and it is the
     /// only test that exercises `ensure_optional_module`.
     #[cfg(feature = "cuda")]
     #[test]

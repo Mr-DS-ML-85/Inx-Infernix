@@ -2,6 +2,8 @@
 
 pub mod lite;
 pub mod turbo;
+#[cfg(feature = "cuda")]
+pub(crate) mod turbo_batch;
 pub mod hybrid;
 pub mod openvino;
 pub mod distributed;

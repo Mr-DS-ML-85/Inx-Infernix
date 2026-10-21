@@ -1,17 +1,12 @@
-//! Infernix Engine — backends, scheduler, cache, quantization, sampler,
-//! MoE Stackable, DFlash, OLLM, distributed inference.
+//! Infernix Engine — the CUDA model (`llama_cuda`), backends, the expert
+//! and prefix caches, sampling, speculative decoding and grammar support.
 
 pub mod backend;
 pub mod backends;
-pub mod scheduler;
 pub mod block_allocator;
-pub mod kv_cache;
 pub mod sampler;
 pub mod turboquant;
-pub mod moe_stackable;
-pub mod dflash;
 pub mod mtp;
-pub mod ollm;
 // CPU-MoE compute path (rayon + AVX2). File existed as untracked WIP;
 // registered as a module 2026-07-20 so llama_cuda's `crate::cpu_moe::*`
 // call sites resolve.
@@ -20,7 +15,6 @@ pub mod cpu_moe;
 pub(crate) mod x8_cache;
 pub mod opusedge;
 pub mod iq_dequant;
-pub mod mla;
 pub mod distributed;
 pub mod multimodal;
 pub mod models;
@@ -49,10 +43,6 @@ pub use engine::InfernixEngine;
 pub use backend::Backend;
 pub use backends::CpuBackend;
 pub use flags::{EngineFlags, FlagOverrides};
-pub use moe_stackable::{MoeStackableCache, MoeStackableStats};
-pub use dflash::{DFlashEngine, DFlashConfig, DFlashStats};
 pub use mtp::{MtpProposer, MtpWeights, MtpStats};
-pub use ollm::{OllmEngine, OllmConfig, SsdKvCache};
-pub use mla::{MlaAttention, MlaConfig, MlaKvCache, MlaLayerWeights, MlaStats, Mha2MlaConverter};
 pub use distributed::{DistributedCoordinator, DistributedConfig, RdmaManager, CommBackend};
 pub use sampler::{Sampler, SamplingParams};
