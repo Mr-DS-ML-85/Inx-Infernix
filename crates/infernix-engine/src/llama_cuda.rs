@@ -40,7 +40,14 @@ static DEBUG_TOKENS: AtomicBool = AtomicBool::new(false);
 /// when profiling is off (the timing code is guarded by `PROF_ON`).
 static PROF_ON: AtomicBool = AtomicBool::new(false);
 use std::sync::atomic::AtomicU64;
-static PROF_MOE_SYNC_NS: AtomicU64 = AtomicU64::new(0);  // sync + D2H of x/ids/w
+static PROF_MOE_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+/// `INFERNIX_DBG_DECODE_HOST`: host time per routed-MoE decode layer, by phase.
+static DEC_HOST: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+                                    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+fn dbg_decode_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INFERNIX_DBG_DECODE_HOST").is_ok())
+}  // sync + D2H of x/ids/w
 static PROF_MOE_CPU_NS:  AtomicU64 = AtomicU64::new(0);  // rayon expert chains + accumulate
 static PROF_MOE_H2D_NS:  AtomicU64 = AtomicU64::new(0);  // acc H2D + gpu_add launch
 static PROF_MOE_GATE_NS: AtomicU64 = AtomicU64::new(0);  // gate GEMV (Q4_K)
@@ -2656,6 +2663,17 @@ pub(crate) struct OeLayers {
 /// `--kv-cache opusedge` is on and the cache type can be paged, else the full
 /// context. With a pool smaller than the context the KV is only addressable
 /// through the paged block table, which `maybe_enable_paged_kv` then forces.
+/// KV positions per attention layer that `--kv-cache opusedge` will actually
+/// allocate (its largest per-layer pool), or `None` when OpusEdge is off or the
+/// cache cannot be paged. Quiet: the VRAM budget checks call it before
+/// `oe_kv_alloc_len` reports the pool.
+#[cfg(feature = "cuda")]
+fn oe_pool_positions(max_seq_len: usize, pageable: bool, n_layers: usize) -> Option<usize> {
+    let c = crate::opusedge::OeConfig::from_env(max_seq_len).filter(|_| pageable)?;
+    let n = n_layers.max(1);
+    (0..n).map(|l| c.layer_pool_tokens(l, n, max_seq_len)).max()
+}
+
 #[cfg(feature = "cuda")]
 fn oe_kv_alloc_len(max_seq_len: usize, pageable: bool, n_layers: usize) -> usize {
     match crate::opusedge::OeConfig::from_env(max_seq_len) {
@@ -6908,7 +6926,10 @@ impl LlamaGpuModel {
                 };
                 let usable = free.saturating_sub(headroom).saturating_sub(expert_reserve);
                 let max_fit_pos = (usable / bytes_per_pos).max(512);
-                if max_seq_len > max_fit_pos {
+                // OpusEdge allocates its pool, not the context: judge that.
+                let kv_pos = oe_pool_positions(max_seq_len, kv_f16_planned || kv_q8 || kv_q4, n_logical)
+                    .unwrap_or(max_seq_len);
+                if kv_pos > max_fit_pos && kv_pos == max_seq_len {
                     eprintln!(
                         "[kv] auto-fit: gguf ctx {} needs {:.2} GB KV ({}); free {:.2}/{:.2} GB \
                          — clamping to ctx={} ({:.2} GB KV). Pass `-c N` to override.",
@@ -7815,6 +7836,11 @@ impl LlamaGpuModel {
                     // 4 GB reserve on an 8 GB card left ~0 for KV and clamped an
                     // int4 context to 512 tokens.
                     let available = free.saturating_sub(headroom);
+                    // What the KV will really hold per layer: the OpusEdge pool
+                    // when that is on (a few thousand positions, whatever -c
+                    // is), else the whole context. Budget and messages use it.
+                    let oe_pos = oe_pool_positions(max_seq_len, kv_f16 || kv_q8 || kv_q4, n_layer_trunk);
+                    let kv_pos = oe_pos.unwrap_or(max_seq_len);
                     let explicit_pool = std::env::var("INX_GPUEXPERT_MB").ok()
                         .and_then(|v| v.parse::<u64>().ok())
                         .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
@@ -7824,14 +7850,14 @@ impl LlamaGpuModel {
                         b
                     } else {
                         const MIN_POOL: usize = 1024 * 1024 * 1024;
-                        let ctx_goal = if ctx_explicit { max_seq_len } else { max_seq_len.min(32768) };
+                        let ctx_goal = if ctx_explicit || oe_pos.is_some() { kv_pos } else { kv_pos.min(32768) };
                         let r = available.saturating_sub(ctx_goal.saturating_mul(bytes_per_pos)).max(MIN_POOL);
                         auto_expert_mb = Some((r / (1024 * 1024)) as u64);
                         r
                     };
                     let usable = available.saturating_sub(expert_reserve);
                     let max_fit_pos = (usable / bytes_per_pos).max(512);
-                    if max_seq_len > max_fit_pos && !ctx_explicit {
+                    if kv_pos > max_fit_pos && !ctx_explicit && oe_pos.is_none() {
                         // Auto-clamp ONLY when the user did NOT pin -c/-ctx-size.
                         // When the user gave an explicit -c we honor it and let
                         // the KV alloc OOM cleanly if VRAM truly can't hold it
@@ -7855,10 +7881,11 @@ impl LlamaGpuModel {
                             if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" },
                         );
                         max_seq_len = max_fit_pos;
-                    } else if max_seq_len > max_fit_pos && ctx_explicit {
-                        // Explicit -c that doesn't fit the auto-fit budget.
-                        // Warn but do NOT clamp — user asked, user gets.
-                        let need_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
+                    } else if kv_pos > max_fit_pos {
+                        // Explicit -c (or an OpusEdge pool) that doesn't fit the
+                        // auto-fit budget. Warn but do NOT clamp — user asked,
+                        // user gets.
+                        let need_gb = (kv_pos * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
                             "[{mtag}] auto-fit: -c {} needs {:.2} GB KV {} but only \
                              {:.2} GB of {:.2} GB is free AFTER the model weights \
@@ -7875,11 +7902,12 @@ impl LlamaGpuModel {
                             max_fit_pos,
                         );
                     } else {
-                        let kv_gb = (max_seq_len * bytes_per_pos) as f64 / 1e9;
+                        let kv_gb = (kv_pos * bytes_per_pos) as f64 / 1e9;
                         eprintln!(
                             "[{mtag}] auto-fit: ctx={}{} fits (free {:.2} GB, KV {:.2} GB {})",
                             max_seq_len,
-                            if ctx_explicit { " (-c)" } else { " (gguf)" },
+                            if oe_pos.is_some() { format!(" (-c, OpusEdge pool {kv_pos}/layer)") }
+                            else if ctx_explicit { " (-c)".into() } else { " (gguf)".into() },
                             free as f64 / 1e9,
                             kv_gb,
                             if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" },
@@ -8036,12 +8064,15 @@ impl LlamaGpuModel {
             // the label "f16" for a cache that was neither — a wrong number
             // beside a wrong name. `bytes_per_pos` is the same quantity the
             // auto-fit budget used, so the two lines can no longer disagree.
-            let kv_mb   = (max_seq_len * bytes_per_pos) as f64 / 1e6;
+            let kv_mb   = (kv_alloc_len * bytes_per_pos) as f64 / 1e6;
             let kv_name = if kv_k8 { "k8v4" } else if kv_q4 { "int4" } else if kv_q8 { "int8" } else if kv_f16 { "f16" } else { "f32" };
+            let oe_note = if kv_alloc_len < max_seq_len {
+                format!(", OpusEdge pool {kv_alloc_len} positions/layer")
+            } else { String::new() };
             eprintln!("[{mtag}] L1 OK — {} trunk layers ({} LinearGdn + {} Standard), \
-                       routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={})",
+                       routed RAM {:.2} GB, recurrent state {:.1} MB, KV cache {:.1} MB {} (ctx={}{})",
                 n_layer_trunk, n_lin, n_std, host_bytes as f64 / 1e9, recur_mb, kv_mb,
-                kv_name, max_seq_len);
+                kv_name, max_seq_len, oe_note);
         }
 
         // ── Forward scratch (Qwen35Scratch) ──
@@ -13332,6 +13363,44 @@ impl LlamaGpuModel {
         acc: &mut CudaSlice<f32>,
         hidden: &mut CudaSlice<f32>,
     ) -> Result<()> {
+        if !dbg_decode_host() {
+            return self.gpu_moe_cached_inner(cache, layer_idx, gate_inp, gate, up, down, n_expert, n_expert_used, x, logits, ids, w, gate_sc, up_sc, eout, acc, hidden);
+        }
+        let t = std::time::Instant::now();
+        let r = self.gpu_moe_cached_inner(cache, layer_idx, gate_inp, gate, up, down, n_expert, n_expert_used, x, logits, ids, w, gate_sc, up_sc, eout, acc, hidden);
+        DEC_HOST[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let n = DEC_HOST[5].fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 4000 == 0 {
+            let us = |k: usize| DEC_HOST[k].swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
+            let (pre, sync, res, tot) = (us(0), us(1), us(2), us(4));
+            eprintln!("[decode-host] per MoE layer: launches-before-sync {pre:.1} us, sync+ids {sync:.1} us, \
+                       resolve {res:.1} us, total host {tot:.1} us (rest {:.1} us)", tot - pre - sync - res);
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_cached_inner(
+        &self,
+        cache: &mut GpuExpertCache,
+        layer_idx: usize,
+        gate_inp: &CudaSlice<f32>,
+        gate: &HostQWeight3D,
+        up: &HostQWeight3D,
+        down: &HostQWeight3D,
+        n_expert: usize,
+        n_expert_used: usize,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        w: &mut CudaSlice<f32>,
+        gate_sc: &mut CudaSlice<f32>,
+        up_sc: &mut CudaSlice<f32>,
+        eout: &mut CudaSlice<f32>,
+        acc: &mut CudaSlice<f32>,
+        hidden: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let t_entry = dbg_decode_host().then(std::time::Instant::now);
         let hidden_dim = down.rows;
         let cols = gate.cols;
         let n_used = n_expert_used;
@@ -13379,6 +13448,8 @@ impl LlamaGpuModel {
             // stay resident on the device — the CPU path pulled all three.
             let prof = PROF_ON.load(Ordering::Relaxed);
             let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+            let td = dbg_decode_host().then(std::time::Instant::now);
+            if let (Some(td), Some(te)) = (td, t_entry) { DEC_HOST[0].fetch_add((td - te).as_nanos() as u64, Ordering::Relaxed); }
             self.ctx.sync()
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
             self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
@@ -13395,6 +13466,8 @@ impl LlamaGpuModel {
                 PROF_MOE_SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
 
+            let tr = dbg_decode_host().then(std::time::Instant::now);
+            if let (Some(td), Some(tr)) = (td, tr) { DEC_HOST[1].fetch_add((tr - td).as_nanos() as u64, Ordering::Relaxed); }
             // [3] Host-side slot resolution: O(1) map hit, else async H2D promote
             // of just this expert's (gate, up, down) bundle into a free/coldest slot.
             let key_base = gate.data.as_ptr() as usize;
@@ -13434,6 +13507,7 @@ impl LlamaGpuModel {
                 };
                 cache.slot_host[kx] = slot;   // swap id → slot for the H2D below
             }
+            if let Some(tr) = tr { DEC_HOST[2].fetch_add(tr.elapsed().as_nanos() as u64, Ordering::Relaxed); }
             if admit_mask != 0 || cache.slot_host.iter().any(|&s| s < 0) {
                 if fused_ok {
                     return self.gpu_moe_hybrid(cache, layer_idx, gate, up, down, x, w,
