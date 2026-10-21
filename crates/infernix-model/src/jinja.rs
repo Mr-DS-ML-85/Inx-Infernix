@@ -31,6 +31,9 @@
 
 use std::collections::BTreeMap;
 
+/// Map type of `Value::Map` (ordered by insertion).
+pub type JMap = indexmap::IndexMap<String, Value>;
+
 // ───────────────────────────── Value ─────────────────────────────
 
 /// A Jinja runtime value. `Undefined` is distinct from `None` (null) so that
@@ -44,7 +47,9 @@ pub enum Value {
     Float(f64),
     Str(String),
     List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    /// Insertion-ordered like a Python dict: `tojson` and `items()` must see
+    /// the keys in the order the request sent them, as HF/minja do.
+    Map(JMap),
 }
 
 impl Value {
@@ -158,7 +163,7 @@ pub fn from_json(j: &serde_json::Value) -> Value {
         serde_json::Value::String(s) => Value::Str(s.clone()),
         serde_json::Value::Array(a) => Value::List(a.iter().map(from_json).collect()),
         serde_json::Value::Object(o) => {
-            let mut m = BTreeMap::new();
+            let mut m = JMap::new();
             for (k, v) in o { m.insert(k.clone(), from_json(v)); }
             Value::Map(m)
         }
@@ -179,6 +184,45 @@ fn to_json(v: &Value) -> serde_json::Value {
             for (k, v) in m { o.insert(k.clone(), to_json(v)); }
             J::Object(o)
         }
+    }
+}
+
+/// Python `json.dumps(v, ensure_ascii=False)` as HF transformers' `tojson`
+/// filter (and llama.cpp's minja) produce it: keys in insertion order, `", "`
+/// and `": "` separators, or newline + `indent` spaces when indenting. Chat
+/// templates render tool schemas and tool-call arguments through it, so the
+/// model sees the exact byte layout it was trained on.
+fn py_dumps(v: &Value, indent: Option<usize>, depth: usize, out: &mut String) {
+    let nl = |out: &mut String, d: usize| if let Some(n) = indent { out.push('\n'); out.push_str(&" ".repeat(n * d)); };
+    match v {
+        Value::Map(m) => {
+            if m.is_empty() { out.push_str("{}"); return; }
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i > 0 { out.push_str(if indent.is_some() { "," } else { ", " }); }
+                nl(out, depth + 1);
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(": ");
+                py_dumps(x, indent, depth + 1, out);
+            }
+            nl(out, depth);
+            out.push('}');
+        }
+        Value::List(l) => {
+            if l.is_empty() { out.push_str("[]"); return; }
+            out.push('[');
+            for (i, x) in l.iter().enumerate() {
+                if i > 0 { out.push_str(if indent.is_some() { "," } else { ", " }); }
+                nl(out, depth + 1);
+                py_dumps(x, indent, depth + 1, out);
+            }
+            nl(out, depth);
+            out.push(']');
+        }
+        Value::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 => {
+            out.push_str(&format!("{f:.1}"));
+        }
+        other => out.push_str(&serde_json::to_string(&to_json(other)).unwrap_or_default()),
     }
 }
 
@@ -983,7 +1027,7 @@ impl State {
                 for (i, it) in filtered.iter().enumerate() {
                     self.scopes.push(BTreeMap::new());
                     self.bind_targets(targets, it);
-                    let mut loopm = BTreeMap::new();
+                    let mut loopm = JMap::new();
                     loopm.insert("index0".into(), Value::Int(i as i64));
                     loopm.insert("index".into(), Value::Int(i as i64 + 1));
                     loopm.insert("revindex".into(), Value::Int((len - i) as i64));
@@ -1098,7 +1142,7 @@ impl State {
             }
             Expr::List(items) => Value::List(items.iter().map(|i| self.eval(i)).collect()),
             Expr::Dict(pairs) => {
-                let mut m = BTreeMap::new();
+                let mut m = JMap::new();
                 for (k, v) in pairs {
                     let key = self.eval(k).render();
                     let val = self.eval(v);
@@ -1181,12 +1225,12 @@ impl State {
                     return Value::List(v);
                 }
                 "namespace" => {
-                    let mut m = BTreeMap::new();
+                    let mut m = JMap::new();
                     for (k, v) in kw { m.insert(k, v); }
                     return Value::Map(m);
                 }
                 "dict" => {
-                    let mut m = BTreeMap::new();
+                    let mut m = JMap::new();
                     for (k, v) in kw { m.insert(k, v); }
                     return Value::Map(m);
                 }
@@ -1326,7 +1370,12 @@ impl State {
                     Value::Str(l.iter().map(|x| x.render()).collect::<Vec<_>>().join(&sep))
                 } else { v }
             }
-            "tojson" => Value::Str(serde_json::to_string(&to_json(&v)).unwrap_or_default()),
+            "tojson" => {
+                let indent = match args.get(0) { Some(Value::Int(n)) if *n > 0 => Some(*n as usize), _ => None };
+                let mut out = String::new();
+                py_dumps(&v, indent, 0, &mut out);
+                Value::Str(out)
+            }
             "string" => Value::Str(v.render()),
             "int" => Value::Int(v.as_f64().unwrap_or(0.0) as i64),
             "float" => Value::Float(v.as_f64().unwrap_or(0.0)),
@@ -1508,7 +1557,7 @@ mod tests {
     #[test]
     fn system_turn_split_keeps_user_turn() {
         let m = |role: &str, content: &str| {
-            let mut b = BTreeMap::new();
+            let mut b = super::JMap::new();
             b.insert("role".to_string(), super::Value::Str(role.into()));
             b.insert("content".to_string(), super::Value::Str(content.into()));
             super::Value::Map(b)

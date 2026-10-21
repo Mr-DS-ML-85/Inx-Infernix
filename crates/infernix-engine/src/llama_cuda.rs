@@ -7509,6 +7509,13 @@ impl LlamaGpuModel {
         load_mod!("rope_multi", infernix_tensor::cuda::ROPE_MULTI_KERNEL);
         load_mod!("gdn_conv_qwen35", infernix_tensor::cuda::GDN_CONV_QWEN35_KERNEL);
         load_mod!("gdn_step_qwen35", infernix_tensor::cuda::GDN_STEP_QWEN35_KERNEL);
+        // Tensor-core chunked GDN prefill (sm_80+). Optional: without it the
+        // per-token scan runs, so a build failure only costs speed — say so.
+        if !ctx.has_module("gdn_chunk") {
+            if let Err(e) = ctx.load_ptx("gdn_chunk", infernix_tensor::cuda::GDN_CHUNK_KERNEL) {
+                eprintln!("[prefill] chunked GDN kernel failed to build ({e}); using the per-token scan");
+            }
+        }
         load_mod!("l2_norm_per_head", infernix_tensor::cuda::L2_NORM_PER_HEAD_KERNEL);
         load_mod!("fused_sigmoid_mul", infernix_tensor::cuda::FUSED_SIGMOID_MUL_KERNEL);
         load_mod!("qwen35_elementwise", infernix_tensor::cuda::QWEN35_ELEMENTWISE_KERNEL);
@@ -16200,12 +16207,13 @@ impl LlamaGpuModel {
         // kernel, unless OpusEdge ghosts need the CUDA-core kernel's ghost reads.
         if !mma && hd % 16 == 0 && hd <= 256 && self.oe.is_none()
             && std::env::var("INFERNIX_NO_MMA_PREFILL").is_err() {
-            let f = pm.load_function("prefill_flash_attn_mma_q")
-                .map_err(|e| InfernixError::BackendError(format!("prefill_flash_attn_mma_q: {e}")))?;
             let (kp, vp): (u64, u64) = {
                 use cudarc::driver::DevicePtr;
                 (k_cache.device_ptr(&self.ctx.stream).0 as u64, v_cache.device_ptr(&self.ctx.stream).0 as u64)
             };
+            if !self.prefill_fa2(&mut b.zbuf, &b.aq, kp, vp, &b.pos, bt, has_bt, bs, n, nh, nkv, hd, scale, 0.0, 0)? {
+            let f = pm.load_function("prefill_flash_attn_mma_q")
+                .map_err(|e| InfernixError::BackendError(format!("prefill_flash_attn_mma_q: {e}")))?;
             let null = 0u64;
             unsafe {
                 self.ctx.stream.launch_builder(&f)
@@ -16216,6 +16224,7 @@ impl LlamaGpuModel {
                     .launch(LaunchConfig { grid_dim: (n.div_ceil(64) as u32, nh as u32, hd.div_ceil(128) as u32),
                                            block_dim: (128, 1, 1), shared_mem_bytes: 0 })
             }.map_err(be("attention mma256"))?;
+            }
             unsafe {
                 let zp = &mut b.zbuf as *mut CudaSlice<f32>;
                 self.gpu_fused_sigmoid_mul(&mut *zp, &*(zp as *const CudaSlice<f32>), &b.agate, n * hd_h)?;
@@ -16282,11 +16291,29 @@ impl LlamaGpuModel {
                     xc: &CudaSlice<f32>, conv_dim: usize, key_dim: usize,
                     g: &CudaSlice<f32>, beta: &CudaSlice<f32>,
                     s_v: usize, h_v: usize, h_k: usize, n: usize) -> Result<()> {
+        let scale: f32 = 1.0 / (s_v as f32).sqrt();
+        // 16-token tensor-core chunks for head dim 128 (`GDN_CHUNK_KERNEL`);
+        // INFERNIX_DBG_GDN_SCAN=1 forces the per-token scan for A/B checks.
+        if s_v == 128 && conv_dim % 4 == 0 && key_dim % 4 == 0
+            && std::env::var_os("INFERNIX_DBG_GDN_SCAN").is_none() {
+            if let Some(f) = self.ctx.get_module("gdn_chunk")
+                .and_then(|m| m.load_function("gdn_chunk_tf32_qwen35").ok()) {
+                const GVS: u32 = 32;
+                return unsafe {
+                    self.ctx.stream.launch_builder(&f)
+                        .arg(state).arg(out).arg(xc)
+                        .arg(&(conv_dim as i32)).arg(&(key_dim as i32))
+                        .arg(g).arg(beta).arg(&scale)
+                        .arg(&(h_v as i32)).arg(&(h_k as i32)).arg(&(n as i32))
+                        .launch(LaunchConfig { grid_dim: (h_v as u32, 128 / GVS, 1),
+                                               block_dim: (GVS * 4, 1, 1), shared_mem_bytes: 0 })
+                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_chunk: {e}")));
+            }
+        }
         let m = self.ctx.get_module("gdn_step_qwen35")
             .ok_or_else(|| InfernixError::BackendError("gdn_step_qwen35 not loaded".into()))?;
         let f = m.load_function("gdn_scan_qwen35_v2")
             .map_err(|e| InfernixError::BackendError(format!("gdn_scan_qwen35_v2: {e}")))?;
-        let scale: f32 = 1.0 / (s_v as f32).sqrt();
         unsafe {
             self.ctx.stream.launch_builder(&f)
                 .arg(state).arg(out).arg(xc)
@@ -18679,6 +18706,27 @@ impl LlamaGpuModel {
         Ok(true)
     }
 
+    /// Pipelined tensor-core prefill attention over an f16 cache
+    /// (`prefill_fa2_f16_d128/_d256`). `false` when head_dim is neither or the
+    /// prefill module is missing; INFERNIX_DBG_FA3=1 forces the split-output
+    /// kernel for A/B checks.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_fa2(&self, out: &mut CudaSlice<f32>, q: &CudaSlice<f32>, kp: u64, vp: u64,
+                   pos: &CudaSlice<i32>, bt: &CudaView<'_, i32>, has_bt: i32, bs: i32, n: usize,
+                   nh: usize, nkv: usize, hd: usize, scale: f32, cap: f32, win: i32) -> Result<bool> {
+        let name = match hd { 128 => "prefill_fa2_f16_d128", 256 => "prefill_fa2_f16_d256", _ => return Ok(false) };
+        if std::env::var_os("INFERNIX_DBG_FA3").is_some() { return Ok(false); }
+        let Some(f) = self.ctx.get_module("prefill").and_then(|m| m.load_function(name).ok()) else { return Ok(false) };
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(out).arg(q).arg(&kp).arg(&vp).arg(pos).arg(bt).arg(&has_bt).arg(&bs)
+                .arg(&(n as i32)).arg(&(nh as i32)).arg(&(nkv as i32)).arg(&scale).arg(&cap).arg(&win)
+                .launch(LaunchConfig { grid_dim: (n.div_ceil(64) as u32, nh as u32, 1),
+                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(|e| InfernixError::BackendError(format!("{name}: {e}")))?;
+        Ok(true)
+    }
+
     /// Tensor-core prefill attention over a quantized cache
     /// (`prefill_flash_attn_mma_q`), then the inverse V rotation for int4
     /// values. `None` when the prefill module is missing or head_dim does not
@@ -20841,11 +20889,15 @@ impl LlamaGpuModel {
         let cap = self.arch_variant.attn_softcap;
         let win = self.attn_win.get();
         if (cap > 0.0 || win > 0 || head_dim > 128) && head_dim % 16 == 0 && self.oe.is_none() {
-            let f = lf("prefill_flash_attn_mma_q")?;
             let (kp, vp): (u64, u64) = {
                 use cudarc::driver::DevicePtr;
                 (k_cache.device_ptr(&self.ctx.stream).0 as u64, v_cache.device_ptr(&self.ctx.stream).0 as u64)
             };
+            if self.prefill_fa2(&mut pb.attn, &pb.q, kp, vp, &pb.pos, bt, has_bt, bs, n,
+                                num_heads, num_kv_heads, head_dim, scale, cap, win)? {
+                return Ok(());
+            }
+            let f = lf("prefill_flash_attn_mma_q")?;
             let null = 0u64;
             unsafe {
                 self.ctx.stream.launch_builder(&f)
@@ -22734,6 +22786,8 @@ impl LlamaGpuModel {
         // 1.71 s for a 9-token one, for the same 64-token reply.
         let pf0 = std::time::Instant::now();
         let reused = self.prefill_prompt_cached(tokens)?;
+        crate::LAST_PROMPT_TOKENS.store(tokens.len(), Ordering::Relaxed);
+        crate::LAST_PROMPT_CACHED.store(reused, Ordering::Relaxed);
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
             let t_ms = pf0.elapsed().as_secs_f64() * 1000.0;
             let computed = tokens.len() - reused;

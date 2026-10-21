@@ -168,13 +168,20 @@ impl TokenizerWrapper {
             }
         }
 
-        let split_regex = pretokenizer_regex(pre);
+        let (regexes, known) = pretokenizer_regexes(pre);
+        if !known {
+            eprintln!("[tokenizer] unknown pre-tokenizer '{pre}' — using llama.cpp's default \
+                       split; token ids may differ from the model's training tokenizer");
+        }
+        let mut pretokenizers: Vec<serde_json::Value> = regexes.iter().map(|r| serde_json::json!({
+            "type": "Split", "pattern": { "Regex": r }, "behavior": "Isolated", "invert": false })).collect();
         let byte_level = serde_json::json!({
             "type": "ByteLevel",
             "add_prefix_space": false,
             "trim_offsets": false,
             "use_regex": false
         });
+        pretokenizers.push(byte_level);
 
         let tokenizer_json = serde_json::json!({
             "version": "1.0",
@@ -184,13 +191,7 @@ impl TokenizerWrapper {
             "normalizer": normalizer_json(pre),
             "pre_tokenizer": {
                 "type": "Sequence",
-                "pretokenizers": [
-                    { "type": "Split",
-                      "pattern": { "Regex": split_regex },
-                      "behavior": "Isolated",
-                      "invert": false },
-                    byte_level,
-                ]
+                "pretokenizers": pretokenizers
             },
             "post_processor": {
                 "type": "ByteLevel",
@@ -433,29 +434,64 @@ impl std::fmt::Debug for TokenizerWrapper {
     }
 }
 
-/// Pre-tokenizer split regex keyed by `tokenizer.ggml.pre`, copied verbatim from
-/// llama.cpp `src/llama-vocab.cpp`. The GGUF stores only the *name* of the
-/// variant; the regex itself is hardcoded per name. Backslashes are doubled for
-/// Rust source — the string handed to the (onig) regex engine is the single-
-/// backslash form (e.g. `\p{L}`, `\s+(?!\S)`).
-fn pretokenizer_regex(pre: &str) -> &'static str {
-    // GPT-2 family: simplest, no contraction case-folding, greedy digit runs.
-    const GPT2: &str =
-        "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+";
-    // Qwen2 / DeepSeek-R1-Qwen: single-digit `\p{N}`, case-insensitive contractions.
-    const QWEN2: &str =
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-    // Llama-3 / falcon3 / smollm: 1–3 digit groups (`\p{N}{1,3}`).
-    const LLAMA3: &str =
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// Pre-tokenizer regexes per llama.cpp `llm_tokenizer_bpe` (src/llama-vocab.cpp),
+// in the adapted forms llama.cpp itself runs. Families with several regexes apply
+// them in order, each splitting the pieces the previous one produced.
+const RE_GPT2: &str = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+const RE_QWEN2: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const RE_QWEN35: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const RE_LLAMA3: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const RE_JAIS2: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s{512}(?!\\S)|\\s{256}(?!\\S)|\\s{128}(?!\\S)|\\s{64}(?!\\S)|\\s{32}(?!\\S)|\\s{16}(?!\\S)|\\s{8}(?!\\S)|\\s{4}(?!\\S)|\\s{1,2}(?!\\S)|\\s{1}";
+const RE_DS3_MAIN: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+const RE_GPT4O: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const RE_TEKKEN: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const RE_BLOOM: &str = " ?[^(\\s|.,!?…。，、।۔،)]+";
 
-    match pre {
-        "qwen2" | "deepseek-r1-qwen" => QWEN2,
-        "llama3" | "llama-bpe" | "falcon3" | "smollm" | "smaug-bpe" | "jina-v2-code" => LLAMA3,
-        // "gpt-2", "phi-2", "olmo", "jais", "default", and anything unknown:
-        // GPT-2's regex is the safe, widely-shared default for byte-level BPE.
-        _ => GPT2,
-    }
+/// Pre-tokenizer split regexes keyed by `tokenizer.ggml.pre`, with the GGUF
+/// name -> family mapping of llama.cpp `llama_vocab::impl::load`. The GGUF
+/// stores only the name; the regexes are fixed per family.
+///
+/// A wrong family is silent and damaging: Ornith/Qwen3.5 GGUFs say `qwen35`,
+/// which used to fall through to GPT-2 — `list_dir` split as `list`,`_`,`dir`
+/// and digits grouped — so every prompt reached the model in a tokenization it
+/// was never trained on (it then wrote tool names like `list_Dir`). The second
+/// value is false for an unknown name (the caller warns).
+fn pretokenizer_regexes(pre: &str) -> (Vec<&'static str>, bool) {
+    let v = match pre {
+        "qwen35" => vec![RE_QWEN35],
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan"
+        | "solar-open" | "grok-2" => vec![RE_QWEN2],
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0"
+        | "lfm2" | "jina-v5-nano" | "dbrx" | "smaug-bpe" | "chatglm-bpe" | "glm4" | "glm5" => vec![RE_LLAMA3],
+        "jais-2" => vec![RE_JAIS2],
+        "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm" =>
+            vec!["\\p{N}{1,3}", "[一-龥぀-ゟ゠-ヿ]+", RE_DS3_MAIN],
+        "deepseek-coder" => vec!["[\r\n]", "\\s?\\p{L}+", "\\s?\\p{P}+", "[一-龥ࠀ-一가-퟿]+", "\\p{N}"],
+        "falcon" => vec!["[\\p{P}\\$\\+<=>\\^~\\|`]+", RE_GPT2, "[0-9][0-9][0-9]"],
+        "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b"
+        | "mellum2" => vec!["\\p{N}", RE_GPT2],
+        "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de"
+        | "a.x-4.0" | "mellum" | "modern-bert" | "jina-v1-en" | "jina-v2-code" | "roberta-bpe"
+        | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling" | "exaone4" => vec![RE_GPT2],
+        "poro-chat" | "bloom" | "gpt3-finnish" => vec![RE_BLOOM],
+        "viking" => vec![RE_BLOOM, "\\p{N}"],
+        "tekken" => vec![RE_TEKKEN],
+        "gpt-4o" | "llama4" | "kanana2" | "talkie" | "minimax-m2" => vec![RE_GPT4O],
+        "bailingmoe" | "bailingmoe2" | "llada-moe" =>
+            vec!["'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"],
+        "seed-coder" =>
+            vec!["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\\r\\n]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"],
+        "ufakzeka" => vec!["[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"],
+        "laguna" => vec!["[^\\n]+|[\\n]+", RE_QWEN2],
+        "minicpm5" => vec!["\\p{N}{1,3}",
+            "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"],
+        "exaone-moe" => vec!["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}\\p{M}*(?: \\p{L}\\p{M}*)*)+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]?|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"],
+        "k2-horizon" => vec!["(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\x{200C}|\\x{200D})+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"],
+        "superbpe" => vec!["\\p{N}+", "(?=(\\d{3})+(?!\\d))"],
+        "default" => vec!["[\\p{P}\\$\\+<=>\\^~\\|]+", RE_GPT2, "\\p{N}+", "[0-9][0-9][0-9]"],
+        _ => return (vec!["[\\p{P}\\$\\+<=>\\^~\\|]+", RE_GPT2, "\\p{N}+", "[0-9][0-9][0-9]"], false),
+    };
+    (v, true)
 }
 
 /// Normalizer keyed by `tokenizer.ggml.pre`. Qwen's reference `tokenizer.json`
@@ -463,7 +499,7 @@ fn pretokenizer_regex(pre: &str) -> &'static str {
 /// normalizer, so it is inferred from the pre-tokenizer family.
 fn normalizer_json(pre: &str) -> serde_json::Value {
     match pre {
-        "qwen2" | "deepseek-r1-qwen" => serde_json::json!({ "type": "NFC" }),
+        "qwen2" | "deepseek-r1-qwen" | "qwen35" => serde_json::json!({ "type": "NFC" }),
         _ => serde_json::Value::Null,
     }
 }
@@ -924,7 +960,7 @@ mod spm_tests {
 /// That stage runs on whichever regex engine the `tokenizers` crate was
 /// compiled against, and we deliberately build it against `fancy-regex`
 /// (pure Rust) rather than the default `onig` (Oniguruma, C). All three
-/// patterns in `pretokenizer_regex` use the negative lookahead `\s+(?!\S)`,
+/// patterns in `pretokenizer_regexes` use the negative lookahead `\s+(?!\S)`,
 /// which the plain `regex` crate cannot express at all — so the engine choice
 /// is load-bearing, not cosmetic, and a silent behaviour change here would
 /// corrupt every token ID downstream while still "working".
@@ -935,7 +971,7 @@ mod spm_tests {
 /// separates the Qwen2 and Llama-3 patterns.
 #[cfg(test)]
 mod pretokenizer_tests {
-    use super::pretokenizer_regex;
+    use super::pretokenizer_regexes;
     use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
     use tokenizers::{PreTokenizedString, PreTokenizer, SplitDelimiterBehavior};
 
@@ -947,11 +983,12 @@ mod pretokenizer_tests {
     /// would quietly turn every assertion below into a no-op test of the
     /// wrong code path.
     fn split_with(pre: &str, text: &str) -> Vec<String> {
-        let pattern = SplitPattern::Regex(pretokenizer_regex(pre).to_string());
-        let split = Split::new(pattern, SplitDelimiterBehavior::Isolated, false)
-            .expect("pretokenizer regex must compile on the active engine");
         let mut s = PreTokenizedString::from(text);
-        split.pre_tokenize(&mut s).expect("pre_tokenize");
+        for re in pretokenizer_regexes(pre).0 {
+            let split = Split::new(SplitPattern::Regex(re.to_string()), SplitDelimiterBehavior::Isolated, false)
+                .expect("pretokenizer regex must compile on the active engine");
+            split.pre_tokenize(&mut s).expect("pre_tokenize");
+        }
         s.get_splits(
             tokenizers::OffsetReferential::Original,
             tokenizers::OffsetType::Byte,
@@ -1020,11 +1057,20 @@ mod pretokenizer_tests {
     }
 
     #[test]
-    fn unknown_pre_falls_back_to_gpt2() {
-        assert_eq!(
-            split_with("some-unreleased-arch", "1234"),
-            split_with("gpt-2", "1234")
-        );
+    fn qwen35_keeps_underscore_words_and_single_digits() {
+        // Ornith / Qwen3.5 GGUFs declare `qwen35`; GPT-2's split turned
+        // `list_dir` into `list`,`_`,`dir`.
+        assert_eq!(split_with("qwen35", "list_dir 42"), ["list", "_dir", " ", "4", "2"]);
+    }
+
+    #[test]
+    fn every_family_compiles() {
+        for pre in ["qwen35", "qwen2", "llama3", "jais-2", "deepseek-v3", "deepseek-coder", "falcon",
+                    "starcoder", "gpt-2", "bloom", "viking", "tekken", "gpt-4o", "bailingmoe",
+                    "seed-coder", "ufakzeka", "laguna", "minicpm5", "exaone-moe", "k2-horizon",
+                    "superbpe", "default", "unknown-arch"] {
+            let _ = split_with(pre, "Hello, World! it's 12345 list_dir\r\n  x");
+        }
     }
 }
 

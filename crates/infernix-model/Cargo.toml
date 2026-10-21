@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+indexmap = "2"
 infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
 tokenizers = { workspace = true }

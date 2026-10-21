@@ -85,7 +85,7 @@ impl ChatTemplate {
             match serde_json::to_value(m) {
                 Ok(j) => jinja::from_json(&j),
                 Err(_) => {
-                    let mut mm = BTreeMap::new();
+                    let mut mm = jinja::JMap::new();
                     mm.insert("role".into(), Value::Str(m.role.clone()));
                     mm.insert("content".into(), Value::Str(m.content.clone()));
                     Value::Map(mm)

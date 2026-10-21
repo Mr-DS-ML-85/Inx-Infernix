@@ -271,6 +271,28 @@ struct UsageInfo {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    /// OpenAI `prompt_tokens_details.cached_tokens`: prompt tokens served from
+    /// the prefix cache. Agent harnesses show their cache-hit rate from it.
+    prompt_tokens_details: PromptTokensDetails,
+}
+
+#[derive(Serialize)]
+struct PromptTokensDetails {
+    cached_tokens: usize,
+}
+
+/// Usage of the generation that just finished (prompt counts recorded by the engine).
+fn last_usage(completion_tokens: usize) -> UsageInfo {
+    use std::sync::atomic::Ordering::Relaxed;
+    let prompt_tokens = infernix_engine::LAST_PROMPT_TOKENS.load(Relaxed);
+    UsageInfo {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        prompt_tokens_details: PromptTokensDetails {
+            cached_tokens: infernix_engine::LAST_PROMPT_CACHED.load(Relaxed).min(prompt_tokens),
+        },
+    }
 }
 
 #[derive(Serialize)]
@@ -498,7 +520,17 @@ async fn chat_completions(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let req: ChatCompletionRequest = match serde_json::from_value(strip_top_level_nulls(raw)) {
+    let mut raw = strip_top_level_nulls(raw);
+    // `max_completion_tokens` is the current OpenAI name (opencode / the AI SDK
+    // send it); `max_tokens` the legacy one. Either sets the budget.
+    let include_usage = raw.get("stream_options").and_then(|o| o.get("include_usage"))
+        .and_then(|b| b.as_bool()).unwrap_or(false);
+    if let Some(o) = raw.as_object_mut() {
+        if let Some(v) = o.remove("max_completion_tokens") {
+            o.entry("max_tokens").or_insert(v);
+        }
+    }
+    let req: ChatCompletionRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -595,6 +627,13 @@ async fn chat_completions(
                 full.len(), stable.len(), common,
                 &full[full.floor_char_boundary(common.saturating_sub(40))..full.floor_char_boundary((common + 60).min(full.len()))],
                 &stable[stable.floor_char_boundary(common.saturating_sub(40))..stable.floor_char_boundary((common + 60).min(stable.len()))]);
+        }
+        // Debug: append every rendered prompt to a file to inspect the template.
+        if let Some(path) = std::env::var_os("INFERNIX_DEBUG_PROMPT") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "===== PROMPT ({} bytes, stable {:?}) =====\n{full}", full.len(), stable_len);
+            }
         }
         (full, stable_len)
     };
@@ -748,6 +787,17 @@ async fn chat_completions(
                     StreamDelta::empty(),
                     Some(finish_reason.into()),
                 )));
+                // `stream_options.include_usage`: one more chunk, no choices, with usage.
+                if include_usage {
+                    yield Ok(Event::default().data(serde_json::json!({
+                        "id": format!("chatcmpl-{request_id}"),
+                        "object": "chat.completion.chunk",
+                        "created": chrono::Utc::now().timestamp(),
+                        "model": model,
+                        "choices": [],
+                        "usage": last_usage(n_tokens),
+                    }).to_string()));
+                }
             }
 
             // Final done marker — always sent, even after an error frame, so
@@ -789,10 +839,12 @@ async fn chat_completions(
                         },
                         finish_reason: Some(finish_reason),
                     }],
-                    usage: UsageInfo {
-                        prompt_tokens: gen.prompt_tokens,
-                        completion_tokens: gen.completion_tokens,
-                        total_tokens: gen.total_tokens,
+                    usage: {
+                        let mut u = last_usage(gen.completion_tokens);
+                        u.prompt_tokens = gen.prompt_tokens;
+                        u.total_tokens = gen.total_tokens;
+                        u.prompt_tokens_details.cached_tokens = u.prompt_tokens_details.cached_tokens.min(gen.prompt_tokens);
+                        u
                     },
                 };
                 (StatusCode::OK, Json(resp)).into_response()
