@@ -142,6 +142,44 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
     where the experts fit in VRAM. The drafter's own expert pool (`--mtp-expert-mb`) is
     reserved before the trunk pool is sized.
 
+### Qwen3.8-27B (dense, 16.5 GB) on the same 8 GB card: `--pof` + speculation
+
+A dense 27B reads all ~16 GB of weights per token, and on this box that is set by
+bandwidth, not software: RTX 4060 VRAM 272 GB/s, DDR5 58 GB/s (measured), PCIe 4.0 x8
+13.4 GB/s pinned (measured). Streaming the off-GPU weights over PCIe every token
+(VUGVA-style) would cap decode at ~1.4 tok/s, so `--pof` instead computes the first
+layers on the host in place and keeps the rest on the GPU; speculation then makes each
+pass over the weights yield several tokens.
+
+```bash
+inx serve Qwen3.8-27B-Q4_K_M.gguf --pof auto -c 16384 \
+    --spec-type draft-mtp,ngram-simple --mtp-gpu --mtp-depth 3
+```
+
+| Qwen3.8-27B Q4_K_M, RTX 4060 + Ryzen 7 7700 DDR5 | tok/s |
+|---|---:|
+| `--pof auto`, plain decode (23 GPU layers, 41 host layers) | 3.9 |
+| + MTP, story prompt (`inx run`) | 4.2–5.2 |
+| serve, prose, temperature 0.6 | 5.2–7.5 |
+| serve, code edit (output repeats the context), temperature 0.6 | **12.2** |
+
+- **Batched CPU kernels**: Q4_K / Q6_K (AVX-512 VNNI) read each weight once for up to 8
+  token rows, so a 4-token verify costs the same ~1 ms per FFN matrix as 1 token.
+- **MTP on a split model**: the host layers snapshot their DeltaNet state before a verify
+  and replay only the accepted columns (tested exact against plain steps). The BF16 nextn
+  head is requantized to Q8_0 at load (0.45 GB of VRAM instead of 1.7 GB).
+- **Context lookup** (`--spec-type ngram-simple`): drafts copied from the request's own
+  history (the file being edited, the command shown), fused with MTP drafts.
+- **Sampling stays exact**: every draft is a point mass, so verifying under the request's
+  own sampler is lossless; speculation runs for `temperature > 0` too, and serve chains
+  rounds without a plain step in between.
+- **Gate**: rounds must beat plain decode measured with speculation off; it pauses the
+  head when they do not (Ornith-35B, where two tokens route to different experts) and
+  retries every 128 tokens.
+- **Not yet**: time to first token. The host layers prefill at ~25 tok/s, so a 1.3K-token
+  prompt takes ~70 s; streaming those layers through the GPU for prefill (where compute,
+  not PCIe, dominates) is next. This fine-tune's MTP head accepts ~1 of 3 drafts.
+
 ## 🎯 Goals
 
 ```
@@ -168,7 +206,7 @@ Do not pass `--no-prefix-cache` to an agent server: every turn would re-prefill 
 whole conversation. `usage.prompt_tokens_details.cached_tokens` reports the reuse.
 
 ```bash
-# Build (CUDA required)
+# Build (GPU; drop --features cuda for a CPU-only build)
 cargo build --release --features cuda -p infernix-api
 
 # Pull + run any HF GGUF (Ollama-style short names)
@@ -194,6 +232,49 @@ curl -fsS http://127.0.0.1:8080/v1/models | jq
 ./target/release/inx perplexity model.gguf -f text.txt -c 2048 --kv-type k8v4
 ```
 
+## 💻 CPU backend (no GPU, `-ngl 0`) and ARM
+
+The same binary runs on a machine with no CUDA device (or with `-ngl 0`); a build
+without `--features cuda` is CPU-only:
+
+```bash
+cargo build --release -p infernix-api                        # CPU-only build
+inx run qwen3.5-2b.gguf -ngl 0                               # chat REPL (/clear, /exit)
+inx serve qwen3.5-2b.gguf -ngl 0 --port 8080                 # OpenAI API on the CPU
+inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style pp / tg
+```
+
+- One session keeps its KV cache between turns and requests; hybrid models snapshot their
+  DeltaNet state at the conversation boundary, so a follow-up turn only prefills the new
+  message (serve reports it in `cached_tokens`).
+- Weights stay quantized: Q4_K / Q6_K run their own SIMD kernels; every other format and
+  width (Q5_0, Q8_0, Q5_K, F16, Qwen2.5's 896-wide rows...) loads as Q8_0 with a SIMD
+  kernel. Attention and the DeltaNet recurrence run on all cores.
+
+`inx bench -ngl 0 -p 256 -n 64`, Ryzen 7 7700 (AVX-512 VNNI, DDR5):
+
+| Model | Quant | pp256 tok/s | tg64 tok/s |
+|---|---|---:|---:|
+| Qwen2.5-0.5B-Instruct | Q4_K_M | 508 | 72 |
+| Qwen3.5-0.8B | Q4_K_M | 310 | 60 |
+| Qwen3-1.7B | Q8_0 | 172 | 23 |
+| Qwen3.5-2B | Q4_K_M | 149 | 31 |
+
+Decode on the larger two is at the DRAM bandwidth limit. AVX2 laptops and AVX-512
+laptops (Intel 11th gen) pick their kernel tier automatically (`--cpu-isa` to override).
+
+**ARM (phones, Raspberry Pi, Apple, Graviton).** AArch64 builds use NEON `sdot`
+kernels for Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) on cores with the
+dot-product extension (Cortex-A55/A76+, Apple M, Graviton 2+), scalar otherwise. They
+are verified against the scalar reference under `qemu-aarch64`; real-device numbers are
+still to be measured. A static binary that runs on Android (Termux) and ARM Linux:
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+cargo build --release -p infernix-api --target aarch64-unknown-linux-musl \
+    --config 'target.aarch64-unknown-linux-musl.linker="rust-lld"'
+```
+
 ## 🤖 Serving for agents (OpenAI-compatible)
 
 `inx serve` is meant to sit behind coding agents (opencode, Cline, Claude-Code-style
@@ -212,7 +293,10 @@ harnesses) as well as chat clients:
 - **Prefix cache**: each turn reuses the previous turn's KV and recurrent state (message
   checkpoints for hybrid models). `usage.prompt_tokens_details.cached_tokens` reports the
   reuse; `stream_options.include_usage` adds a usage chunk to streams.
-- `max_completion_tokens` and `max_tokens` are both accepted.
+- `max_completion_tokens` and `max_tokens` are both accepted; `chat_template_kwargs`
+  (e.g. `{"enable_thinking": false}`) and `reasoning_effort` reach the template.
+- **Speculation** (`--spec-type draft-mtp,ngram-simple`) works for sampling requests and
+  pays most where agents spend their output: reproducing code they were shown.
 - `INFERNIX_DEBUG_PROMPT=<file>` appends every rendered prompt to a file.
 
 Measured with an opencode-shaped harness (8K tokens of tool definitions, real file tools):
@@ -272,7 +356,8 @@ transport is a trait (`dist::proto::Link`) and workers report InfiniBand / RoCE 
 devices; activations use TCP with Nagle off until a verbs transport lands.
 
 **Not yet**: `inx serve` driving the dense pipeline ring (expert peers work in `serve`),
-GPU pipeline stages, an RDMA transport, NEON kernels for ARM workers (scalar fallback today).
+GPU pipeline stages, an RDMA transport. ARM workers use the NEON kernels (first pass,
+not yet measured on a device).
 
 ## 🏗️ Architecture
 
@@ -493,7 +578,8 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 ### Phase 2 — Throughput unlock (🟡 IN PROGRESS)
 - [ ] **P2.1 Batched mmvq (ncols_dst=2,4,8)** — share weight reads across N tokens
 - [ ] **P2.2 Batched forward path** — multi-token Q/K/V/O/FFN in one launch
-- [ ] **P2.3 N-gram speculative decode** — break BW ceiling toward 800+ tok/s
+- [x] **P2.3 N-gram speculative decode** — context lookup (`ngram-simple`) fused with MTP, exact under sampling
+- [x] **Batched CPU GEMM** — Q4_K / Q6_K / Q8_0 multi-row kernels (prefill, verify, `--pof`)
 - [ ] **P2.4 Batched prefill** (T-PrefBatch) — real `pp{N}` parity with llama-bench
 - [x] **VRAM hot-expert cache** (`INX_GPUEXPERT=1`) — top-k routed experts in VRAM, LRU slots; Ornith-1.5-35B decode **33.5 → 60.3 tok/s** (1.8×, arch-agnostic)
 
@@ -519,7 +605,11 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] Multi-GPU tensor parallel
 - [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — quantized CPU stages, reconnect
 - [x] MoE expert parallelism over the network (`--expert-peers`) with the GPU expert cache
-- [ ] GPU pipeline stages, RDMA verbs transport, `serve` on the dense pipeline ring, NEON workers
+- [x] Partial offload `--pof N|auto` for dense models (Qwen3.8-27B on 8 GB), MTP + lookup on the split
+- [x] CPU backend for run / serve / bench; NEON (dotprod) kernels for AArch64 (first pass)
+- [ ] GPU-streamed prefill for `--pof` host layers (time to first token)
+- [ ] i8mm (`smmla`) prefill kernels on ARM; device numbers for phones / Pi
+- [ ] GPU pipeline stages, RDMA verbs transport, `serve` on the dense pipeline ring
 
 ## 🤝 Design Rules
 

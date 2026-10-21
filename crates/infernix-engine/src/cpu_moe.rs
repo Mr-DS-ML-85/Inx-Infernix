@@ -610,6 +610,14 @@ pub fn cpu_isa_detected() -> CpuIsa {
     CpuIsa::Scalar
 }
 
+/// Human-readable name of the host kernel set in use (x86 tier or Arm NEON).
+pub fn cpu_kernels_label() -> String {
+    #[cfg(target_arch = "aarch64")]
+    { return if crate::cpu_neon::has_dotprod() { "NEON+dotprod".into() } else { "scalar (no dotprod)".into() }; }
+    #[allow(unreachable_code)]
+    format!("{:?}", cpu_isa())
+}
+
 /// Tier in use (detected, or `--cpu-isa`, clamped to what the CPU has). Cached.
 pub fn cpu_isa() -> CpuIsa {
     use std::sync::OnceLock;
@@ -1002,6 +1010,19 @@ q6k_dot_512_mr!(vec_dot_q6_k_q8_k_avx512_mr, "avx512f,avx512bw,avx512vl", dp_bw)
 /// SIMD multi-row kernels for Q4_K / Q6_K on AVX-512; otherwise one
 /// [`dot_product`] per row (the weight row is then still hot in L1).
 pub fn dot_product_mr(fmt: CpuQuantFormat, n: usize, weights: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_neon::has_dotprod() {
+            // SAFETY: dotprod presence checked at runtime.
+            match fmt {
+                CpuQuantFormat::Q4K => { for (g, o) in ys.chunks(crate::cpu_neon::MR).zip(out.chunks_mut(crate::cpu_neon::MR)) {
+                    unsafe { crate::cpu_neon::q4k_dot_mr(n, weights, g, o) } } return; }
+                CpuQuantFormat::Q6K => { for (g, o) in ys.chunks(crate::cpu_neon::MR).zip(out.chunks_mut(crate::cpu_neon::MR)) {
+                    unsafe { crate::cpu_neon::q6k_dot_mr(n, weights, g, o) } } return; }
+                CpuQuantFormat::Gq(_) => {}
+            }
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let isa = cpu_isa();
@@ -1104,6 +1125,14 @@ fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: 
 
 /// Dispatch on [`cpu_isa`]: AVX-512 VNNI / AVX-512BW / AVX2 / scalar.
 pub fn dot_product(fmt: CpuQuantFormat, n: usize, weights: &[u8], x_q8k: &[u8]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_neon::has_dotprod() && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) {
+            let mut o = [0f32; 1];
+            dot_product_mr(fmt, n, weights, &[x_q8k], &mut o);
+            return o[0];
+        }
+    }
     match fmt {
         CpuQuantFormat::Q4K => {
             #[cfg(target_arch = "x86_64")]
@@ -2480,6 +2509,48 @@ mod tests {
                         let g = y[t * rows + r];
                         assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "{fmt:?} m={m} t={t} r={r}: {g} vs {e}");
                     }
+                }
+            }
+        }
+    }
+
+    /// AArch64: the NEON (dotprod) multi-row kernels against the scalar
+    /// references, for 1..=8 rows and both formats.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dots_match_scalar() {
+        if !crate::cpu_neon::has_dotprod() { return; }
+        let nblk = 6usize;
+        let n = nblk * QK_K;
+        let mut st = 0x51ed270bu32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st };
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+            let bb = fmt.bytes_per_qk();
+            let mut w: Vec<u8> = (0..nblk * bb).map(|_| rnd() as u8).collect();
+            for blk in w.chunks_mut(bb) {
+                let d = half::f16::from_f32(0.0013).to_bits().to_le_bytes();
+                match fmt {
+                    CpuQuantFormat::Q4K => { blk[0..2].copy_from_slice(&d);
+                        blk[2..4].copy_from_slice(&half::f16::from_f32(0.0007).to_bits().to_le_bytes()); }
+                    _ => blk[208..210].copy_from_slice(&d),
+                }
+            }
+            for m in [1usize, 3, 8] {
+                let xs: Vec<Vec<u8>> = (0..m).map(|_| {
+                    let x: Vec<f32> = (0..n).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+                    let mut q = vec![0u8; nblk * Q8_K_BYTES];
+                    quantize_row_q8_k(&x, &mut q);
+                    q
+                }).collect();
+                let refs: Vec<&[u8]> = xs.iter().map(|v| v.as_slice()).collect();
+                let mut out = vec![0f32; m];
+                dot_product_mr(fmt, n, &w, &refs, &mut out);
+                for r in 0..m {
+                    let e = match fmt {
+                        CpuQuantFormat::Q4K => vec_dot_q4_k_q8_k_scalar(n, &w, &xs[r]),
+                        _ => vec_dot_q6_k_q8_k_scalar(n, &w, &xs[r]),
+                    };
+                    assert!((out[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "{fmt:?} m={m} r={r}: neon {} vs scalar {e}", out[r]);
                 }
             }
         }
