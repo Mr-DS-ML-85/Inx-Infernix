@@ -3116,6 +3116,8 @@ pub struct LlamaGpuModel {
     /// verify on qwen35 with a GPU expert cache). `vg_mode` is true only while
     /// the window body is being captured; `vg_off` latches after a failure.
     vg: Option<Box<VerifyGraph>>,
+    /// Partial offload: the host-side first layers (`--pof`).
+    cpu_front: Option<Box<CpuFront>>,
     vg_mode: bool,
     vg_off: bool,
     verify_all_logits: bool,
@@ -3420,60 +3422,7 @@ pub struct LlamaGpuModel {
 /// ([`norm_rope_row_perm`]): NORM-rope on the stored layout equals NEOX-rope
 /// on the de-interleaved layout, and q·k is invariant under a permutation
 /// applied to both. Zero runtime cost; every RoPE path stays as is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RopeType {
-    /// No rotary embedding (absolute positions, ALiBi, or no attention).
-    None,
-    /// Adjacent-pair rotation — needs the load-time Q/K row remap.
-    Norm,
-    /// Split-half rotation — what the kernels compute natively.
-    Neox,
-    /// Multi-section (mRoPE / IM-RoPE) — owned by the qwen35/VL paths.
-    Multi,
-}
-
-impl RopeType {
-    /// Pairing the GGUF weights of `arch` expect. Membership mirrors the
-    /// reference engine's per-arch rope-type table (metadata, not code).
-    /// Unknown arches return `None` so callers can refuse rather than guess.
-    pub fn for_arch(arch: &str) -> Option<Self> {
-        // Strings are the GGUF `general.architecture` values exactly as the
-        // reference converter writes them (e.g. `seed_oss`, `granitemoe`,
-        // `ernie4_5`) — a near-miss spelling silently never matches.
-        Some(match arch {
-            "gpt2" | "gptj" | "mpt" | "refact" | "bloom" | "mamba" | "mamba2"
-            | "jamba" | "jina-bert-v2" | "t5" | "t5encoder" | "jais" | "rwkv6"
-            | "rwkv6qwen2" | "rwkv7" | "arwkv7" | "nemotron_h" | "nemotron_h_moe"
-            | "kimi-linear" | "kimi-k3" => RopeType::None,
-            "llama" | "llada" | "llama4" | "deci" | "baichuan" | "starcoder"
-            | "internlm2" | "minicpm" | "xverse" | "command-r" | "cohere2"
-            | "cohere2moe" | "olmo" | "arctic" | "deepseek" | "deepseek2"
-            | "deepseek2-ocr" | "deepseek32" | "deepseek4" | "plm" | "chatglm"
-            | "granite" | "granitemoe" | "granitehybrid" | "graniteswitch" | "granite_swa"
-            | "chameleon" | "bailingmoe" | "bailingmoe3" | "neo-bert" | "smollm3"
-            | "arcee" | "ernie4_5" | "ernie4_5-moe" | "mistral3" | "mistral4" | "eagle3"
-            | "llama-embed" | "maincoder" | "glm-dsa" | "dots3note" | "nanbeige"
-            | "hy_v4" | "glm4" => RopeType::Norm,
-            "falcon" | "falcon-h1" | "grok" | "dbrx" | "bert" | "jina-bert-v3"
-            | "modern-bert" | "nomic-bert" | "nomic-bert-moe" | "eurobert"
-            | "stablelm" | "bitnet" | "qwen" | "qwen2" | "dream" | "qwen2moe"
-            | "qwen3" | "qwen3moe" | "llada-moe" | "rnd1" | "olmo2" | "olmoe"
-            | "phi2" | "phi3" | "phimoe" | "plamo" | "plamo2" | "plamo3" | "gemma"
-            | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4-assistant"
-            | "gemma-embedding" | "starcoder2" | "openelm" | "gptneox"
-            | "codeshell" | "orion" | "nemotron" | "exaone" | "exaone4"
-            | "exaone-moe" | "minicpm3" | "bailingmoe2" | "dots1" | "hunyuan-moe"
-            | "jais2" | "gpt-oss" | "hunyuan-dense" | "hy_v3" | "lfm2" | "lfm2moe"
-            | "smallthinker" | "seed_oss" | "grovemoe" | "apertus" | "minimax-01"
-            | "minimax-m2" | "minimax-m3" | "cogvlm" | "pangu-embedded" | "afmoe"
-            | "laguna" | "qwen3next" | "mimo2" | "step35" | "spark2_5" | "talkie"
-            | "mellum" | "maple" | "glm4moe" => RopeType::Neox,
-            "qwen2vl" | "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"
-            | "qwen4exp" | "paddleocr" => RopeType::Multi,
-            _ => return None,
-        })
-    }
-}
+pub use crate::rope_type::RopeType;
 
 /// Source row for each destination row that turns NORM-paired Q/K rows into
 /// NEOX-paired ones: within every head, destination `i` takes source `2i` and
@@ -5349,6 +5298,65 @@ impl Drop for LlamaGpuModel {
 #[allow(dead_code)]
 fn softplus_f64(x: f64) -> f64 { if x > 20.0 { x } else { (1.0 + x.exp()).ln() } }
 
+/// Partial offload (`--pof N|auto`, `-ngl`): the first layers of a dense
+/// model run on the host with the quantized CPU kernels, the rest on the GPU.
+/// The front produces the hidden row the GPU stack would otherwise start from
+/// (its embedding), so every GPU forward path, CUDA graph included, runs
+/// unchanged on the upload. A prefill chunk is run through the front once
+/// (`prepare`) and its rows handed out per position.
+pub struct CpuFront {
+    model: std::sync::Mutex<crate::llama::LlamaModel>,
+    /// (first position, tokens, rows) of the last batch run through the front.
+    stash: std::sync::Mutex<Option<(usize, Vec<u32>, Vec<f32>)>>,
+    pub n_layers: usize,
+    hidden: usize,
+}
+
+impl CpuFront {
+    fn prepare(&self, tokens: &[u32], pos0: usize) {
+        let mut m = self.model.lock().unwrap();
+        let h = m.embed(tokens);
+        let out = m.run_layers(h, pos0, tokens.len());
+        *self.stash.lock().unwrap() = Some((pos0, tokens.to_vec(), out));
+    }
+
+    /// Output row for `tok` at `pos`: from the prepared batch when it covers
+    /// that position with that token, else one step through the front (which
+    /// cuts its KV back to `pos` first, so a re-run position is exact).
+    fn row(&self, tok: u32, pos: usize) -> Vec<f32> {
+        let hd = self.hidden;
+        if let Some((p0, toks, rows)) = self.stash.lock().unwrap().as_ref() {
+            if pos >= *p0 && pos - p0 < toks.len() && toks[pos - p0] == tok {
+                let r = pos - p0;
+                return rows[r * hd..(r + 1) * hd].to_vec();
+            }
+        }
+        *self.stash.lock().unwrap() = None;
+        let mut m = self.model.lock().unwrap();
+        let h = m.embed(&[tok]);
+        m.run_layers(h, pos, 1)
+    }
+}
+
+/// `--pof` / `-ngl` request: `INX_POF` = GPU layer count or `auto`.
+fn pof_request() -> Option<Option<usize>> {
+    let v = std::env::var("INX_POF").ok()?;
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("auto") { Some(None) } else { v.parse::<usize>().ok().map(Some) }
+}
+
+/// Embed `tok` (at `pos`) into `out`: the GPU table, or the CPU front's output.
+fn embed_tok(ctx: &CudaContextWrapper, table: &CudaSlice<half::f16>, front: Option<&CpuFront>,
+             tok: u32, pos: usize, out: &mut CudaSlice<f32>, hidden_dim: usize) -> Result<()> {
+    match front {
+        None => run_gpu_embedding(ctx, table, tok, out, hidden_dim),
+        Some(f) => {
+            let row = f.row(tok, pos);
+            ctx.memcpy_htod_f32(&row, out).map_err(InfernixError::BackendError)
+        }
+    }
+}
+
 /// GPU embedding lookup — standalone function to avoid borrow checker conflicts.
 /// Copies embedding for `token` into `out` buffer on GPU.
 /// Reads from F16 embedding table, outputs F32.
@@ -6143,7 +6151,61 @@ impl LlamaGpuModel {
         // main forward uses only the trunk; the MTP layer is reserved for
         // `--spec-type draft-mtp` speculative decoding.
         let n_layer_nextn = gguf.get_usize(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0);
-        let num_layers = block_count.saturating_sub(n_layer_nextn);
+        let mut num_layers = block_count.saturating_sub(n_layer_nextn);
+        // ── Partial offload (`--pof N|auto`, `-ngl N`) ──
+        // Blocks [0, lay_off) run on the host (`CpuFront`); the GPU loads and
+        // runs [lay_off, num_layers) plus the output head. Dense decoders the
+        // CPU forward implements only; anything else is refused by name.
+        let mut lay_off = 0usize;
+        if let Some(req) = pof_request() {
+            if gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0) > 0 {
+                return Err(InfernixError::ModelLoadError(
+                    "--pof: MoE models keep their experts in RAM with --cpu-moe / --n-cpu-moe instead".into()));
+            }
+            if gguf.get_usize(&format!("{arch}.num_loops")).unwrap_or(1) > 1 {
+                return Err(InfernixError::ModelLoadError("--pof: looped layer stacks are not supported".into()));
+            }
+            let layer_bytes = |i: usize| -> u64 {
+                let pre = format!("blk.{i}.");
+                gguf.tensors.values().filter(|t| t.name.starts_with(&pre)).map(|t| t.n_bytes as u64).sum()
+            };
+            let n_gpu = match req {
+                Some(n) => n.min(num_layers),
+                None => {
+                    // auto: fill free VRAM, keeping room for the output head, the
+                    // KV of the GPU layers and ~1.2 GB of scratch.
+                    let (free, _) = ctx.mem_get_info().map_err(|e| InfernixError::BackendError(format!("pof vram: {e}")))?;
+                    let ne = |n: &str| gguf.tensors.get(n).map(|t| t.n_elements as u64).unwrap_or(0);
+                    let head = ne("token_embd.weight") * 2 + ne("output.weight").max(ne("token_embd.weight")) * 3;
+                    let kv_dim = gguf.get_usize(&format!("{arch}.attention.head_count_kv")).unwrap_or(1)
+                        * gguf.get_usize(&format!("{arch}.attention.key_length"))
+                            .unwrap_or_else(|| gguf.get_usize(&format!("{arch}.embedding_length")).unwrap_or(4096)
+                                / gguf.get_usize(&format!("{arch}.attention.head_count")).unwrap_or(32));
+                    let ctx_len = std::env::var("INFERNIX_CTX_SIZE").ok().and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&c| c > 0).unwrap_or(8192);
+                    let kv_layer = ctx_len * kv_dim as u64 * 4;
+                    let mut budget = (free as u64).saturating_sub(head + (1200 << 20));
+                    let mut n = 0usize;
+                    for i in (0..num_layers).rev() {
+                        let need = layer_bytes(i) + kv_layer;
+                        if need > budget { break; }
+                        budget -= need;
+                        n += 1;
+                    }
+                    n
+                }
+            };
+            lay_off = num_layers - n_gpu;
+            if lay_off > 0 {
+                let cpu_gb = (0..lay_off).map(layer_bytes).sum::<u64>() as f64 / 1e9;
+                let gpu_gb = (lay_off..num_layers).map(layer_bytes).sum::<u64>() as f64 / 1e9;
+                eprintln!("[pof] partial offload: layers 0..{lay_off} on the host ({cpu_gb:.2} GB, quantized CPU kernels), \
+                           {lay_off}..{num_layers} on the GPU ({gpu_gb:.2} GB)");
+                num_layers = n_gpu;
+            } else {
+                eprintln!("[pof] all {num_layers} layers fit on the GPU");
+            }
+        }
         // Looped stacks: `num_loops` passes over the same `num_layers` physical
         // layers, each pass with its own KV. Everything sized per layer that is
         // not a weight (KV, OpusEdge, paging) uses the logical count.
@@ -6381,7 +6443,7 @@ impl LlamaGpuModel {
         // ── Load per-layer weights ──
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
-            let p = format!("blk.{}", i);
+            let p = format!("blk.{}", i + lay_off);
             // Dequant every 2D weight to device F32 for arches whose GGUF ships
             // formats with no native GEMV (GPT-2's IQ4_NL). Read once here so
             // the q/k/v/o/ffn loads below all route through the same switch.
@@ -7507,6 +7569,19 @@ impl LlamaGpuModel {
         // `--n-cpu-moe` / `--cpu-moe[-f]`), any generic MoE arch: the same pool
         // the qwen35 loader builds. Sized AFTER weights + KV, leaving room for
         // the batched prefill scratch, which is allocated after this.
+        // `--expert-peers` (generic MoE: OLMoE, Mixtral, ...): hand the other
+        // nodes their share of the host-resident routed experts.
+        if crate::dist::expert_peers::requested() {
+            let moe: Vec<usize> = layers.iter().enumerate()
+                .filter(|(_, l)| matches!(l.ffn, FfnKind::MoeCpuFused(_))).map(|(i, _)| i).collect();
+            let n_exp = layers.iter().find_map(|l| match &l.ffn {
+                FfnKind::MoeCpuFused(m) => Some(m.n_expert), _ => None }).unwrap_or(0);
+            if !moe.is_empty() {
+                crate::dist::expert_peers::init(&gguf.path, &moe, layers.len(), n_exp)?;
+            } else {
+                eprintln!("[expert-peers] no host-resident MoE layers (add --cpu-moe): nothing to distribute");
+            }
+        }
         let gpu_expert_cache = {
             let (mut n_used, mut n_exp, mut col_bytes) = (0usize, 0usize, 0usize);
             for l in layers.iter() {
@@ -7535,8 +7610,16 @@ impl LlamaGpuModel {
             }
         };
 
+        let cpu_front = if lay_off > 0 {
+            let m = crate::llama::LlamaModel::from_gguf_range(gguf, 0, lay_off, true, false, true)
+                .map_err(|e| InfernixError::ModelLoadError(format!("--pof host layers: {e}")))?;
+            eprintln!("[pof] host layers ready: {:.2} GB of weights in RAM", m.weight_bytes() as f64 / 1e9);
+            Some(Box::new(CpuFront { model: std::sync::Mutex::new(m), stash: std::sync::Mutex::new(None),
+                                     n_layers: lay_off, hidden: hidden_dim }))
+        } else { None };
+
         Ok(Self {
-            verify_snap: None, verify_snap_depth: 0, vg: None, vg_mode: false, vg_off: false,
+            verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
@@ -7601,7 +7684,7 @@ impl LlamaGpuModel {
     /// Validates by loading; no forward math here (that is L2-L4).
     #[cfg(feature = "cuda")]
     fn from_gguf_qwen35moe(gguf: &GgufReader, ctx: CudaContextWrapper) -> Result<Self> {
-        let dims = Qwen35Dims::from_gguf(gguf);
+        let mut dims = Qwen35Dims::from_gguf(gguf);
         // Log tag reflecting what this model ACTUALLY is. Every line below used
         // a hardcoded "[qwen35moe]", so a dense 9B announced itself as MoE on
         // every load line — directly contradicting the `[model-type]` banner two
@@ -7613,7 +7696,7 @@ impl LlamaGpuModel {
         // EMPTY — and the `.unwrap_or(true)` at each use then classified every
         // layer as recurrent, quietly skipping the standard-attention layers
         // this arch has every `full_attention_interval`-th block.
-        let arch_variant = ArchVariant::from_arch(gguf.architecture(), gguf);
+        let mut arch_variant = ArchVariant::from_arch(gguf.architecture(), gguf);
         let dense_ffn = dims.is_dense_ffn();
         let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
         if !quiet {
@@ -7692,14 +7775,67 @@ impl LlamaGpuModel {
         };
 
         let n_layer_nextn = arch_variant.n_layer_nextn as usize;
-        let n_layer_trunk = dims.n_layer.saturating_sub(n_layer_nextn);
+        let mut n_layer_trunk = dims.n_layer.saturating_sub(n_layer_nextn);
+
+        // ── Partial offload (`--pof N|auto`) for the dense members (Qwen3.5 /
+        // 3.6 / 3.8): blocks [0, lay_off) run on the host (`CpuFront`), the GPU
+        // holds the rest. Local layer indices are kept by dropping those blocks
+        // from the per-layer tables; tensor names use the global index.
+        let mut lay_off = 0usize;
+        if let Some(req) = pof_request() {
+            if !dense_ffn {
+                return Err(InfernixError::ModelLoadError(
+                    "--pof: routed-MoE models keep their experts in RAM with --gpu-expert / --cpu-moe instead".into()));
+            }
+            let layer_bytes = |i: usize| -> u64 {
+                let pre = format!("blk.{i}.");
+                gguf.tensors.values().filter(|t| t.name.starts_with(&pre)).map(|t| t.n_bytes as u64).sum()
+            };
+            let n_gpu = match req {
+                Some(n) => n.min(n_layer_trunk),
+                None => {
+                    let (free, _) = ctx.mem_get_info().map_err(|e| InfernixError::BackendError(format!("pof vram: {e}")))?;
+                    let head = gguf.tensors.get("output.weight").or_else(|| gguf.tensors.get("token_embd.weight"))
+                        .map(|t| t.n_bytes as u64).unwrap_or(0);
+                    let ctx_len = std::env::var("INFERNIX_CTX_SIZE").ok().and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&c| c > 0).unwrap_or(8192);
+                    // KV only on the attention layers; recurrent state is small.
+                    let kv_attn = ctx_len * (dims.n_head_kv * dims.head_dim) as u64 * 4;
+                    // Measured on Qwen3.8-27B / 8 GB: a 1.5 GB reserve left 2.9 GB
+                    // unused after load; prefill scratch + graph need ~0.7 GB.
+                    let mut budget = (free as u64).saturating_sub(head + (700 << 20));
+                    let mut n = 0usize;
+                    for i in (0..n_layer_trunk).rev() {
+                        let recr = arch_variant.is_recr_per_layer.get(i).copied().unwrap_or(true);
+                        let need = layer_bytes(i) + if recr { 8 << 20 } else { kv_attn };
+                        if need > budget { break; }
+                        budget -= need;
+                        n += 1;
+                    }
+                    n
+                }
+            };
+            lay_off = n_layer_trunk - n_gpu;
+            if lay_off > 0 {
+                let cpu_gb = (0..lay_off).map(layer_bytes).sum::<u64>() as f64 / 1e9;
+                let gpu_gb = (lay_off..n_layer_trunk).map(layer_bytes).sum::<u64>() as f64 / 1e9;
+                eprintln!("[pof] partial offload: layers 0..{lay_off} on the host ({cpu_gb:.2} GB, quantized CPU kernels), \
+                           {lay_off}..{n_layer_trunk} on the GPU ({gpu_gb:.2} GB)");
+                let k = lay_off.min(arch_variant.is_recr_per_layer.len());
+                arch_variant.is_recr_per_layer.drain(..k);
+                dims.n_layer -= lay_off;
+                n_layer_trunk -= lay_off;
+            } else {
+                eprintln!("[pof] all {n_layer_trunk} layers fit on the GPU");
+            }
+        }
 
         let mut layers: Vec<Qwen35MoeLayer> = Vec::with_capacity(n_layer_trunk);
         let mut routed: Vec<Qwen35RoutedExperts> = Vec::with_capacity(n_layer_trunk);
         let mut host_bytes: usize = 0;
         for il in 0..n_layer_trunk {
             let is_recr = arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
-            let p = format!("blk.{il}");
+            let p = format!("blk.{}", il + lay_off);
 
             let attn_norm           = load_f(&format!("{p}.attn_norm.weight"))?;
             let post_attention_norm = load_f(&format!("{p}.post_attention_norm.weight"))?;
@@ -8330,12 +8466,20 @@ impl LlamaGpuModel {
                                         "")?
         };
 
+        let cpu_front = if lay_off > 0 {
+            let m = crate::llama::LlamaModel::from_gguf_range(gguf, 0, lay_off, true, false, true)
+                .map_err(|e| InfernixError::ModelLoadError(format!("--pof host layers: {e}")))?;
+            eprintln!("[pof] host layers ready: {:.2} GB of weights in RAM", m.weight_bytes() as f64 / 1e9);
+            Some(Box::new(CpuFront { model: std::sync::Mutex::new(m), stash: std::sync::Mutex::new(None),
+                                     n_layers: lay_off, hidden: dims.n_embd }))
+        } else { None };
+
         Ok(Self {
-            verify_snap: None, verify_snap_depth: 0, vg: None, vg_mode: false, vg_off: false,
+            verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
-            prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
+            prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
                 Ok("1") | Ok("true") | Ok("on") | Ok("yes")),
             radix: None,
             ctx,
@@ -8490,9 +8634,12 @@ impl LlamaGpuModel {
         {
             let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
                 "qwen35moe: scratch missing (embed)".into()))?;
-            Self::dequant_to_f32_into(
-                &data.tok_host[row..row + data.tok_row_bytes],
-                &mut sc.embed_host, n_embd, data.tok_fmt);
+            match self.cpu_front.as_deref() {
+                Some(f) => sc.embed_host.copy_from_slice(&f.row(token as u32, pos)),
+                None => Self::dequant_to_f32_into(
+                    &data.tok_host[row..row + data.tok_row_bytes],
+                    &mut sc.embed_host, n_embd, data.tok_fmt),
+            }
             if dbg_embed() && pos == 0 {
                 let e = &sc.embed_host; let n = e.len();
                 let s: f64 = e.iter().map(|&v| v as f64).sum();
@@ -9647,6 +9794,7 @@ impl LlamaGpuModel {
                 .as_mut() as *mut Qwen35Super;
             let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
                 "qwen35 prefill: scratch missing".into()))?;
+            if let Some(f) = self.cpu_front.as_deref() { f.prepare(tokens, pos0); }
             for (c, &tok) in tokens.iter().enumerate() {
                 let t = tok as usize;
                 if data.tok_row_bytes == 0 || (t + 1) * data.tok_row_bytes > data.tok_host.len() {
@@ -9654,9 +9802,12 @@ impl LlamaGpuModel {
                         "qwen35 prefill embedding: token {t} out of range")));
                 }
                 let row = t * data.tok_row_bytes;
-                Self::dequant_to_f32_into(
-                    &data.tok_host[row..row + data.tok_row_bytes],
-                    &mut sc.embed_host, n_embd, data.tok_fmt);
+                match self.cpu_front.as_deref() {
+                    Some(f) => sc.embed_host.copy_from_slice(&f.row(tok, pos0 + c)),
+                    None => Self::dequant_to_f32_into(
+                        &data.tok_host[row..row + data.tok_row_bytes],
+                        &mut sc.embed_host, n_embd, data.tok_fmt),
+                }
                 // Staged through `embed_buf` because `memcpy_htod_*` writes a
                 // whole `CudaSlice`, not a view. The dtod that follows is 16 KB.
                 self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.embed_buf)
@@ -18193,6 +18344,7 @@ impl LlamaGpuModel {
         let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
         let ctx_ptr = &self.ctx as *const CudaContextWrapper;
         let embed_tbl_ptr = &self.embed_tokens as *const CudaSlice<half::f16>;
+        let front_ptr = &self.cpu_front as *const Option<Box<CpuFront>>;
         let embed_buf_ptr = &mut self.embed_buf as *mut CudaSlice<f32>;
         let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
         let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
@@ -18205,7 +18357,7 @@ impl LlamaGpuModel {
             let ctx = &*ctx_ptr;
             ctx.memcpy_htod_i32(&pos_host, &mut pb.pos).map_err(InfernixError::BackendError)?;
             for (c, &tok) in tokens.iter().enumerate() {
-                run_gpu_embedding(ctx, &*embed_tbl_ptr, tok, &mut *embed_buf_ptr, hidden_dim)?;
+                embed_tok(ctx, &*embed_tbl_ptr, (*front_ptr).as_deref(), tok, positions[c], &mut *embed_buf_ptr, hidden_dim)?;
                 let mut dst = pb.hidden.slice_mut(c * hidden_dim..(c + 1) * hidden_dim);
                 ctx.stream.memcpy_dtod(&*(embed_buf_ptr as *const CudaSlice<f32>), &mut dst)
                     .map_err(|e| InfernixError::BackendError(format!("batch embed dtod: {e}")))?;
@@ -21355,6 +21507,7 @@ impl LlamaGpuModel {
         let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
         let ctx_ptr = &self.ctx as *const CudaContextWrapper;
         let embed_tbl_ptr = &self.embed_tokens as *const CudaSlice<half::f16>;
+        let front_ptr = &self.cpu_front as *const Option<Box<CpuFront>>;
         let embed_buf_ptr = &mut self.embed_buf as *mut CudaSlice<f32>;
         let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
         let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
@@ -21383,8 +21536,9 @@ impl LlamaGpuModel {
             // whole CudaSlice, so it lands in `embed_buf` and is copied into the
             // column — n small dtod copies per chunk, negligible next to the
             // ~1000 launches the layer stack issues.
+            if let Some(f) = (*front_ptr).as_deref() { f.prepare(tokens, pos0); }
             for (c, &tok) in tokens.iter().enumerate() {
-                run_gpu_embedding(ctx, &*embed_tbl_ptr, tok, &mut *embed_buf_ptr, hidden_dim)?;
+                embed_tok(ctx, &*embed_tbl_ptr, (*front_ptr).as_deref(), tok, pos0 + c, &mut *embed_buf_ptr, hidden_dim)?;
                 let mut dst = pb.hidden.slice_mut(c * hidden_dim..(c + 1) * hidden_dim);
                 ctx.stream.memcpy_dtod(&*(embed_buf_ptr as *const CudaSlice<f32>), &mut dst)
                     .map_err(|e| InfernixError::BackendError(format!("prefill embed dtod: {e}")))?;
@@ -21815,7 +21969,7 @@ impl LlamaGpuModel {
                     _ => prefill_width(),
                 };
                 for (i, &tok) in tokens.iter().enumerate() {
-                    run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+                    embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), tok, pos0 + i, &mut self.embed_buf, hidden_dim)?;
                     self.forward(pos0 + i)?;
                 }
                 let reference = self.ctx.device_to_host(&self.logits_buf)
@@ -21831,7 +21985,7 @@ impl LlamaGpuModel {
                 // it here takes effect immediately.
                 std::env::set_var("INFERNIX_NO_MMVQ", "1");
                 for (i, &tok) in tokens.iter().enumerate() {
-                    run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+                    embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), tok, pos0 + i, &mut self.embed_buf, hidden_dim)?;
                     self.forward(pos0 + i)?;
                 }
                 std::env::remove_var("INFERNIX_NO_MMVQ");
@@ -21871,7 +22025,7 @@ impl LlamaGpuModel {
             if is_qwen35moe {
                 self.qwen_token = tok;
             } else {
-                run_gpu_embedding(&self.ctx, &self.embed_tokens, tok, &mut self.embed_buf, hidden_dim)?;
+                embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), tok, pos0 + i, &mut self.embed_buf, hidden_dim)?;
             }
             self.forward(pos0 + i)?;
         }
@@ -22328,7 +22482,7 @@ impl LlamaGpuModel {
                 .map_err(|e| InfernixError::BackendError(e));
         }
         // Standalone call to avoid &self + &mut self.embed_buf conflict
-        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, hidden_dim)?;
+        embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), token, tokens.len() - 1, &mut self.embed_buf, hidden_dim)?;
         self.forward(tokens.len() - 1)?;
         self.ctx.device_to_host(&self.logits_buf)
             .map_err(|e| InfernixError::BackendError(e))
@@ -22353,7 +22507,7 @@ impl LlamaGpuModel {
             self.qwen_token = token;
             return self.forward(pos);
         }
-        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
+        embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), token, pos, &mut self.embed_buf, self.spec.hidden_size)?;
         self.forward(pos)
     }
 
@@ -22386,7 +22540,7 @@ impl LlamaGpuModel {
         // bookkeeping + one h2d copy — cheap, and it must NOT live inside
         // `forward_decode`, which is captured into a CUDA graph.
         self.paged_prepare(pos)?;
-        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
+        embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), token, pos, &mut self.embed_buf, self.spec.hidden_size)?;
         self.forward_decode()
     }
 
@@ -22431,8 +22585,8 @@ impl LlamaGpuModel {
         if use_batched {
             let hidden_dim = self.spec.hidden_size;
             // Embed token 0 → hidden_buf, token 1 → hidden_buf_t1.
-            run_gpu_embedding(&self.ctx, &self.embed_tokens, t0, &mut self.hidden_buf, hidden_dim)?;
-            run_gpu_embedding(&self.ctx, &self.embed_tokens, t1, &mut self.hidden_buf_t1, hidden_dim)?;
+            embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), t0, pos, &mut self.hidden_buf, hidden_dim)?;
+            embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), t1, pos + 1, &mut self.hidden_buf_t1, hidden_dim)?;
             self.forward_decode_n2_batched(pos)?;
             let logits0 = self.ctx.device_to_host(&self.logits_buf)
                 .map_err(|e| InfernixError::BackendError(e))?;
@@ -22523,7 +22677,7 @@ impl LlamaGpuModel {
         infernix_tensor::cuda::mitm_phase("decode-replay");
 
         // Step 1: Embed token into embed_buf
-        run_gpu_embedding(&self.ctx, &self.embed_tokens, token, &mut self.embed_buf, self.spec.hidden_size)?;
+        embed_tok(&self.ctx, &self.embed_tokens, self.cpu_front.as_deref(), token, pos, &mut self.embed_buf, self.spec.hidden_size)?;
 
         // Step 2: Upload pos to GPU pos_buf (always needed, NOT captured in graph)
         let pos_host = [pos as i32];

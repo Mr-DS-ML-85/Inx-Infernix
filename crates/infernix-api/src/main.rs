@@ -184,10 +184,13 @@ struct ModelLoadArgs {
     /// loaded entirely onto the GPU. Asking for no GPU and silently getting all
     /// of it is the worst kind of flag bug.
     ///
-    /// Partial offload is not implemented on the CUDA path, so any explicit
-    /// value is reported as ignored rather than quietly dropped.
-    #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl"])]
-    gpu_layers: Option<usize>,
+    /// Partial offload (`--pof`): `N` runs the LAST N layers (and the output
+    /// head) on the GPU and the earlier ones on the host with the quantized CPU
+    /// kernels; `auto` fills the free VRAM. `0` is CPU-only (as in llama.cpp);
+    /// a value at or above the layer count keeps everything on the GPU. Dense
+    /// models the CPU forward implements (llama / mistral / qwen2 / qwen3 ...).
+    #[arg(long = "gpu-layers", visible_aliases = ["n-gpu-layers", "ngl", "pof"])]
+    gpu_layers: Option<String>,
 
     /// KV cache element type: `f32`, `f16` (default), `int8` or `int4`.
     ///
@@ -714,6 +717,11 @@ impl ModelLoadArgs {
     /// IS wired takes effect immediately; anything not yet wired is at least
     /// not a "unknown argument" error.
     fn export_env(&self) {
+        // `--pof` / `-ngl`: 0 = CPU-only, N or auto = partial offload.
+        if let Some(v) = self.gpu_layers.as_deref() {
+            if v.trim() == "0" { std::env::set_var("INX_FORCE_CPU", "1"); }
+            else { std::env::set_var("INX_POF", v.trim()); }
+        }
         if self.ctx_size > 0 {
             std::env::set_var("INFERNIX_CTX_SIZE", self.ctx_size.to_string());
         }
@@ -862,16 +870,11 @@ impl ModelLoadArgs {
         ];
         let ignored: Vec<String> = {
             let v = Vec::new();
-            if let Some(n) = self.gpu_layers {
-                if n == 0 {
-                    // llama.cpp -ngl 0 means CPU-only; this engine cannot honour
-                    // that, so refuse instead of silently using the GPU.
-                    eprintln!("error: -ngl 0 (CPU-only) is not supported by the CUDA engine; \
-                               for MoE models keep experts in RAM with --cpu-moe / --n-cpu-moe");
+            if let Some(v) = self.gpu_layers.as_deref() {
+                if !v.eq_ignore_ascii_case("auto") && v.parse::<usize>().is_err() {
+                    eprintln!("error: --gpu-layers/--pof takes a layer count or `auto`, got '{v}'");
                     std::process::exit(2);
                 }
-                // -ngl N >= 1: every layer lives on the GPU (what -ngl 99 asks for);
-                // experts can still be kept in RAM with --cpu-moe / --n-cpu-moe.
             }
             v
         };
@@ -1615,7 +1618,19 @@ async fn main() -> Result<()> {
             export_speculative_env(&speculative);
             // Distributed pipeline: CPU stages everywhere, so no CUDA needed on
             // the head either (a Mac, a Windows box or a phone can drive the ring).
-            if dist.active() {
+            // The same path is the CPU backend: a ring of one node, used when
+            // this build or this machine has no CUDA device.
+            load.export_env();
+            #[cfg(feature = "cuda")]
+            let cuda_ok = infernix_tensor::cuda::is_cuda_available();
+            #[cfg(not(feature = "cuda"))]
+            let cuda_ok = false;
+            let cpu_only = std::env::var("INX_FORCE_CPU").is_ok() || !cuda_ok;
+            if dist.active() || cpu_only {
+                if cpu_only && !dist.active() {
+                    eprintln!("{}: running the quantized CPU forward on this machine.",
+                              if std::env::var("INX_FORCE_CPU").is_ok() { "CPU-only (-ngl 0)" } else { "No CUDA device" });
+                }
                 export_sampling_env(&sampling);
                 let path = resolve_or_pull(&model, load.hf_repo.as_deref(), load.hf_file.as_deref())?;
                 let gguf = infernix_model::GgufReader::open(&path)?;
@@ -3648,8 +3663,10 @@ fn run_distributed(
     dist: &DistArgs,
 ) -> anyhow::Result<()> {
     use std::io::Write;
-    let token = dist.token().ok_or_else(|| anyhow::anyhow!(
-        "--peers/--discover need --dist-token (or INX_DIST_TOKEN), the secret the workers were started with"))?;
+    let token = if dist.active() {
+        dist.token().ok_or_else(|| anyhow::anyhow!(
+            "--peers/--discover need --dist-token (or INX_DIST_TOKEN), the secret the workers were started with"))?
+    } else { String::new() };
     let mut peers = dist.peers.clone();
     if let Some(secs) = dist.discover {
         eprintln!("[dist] listening {secs:.0}s for workers on the LAN...");
@@ -3658,11 +3675,13 @@ fn run_distributed(
             if !peers.contains(&addr) { peers.push(addr); }
         }
     }
-    if peers.is_empty() { anyhow::bail!("no workers: give --peers or start `inx worker` nodes on the LAN"); }
+    if peers.is_empty() && dist.active() {
+        anyhow::bail!("no workers: give --peers or start `inx worker` nodes on the LAN");
+    }
     let prompt = match (&interactive.prompt, &interactive.file) {
         (Some(p), _) => p.clone(),
         (None, Some(f)) => std::fs::read_to_string(f)?,
-        _ => anyhow::bail!("distributed run needs -p/--prompt or -f/--file"),
+        _ => anyhow::bail!("the CPU / distributed run needs -p/--prompt or -f/--file (no REPL yet)"),
     };
     let mut msgs = Vec::new();
     if let Some(s) = system {
