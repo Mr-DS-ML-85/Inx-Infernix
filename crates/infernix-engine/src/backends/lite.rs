@@ -1,11 +1,12 @@
-//! Lite Backend — CPU-only inference with SIMD matmul.
+//! Lite Backend — the CPU backend behind `inx serve` with no CUDA device (or
+//! `-ngl 0`).
 //!
-//! Features:
-//! - Pure Rust, no GPU dependency
-//! - AVX2/SSE4 blocked matmul
-//! - Rayon parallel row processing
-//! - All GGUF quantization formats
-//! - Works on any hardware
+//! One [`CpuSession`]: the quantized CPU forward (Q4_K / Q6_K kernels, every
+//! other format as Q8_0), its KV cache kept across requests so an agent's
+//! growing conversation only prefills the new turn, chunked prefill, and
+//! tokens streamed as they are drawn.
+
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use infernix_core::*;
@@ -13,159 +14,132 @@ use infernix_core::error::Result;
 use infernix_model::{GgufReader, TokenizerWrapper};
 
 use crate::backend::{Backend, TokenStream};
-use crate::llama::LlamaModel;
+use crate::cpu_session::CpuSession;
 use crate::sampler::Sampler;
 
-/// CPU-only backend with SIMD matmul.
 pub struct LiteBackend {
-    model: Option<LlamaModel>,
-    tokenizer: Option<TokenizerWrapper>,
+    session: Arc<Mutex<Option<CpuSession>>>,
+    tokenizer: Option<Arc<TokenizerWrapper>>,
     _config: InfernixConfig,
     loaded: bool,
+    weight_mb: usize,
 }
 
 impl LiteBackend {
     pub fn new(config: InfernixConfig) -> Self {
-        Self {
-            model: None,
-            tokenizer: None,
-            _config: config,
-            loaded: false,
-        }
+        Self { session: Arc::new(Mutex::new(None)), tokenizer: None, _config: config, loaded: false, weight_mb: 0 }
     }
+}
+
+/// Generate on the blocking pool, handing each token to `emit` as it is
+/// drawn. Returns the stats; `emit` returning false stops (client gone).
+fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper, request: &RequestContext,
+               mut emit: impl FnMut(TokenOutput) -> bool) -> Result<crate::cpu_session::GenStats> {
+    let prompt = if !request.prompt.is_empty() {
+        request.prompt.clone()
+    } else {
+        infernix_model::chat_template::render_generic(&request.messages)
+    };
+    let ids = tokenizer.encode(&prompt, true)?;
+    if ids.is_empty() {
+        return Err(InfernixError::BackendError("empty prompt".into()));
+    }
+    let sampler = Sampler::from_params(crate::sampler::SamplingParams::from_request(request));
+    let mut eos = tokenizer.eos_token_ids();
+    if request.ignore_eos { eos.clear(); }
+    let stops: Vec<String> = request.stop.clone().unwrap_or_default();
+    let mut guard = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
+    let sess = guard.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
+    let boundary = request.prompt_stable_len
+        .filter(|&n| prompt.is_char_boundary(n))
+        .and_then(|n| tokenizer.encode(&prompt[..n], true).ok())
+        .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p))
+        .map(|p| p.len());
+    sess.set_boundary(boundary);
+    let mut dec = tokenizer.stream_decoder();
+    let mut text = String::new();
+    let stats = sess.generate(&ids, &sampler, request.max_tokens, &eos, |t| {
+        let piece = dec.push(t);
+        text.push_str(&piece);
+        let stop_hit = !stops.is_empty() && stops.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));
+        let keep = emit(TokenOutput { token_id: t, text: piece, finished: false, finish_reason: None, logprob: 0.0 });
+        keep && !stop_hit
+    });
+    crate::LAST_PROMPT_TOKENS.store(stats.prompt_tokens, std::sync::atomic::Ordering::Relaxed);
+    crate::LAST_PROMPT_CACHED.store(stats.cached_tokens, std::sync::atomic::Ordering::Relaxed);
+    Ok(stats)
 }
 
 #[async_trait]
 impl Backend for LiteBackend {
-    fn name(&self) -> &str {
-        "lite"
-    }
+    fn name(&self) -> &str { "cpu" }
 
-    async fn initialize(&mut self, _plan: &ExecutionPlan) -> Result<()> {
-        Ok(())
-    }
+    async fn initialize(&mut self, _plan: &ExecutionPlan) -> Result<()> { Ok(()) }
 
     async fn load_model(&mut self, spec: &ModelSpec) -> Result<()> {
         let gguf = GgufReader::open(&spec.path)?;
-        let model = LlamaModel::from_gguf(&gguf)?;
+        let sess = CpuSession::load(&gguf)?;
+        self.weight_mb = sess.model.weight_bytes() / (1 << 20);
         let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
-        self.model = Some(model);
-        self.tokenizer = Some(tokenizer);
+        *self.session.lock().unwrap() = Some(sess);
+        self.tokenizer = Some(Arc::new(tokenizer));
         self.loaded = true;
-        tracing::info!("Lite backend loaded: {} layers, {} hidden",
-            spec.num_layers, spec.hidden_size);
         Ok(())
     }
 
     async fn unload_model(&mut self) -> Result<()> {
-        self.model = None;
+        *self.session.lock().unwrap() = None;
         self.tokenizer = None;
         self.loaded = false;
         Ok(())
     }
 
-    fn is_loaded(&self) -> bool {
-        self.loaded
-    }
+    fn is_loaded(&self) -> bool { self.loaded }
 
     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
-        let start = std::time::Instant::now();
-        let model = self.model.as_ref()
-            .ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
-        let tokenizer = self.tokenizer.as_ref()
+        let tokenizer = self.tokenizer.clone()
             .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
-
-        let prompt = if !request.prompt.is_empty() {
-            request.prompt.clone()
-        } else {
-            infernix_model::chat_template::render_generic(&request.messages)
-        };
-
-        let mut token_ids = tokenizer.encode(&prompt, true)?;
-        let prompt_tokens = token_ids.len();
-        let mut generated_tokens = Vec::new();
-        let mut generated_text = String::new();
-        // Wire ALL sampling knobs from the request (min_p / typical_p /
-        // presence / frequency / seed / repeat_last_n) — the old 4-arg
-        // `Sampler::new` constructor silently dropped them, so the CLI env
-        // defaults exported by `inx serve --temp X --min-p Y ...` never
-        // reached the sampler. Fixed 2026-07-07 as part of task 63.
-        let sampler = Sampler::from_params(
-            crate::sampler::SamplingParams::from_request(request));
-
-        let ttft_start = std::time::Instant::now();
-        let mut ttft_ms = 0.0;
-
-        for _ in 0..request.max_tokens {
-            let logits = model.forward(&token_ids);
-            let mut logits = logits;
-            let tok_id = sampler.sample(&mut logits, &token_ids);
-            let tok_text = tokenizer.decode(&[tok_id as u32])?;
-
-            if generated_tokens.is_empty() {
-                ttft_ms = ttft_start.elapsed().as_secs_f64() * 1000.0;
-            }
-
-            let is_eos = tokenizer.eos_token_id() == Some(tok_id as u32);
-            let is_stop = request.stop.as_ref().map_or(false, |stops| {
-                !generated_text.is_empty() && stops.iter().any(|s| generated_text.ends_with(s))
-            });
-
-            generated_tokens.push(TokenOutput {
-                token_id: tok_id as u32,
-                text: tok_text.clone(),
-                finished: is_eos || is_stop,
-                finish_reason: if is_eos || is_stop { Some("stop".into()) } else { None },
-                logprob: 0.0,
-            });
-            generated_text.push_str(&tok_text);
-            token_ids.push(tok_id as u32);
-
-            if is_eos || is_stop { break; }
-        }
-
+        let session = self.session.clone();
+        let req = request.clone();
+        let start = std::time::Instant::now();
+        let (stats, tokens) = tokio::task::spawn_blocking(move || {
+            let mut tokens = Vec::new();
+            let s = run_request(&session, &tokenizer, &req, |t| { tokens.push(t); true });
+            s.map(|s| (s, tokens))
+        }).await.map_err(|e| InfernixError::BackendError(format!("CPU generate task: {e}")))??;
         let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let completion_tokens = generated_tokens.len();
-        let tps = if total_ms > 0.0 { completion_tokens as f64 / (total_ms / 1000.0) } else { 0.0 };
-
+        let n = tokens.len();
         Ok(GenerationResult {
             request_id: request.request_id.clone(),
             model_id: request.model_id.clone(),
-            tokens: generated_tokens,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            time_to_first_token_ms: ttft_ms,
+            tokens,
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: n,
+            total_tokens: stats.prompt_tokens + n,
+            time_to_first_token_ms: stats.prefill_secs * 1000.0,
             total_time_ms: total_ms,
-            tokens_per_second: tps,
-            backend_used: "lite".into(),
-            quant_used: "q4_k_m".into(),
-            finish_reason: "stop".into(),
+            tokens_per_second: if stats.decode_secs > 0.0 { n as f64 / stats.decode_secs } else { 0.0 },
+            backend_used: "cpu".into(),
+            quant_used: "gguf".into(),
+            finish_reason: stats.finish_reason.into(),
         })
     }
 
     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let result = self.generate(request).await?;
-        tokio::spawn(async move {
-            for tok in result.tokens {
-                if tx.send(Ok(tok)).await.is_err() { break; }
+        let tokenizer = self.tokenizer.clone()
+            .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
+        let session = self.session.clone();
+        let req = request.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        tokio::task::spawn_blocking(move || {
+            // The stream ends when the channel closes (as the GPU backend's);
+            // only an error is sent as an item.
+            if let Err(e) = run_request(&session, &tokenizer, &req, |t| tx.blocking_send(Ok(t)).is_ok()) {
+                let _ = tx.blocking_send(Err(e));
             }
         });
         Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
 
-    fn memory_usage_mb(&self) -> (usize, usize) {
-        if let Some(model) = &self.model {
-            let param_count = model.spec.num_layers * (
-                model.spec.hidden_size * model.spec.hidden_size * 4
-                + model.spec.hidden_size * model.spec.intermediate_size * 3
-                + model.spec.hidden_size * 2
-            );
-            let ram_mb = (param_count * 2) / (1024 * 1024); // Q4_K_M ~2 bytes/param
-            (0, ram_mb)
-        } else {
-            (0, 0)
-        }
-    }
+    fn memory_usage_mb(&self) -> (usize, usize) { (0, self.weight_mb) }
 }

@@ -1,0 +1,174 @@
+//! Q8_0 weights x per-32 int8 activations on the host: the CPU dense path for
+//! every tensor the Q4_K / Q6_K kernels cannot take.
+//!
+//! Those kernels need the row width to be a multiple of 256 (one Q8_K
+//! activation block). GGUF converters fall back to Q5_0 / Q8_0 for narrower
+//! widths (Qwen2.5-0.5B's 896 hidden), and other files use Q5_K, Q4_0, F16...
+//! Rather than widening those to f32 (4x the bytes, a scalar matmul), they are
+//! requantized at load to Q8_0 (32-weight blocks: f16 scale + 32 i8; exact for
+//! the 4/5/8-bit 32-blocks up to the new scale's rounding) and multiplied
+//! against activations quantized per 32 (f32 scale + 32 i8).
+
+use rayon::prelude::*;
+
+/// Bytes of one Q8_0 weight block (f16 d + 32 i8), GGML layout.
+pub const W_BLOCK: usize = 34;
+/// Bytes of one activation block (f32 d + 32 i8).
+pub const A_BLOCK: usize = 36;
+/// Most activation rows one multi-row kernel call takes.
+const MR: usize = 8;
+
+/// Quantize f32 values (`len % 32 == 0`) to Q8_0 weight blocks.
+pub fn quantize_weights(x: &[f32]) -> Vec<u8> {
+    let mut q = Vec::with_capacity(x.len() / 32 * W_BLOCK);
+    for b in x.chunks_exact(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        q.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        q.extend(b.iter().map(|v| (v * id).round().clamp(-127.0, 127.0) as i8 as u8));
+    }
+    q
+}
+
+/// Quantize one activation row (`x.len() % 32 == 0`) into `out`.
+pub fn quantize_act(x: &[f32], out: &mut [u8]) {
+    for (b, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(A_BLOCK)) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        o[..4].copy_from_slice(&d.to_le_bytes());
+        for (q, v) in o[4..].iter_mut().zip(b) { *q = (v * id).round().clamp(-127.0, 127.0) as i8 as u8; }
+    }
+}
+
+/// Decode weight row `r` of a `[rows, cols]` Q8_0 matrix.
+pub fn decode_row(data: &[u8], cols: usize, r: usize) -> Vec<f32> {
+    let rb = cols / 32 * W_BLOCK;
+    let mut out = Vec::with_capacity(cols);
+    for blk in data[r * rb..(r + 1) * rb].chunks_exact(W_BLOCK) {
+        let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+        out.extend(blk[2..].iter().map(|&q| q as i8 as f32 * d));
+    }
+    out
+}
+
+fn dot_scalar(w: &[u8], a: &[u8], nb: usize) -> f32 {
+    let mut s = 0f32;
+    for i in 0..nb {
+        let wb = &w[i * W_BLOCK..(i + 1) * W_BLOCK];
+        let ab = &a[i * A_BLOCK..(i + 1) * A_BLOCK];
+        let dw = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+        let da = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
+        let mut acc = 0i32;
+        for j in 0..32 { acc += (wb[2 + j] as i8 as i32) * (ab[4 + j] as i8 as i32); }
+        s += dw * da * acc as f32;
+    }
+    s
+}
+
+/// `out[r] = <w, a_r>` for up to MR activation rows: each weight block is
+/// loaded and its sign split once, then applied to every row. AVX2: the
+/// llama.cpp sign trick (|w| as u8 x sign-applied a as i8 into maddubs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot_mr_avx2(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let m = rows.len();
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); MR];
+    for i in 0..nb {
+        let wb = w.as_ptr().add(i * W_BLOCK);
+        let dw = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+        let wq = _mm256_loadu_si256(wb.add(2) as *const __m256i);
+        let aw = _mm256_sign_epi8(wq, wq);
+        for r in 0..m {
+            let ab = rows[r].as_ptr().add(i * A_BLOCK);
+            let da = f32::from_le_bytes([*ab, *ab.add(1), *ab.add(2), *ab.add(3)]);
+            let aq = _mm256_loadu_si256(ab.add(4) as *const __m256i);
+            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(aq, wq)), ones);
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(dw * da), _mm256_cvtepi32_ps(p), acc[r]);
+        }
+    }
+    for r in 0..m {
+        let v = acc[r];
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_movehdup_ps(s));
+        out[r] = _mm_cvtss_f32(s);
+    }
+}
+
+fn dot_mr(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
+            // SAFETY: AVX2/FMA/F16C presence checked by the ISA tier.
+            unsafe { dot_mr_avx2(w, rows, nb, out) };
+            return;
+        }
+    }
+    for (o, a) in out.iter_mut().zip(rows) { *o = dot_scalar(w, a, nb); }
+}
+
+/// `y[t * rows + r] = <W[r,:], a_t>` for the `m` activation rows in `act`
+/// (each `cols / 32 * A_BLOCK` bytes). Parallel over weight rows; every
+/// weight row is read once for all `m` activations.
+pub fn gemm(data: &[u8], act: &[u8], m: usize, cols: usize, rows: usize, y: &mut [f32]) {
+    let nb = cols / 32;
+    let (rb, ab) = (nb * W_BLOCK, nb * A_BLOCK);
+    let xs: Vec<&[u8]> = (0..m).map(|t| &act[t * ab..(t + 1) * ab]).collect();
+    let chunk = rows.div_ceil(rayon::current_num_threads().max(1) * 4).max(16);
+    let yp = y.as_mut_ptr() as usize;
+    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+        let mut tmp = [0f32; MR];
+        for r in ci * chunk..((ci + 1) * chunk).min(rows) {
+            let w = &data[r * rb..(r + 1) * rb];
+            for g in (0..m).step_by(MR) {
+                let ge = (g + MR).min(m);
+                dot_mr(w, &xs[g..ge], nb, &mut tmp[..ge - g]);
+                for t in g..ge {
+                    // SAFETY: each (t, r) is written by exactly one task.
+                    unsafe { *(yp as *mut f32).add(t * rows + r) = tmp[t - g]; }
+                }
+            }
+        }
+    });
+}
+
+/// `a [m x cols] @ Wᵀ` for a Q8_0 matrix.
+pub fn matmul(data: &[u8], a: &[f32], m: usize, cols: usize, rows: usize) -> Vec<f32> {
+    let ab = cols / 32 * A_BLOCK;
+    let mut act = vec![0u8; m * ab];
+    act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+    let mut y = vec![0f32; m * rows];
+    gemm(data, &act, m, cols, rows, &mut y);
+    y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matmul_matches_f32() {
+        let (rows, cols) = (37usize, 896usize);
+        let mut st = 0x9e3779b9u32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; (st % 2001) as f32 / 1000.0 - 1.0 };
+        let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+        let q = quantize_weights(&w);
+        for m in [1usize, 5, 11] {
+            let a: Vec<f32> = (0..m * cols).map(|_| rnd()).collect();
+            let y = matmul(&q, &a, m, cols, rows);
+            for t in 0..m {
+                for r in 0..rows {
+                    let e: f32 = (0..cols).map(|j| w[r * cols + j] * a[t * cols + j]).sum();
+                    assert!((y[t * rows + r] - e).abs() < 0.02 * (cols as f32).sqrt(), "m={m} t={t} r={r}: {} vs {e}", y[t * rows + r]);
+                }
+            }
+        }
+        let row = decode_row(&q, cols, 3);
+        assert!((row[5] - w[3 * cols + 5]).abs() < 0.01);
+    }
+}
