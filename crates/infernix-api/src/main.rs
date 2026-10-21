@@ -1626,11 +1626,17 @@ async fn main() -> Result<()> {
             #[cfg(not(feature = "cuda"))]
             let cuda_ok = false;
             let cpu_only = std::env::var("INX_FORCE_CPU").is_ok() || !cuda_ok;
-            if dist.active() || cpu_only {
-                if cpu_only && !dist.active() {
-                    eprintln!("{}: running the quantized CPU forward on this machine.",
-                              if std::env::var("INX_FORCE_CPU").is_ok() { "CPU-only (-ngl 0)" } else { "No CUDA device" });
-                }
+            if cpu_only && !dist.active() {
+                eprintln!("{}: running on the CPU backend.",
+                          if std::env::var("INX_FORCE_CPU").is_ok() { "CPU-only (-ngl 0)" } else { "No CUDA device" });
+                export_sampling_env(&sampling);
+                let path = resolve_or_pull(&model, load.hf_repo.as_deref(), load.hf_file.as_deref())?;
+                let gguf = infernix_model::GgufReader::open(&path)?;
+                let tokenizer = infernix_model::TokenizerWrapper::load_auto(&gguf, None)?;
+                let chat_tmpl = resolve_chat_template(&gguf, &template);
+                return run_cpu(&gguf, &tokenizer, chat_tmpl.as_ref(), &interactive, system.as_deref(), &sampling);
+            }
+            if dist.active() {
                 export_sampling_env(&sampling);
                 let path = resolve_or_pull(&model, load.hf_repo.as_deref(), load.hf_file.as_deref())?;
                 let gguf = infernix_model::GgufReader::open(&path)?;
@@ -2909,7 +2915,7 @@ async fn main() -> Result<()> {
             n_batch,
             n_ubatch,
             repetitions: _,
-            output: _,
+            output: output_fmt,
             load,
             speculative,
             tune: _,
@@ -2924,6 +2930,20 @@ async fn main() -> Result<()> {
             // tensor split, etc.). Replaces the old single-flag setter.
             load.export_env();
             load.print_acceptance_report();
+
+            // CPU backend: no CUDA in this build or on this machine, or -ngl 0.
+            #[cfg(feature = "cuda")]
+            let cuda_ok = infernix_tensor::cuda::is_cuda_available();
+            #[cfg(not(feature = "cuda"))]
+            let cuda_ok = false;
+            if !cuda_ok || std::env::var("INX_FORCE_CPU").is_ok() {
+                let path = resolve_model_path(&model);
+                if !path.exists() {
+                    eprintln!("Model not found: {}", path.display());
+                    std::process::exit(1);
+                }
+                return bench_cpu_backend(&path, n_prompt, seq_len, &output_fmt);
+            }
 
             #[cfg(feature = "cuda")]
             {
@@ -3655,6 +3675,135 @@ fn argmax(v: &[f32]) -> u32 {
 /// `inx run --peers/--discover`: the prompt through a ring of `inx worker`
 /// stages (pipeline parallel, CPU forward on every node).
 #[allow(clippy::too_many_arguments)]
+/// `inx run` on the CPU backend: one-shot with -p/-f, else a chat REPL. The
+/// session keeps its KV cache between turns, so each turn only prefills what
+/// the template added since the last one.
+fn run_cpu(
+    gguf: &infernix_model::GgufReader,
+    tokenizer: &infernix_model::TokenizerWrapper,
+    chat_tmpl: Option<&infernix_model::chat_template::ChatTemplate>,
+    interactive: &InteractiveArgs,
+    system: Option<&str>,
+    sampling: &SamplingArgs,
+) -> anyhow::Result<()> {
+    use std::io::{BufRead, Write};
+    let t0 = std::time::Instant::now();
+    let mut sess = infernix_engine::cpu_session::CpuSession::load(gguf)?;
+    eprintln!("[cpu] {:.2} GB of weights, {:?} kernels, loaded in {:.1}s",
+              sess.model.weight_bytes() as f64 / 1e9, infernix_engine::cpu_moe::cpu_isa(), t0.elapsed().as_secs_f64());
+    let sampler = infernix_engine::Sampler::from_params(sampling.to_params());
+    let eos = tokenizer.eos_token_ids();
+    let max_new = sampling.max_tokens();
+    let msg = |role: &str, content: String| infernix_core::ChatMessage {
+        role: role.into(), content, name: None, tool_calls: None, tool_call_id: None };
+    let mut msgs = Vec::new();
+    if let Some(sys) = system { msgs.push(msg("system", sys.to_string())); }
+
+    let one_shot = match (&interactive.prompt, &interactive.file) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(f)) => Some(std::fs::read_to_string(f)?),
+        _ => None,
+    };
+    let repl = interactive.interactive || one_shot.is_none();
+    let mut turn = |sess: &mut infernix_engine::cpu_session::CpuSession,
+                    msgs: &mut Vec<infernix_core::ChatMessage>, user: String| -> anyhow::Result<()> {
+        msgs.push(msg("user", user.clone()));
+        let text = if chat_tmpl.is_some() {
+            infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], true)
+        } else { user };
+        let ids = tokenizer.encode(&text, true)?;
+        // Conversation part without the generation tail: where a recurrent
+        // model snapshots its state for the next turn.
+        if chat_tmpl.is_some() {
+            let stable = infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], false);
+            let b = tokenizer.encode(&stable, true).ok()
+                .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p)).map(|p| p.len());
+            sess.set_boundary(b);
+        }
+        let mut dec = tokenizer.stream_decoder();
+        let mut out = String::new();
+        let stops = &interactive.reverse_prompt;
+        let st = sess.generate(&ids, &sampler, max_new, &eos, |t| {
+            let piece = dec.push(t);
+            print!("{piece}");
+            let _ = std::io::stdout().flush();
+            out.push_str(&piece);
+            !stops.iter().any(|r| !r.is_empty() && out.ends_with(r.as_str()))
+        });
+        let tail = dec.flush();
+        print!("{tail}");
+        out.push_str(&tail);
+        println!();
+        let n = st.generated.len();
+        eprintln!("  [{n} tokens in {:.1}s, {:.1} tok/s | prompt {} tokens ({} cached) in {:.2}s]",
+                  st.decode_secs, n as f64 / st.decode_secs.max(1e-9), st.prompt_tokens, st.cached_tokens, st.prefill_secs);
+        msgs.push(msg("assistant", out));
+        Ok(())
+    };
+
+    if let Some(p) = one_shot.clone() { turn(&mut sess, &mut msgs, p)?; }
+    if !repl { return Ok(()); }
+    eprintln!("[cpu] chat: type a message; /clear starts over, /exit quits.");
+    let stdin = std::io::stdin();
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let line = format!("{}{}{}", interactive.in_prefix, line.trim_end_matches(['\n', '\r']), interactive.in_suffix);
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/clear" => {
+                msgs.retain(|m| m.role == "system");
+                sess.clear();
+                eprintln!("[cpu] conversation cleared");
+                continue;
+            }
+            _ => turn(&mut sess, &mut msgs, line)?,
+        }
+    }
+    Ok(())
+}
+
+/// `inx bench` on the CPU backend: llama-bench's pp / tg numbers from the
+/// same session `inx run` and `inx serve` use.
+fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, output: &str) -> anyhow::Result<()> {
+    let gguf = infernix_model::GgufReader::open(path)?;
+    let t_load = std::time::Instant::now();
+    let mut sess = infernix_engine::cpu_session::CpuSession::load(&gguf)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    let vocab = gguf.vocab_size().max(1000) as u32;
+    // Deterministic pseudo-random prompt over the ordinary-token range.
+    let ids: Vec<u32> = (0..n_prompt.max(1) as u32).map(|i| 1000 + (i * 2654435761u32 >> 8) % (vocab - 2000).max(1)).collect();
+    let t0 = std::time::Instant::now();
+    let (mut logits, _) = sess.prefill(&ids);
+    let pp_s = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    for _ in 0..n_gen {
+        let t = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+        logits = sess.step(t);
+    }
+    let tg_s = t1.elapsed().as_secs_f64();
+    let pp = ids.len() as f64 / pp_s.max(1e-9);
+    let tg = n_gen as f64 / tg_s.max(1e-9);
+    let gb = sess.model.weight_bytes() as f64 / 1e9;
+    let isa = format!("{:?}", infernix_engine::cpu_moe::cpu_isa());
+    if output == "json" {
+        println!("{}", serde_json::json!({"backend": "cpu", "isa": isa, "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            "model": path.display().to_string(), "weights_gb": gb, "load_s": load_s,
+            "n_prompt": ids.len(), "pp_tok_s": pp, "n_gen": n_gen, "tg_tok_s": tg}));
+    } else {
+        println!("═══════════════════════════════════════════════════");
+        println!("  inx bench   (CPU backend, {isa}, {} threads)", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+        println!("═══════════════════════════════════════════════════");
+        println!("  Model:   {}  ({gb:.2} GB in RAM, loaded in {load_s:.1}s)", path.display());
+        println!("  pp{:<5} {:>9.1} tok/s   ({:.2}s)", ids.len(), pp, pp_s);
+        println!("  tg{:<5} {:>9.1} tok/s   ({:.2}s)", n_gen, tg, tg_s);
+    }
+    Ok(())
+}
+
 fn run_distributed(
     path: &std::path::Path,
     gguf: &infernix_model::GgufReader,

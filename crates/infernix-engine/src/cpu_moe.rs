@@ -617,7 +617,7 @@ pub fn cpu_isa() -> CpuIsa {
     *ISA.get_or_init(|| {
         let best = cpu_isa_detected();
         let chosen = pick_isa(best);
-        tracing::info!("host MoE kernels: {chosen:?} (CPU supports up to {best:?})");
+        tracing::info!("host CPU kernels: {chosen:?} (CPU supports up to {best:?})");
         chosen
     })
 }

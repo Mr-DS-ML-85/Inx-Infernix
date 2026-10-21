@@ -41,15 +41,18 @@ impl InfernixEngine {
     pub fn new(config: InfernixConfig) -> Self {
 
         // Auto-detect CUDA and use TurboBackend if available
+        // `-ngl 0` (INX_FORCE_CPU) asks for the CPU backend even with a GPU.
         #[cfg(feature = "cuda")]
-        let (backend, backend_name): (Box<dyn Backend>, String) = if infernix_tensor::cuda::is_cuda_available() {
+        let force_cpu = std::env::var("INX_FORCE_CPU").is_ok();
+        #[cfg(feature = "cuda")]
+        let (backend, backend_name): (Box<dyn Backend>, String) = if !force_cpu && infernix_tensor::cuda::is_cuda_available() {
             tracing::info!("CUDA detected — using TurboBackend (GPU)");
             (Box::new(TurboBackend::new(config.clone())), "turbo".to_string())
         } else {
             // A GPU that exists but cannot give us a context is not "no GPU":
             // falling back to the CPU loader here ended in an unrelated-looking
             // "Tensor not found: blk.0.attn_q.weight" for GPU-only archs.
-            if let Some(e) = infernix_tensor::cuda::cuda_init_error() {
+            if let Some(e) = infernix_tensor::cuda::cuda_init_error().filter(|_| !force_cpu) {
                 if e.contains("OUT_OF_MEMORY") {
                     eprintln!("error: the GPU is out of memory before the model even loaded ({e}).\n\
                                Another process holds it — often a previous `inx serve`. \
@@ -57,7 +60,8 @@ impl InfernixEngine {
                     std::process::exit(1);
                 }
             }
-            tracing::info!("CUDA not available — using CpuBackend");
+            if force_cpu { eprintln!("CPU-only (-ngl 0): serving on the CPU backend."); }
+            else { tracing::info!("CUDA not available — using CpuBackend"); }
             (Box::new(CpuBackend::new(config.clone())), "cpu".to_string())
         };
 

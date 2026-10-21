@@ -19,6 +19,55 @@ use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
 enum Mat {
     F32(Vec<f32>),
     Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: Vec<u8> },
+    /// Q8_0 blocks (`cpu_q8`): every format and width the Q4_K / Q6_K
+    /// kernels cannot take, requantized at load.
+    Q8 { rows: usize, cols: usize, data: Vec<u8> },
+}
+
+/// 8-lane dot product (separate accumulators so it vectorizes).
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) { for i in 0..8 { acc[i] += x[i] * y[i]; } }
+    let mut s: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) { s += x * y; }
+    s
+}
+
+/// Causal GQA attention on the host for `n` new rows at positions
+/// `pos0..pos0+n` over a cache of `pos0 + n` K/V rows (`kvd = nkv * hd`
+/// floats each). One task per (row, head); returns `[n, nh * hd]`.
+pub(crate) fn attend(q: &[f32], ck: &[f32], cv: &[f32], n: usize, nh: usize, nkv: usize,
+                     hd: usize, pos0: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    let kvd = nkv * hd;
+    let grp = (nh / nkv).max(1);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut att = vec![0f32; n * nh * hd];
+    att.par_chunks_mut(hd).enumerate().for_each(|(idx, o)| {
+        let (t, hh) = (idx / nh, idx % nh);
+        let lim = pos0 + t;
+        let kh = hh / grp;
+        let qv = &q[idx * hd..(idx + 1) * hd];
+        let mut sc = vec![0f32; lim + 1];
+        let mut mx = f32::NEG_INFINITY;
+        for (j, sj) in sc.iter_mut().enumerate() {
+            let s = dot(qv, &ck[j * kvd + kh * hd..j * kvd + (kh + 1) * hd]) * scale;
+            *sj = s;
+            if s > mx { mx = s; }
+        }
+        let mut sum = 0f32;
+        for sj in sc.iter_mut() { *sj = (*sj - mx).exp(); sum += *sj; }
+        let inv = 1.0 / sum;
+        for (j, sj) in sc.iter().enumerate() {
+            let w = sj * inv;
+            let vr = &cv[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
+            for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
+        }
+    });
+    att
 }
 
 /// Wall time and weight bytes of `Mat::mm` calls, for `INFERNIX_DBG_Q35_PROF`.
@@ -37,6 +86,10 @@ impl Mat {
 
     fn mm_inner(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
         match self {
+            Mat::Q8 { rows, cols, data } => {
+                debug_assert!(*cols == k && *rows == n);
+                CpuStorage::from_vec(crate::cpu_q8::matmul(data, a, m, k, n))
+            }
             Mat::F32(w) => ops::matmul_transb(a, w, m, k, n),
             Mat::Q { fmt, rows, cols, data } => {
                 debug_assert!(*cols == k && *rows == n);
@@ -58,7 +111,7 @@ impl Mat {
     }
 
     fn bytes(&self) -> usize {
-        match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } => data.len() }
+        match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } | Mat::Q8 { data, .. } => data.len() }
     }
 
     fn is_empty(&self) -> bool { self.bytes() == 0 }
@@ -68,6 +121,7 @@ impl Mat {
     fn row(&self, r: usize, width: usize) -> Option<Vec<f32>> {
         match self {
             Mat::F32(w) => w.get(r * width..(r + 1) * width).map(|x| x.to_vec()),
+            Mat::Q8 { rows, cols, data } => (r < *rows).then(|| crate::cpu_q8::decode_row(data, *cols, r)),
             Mat::Q { fmt, rows, cols, data } => {
                 if r >= *rows { return None; }
                 use infernix_tensor::ggml_quant::QFmt;
@@ -86,6 +140,12 @@ fn load_table(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
     if quant {
         if let Some(info) = gguf.tensors.get(name) {
             if info.shape.len() == 2 {
+                // Q8_0 rows decode as fast either way, and as `Mat::Q8` a
+                // tied LM head reuses the table with the SIMD kernel.
+                if info.dtype == infernix_core::DType::Q8_0 && info.shape[0] % 32 == 0 {
+                    let data = gguf.tensor_bytes(name)?.to_vec();
+                    return Ok(Mat::Q8 { rows: info.shape[1], cols: info.shape[0], data });
+                }
                 if let Some(fmt) = crate::dist::experts::cpu_fmt(info.dtype) {
                     let data = gguf.tensor_bytes(name)?.to_vec();
                     return Ok(Mat::Q { fmt, rows: info.shape[1], cols: info.shape[0], data });
@@ -101,10 +161,24 @@ fn load_table(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
 fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
     if quant {
         if let Some(info) = gguf.tensors.get(name) {
-            if info.shape.len() == 2 && info.shape[0] % QK_K == 0 {
-                if let Some(fmt) = crate::dist::experts::cpu_fmt(info.dtype) {
-                    let data = gguf.tensor_bytes(name)?.to_vec();
-                    return Ok(Mat::Q { fmt, rows: info.shape[1], cols: info.shape[0], data });
+            if info.shape.len() == 2 {
+                let (rows, cols) = (info.shape[1], info.shape[0]);
+                // Q4_K / Q6_K keep their own kernels (multiple-of-256 rows).
+                if cols % QK_K == 0 {
+                    if let Some(fmt @ (CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)) = crate::dist::experts::cpu_fmt(info.dtype) {
+                        let data = gguf.tensor_bytes(name)?.to_vec();
+                        return Ok(Mat::Q { fmt, rows, cols, data });
+                    }
+                }
+                // Everything else that is quantized or half precision: Q8_0.
+                // Q8_0 sources are taken as they are; F32 stays exact.
+                if cols % 32 == 0 && info.dtype != infernix_core::DType::F32 {
+                    let data = if info.dtype == infernix_core::DType::Q8_0 {
+                        gguf.tensor_bytes(name)?.to_vec()
+                    } else {
+                        crate::cpu_q8::quantize_weights(&gguf.load_tensor_f32(name)?)
+                    };
+                    return Ok(Mat::Q8 { rows, cols, data });
                 }
             }
         }
@@ -284,8 +358,11 @@ impl LlamaModel {
                 .into_iter().find(|n| gguf.tensor_exists(n));
             match head_name {
                 Some(n) => load_mat(gguf, &n, quant)?,
-                None if with_embed => embed_tokens.clone(),
-                None => load_embed()?,
+                // Tied head: reuse the table when a fast kernel takes its
+                // format, else load it as a matrix (Q8_0 for Q5_0, Q4_0...).
+                None if with_embed && matches!(embed_tokens, Mat::Q8 { .. }
+                    | Mat::Q { fmt: CpuQuantFormat::Q4K | CpuQuantFormat::Q6K, .. }) => embed_tokens.clone(),
+                None => load_mat(gguf, &embed_name, quant)?,
             }
         };
 
@@ -572,6 +649,20 @@ impl LlamaModel {
     /// over `seq_len` hidden rows that occupy positions `start_pos..`. The KV
     /// cache is first cut back to `start_pos`, so a caller can re-run from any
     /// earlier position (a new prompt, a prefix reuse, a rejected draft).
+    /// Recurrent layers (Qwen3.5 / 3.8 DeltaNet): the state cannot rewind,
+    /// so a cached prefix is only reusable when the next prompt extends it.
+    pub fn is_recurrent(&self) -> bool { self.q35.is_some() }
+
+    /// Recurrent state snapshot (empty for attention-only models: their KV
+    /// cache is cut back by position instead).
+    pub fn state_snapshot(&self) -> Vec<(Vec<f32>, Vec<f32>)> {
+        self.q35.as_ref().map(|q| q.snapshot()).unwrap_or_default()
+    }
+
+    pub fn state_restore(&mut self, snap: &[(Vec<f32>, Vec<f32>)]) {
+        if let Some(q) = self.q35.as_mut() { q.restore(snap); }
+    }
+
     /// Mark the next `run_layers` as a speculative verify batch (recurrent
     /// archs keep their pre-batch state; others need nothing).
     pub fn begin_verify(&mut self) {
@@ -644,13 +735,11 @@ impl LlamaModel {
             // mask offsets by seq_k - seq_q). The old incremental forward passed
             // these as (batch = seq_len, seq_q = total, seq_k = seq_len), which
             // indexed past Q for any prompt longer than one token.
-            let attn_out = ops::scaled_dot_product_attention(
-                &q_data, &cache.k, &cache.v,
-                1, num_heads, num_kv_heads, seq_len, total_len, head_dim,
-            );
+            let _ = total_len;
+            let attn_out = attend(&q_data, &cache.k, &cache.v, seq_len, num_heads, num_kv_heads, head_dim, start_pos);
 
             // Output projection
-            let attn_proj = layer.o_proj.mm(attn_out.as_slice(), seq_len, q_dim, hidden);
+            let attn_proj = layer.o_proj.mm(&attn_out, seq_len, q_dim, hidden);
 
             // Residual connection
             let h_attn = ops::add(&h, attn_proj.as_slice());
@@ -947,33 +1036,7 @@ mod q35 {
                         let kvd = nkv * hd;
                         c.k.truncate(pos0 * kvd); c.v.truncate(pos0 * kvd);
                         c.k.extend_from_slice(&k); c.v.extend_from_slice(&v);
-                        let scale = 1.0 / (hd as f32).sqrt();
-                        let grp = nh / nkv;
-                        let mut att = vec![0f32; n * nh * hd];
-                        let (ck, cv) = (&c.k, &c.v);
-                        // One task per (column, head): causal softmax over pos0+t+1 keys.
-                        use rayon::prelude::*;
-                        att.par_chunks_mut(hd).enumerate().for_each(|(idx, o)| {
-                            let (t, hh) = (idx / nh, idx % nh);
-                            let lim = pos0 + t;
-                            let kh = hh / grp;
-                            let qv = &q[idx * hd..(idx + 1) * hd];
-                            let mut sc = vec![0f32; lim + 1];
-                            let mut mx = f32::NEG_INFINITY;
-                            for (j, sj) in sc.iter_mut().enumerate() {
-                                let kr = &ck[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                                let s: f32 = qv.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
-                                *sj = s; if s > mx { mx = s; }
-                            }
-                            let mut sum = 0f32;
-                            for sj in sc.iter_mut() { *sj = (*sj - mx).exp(); sum += *sj; }
-                            let inv = 1.0 / sum;
-                            for (j, sj) in sc.iter().enumerate() {
-                                let w = sj * inv;
-                                let vr = &cv[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                                for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
-                            }
-                        });
+                        let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, pos0);
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
                     }
@@ -1086,6 +1149,24 @@ mod q35 {
             h
         }
 
+        /// Copy of every recurrent layer's (conv, ssm) state.
+        pub fn snapshot(&self) -> Vec<(Vec<f32>, Vec<f32>)> {
+            self.layers.iter().filter_map(|l| match &l.mixer {
+                Mixer::Gdn { conv_state, ssm_state, .. } => Some((conv_state.clone(), ssm_state.clone())),
+                _ => None,
+            }).collect()
+        }
+
+        /// Restore a [`Self::snapshot`].
+        pub fn restore(&mut self, snap: &[(Vec<f32>, Vec<f32>)]) {
+            let mut it = snap.iter();
+            for l in self.layers.iter_mut() {
+                if let Mixer::Gdn { conv_state, ssm_state, .. } = &mut l.mixer {
+                    if let Some((c, s)) = it.next() { conv_state.copy_from_slice(c); ssm_state.copy_from_slice(s); }
+                }
+            }
+        }
+
         /// The next `run` is a speculative batch: keep the pre-batch recurrent
         /// state so `commit_verify` can settle to any accepted prefix.
         pub fn begin_verify(&mut self) { self.verify = true; self.verify_cols = 0; }
@@ -1189,5 +1270,42 @@ mod verify_tests {
         let ref_e2 = step(&mut w, &[e], p + 4);
         let _ = ref_e;
         assert!(diff(&got_e, &ref_e2) <= 1e-3 * scale.max(1.0), "full accept: max diff {}", diff(&got_e, &ref_e2));
+    }
+}
+
+#[cfg(test)]
+mod cpu_prof {
+    use super::LlamaModel;
+
+    /// Where a CPU decode step spends its time (ignored; `INX_TEST_MODEL`).
+    #[test]
+    #[ignore]
+    fn cpu_decode_breakdown() {
+        let path = std::env::var("INX_TEST_MODEL").expect("INX_TEST_MODEL");
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).unwrap();
+        let nl = LlamaModel::gguf_layer_count(&g);
+        let mut m = LlamaModel::from_gguf_range(&g, 0, nl, true, true, true).unwrap();
+        let prompt: Vec<u32> = (0..32).map(|i| 1000 + i).collect();
+        let h = m.embed(&prompt);
+        let t = std::time::Instant::now();
+        let h = m.run_layers(h, 0, prompt.len());
+        let _ = m.head_logits(&h, prompt.len());
+        eprintln!("prefill 32: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        use std::sync::atomic::Ordering::Relaxed;
+        super::MM_NS.swap(0, Relaxed); super::MM_BYTES.swap(0, Relaxed);
+        let (mut te, mut tl, mut th) = (0f64, 0f64, 0f64);
+        for i in 0..20 {
+            let t0 = std::time::Instant::now();
+            let h = m.embed(&[2000 + i]);
+            let t1 = std::time::Instant::now();
+            let h = m.run_layers(h, 32 + i as usize, 1);
+            let t2 = std::time::Instant::now();
+            let _ = m.head_logits(&h, 1);
+            let t3 = std::time::Instant::now();
+            te += (t1 - t0).as_secs_f64(); tl += (t2 - t1).as_secs_f64(); th += (t3 - t2).as_secs_f64();
+        }
+        let (ns, by) = (super::MM_NS.load(Relaxed), super::MM_BYTES.load(Relaxed));
+        eprintln!("per token: embed {:.2} ms, layers {:.2} ms, head {:.2} ms; mm {:.2} ms at {:.1} GB/s; weights {:.0} MB",
+                  te * 50.0, tl * 50.0, th * 50.0, ns as f64 / 20e6, by as f64 / ns.max(1) as f64, m.weight_bytes() as f64 / 1e6);
     }
 }
