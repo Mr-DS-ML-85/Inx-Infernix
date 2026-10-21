@@ -1,4 +1,7 @@
 /target
+# Cross / alternate-config build dirs and packaged binaries (docs/BUILDING.md).
+/target-*/
+/dist/
 
 # Vendored upstream engines, cloned for algorithm study only.
 # ~480 MB of third-party source, each with its own .git dir. These are READ

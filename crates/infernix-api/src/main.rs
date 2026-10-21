@@ -1293,8 +1293,20 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Android: Termux runs binaries through bionic's `linker64`, which refuses an
+/// arm64 executable whose TLS segment is aligned below 64 bytes (musl links it
+/// at 8). One 64-byte-aligned thread-local raises PT_TLS's alignment to 64.
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+#[repr(C, align(64))]
+struct TlsAlign64([u8; 64]);
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+thread_local! { static TLS_ALIGN_64: TlsAlign64 = const { TlsAlign64([0; 64]) }; }
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Keep the aligned thread-local referenced so --gc-sections keeps it.
+    #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+    TLS_ALIGN_64.with(|t| { std::hint::black_box(t as *const TlsAlign64); });
     // Logs go to stderr: stdout carries generated text (`inx run -p .. > out`).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

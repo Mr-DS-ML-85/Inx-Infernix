@@ -263,17 +263,16 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
 Decode on the larger two is at the DRAM bandwidth limit. AVX2 laptops and AVX-512
 laptops (Intel 11th gen) pick their kernel tier automatically (`--cpu-isa` to override).
 
+Build instructions for Linux, Windows, macOS, ARM64 Linux and Android (static PIE for
+Termux): [docs/BUILDING.md](docs/BUILDING.md).
+
 **ARM (phones, Raspberry Pi, Apple, Graviton).** AArch64 builds use NEON `sdot`
 kernels for Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) on cores with the
 dot-product extension (Cortex-A55/A76+, Apple M, Graviton 2+), scalar otherwise. They
 are verified against the scalar reference under `qemu-aarch64`; real-device numbers are
-still to be measured. A static binary that runs on Android (Termux) and ARM Linux:
-
-```bash
-rustup target add aarch64-unknown-linux-musl
-cargo build --release -p infernix-api --target aarch64-unknown-linux-musl \
-    --config 'target.aarch64-unknown-linux-musl.linker="rust-lld"'
-```
+still to be measured. ARM Linux takes a plain static binary; Android needs a static PIE
+(a plain static ELF fails there with `unexpected e_type: 2`); both recipes are in
+[docs/BUILDING.md](docs/BUILDING.md).
 
 ## 🤖 Serving for agents (OpenAI-compatible)
 
