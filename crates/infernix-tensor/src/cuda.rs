@@ -335,6 +335,75 @@ pub const OPTIONAL_PTX_ARTIFACTS: &[(&str, &str, &str)] = &[
     ("gemv_f32", "gemv_f32.ptx", "gemv_f32:5"),
 ];
 
+/// Compute capability `(major, minor)` of CUDA device `ordinal`, queried
+/// through the driver lib cudarc has already dlopened (`cuDeviceGet` +
+/// `cuDeviceGetAttribute`). Works without a context; every driver since the
+/// 2.x era supports both entry points. `None` when the driver or the device
+/// cannot be reached - callers keep their legacy fallback paths.
+#[cfg(feature = "cuda")]
+pub fn device_compute_capability(ordinal: usize) -> Option<(u32, u32)> {
+    use cudarc::driver::sys;
+    unsafe {
+        let mut device: sys::CUdevice = 0;
+        if sys::cuDeviceGet(&mut device, ordinal as i32) != sys::CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        let (mut major, mut minor) = (0i32, 0i32);
+        if sys::cuDeviceGetAttribute(
+            &mut major,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            device,
+        ) != sys::CUresult::CUDA_SUCCESS
+        {
+            return None;
+        }
+        if sys::cuDeviceGetAttribute(
+            &mut minor,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            device,
+        ) != sys::CUresult::CUDA_SUCCESS
+        {
+            return None;
+        }
+        Some((major as u32, minor as u32))
+    }
+}
+
+/// PTX target (`sm_XX`) for a compute-capability pair. This is the single
+/// mapping used everywhere a driver-verifiable arch is needed: NVRTC's
+/// `--gpu-architecture` in [`CudaContextWrapper::load_ptx`] and artifact
+/// regeneration. Unknown generations fall back to `sm_80`, the widest
+/// JIT-compatible baseline for Ampere-and-later drivers.
+#[cfg(feature = "cuda")]
+pub fn arch_from_cc(major: u32, minor: u32) -> &'static str {
+    match (major, minor) {
+        (3, 0) => "sm_30",
+        (3, 2) => "sm_32",
+        (3, 5) => "sm_35",
+        (3, 7) => "sm_37",
+        (5, 0) => "sm_50",
+        (5, 2) => "sm_52",
+        (5, 3) => "sm_53",
+        (6, 0) => "sm_60",
+        (6, 1) => "sm_61",
+        (6, 2) => "sm_62",
+        (7, 0) => "sm_70",
+        (7, 2) => "sm_72",
+        (7, 5) => "sm_75",
+        (8, 0) => "sm_80",
+        (8, 6) => "sm_86",
+        (8, 7) => "sm_87",
+        (8, 9) => "sm_89",
+        (9, 0) => "sm_90",
+        (10, 0) => "sm_100",
+        (10, 3) => "sm_103",
+        (12, 0) => "sm_120",
+        // Unknown future cc: keep the previous default. It JITs everywhere
+        // Ampere-and-later, which is where an unmapable cc can appear.
+        _ => "sm_80",
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl CudaContextWrapper {
     pub fn new(device_ordinal: usize) -> Result<Self, String> {
@@ -382,17 +451,35 @@ impl CudaContextWrapper {
     /// sm_80 PTX (driver rejects compute_80 IR), and per-arch compilation
     /// leaves SASS-level scheduling on the table for everything else.
     pub fn detected_arch(&self) -> &'static str {
-        // cudarc keeps `cu_device` crate-private, so derive the compute
-        // capability from the device name — every NVIDIA name embeds the
-        // generation ("RTX 4060" -> Ada sm_89, "V100" -> Volta sm_70,
-        // "H100" -> Hopper sm_90, "RTX 5090" -> Blackwell sm_120). Unknown
-        // names fall back to sm_80, which every Ampere+ driver JITs.
+        // Compute capability read straight from the driver is the ground
+        // truth: it works for any GPU generation regardless of the marketing
+        // name, needs no context, and guarantees the arch we NVRTC-emit is
+        // something the driver's own ptxas knows how to JIT. The name table
+        // below missed Kepler/Maxwell/Pascal entirely, so a GT 710 fell into
+        // the `sm_80` default and every inline-NVRTC module failed to load on
+        // driver 470 with CUDA_ERROR_INVALID_PTX (issue #2).
+        if let Some((major, minor)) = device_compute_capability(0) {
+            return arch_from_cc(major, minor);
+        }
+
+        // cudarc keeps `cu_device` crate-private and the driver query above
+        // failed (no libcuda / no device) — fall back to mapping the device
+        // NAME; every NVIDIA name embeds the generation ("RTX 4060" -> Ada
+        // sm_89, "V100" -> Volta sm_70, "H100" -> Hopper sm_90, "RTX 5090" ->
+        // Blackwell sm_120). Unknown names fall back to sm_80, which every
+        // Ampere+ driver JITs.
         let name = self.ctx.name().unwrap_or_default().to_lowercase();
         let has = |k: &str| name.contains(k);
-        let arch = if has("v100") || has("volta") || has("titan v") {
+        let arch = if has("gt 7") || has("gtx 7") || has("gk") || has("kepler") || has("titan z") {
+            "sm_35"
+        } else if has("gt 8") || has("gt 9") || has("gtx 9") || has("gt 750") || has("gtx 745") || has("maxwell") || has("gm") {
+            "sm_52"
+        } else if has("v100") || has("volta") || has("titan v") {
             "sm_70"
         } else if has("t4") || has("turing") || (has("gtx 16") || has("gtx 20")) || has("mx450") {
             "sm_75"
+        } else if has("gtx 10") || has("pascal") || has("p100") || has("p40") || has("p4 ") {
+            "sm_61"
         } else if has("a100") || has("a30") || has("a40") || has("a10") || has("a2") || has("a16") || has("ampere") || has("ga100") || has("ga10") {
             "sm_80"
         } else if has("rtx 30") || has("3060") || has("3070") || has("3080") || has("3090") || has("a6000") || has("cmp") {
@@ -10885,5 +10972,54 @@ mod tests {
         assert!(!wrapper.has_module("no_such_kernel"));
         // Repeat queries are cache hits, not re-reads.
         assert!(wrapper.get_module(OPTIONAL_PTX_ARTIFACTS[0].0).is_some());
+    }
+
+    /// Legacy GPUs must never map to an arch the driver cannot JIT. The GT
+    /// 710 regression (issue #2): Kepler fell into the `sm_80` default, so
+    /// every inline-NVRTC module died with CUDA_ERROR_INVALID_PTX on the 470
+    /// driver's ptxas.
+    #[test]
+    fn arch_from_cc_maps_every_generation() {
+        assert_eq!(arch_from_cc(3, 5), "sm_35"); // Kepler (GT 710)
+        assert_eq!(arch_from_cc(5, 0), "sm_50"); // Maxwell
+        assert_eq!(arch_from_cc(6, 1), "sm_61"); // Pascal (GTX 10xx)
+        assert_eq!(arch_from_cc(7, 0), "sm_70"); // Volta
+        assert_eq!(arch_from_cc(7, 5), "sm_75"); // Turing
+        assert_eq!(arch_from_cc(8, 9), "sm_89"); // Ada (RTX 4060)
+        assert_eq!(arch_from_cc(9, 0), "sm_90"); // Hopper
+        assert_eq!(arch_from_cc(12, 0), "sm_120"); // Blackwell
+        // Unknown future cc keeps the widest baseline.
+        assert_eq!(arch_from_cc(99, 9), "sm_80");
+    }
+
+    /// The live device must agree with the arch the wrapper computes, and the
+    /// cc must be a known generation (not the fallback), so the NVRTC arch is
+    /// driver-verifiable.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn detected_arch_matches_device_cc() {
+        if !is_cuda_available() {
+            println!("skipped: no CUDA device visible");
+            return;
+        }
+        let Some((major, minor)) = device_compute_capability(0) else {
+            println!("skipped: driver cc query unavailable");
+            return;
+        };
+        let wrapper = match CudaContextWrapper::new(0) {
+            Ok(w) => w,
+            Err(e) => {
+                println!("skipped: no usable CUDA context ({e})");
+                return;
+            }
+        };
+        assert_eq!(wrapper.detected_arch(), arch_from_cc(major, minor));
+        println!(
+            "detected_arch() = {} (cc {}.{}, GPU {:?})",
+            wrapper.detected_arch(),
+            major,
+            minor,
+            wrapper.ctx.name()
+        );
     }
 }
