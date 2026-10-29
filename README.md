@@ -82,6 +82,38 @@ useful.
 
 ---
 
+## 📦 Install
+
+Prebuilt binaries for **v0.2.0** are on the
+[releases page](https://git.furylogic.com/Mr-DS-ML-85/Infernix/releases) (with `SHA256SUMS`):
+
+| Binary | Runs on | Backend |
+|---|---|---|
+| `inx-linux-x64-cuda` | Linux x86-64 + NVIDIA GPU (CUDA driver; no toolkit needed) | GPU, falls back to CPU |
+| `inx-linux-x64-cpu` | any Linux x86-64 (fully static) | CPU (AVX2 / AVX-512 / VNNI picked at runtime) |
+| `inx-linux-arm64` | Raspberry Pi 4/5, ARM servers, Jetson CPU (static) | CPU (NEON / sdot) |
+| `inx-linux-armv7` | 32-bit ARM Linux (static) | CPU (scalar) |
+| `inx-android-arm64` | Android 64-bit, Termux from F-Droid (static PIE) | CPU (NEON / sdot) |
+| `inx-android-armv7` | Android 32-bit, Termux from F-Droid (static PIE) | CPU (scalar) |
+
+```bash
+chmod +x inx-linux-x64-cuda && ./inx-linux-x64-cuda run unsloth/Qwen3.5-0.8B-MTP-GGUF:Q4_K_M
+```
+
+Building from source for Linux, Windows, macOS, ARM and Android (and the Termux
+troubleshooting table): [docs/BUILDING.md](docs/BUILDING.md). Old NVIDIA cards
+(Kepler / Maxwell, e.g. GT 710 on CUDA 11.4): the NVRTC target comes from the device's
+compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes in
+[docs/GT710_Ubuntu26_CUDA11.4_Setup.md](docs/GT710_Ubuntu26_CUDA11.4_Setup.md).
+
+| Platform | GPU (CUDA) | CPU backend | Distributed worker |
+|---|:---:|:---:|:---:|
+| Linux x86-64 | ✅ | ✅ | ✅ |
+| Linux ARM64 / ARMv7 | — | ✅ | ✅ |
+| Android (Termux, F-Droid) | — | ✅ | ✅ |
+| macOS (Apple Silicon / Intel), build from source | — | ✅ | ✅ |
+| Windows x86-64, build from source | ✅ | ✅ | ✅ |
+
 ## ⚡ Live Performance — RTX 4060 8GB
 
 Measured with `inx bench <model> -p {512,2048} -n 128` (decode = `tg128 decode_real`,
@@ -102,6 +134,12 @@ prefill = the batched prompt pass; % = share of the per-token DRAM-bandwidth cei
   int8-unpacked GGUF weights, scales applied per 32 MACs) with FlashAttention-2-shaped
   causal attention. Qwen3.5 runs the DeltaNet recurrence as a batched scan; MoE prefill
   groups (token, expert) pairs per expert into 64-row tiles of one grouped GEMM.
+- **Every weight format batches its prompt.** Q4_0 / Q4_1 / Q5_1 / Q2_K / Q3_K / Q5_K /
+  IQ* projections run the dp4a decode-in-kernel GEMV once per column of a prompt chunk
+  (tensor-core GEMM for wide chunks), so long prompts — tool schemas, agent histories —
+  no longer fall back to one token at a time. Qwen3.5-0.8B, 728-token prompt (`inx bench
+  -p 728`): Q4_0 8,600 tok/s, Q2_K 8,390, Q3_K_M 7,590, Q5_K_M 5,920 (was 280 tok/s on the
+  per-token fallback: a 2.6 s cold tool-call prompt is now 82 ms).
 - **Ornith prefill** streams each layer's routed experts through the VRAM pool once per
   prompt chunk (`--prefill-chunk`), so short prompts are PCIe-bound (~20 GB of experts per
   chunk on an 8 GB card) and long prompts get faster per token.
@@ -227,6 +265,12 @@ cargo build --release --features cuda -p infernix-api
 ./target/release/inx serve qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 curl -fsS http://127.0.0.1:8080/v1/models | jq
 
+# No GPU, a laptop or a phone: the same commands on the CPU backend
+./target/release/inx run unsloth/Qwen3.5-0.8B-MTP-GGUF:Q4_K_M -ngl 0
+
+# Pool machines: every other device runs `inx worker --dist-token SECRET`
+./target/release/inx serve model.gguf --peers 192.168.1.20:50052 --dist-token SECRET
+
 # Benchmark (llama-bench compatible) and perplexity
 ./target/release/inx bench falcon-h1-0.5b/Falcon-H1-0.5B-Instruct-Q4_K_M.gguf -p 512 -n 128
 ./target/release/inx perplexity model.gguf -f text.txt -c 2048 --kv-type k8v4
@@ -247,9 +291,11 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
 - One session keeps its KV cache between turns and requests; hybrid models snapshot their
   DeltaNet state at the conversation boundary, so a follow-up turn only prefills the new
   message (serve reports it in `cached_tokens`).
-- Weights stay quantized: Q4_K / Q6_K run their own SIMD kernels; every other format and
-  width (Q5_0, Q8_0, Q5_K, F16, Qwen2.5's 896-wide rows...) loads as Q8_0 with a SIMD
-  kernel. Attention and the DeltaNet recurrence run on all cores.
+- Weights stay quantized and are used straight from the memory-mapped GGUF (no second
+  copy in RAM). Q4_K / Q6_K run their own SIMD kernels; Q8_0 runs as stored; other formats
+  and widths (Q5_0, Q4_0, Q5_K, Q3_K, Q2_K, F16, Qwen2.5's 896-wide rows...) are converted
+  to Q8_0 at load — correct, but larger in RAM than the file (native kernels for them are
+  in progress). Attention and the DeltaNet recurrence run on all cores.
 
 `inx bench -ngl 0 -p 256 -n 64`, Ryzen 7 7700 (AVX-512 VNNI, DDR5):
 
@@ -278,12 +324,12 @@ troubleshooting table are in [docs/BUILDING.md](docs/BUILDING.md).
 **Release binaries** (v0.2.0): Linux x64 (CUDA, and a static CPU-only build), Linux
 arm64 / armv7, Android arm64 / armv7 (Termux from F-Droid).
 
-**Every GGUF format.** Q4_K / Q6_K keep native kernels on the CPU; other formats load as
-Q8_0. The weights are used straight from the memory-mapped file (no second copy: a 5 GB
-model costs ~5 GB of RAM). On the GPU, prompts in Q4_0 / Q4_1 / Q5_1 / Q2_K / Q3_K /
-Q5_K / IQ formats now take the batched prefill path (Qwen3.5-0.8B Q4_0, 728-token prompt:
-2.6 s → 82 ms). `scripts/check_dequant.py` checks every tensor type's decoder against
-gguf-py's reference. Downloads show progress (size, %, speed, ETA).
+**Formats, checked.** `scripts/check_dequant.py` compares every tensor type's decoder in
+a GGUF against gguf-py's reference (zero error on Q2_K…Q8_0 so far). End to end on
+Qwen3.5-0.8B: Q3_K_M and up answer correctly on both backends; Q2_K degenerates into
+repeating the prompt on CPU and GPU alike — the 0.8B model does not survive 2-bit.
+Downloads (`inx pull`, `inx run user/repo:QUANT`) show size, %, speed and ETA, and resolve
+DNS themselves where the C library cannot (static builds on Android).
 
 ## 🤖 Serving for agents (OpenAI-compatible)
 
@@ -383,9 +429,14 @@ throughput numbers from real phones / homelab boxes over Wi-Fi.
 ```
 infernix-core      ←  shared types + error
 infernix-tensor    ←  CUDA wrapper + 30+ custom NVRTC kernels
-infernix-model     ←  GGUF reader, SPM/BPE tokenizers, HF downloader
+infernix-model     ←  GGUF reader (mmap), SPM/BPE tokenizers, Jinja templates, HF downloader
+                      (progress, DNS fallback)
 infernix-engine    ←  forward(), KV cache, MoE + expert cache, Mamba2, DeltaNet, ArchVariant,
-                      OpusEdge, dist/ (workers, pipeline + expert parallelism)
+                      OpusEdge, speculation (MTP, context lookup)
+                      cpu_session / cpu_moe / cpu_q8 / cpu_neon — CPU backend: x86 AVX2 /
+                        AVX-512 / VNNI and ARM NEON (sdot + baseline) kernels
+                      dist/ — workers, pipeline ring (run / serve / bench), expert
+                        parallelism, LAN discovery, speed probe, snapshots
 infernix-api       ←  CLI + OpenAI-compatible REST server
 infernix-py        ←  optional Python bindings (feature-gated)
 ```
@@ -459,6 +510,11 @@ MoE experts run in any of these formats without requantization to Q4_K:
 - on the host (`--cpu-moe` / `--n-cpu-moe`). Q4_K/Q6_K use SIMD kernels there;
   other formats use a generic decoder that is correct but slow (OLMoE with all
   16 MoE layers on the host: IQ4_NL ~9 tok/s vs Q4_K 67).
+
+Prompts in every one of these formats take the batched prefill path (`gemv_dq8` per
+column for chunks of up to 8, the f16 tensor-core GEMM above that). The dense CPU
+backend (`-ngl 0`, workers) runs Q4_K / Q6_K / Q8_0 natively and converts the rest to
+Q8_0 at load.
 
 OLMoE experts re-encoded (PPL / decode tok/s): Q4_K 28.95 / 251, IQ4_NL 29.07 /
 178, Q5_1 29.41 / 158, MXFP4 30.83 / 178.
@@ -550,7 +606,7 @@ Each row is a port from upstream into this repo:
 | `vllm/core/block/block_table.py` (PagedAttention) | `engine/src/block_allocator.rs` (CPU side) | 🟡 partial |
 | `vllm/v1/core/scheduler.py` (continuous batching) | `engine/src/scheduler.rs` | 🟡 |
 | `vllm/model_executor/layers/mamba/mamba_mixer2.py` | `cuda.rs` `MAMBA_KERNEL` (semantic match) | ✅ |
-| `vllm/spec_decode/ngram_proposer.py` | next-turn port (P2.1) | ⏳ |
+| `vllm/spec_decode/ngram_proposer.py` | `engine/src/ngram_spec.rs` `context_lookup` (+ MTP fusion) | ✅ |
 | `vllm/v1/sample/sampler.py` | `api/src/main.rs` sampling chain | 🟡 |
 | `vllm/entrypoints/openai/serving_chat.py` (OAI) | `api/src/server.rs` | 🟡 |
 
@@ -595,11 +651,12 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] Q8_0 mmvq
 
 ### Phase 2 — Throughput unlock (🟡 IN PROGRESS)
-- [ ] **P2.1 Batched mmvq (ncols_dst=2,4,8)** — share weight reads across N tokens
-- [ ] **P2.2 Batched forward path** — multi-token Q/K/V/O/FFN in one launch
+- [x] **P2.1 Batched mmvq (ncols 1..8)** — Q4_K / Q6_K / Q5_0 / Q8_0 kernels, `gemv_dq8` per column for every other format
+- [x] **P2.2 Batched forward path** — N-column forward for prefill and speculative verify
 - [x] **P2.3 N-gram speculative decode** — context lookup (`ngram-simple`) fused with MTP, exact under sampling
 - [x] **Batched CPU GEMM** — Q4_K / Q6_K / Q8_0 multi-row kernels (prefill, verify, `--pof`)
-- [ ] **P2.4 Batched prefill** (T-PrefBatch) — real `pp{N}` parity with llama-bench
+- [x] **P2.4 Batched prefill** — tensor-core GEMM + FA2 attention; every GGUF format (`bench` pp fixed)
+- [ ] Native CPU kernels for Q2_K / Q3_K / Q5_K / Q4_0 (today converted to Q8_0)
 - [x] **VRAM hot-expert cache** (`INX_GPUEXPERT=1`) — top-k routed experts in VRAM, LRU slots; Ornith-1.5-35B decode **33.5 → 60.3 tok/s** (1.8×, arch-agnostic)
 
 ### Phase 3 — KV + attention (IN PROGRESS)
@@ -625,10 +682,13 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — quantized CPU stages, reconnect
 - [x] MoE expert parallelism over the network (`--expert-peers`) with the GPU expert cache
 - [x] Partial offload `--pof N|auto` for dense models (Qwen3.8-27B on 8 GB), MTP + lookup on the split
-- [x] CPU backend for run / serve / bench; NEON (dotprod) kernels for AArch64 (first pass)
+- [x] CPU backend for run / serve / bench; NEON kernels for AArch64 (sdot + baseline tiers)
+- [x] Distributed `serve` / `bench` / REPL on the ring, speed-weighted split, hybrid prefix snapshots, link timeouts
+- [x] Release binaries: Linux x64 (CUDA / CPU), Linux arm64 / armv7, Android arm64 / armv7
+- [ ] Expert parallelism re-validated in the REPL and `serve` with a MoE model
 - [ ] GPU-streamed prefill for `--pof` host layers (time to first token)
-- [ ] i8mm (`smmla`) prefill kernels on ARM; device numbers for phones / Pi
-- [ ] GPU pipeline stages, RDMA verbs transport, `serve` on the dense pipeline ring
+- [ ] i8mm (`smmla`) prefill kernels on ARM; measured numbers from phones / Pi / homelab
+- [ ] GPU pipeline stages, RDMA verbs transport
 
 ## 🤝 Design Rules
 
