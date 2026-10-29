@@ -40,6 +40,12 @@ pub struct InfernixEngine {
 impl InfernixEngine {
     pub fn new(config: InfernixConfig) -> Self {
 
+        // `--peers` / `--discover`: serve from a ring of `inx worker` nodes.
+        if crate::backends::distributed::requested() {
+            return Self::with_backend(config.clone(),
+                Box::new(crate::backends::DistributedBackend::new(config)), "distributed".into());
+        }
+
         // Auto-detect CUDA and use TurboBackend if available
         // `-ngl 0` (INX_FORCE_CPU) asks for the CPU backend even with a GPU.
         #[cfg(feature = "cuda")]

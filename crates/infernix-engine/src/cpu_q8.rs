@@ -103,8 +103,8 @@ unsafe fn dot_mr_avx2(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
 fn dot_mr(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::cpu_neon::has_dotprod() {
-            // SAFETY: dotprod presence checked at runtime; rows <= MR == cpu_neon::MR.
+        if crate::cpu_neon::tier() >= 1 {
+            // SAFETY: NEON is baseline on aarch64; sdot is only used when detected.
             unsafe { crate::cpu_neon::q8_0_dot_mr(nb, w, rows, out) };
             return;
         }
@@ -178,5 +178,36 @@ mod tests {
         }
         let row = decode_row(&q, cols, 3);
         assert!((row[5] - w[3 * cols + 5]).abs() < 0.01);
+    }
+
+    /// AArch64: both NEON tiers of the Q8_0 kernel against the scalar dot.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_q8_tiers_match_scalar() {
+        let cols = 256usize;
+        let nb = cols / 32;
+        let mut st = 0x2468aceu32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; (st % 2001) as f32 / 1000.0 - 1.0 };
+        let w = quantize_weights(&(0..cols).map(|_| rnd()).collect::<Vec<_>>());
+        let acts: Vec<Vec<u8>> = (0..5).map(|_| {
+            let mut a = vec![0u8; nb * A_BLOCK];
+            quantize_act(&(0..cols).map(|_| rnd()).collect::<Vec<_>>(), &mut a);
+            a
+        }).collect();
+        let refs: Vec<&[u8]> = acts.iter().map(|a| a.as_slice()).collect();
+        let mut base = vec![0f32; 5];
+        unsafe { crate::cpu_neon::q8_0_dot_mr_base(nb, &w, &refs, &mut base) };
+        for (r, a) in acts.iter().enumerate() {
+            let e = dot_scalar(&w, a, nb);
+            assert!((base[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "base r={r}: {} vs {e}", base[r]);
+        }
+        if crate::cpu_neon::has_dotprod() {
+            let mut o = vec![0f32; 5];
+            unsafe { crate::cpu_neon::q8_0_dot_mr_dot(nb, &w, &refs, &mut o) };
+            for (r, a) in acts.iter().enumerate() {
+                let e = dot_scalar(&w, a, nb);
+                assert!((o[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "sdot r={r}: {} vs {e}", o[r]);
+            }
+        }
     }
 }

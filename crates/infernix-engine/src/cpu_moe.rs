@@ -613,7 +613,7 @@ pub fn cpu_isa_detected() -> CpuIsa {
 /// Human-readable name of the host kernel set in use (x86 tier or Arm NEON).
 pub fn cpu_kernels_label() -> String {
     #[cfg(target_arch = "aarch64")]
-    { return if crate::cpu_neon::has_dotprod() { "NEON+dotprod".into() } else { "scalar (no dotprod)".into() }; }
+    { return match crate::cpu_neon::tier() { 2 => "NEON+dotprod".into(), 1 => "NEON (no dotprod)".into(), _ => "scalar".into() }; }
     #[allow(unreachable_code)]
     format!("{:?}", cpu_isa())
 }
@@ -1012,8 +1012,8 @@ q6k_dot_512_mr!(vec_dot_q6_k_q8_k_avx512_mr, "avx512f,avx512bw,avx512vl", dp_bw)
 pub fn dot_product_mr(fmt: CpuQuantFormat, n: usize, weights: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::cpu_neon::has_dotprod() {
-            // SAFETY: dotprod presence checked at runtime.
+        if crate::cpu_neon::tier() >= 1 {
+            // SAFETY: NEON is baseline on aarch64; sdot only where detected.
             match fmt {
                 CpuQuantFormat::Q4K => { for (g, o) in ys.chunks(crate::cpu_neon::MR).zip(out.chunks_mut(crate::cpu_neon::MR)) {
                     unsafe { crate::cpu_neon::q4k_dot_mr(n, weights, g, o) } } return; }
@@ -1127,7 +1127,7 @@ fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: 
 pub fn dot_product(fmt: CpuQuantFormat, n: usize, weights: &[u8], x_q8k: &[u8]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        if crate::cpu_neon::has_dotprod() && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) {
+        if crate::cpu_neon::tier() >= 1 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) {
             let mut o = [0f32; 1];
             dot_product_mr(fmt, n, weights, &[x_q8k], &mut o);
             return o[0];
@@ -2519,7 +2519,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn neon_dots_match_scalar() {
-        if !crate::cpu_neon::has_dotprod() { return; }
+        let dot = crate::cpu_neon::has_dotprod();
         let nblk = 6usize;
         let n = nblk * QK_K;
         let mut st = 0x51ed270bu32;
@@ -2543,14 +2543,30 @@ mod tests {
                     q
                 }).collect();
                 let refs: Vec<&[u8]> = xs.iter().map(|v| v.as_slice()).collect();
-                let mut out = vec![0f32; m];
-                dot_product_mr(fmt, n, &w, &refs, &mut out);
-                for r in 0..m {
-                    let e = match fmt {
-                        CpuQuantFormat::Q4K => vec_dot_q4_k_q8_k_scalar(n, &w, &xs[r]),
-                        _ => vec_dot_q6_k_q8_k_scalar(n, &w, &xs[r]),
-                    };
-                    assert!((out[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "{fmt:?} m={m} r={r}: neon {} vs scalar {e}", out[r]);
+                // Both tiers: baseline NEON always, sdot where the core has it.
+                let mut outs = Vec::new();
+                let mut base = vec![0f32; m];
+                unsafe { match fmt {
+                    CpuQuantFormat::Q4K => crate::cpu_neon::q4k_dot_mr_base(n, &w, &refs, &mut base),
+                    _ => crate::cpu_neon::q6k_dot_mr_base(n, &w, &refs, &mut base),
+                } }
+                outs.push(("base", base));
+                if dot {
+                    let mut o = vec![0f32; m];
+                    unsafe { match fmt {
+                        CpuQuantFormat::Q4K => crate::cpu_neon::q4k_dot_mr_dot(n, &w, &refs, &mut o),
+                        _ => crate::cpu_neon::q6k_dot_mr_dot(n, &w, &refs, &mut o),
+                    } }
+                    outs.push(("sdot", o));
+                }
+                for (tier, out) in &outs {
+                    for r in 0..m {
+                        let e = match fmt {
+                            CpuQuantFormat::Q4K => vec_dot_q4_k_q8_k_scalar(n, &w, &xs[r]),
+                            _ => vec_dot_q6_k_q8_k_scalar(n, &w, &xs[r]),
+                        };
+                        assert!((out[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "{fmt:?} {tier} m={m} r={r}: neon {} vs scalar {e}", out[r]);
+                    }
                 }
             }
         }

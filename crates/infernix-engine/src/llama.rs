@@ -18,10 +18,47 @@ use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
 #[derive(Clone)]
 enum Mat {
     F32(Vec<f32>),
-    Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: Vec<u8> },
+    Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: WBytes },
     /// Q8_0 blocks (`cpu_q8`): every format and width the Q4_K / Q6_K
     /// kernels cannot take, requantized at load.
-    Q8 { rows: usize, cols: usize, data: Vec<u8> },
+    Q8 { rows: usize, cols: usize, data: WBytes },
+}
+
+/// Weight bytes: a range of the GGUF mapping when the tensor is used in its
+/// file format (no copy: the file's pages ARE the weights, so a 5 GB model
+/// costs 5 GB, not 5 GB of copies plus 5 GB of touched file pages), or an
+/// owned buffer for converted tensors and `--no-mmap`. Cloning is cheap.
+#[derive(Clone)]
+enum WBytes {
+    Mapped { map: std::sync::Arc<memmap2::Mmap>, start: usize, end: usize },
+    Owned(std::sync::Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for WBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            WBytes::Mapped { map, start, end } => &map[*start..*end],
+            WBytes::Owned(v) => v,
+        }
+    }
+}
+
+impl WBytes {
+    fn owned(v: Vec<u8>) -> Self { WBytes::Owned(std::sync::Arc::new(v)) }
+
+    /// A tensor's bytes as stored: borrowed from the mapping, or (with
+    /// `--no-mmap`, `INFERNIX_MMAP=0`) an owned copy whose file pages are then
+    /// dropped from the cache.
+    fn tensor(gguf: &GgufReader, name: &str) -> Result<Self> {
+        let mmap_on = std::env::var("INFERNIX_MMAP").map(|v| v != "0").unwrap_or(true);
+        if mmap_on {
+            let (start, end) = gguf.tensor_range(name)?;
+            Ok(WBytes::Mapped { map: gguf.mmap_arc(), start, end })
+        } else {
+            Ok(WBytes::owned(gguf.tensor_bytes_owned_release(name)?))
+        }
+    }
 }
 
 /// 8-lane dot product (separate accumulators so it vectorizes).
@@ -143,11 +180,11 @@ fn load_table(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
                 // Q8_0 rows decode as fast either way, and as `Mat::Q8` a
                 // tied LM head reuses the table with the SIMD kernel.
                 if info.dtype == infernix_core::DType::Q8_0 && info.shape[0] % 32 == 0 {
-                    let data = gguf.tensor_bytes(name)?.to_vec();
+                    let data = WBytes::tensor(gguf, name)?;
                     return Ok(Mat::Q8 { rows: info.shape[1], cols: info.shape[0], data });
                 }
                 if let Some(fmt) = crate::dist::experts::cpu_fmt(info.dtype) {
-                    let data = gguf.tensor_bytes(name)?.to_vec();
+                    let data = WBytes::tensor(gguf, name)?;
                     return Ok(Mat::Q { fmt, rows: info.shape[1], cols: info.shape[0], data });
                 }
             }
@@ -166,7 +203,7 @@ fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
                 // Q4_K / Q6_K keep their own kernels (multiple-of-256 rows).
                 if cols % QK_K == 0 {
                     if let Some(fmt @ (CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)) = crate::dist::experts::cpu_fmt(info.dtype) {
-                        let data = gguf.tensor_bytes(name)?.to_vec();
+                        let data = WBytes::tensor(gguf, name)?;
                         return Ok(Mat::Q { fmt, rows, cols, data });
                     }
                 }
@@ -174,9 +211,11 @@ fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
                 // Q8_0 sources are taken as they are; F32 stays exact.
                 if cols % 32 == 0 && info.dtype != infernix_core::DType::F32 {
                     let data = if info.dtype == infernix_core::DType::Q8_0 {
-                        gguf.tensor_bytes(name)?.to_vec()
+                        WBytes::tensor(gguf, name)?
                     } else {
-                        crate::cpu_q8::quantize_weights(&gguf.load_tensor_f32(name)?)
+                        let q = crate::cpu_q8::quantize_weights(&gguf.load_tensor_f32(name)?);
+                        gguf.release_tensor_pages(name);
+                        WBytes::owned(q)
                     };
                     return Ok(Mat::Q8 { rows, cols, data });
                 }
@@ -1312,5 +1351,39 @@ mod cpu_prof {
         let (ns, by) = (super::MM_NS.load(Relaxed), super::MM_BYTES.load(Relaxed));
         eprintln!("per token: embed {:.2} ms, layers {:.2} ms, head {:.2} ms; mm {:.2} ms at {:.1} GB/s; weights {:.0} MB",
                   te * 50.0, tl * 50.0, th * 50.0, ns as f64 / 20e6, by as f64 / ns.max(1) as f64, m.weight_bytes() as f64 / 1e6);
+    }
+}
+
+#[cfg(test)]
+mod decode_dump {
+    /// Dump the first values of one 2D tensor per storage type, decoded both
+    /// ways the CPU path decodes weights (`load_tensor_f32`, which feeds the
+    /// Q8_0 requant, and `ggml_quant::decode`, the row decoder used for
+    /// embedding tables), for `scripts/check_dequant.py` to compare against
+    /// gguf-py. Ignored; `INX_TEST_MODEL=<gguf> INX_DUMP=<json>`.
+    #[test]
+    #[ignore]
+    fn dump_decoded_tensors() {
+        let path = std::env::var("INX_TEST_MODEL").expect("INX_TEST_MODEL");
+        let out = std::env::var("INX_DUMP").expect("INX_DUMP");
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut names: Vec<_> = g.tensors.values().filter(|t| t.shape.len() == 2).collect();
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut obj = serde_json::Map::new();
+        for t in names {
+            let key = format!("{:?}", t.dtype);
+            if !seen.insert(key.clone()) { continue; }
+            let cols = t.shape[0];
+            let n = cols.min(4096);
+            let a = g.load_tensor_f32(&t.name).map(|v| v[..n].to_vec()).unwrap_or_default();
+            let b = infernix_tensor::ggml_quant::QFmt::from_dtype(t.dtype)
+                .filter(|q| *q != infernix_tensor::ggml_quant::QFmt::F32).and_then(|q| {
+                let rb = q.row_bytes(cols);
+                g.tensor_bytes(&t.name).ok().map(|bytes| infernix_tensor::ggml_quant::decode(q, &bytes[..rb], cols)[..n].to_vec())
+            }).unwrap_or_default();
+            obj.insert(t.name.clone(), serde_json::json!({"dtype": key, "load_f32": a, "decode": b}));
+        }
+        std::fs::write(&out, serde_json::Value::Object(obj).to_string()).unwrap();
     }
 }

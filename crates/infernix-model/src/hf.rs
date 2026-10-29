@@ -338,6 +338,7 @@ impl<'a, R: Read + ?Sized> BufStream<'a, R> {
                 let _ = self.read_line()?; // trailing CRLF after each chunk
             }
         } else if let Some(len) = header_get(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+            DL_TOTAL.store(len, std::sync::atomic::Ordering::Relaxed);
             self.copy_n(len, sink)?;
         } else {
             self.copy_to_eof(sink)?;
@@ -403,8 +404,67 @@ pub fn http_get_string(url: &str) -> Result<String> {
     String::from_utf8(buf).map_err(|e| InfernixError::ConfigError(format!("non-UTF8 response body: {e}")))
 }
 
+/// Content-Length of the body being downloaded (0 = unknown), for progress.
+static DL_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writer that reports download progress on stderr: an in-place line on a
+/// terminal (size, %, speed, ETA), a line every 10% otherwise (logs, Termux
+/// pipes).
+struct Progress<W: Write> {
+    inner: W,
+    name: String,
+    done: u64,
+    start: std::time::Instant,
+    last: std::time::Instant,
+    last_decile: u64,
+    tty: bool,
+}
+
+impl<W: Write> Progress<W> {
+    fn new(inner: W, name: String) -> Self {
+        use std::io::IsTerminal;
+        DL_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        Progress { inner, name, done: 0, start: now, last: now, last_decile: 0, tty: std::io::stderr().is_terminal() }
+    }
+
+    fn report(&mut self, finish: bool) {
+        let total = DL_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+        let secs = self.start.elapsed().as_secs_f64().max(1e-3);
+        let rate = self.done as f64 / secs;
+        let mb = |b: u64| b as f64 / 1e6;
+        let line = if total > 0 {
+            let pct = 100.0 * self.done as f64 / total as f64;
+            let eta = if rate > 0.0 { (total.saturating_sub(self.done)) as f64 / rate } else { 0.0 };
+            format!("  {}: {:.0}/{:.0} MB ({pct:.0}%)  {:.1} MB/s  ETA {:.0}s", self.name, mb(self.done), mb(total), rate / 1e6, eta)
+        } else {
+            format!("  {}: {:.0} MB  {:.1} MB/s", self.name, mb(self.done), rate / 1e6)
+        };
+        if self.tty {
+            eprint!("\r{line}\x1b[K");
+            if finish { eprintln!(); }
+        } else {
+            let decile = if total > 0 { self.done * 10 / total } else { self.done / 100_000_000 };
+            if finish || decile > self.last_decile { eprintln!("{line}"); self.last_decile = decile; }
+        }
+    }
+}
+
+impl<W: Write> Write for Progress<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.done += n as u64;
+        if self.last.elapsed().as_millis() >= 250 {
+            self.last = std::time::Instant::now();
+            self.report(false);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// Download a URL to a destination path (streamed to disk via a `.part` file,
-/// atomically renamed on success).
+/// atomically renamed on success), with progress on stderr.
 pub fn http_download(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(InfernixError::IoError)?;
@@ -414,10 +474,12 @@ pub fn http_download(url: &str, dest: &Path) -> Result<()> {
     let tmp = PathBuf::from(tmp_os);
 
     let file = std::fs::File::create(&tmp).map_err(InfernixError::IoError)?;
-    let mut writer = std::io::BufWriter::new(file);
+    let name = dest.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut writer = Progress::new(std::io::BufWriter::with_capacity(1 << 20, file), name);
     match http_stream(url, &mut writer) {
         Ok(()) => {
             use std::io::Write as _;
+            writer.report(true);
             writer.flush().map_err(InfernixError::IoError)?;
             drop(writer);
             std::fs::rename(&tmp, dest).map_err(InfernixError::IoError)?;

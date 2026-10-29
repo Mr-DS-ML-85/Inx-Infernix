@@ -13,7 +13,8 @@ use std::io::{Read, Write};
 use infernix_core::error::{InfernixError, Result};
 
 /// Protocol version; a mismatch is refused at the handshake.
-pub const VERSION: u32 = 1;
+/// 2: `Snapshot` (prompt-boundary state save/restore) and `NodeInfo::gemv_gbps`.
+pub const VERSION: u32 = 2;
 /// Largest frame accepted (activations of a 64K-token prefill chunk at 8K hidden).
 pub const MAX_FRAME: usize = 2 << 30;
 
@@ -36,13 +37,19 @@ pub enum Kind {
     LoadExperts = 7,
     /// head -> worker: `experts::experts_frame`; reply `Hidden` (the weighted sum).
     Experts = 8,
+    /// head -> worker: `{"op": "save" | "restore", "pos": n}`; reply `Ok`. Save
+    /// keeps the stage's recurrent state as it is now (after the head forwarded
+    /// up to `pos`); restore puts it back so the next `Forward` resumes at
+    /// `pos`. Hybrid models (Qwen3.5 / 3.8) need it to reuse a conversation
+    /// prefix: their state cannot rewind the way a KV cache is cut.
+    Snapshot = 9,
 }
 
 impl Kind {
     fn from_u8(b: u8) -> Result<Kind> {
         Ok(match b {
             1 => Kind::Hello, 2 => Kind::Load, 3 => Kind::Forward, 4 => Kind::Hidden,
-            5 => Kind::Ok, 6 => Kind::Err, 7 => Kind::LoadExperts, 8 => Kind::Experts,
+            5 => Kind::Ok, 6 => Kind::Err, 7 => Kind::LoadExperts, 8 => Kind::Experts, 9 => Kind::Snapshot,
             _ => return Err(InfernixError::BackendError(format!("dist: unknown frame kind {b}"))),
         })
     }
@@ -72,8 +79,22 @@ impl TcpLink {
         Ok(TcpLink { stream, buf: Vec::new() })
     }
 
+    /// Head side: connect with a 10 s timeout and a read timeout of
+    /// `--dist-timeout-s` (default 180 s), so a worker that slept or left the
+    /// network surfaces as an error the head reconnects from, instead of a
+    /// hang. Workers' accepted links keep no read timeout: they idle between
+    /// requests.
     pub fn connect(addr: &str) -> Result<Self> {
-        let s = std::net::TcpStream::connect(addr).map_err(|e| io(&format!("connect {addr}"), e))?;
+        use std::net::ToSocketAddrs;
+        let sa = addr.to_socket_addrs().map_err(|e| io(&format!("resolve {addr}"), e))?
+            .next().ok_or_else(|| InfernixError::BackendError(format!("dist: no address for {addr}")))?;
+        let s = std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(10))
+            .map_err(|e| io(&format!("connect {addr}"), e))?;
+        let secs = std::env::var("INX_DIST_TIMEOUT_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
+        if secs > 0 {
+            s.set_read_timeout(Some(std::time::Duration::from_secs(secs))).map_err(|e| io("timeout", e))?;
+            s.set_write_timeout(Some(std::time::Duration::from_secs(secs))).map_err(|e| io("timeout", e))?;
+        }
         Self::new(s)
     }
 
@@ -118,6 +139,10 @@ pub struct NodeInfo {
     pub mem_bytes: u64,
     /// RDMA-capable interfaces seen on this host (reported, not yet used).
     pub rdma: Vec<String>,
+    /// Measured quantized-GEMV throughput (GB/s of Q4_K weights): the ring
+    /// gives layers in proportion to it, so a phone does not set the pace.
+    #[serde(default)]
+    pub gemv_gbps: f64,
 }
 
 /// head -> worker: hold blocks `[lo, hi)` of `model`.

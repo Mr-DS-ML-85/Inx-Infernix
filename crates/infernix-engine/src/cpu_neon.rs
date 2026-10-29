@@ -8,10 +8,12 @@
 //! block once for all of them, so a batched forward (prefill, speculative
 //! verify) reads the weights once.
 //!
+//! Every kernel exists twice: with `sdot` (the dot-product extension:
+//! Cortex-A55/A75/A76 and later, Apple M, Graviton 2+) and with ARMv8.0 NEON
+//! that every 64-bit ARM core has (Cortex-A53/A57/A72/A73: `smull` widening
+//! multiplies + `sadalp` pairwise accumulation, llama.cpp's non-dotprod path).
 //! `vdotq_s32` is still an unstable library feature, so `sdot` is emitted
-//! through `asm!` inside `dotprod`-enabled functions; the runtime check picks
-//! these kernels only on cores that have it (Cortex-A55/A76 and later, Apple
-//! M-series, Graviton 2+). Older cores keep the scalar path.
+//! through `asm!` inside `dotprod`-enabled functions.
 
 #![cfg(target_arch = "aarch64")]
 
@@ -23,12 +25,37 @@ use crate::cpu_moe::{QK_K, Q4_K_BYTES, Q6_K_BYTES, Q8_K_BYTES};
 /// Most activation rows one call takes.
 pub const MR: usize = 8;
 
-/// Whether this core has the dot-product extension (cached).
-pub fn has_dotprod() -> bool {
+/// Kernel tier on this core (cached): 2 = NEON + `sdot`, 1 = baseline NEON,
+/// 0 = scalar (`INX_CPU_ISA=scalar`; `INX_CPU_ISA=neon` drops to tier 1).
+pub fn tier() -> u8 {
     use std::sync::OnceLock;
-    static D: OnceLock<bool> = OnceLock::new();
-    *D.get_or_init(|| std::arch::is_aarch64_feature_detected!("dotprod")
-        && std::env::var("INX_CPU_ISA").map(|v| v != "scalar").unwrap_or(true))
+    static T: OnceLock<u8> = OnceLock::new();
+    *T.get_or_init(|| {
+        let req = std::env::var("INX_CPU_ISA").unwrap_or_default().to_ascii_lowercase();
+        if req == "scalar" { return 0; }
+        // HWCAP first; some vendor kernels leave asimddp out of the auxiliary
+        // vector but list it in /proc/cpuinfo.
+        let dot = std::arch::is_aarch64_feature_detected!("dotprod")
+            || std::fs::read_to_string("/proc/cpuinfo").map(|c| c.lines()
+                .any(|l| l.starts_with("Features") && l.split_whitespace().any(|f| f == "asimddp")))
+                .unwrap_or(false);
+        if dot && req != "neon" { 2 } else { 1 }
+    })
+}
+
+/// Whether the `sdot` kernels are in use.
+pub fn has_dotprod() -> bool { tier() == 2 }
+
+/// `acc + products of a*b` folded into i32 lanes without `sdot`: widening
+/// multiplies (|a*b| <= 127*128 fits i16) then pairwise add-accumulate. The
+/// lane a product lands in differs from `sdot`'s, which is fine: every kernel
+/// reduces the whole vector per scale group.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn sdot_base(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    let lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+    let hi = vmull_high_s8(a, b);
+    vpadalq_s16(vpadalq_s16(acc, lo), hi)
 }
 
 /// `acc + Σ_4 a*b` per i32 lane (one `sdot`).
@@ -66,9 +93,11 @@ fn q4k_scales(bx: &[u8]) -> ([u8; 8], [u8; 8]) {
      [m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3]])
 }
 
+macro_rules! neon_kernels {
+    ($feat:literal, $dot:ident, $q4k:ident, $q6k:ident, $q8:ident) => {
 /// `out[r] = <Q4_K row, Q8_K row r>`.
-#[target_feature(enable = "neon,dotprod")]
-pub unsafe fn q4k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+#[target_feature(enable = $feat)]
+pub unsafe fn $q4k(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     let m = ys.len();
     assert!(m <= MR && out.len() >= m && n % QK_K == 0 && vx.len() >= n / QK_K * Q4_K_BYTES);
     for y in ys { assert!(y.len() >= n / QK_K * Q8_K_BYTES); }
@@ -102,7 +131,7 @@ pub unsafe fn q4k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
             let y = by.as_ptr().add(4) as *const i8;
             let mut isum = 0i32;
             for s in 0..8 {
-                let p = sdot(sdot(vdupq_n_s32(0), w[2 * s], vld1q_s8(y.add(32 * s))),
+                let p = $dot($dot(vdupq_n_s32(0), w[2 * s], vld1q_s8(y.add(32 * s))),
                              w[2 * s + 1], vld1q_s8(y.add(32 * s + 16)));
                 isum += vaddvq_s32(p) * sc[s] as i32;
             }
@@ -113,8 +142,8 @@ pub unsafe fn q4k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
 }
 
 /// `out[r] = <Q6_K row, Q8_K row r>`.
-#[target_feature(enable = "neon,dotprod")]
-pub unsafe fn q6k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+#[target_feature(enable = $feat)]
+pub unsafe fn $q6k(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     let m = ys.len();
     assert!(m <= MR && out.len() >= m && n % QK_K == 0 && vx.len() >= n / QK_K * Q6_K_BYTES);
     for y in ys { assert!(y.len() >= n / QK_K * Q8_K_BYTES); }
@@ -158,7 +187,7 @@ pub unsafe fn q6k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
             let y = by.as_ptr().add(4) as *const i8;
             let mut isum = 0i32;
             for k in 0..16 {
-                isum += vaddvq_s32(sdot(vdupq_n_s32(0), w[k], vld1q_s8(y.add(16 * k)))) * sc[k] as i32;
+                isum += vaddvq_s32($dot(vdupq_n_s32(0), w[k], vld1q_s8(y.add(16 * k)))) * sc[k] as i32;
             }
             acc[r] += d * (isum - 32 * vaddvq_s32(off)) as f32;
         }
@@ -167,8 +196,8 @@ pub unsafe fn q6k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
 }
 
 /// `out[r] = <Q8_0 row, per-32 activation row r>` (`cpu_q8` layouts).
-#[target_feature(enable = "neon,dotprod")]
-pub unsafe fn q8_0_dot_mr(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+#[target_feature(enable = $feat)]
+pub unsafe fn $q8(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     use crate::cpu_q8::{A_BLOCK, W_BLOCK};
     let m = ys.len();
     assert!(m <= MR && out.len() >= m && w.len() >= nb * W_BLOCK);
@@ -182,9 +211,28 @@ pub unsafe fn q8_0_dot_mr(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
             let ab = ys[r].as_ptr().add(i * A_BLOCK);
             let da = f32::from_le_bytes([*ab, *ab.add(1), *ab.add(2), *ab.add(3)]);
             let a = ab.add(4) as *const i8;
-            let p = sdot(sdot(vdupq_n_s32(0), w0, vld1q_s8(a)), w1, vld1q_s8(a.add(16)));
+            let p = $dot($dot(vdupq_n_s32(0), w0, vld1q_s8(a)), w1, vld1q_s8(a.add(16)));
             acc[r] = vfmaq_n_f32(acc[r], vcvtq_f32_s32(p), dw * da);
         }
     }
     for r in 0..m { out[r] = vaddvq_f32(acc[r]); }
+}
+    };
+}
+neon_kernels!("neon,dotprod", sdot, q4k_dot_mr_dot, q6k_dot_mr_dot, q8_0_dot_mr_dot);
+neon_kernels!("neon", sdot_base, q4k_dot_mr_base, q6k_dot_mr_base, q8_0_dot_mr_base);
+
+/// `out[r] = <Q4_K row, Q8_K row r>` on the best tier (`tier() >= 1`).
+pub unsafe fn q4k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    if has_dotprod() { q4k_dot_mr_dot(n, vx, ys, out) } else { q4k_dot_mr_base(n, vx, ys, out) }
+}
+
+/// `out[r] = <Q6_K row, Q8_K row r>` on the best tier.
+pub unsafe fn q6k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    if has_dotprod() { q6k_dot_mr_dot(n, vx, ys, out) } else { q6k_dot_mr_base(n, vx, ys, out) }
+}
+
+/// `out[r] = <Q8_0 row, per-32 activation row r>` on the best tier.
+pub unsafe fn q8_0_dot_mr(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    if has_dotprod() { q8_0_dot_mr_dot(nb, w, ys, out) } else { q8_0_dot_mr_base(nb, w, ys, out) }
 }

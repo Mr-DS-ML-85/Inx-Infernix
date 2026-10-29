@@ -10352,6 +10352,17 @@ extern "C" __global__ void moe_down_q6k_ptrs(
 }
 "#;
 
+/// Kepler/pre-Pascal simulation variant of [`GEMV_Q4K_MMVQ_KERNEL`]
+/// (`cuda/kernels/kepler_gemv_q4k_mmvq.cu`): identical entry-point names,
+/// but `__dp4a` is replaced by an exact integer simulation (`kepler_dp4a`)
+/// and `constexpr` by `const`, since NVRTC 11 builds with C++03 and has no
+/// dp4a intrinsic below Pascal (cc < 6.1). Loaded as the separate module
+/// "kepler_gemv_q4k_mmvq" ONLY on pre-Pascal GPUs — modern GPUs keep the
+/// untouched original source above at full native speed. The engine picks
+/// the module via `mmvq_module_name()`.
+pub const GEMV_Q4K_MMVQ_KEPLER_KERNEL: &str =
+    include_str!("cuda/kernels/kepler_gemv_q4k_mmvq.cu");
+
 /// Model quantization format — used to select which GEMV kernels to load.
 /// Covers ALL formats from the compatibility list.
 /// Formats with `has_dedicated_kernel() == true` get custom CUDA GEMV.
