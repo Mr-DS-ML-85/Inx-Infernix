@@ -379,6 +379,27 @@ impl GgufReader {
         Ok(owned)
     }
 
+    /// Drop a tensor's file pages from this process and the page cache after
+    /// it has been converted into an owned buffer (e.g. requantized), so the
+    /// source bytes are not left resident next to the converted copy.
+    pub fn release_tensor_pages(&self, name: &str) {
+        #[cfg(unix)]
+        if let Ok((start, end)) = self.tensor_range(name) {
+            let page = 4096usize;
+            let s = start / page * page;
+            let len = end - s;
+            // SAFETY: advisory calls on a range inside this read-only private
+            // mapping / its file; touched pages are re-read from the file.
+            unsafe {
+                libc::madvise(self.mmap.as_ptr().add(s) as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            }
+            use std::os::unix::io::AsRawFd;
+            if let Ok(f) = std::fs::File::open(&self.path) {
+                unsafe { libc::posix_fadvise(f.as_raw_fd(), s as libc::off_t, len as libc::off_t, libc::POSIX_FADV_DONTNEED); }
+            }
+        }
+    }
+
     /// Load a tensor as f32 (dequantized if needed).
     /// Uses checked arithmetic to prevent capacity overflow on large tensors.
     pub fn load_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {

@@ -266,13 +266,24 @@ laptops (Intel 11th gen) pick their kernel tier automatically (`--cpu-isa` to ov
 Build instructions for Linux, Windows, macOS, ARM64 Linux and Android (static PIE for
 Termux): [docs/BUILDING.md](docs/BUILDING.md).
 
-**ARM (phones, Raspberry Pi, Apple, Graviton).** AArch64 builds use NEON `sdot`
-kernels for Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) on cores with the
-dot-product extension (Cortex-A55/A76+, Apple M, Graviton 2+), scalar otherwise. They
-are verified against the scalar reference under `qemu-aarch64`; real-device numbers are
-still to be measured. ARM Linux takes a plain static binary; Android needs a static PIE
-(a plain static ELF fails there with `unexpected e_type: 2`); both recipes are in
-[docs/BUILDING.md](docs/BUILDING.md).
+**ARM (phones, Raspberry Pi, Apple, Graviton).** AArch64 builds run NEON kernels for
+Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) in two tiers: `sdot` on cores with the
+dot-product extension (Cortex-A55/A75/A76+, Apple M, Graviton 2+), and baseline NEON
+(`smull` + `sadalp`) on older ARMv8.0 cores (Cortex-A53/A57/A72/A73, e.g. Snapdragon
+680). Both are verified against the scalar reference under `qemu-aarch64` with
+Cortex-A53 and newer CPU models; `inx bench` prints which tier is in use. ARM Linux takes
+a plain static binary, Android a static PIE with 64-byte TLS; both recipes and a Termux
+troubleshooting table are in [docs/BUILDING.md](docs/BUILDING.md).
+
+**Release binaries** (v0.2.0): Linux x64 (CUDA, and a static CPU-only build), Linux
+arm64 / armv7, Android arm64 / armv7 (Termux from F-Droid).
+
+**Every GGUF format.** Q4_K / Q6_K keep native kernels on the CPU; other formats load as
+Q8_0. The weights are used straight from the memory-mapped file (no second copy: a 5 GB
+model costs ~5 GB of RAM). On the GPU, prompts in Q4_0 / Q4_1 / Q5_1 / Q2_K / Q3_K /
+Q5_K / IQ formats now take the batched prefill path (Qwen3.5-0.8B Q4_0, 728-token prompt:
+2.6 s → 82 ms). `scripts/check_dequant.py` checks every tensor type's decoder against
+gguf-py's reference. Downloads show progress (size, %, speed, ETA).
 
 ## 🤖 Serving for agents (OpenAI-compatible)
 
@@ -332,19 +343,29 @@ a real network each MoE layer adds one round trip per token for layers whose mis
 remotely, so wired Ethernet matters. Prefill still reads every expert through the head's
 memory map.
 
-**2. Dense models — pipeline parallelism (`inx run --peers` / `--discover`).** exo-style:
-the layer stack is split across the ring in proportion to each node's memory; one hidden
-row per token crosses each hop.
+**2. Dense and hybrid models — pipeline parallelism (`--peers` / `--discover`).**
+exo-style ring: one hidden row per token crosses each hop. `run` (one-shot or chat REPL),
+`serve` (the OpenAI API, streaming and tool calls) and `bench` all drive it:
 
 ```bash
-inx run model.gguf -p "..." --peers 192.168.1.20:50052 --dist-token SECRET
-inx run model.gguf -p "..." --discover 3 --dist-token SECRET   # find workers by UDP broadcast
+inx run   model.gguf --peers 192.168.1.20:50052,192.168.1.21:50052 --dist-token SECRET
+inx serve model.gguf --discover 3 --dist-token SECRET --port 8080   # find workers by UDP broadcast
+inx bench model.gguf --peers 192.168.1.20:50052 --dist-token SECRET -p 128 -n 64
 ```
 
-Stages keep their weights in GGUF block form (Q4_K / Q6_K / ... with Q8_K activations,
-f32 only where a row is not a multiple of 256), so a 0.5B stage is 0.36 GB. Qwen2.5-0.5B:
-3-node (8/8/8 layers) and 2-node rings give identical greedy output, 11 tok/s on one host.
-A worker that drops is reconnected (with backoff) and the history re-prefilled.
+- **Layers by speed, capped by memory.** Every node measures its quantized-GEMV
+  throughput at start (~0.1 s, past the CPU cache) and the ring hands out layers in
+  proportion to it, each node capped at what its memory holds (`--dist-mem-gb` to set
+  the offer). A phone gets a few layers instead of an equal share. `INX_DIST_SPLIT=memory`
+  restores the plain memory split.
+- **Prefix reuse across turns and requests**, hybrid models included: the head and every
+  worker snapshot their DeltaNet state at the conversation boundary (protocol v2), so a
+  follow-up turn prefills only the new message (2-node ring, Qwen3.5-0.8B: 139 of 180
+  prompt tokens reused; a repeated 728-token tool prompt 3.0 s → 0.66 s).
+- **No silent stalls.** The head's links time out (`--dist-timeout-s`, default 180) and
+  a lost worker is reconnected with backoff and the history replayed.
+- Stages keep their weights in GGUF block form. Measured: 2-node ring on one host,
+  Qwen3.5-0.8B Q4_0: pp128 307 tok/s, tg 43.6 tok/s.
 
 **Design notes.** From exo: coordinator-free LAN discovery and memory-weighted
 partitioning (`--dist-mem-gb`; MemAvailable on Linux/Android, `sysctl` on macOS, CIM on
@@ -354,9 +375,8 @@ authenticated handshake and a model-fingerprint check, which upstream RPC lacks.
 transport is a trait (`dist::proto::Link`) and workers report InfiniBand / RoCE / soft-RoCE
 devices; activations use TCP with Nagle off until a verbs transport lands.
 
-**Not yet**: `inx serve` driving the dense pipeline ring (expert peers work in `serve`),
-GPU pipeline stages, an RDMA transport. ARM workers use the NEON kernels (first pass,
-not yet measured on a device).
+**Not yet**: GPU pipeline stages (workers run on the CPU), an RDMA transport, and
+throughput numbers from real phones / homelab boxes over Wi-Fi.
 
 ## 🏗️ Architecture
 

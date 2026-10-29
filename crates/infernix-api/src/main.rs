@@ -369,6 +369,11 @@ struct DistArgs {
 
 impl DistArgs {
     fn active(&self) -> bool { !self.peers.is_empty() || self.discover.is_some() }
+    /// For `serve` / `bench`: the engine builds its ring from these.
+    fn export_env(&self) {
+        if !self.peers.is_empty() { std::env::set_var("INX_PEERS", self.peers.join(",")); }
+        if let Some(d) = self.discover { std::env::set_var("INX_DISCOVER", d.to_string()); }
+    }
     /// `--dist-token` / `INX_DIST_TOKEN` (the flag lives in the shared tunables).
     fn token(&self) -> Option<String> {
         std::env::var("INX_DIST_TOKEN").ok().filter(|t| !t.is_empty())
@@ -503,6 +508,7 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
     "expert-peers" => expert_peers = "INX_EXPERT_PEERS" : String => "Expert parallelism over the network: comma-separated `inx worker` addresses that each hold a memory-weighted share of every MoE layer's routed experts. A miss on a remote expert sends its 8 KB activation and gets the weighted result back; the GPU trunk and hot-expert cache are unchanged. Implies --defer-misses. Needs --dist-token.";
     "dist-token" => dist_token = "INX_DIST_TOKEN" : String => "Shared secret for distributed nodes (--peers, --discover, --expert-peers, inx worker). Prefer the INX_DIST_TOKEN env var to keep it out of `ps`.";
+    "dist-timeout-s" => dist_timeout_s = "INX_DIST_TIMEOUT_S" : u64 => "Seconds the head waits for a distributed worker's reply before treating it as lost (reconnect + replay). Default 180; 0 = wait forever. A phone that sleeps or leaves Wi-Fi otherwise stalls generation indefinitely.";
     "dist-mem-gb" => dist_mem_gb = "INX_DIST_MEM_GB" : f64 => "Memory (GB) this node offers to a distributed ring (default: MemAvailable on Linux/Android, total RAM on macOS/Windows).";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
     "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
@@ -982,6 +988,10 @@ enum Commands {
         #[arg(long = "served-model-name")]
         served_model_name: Option<String>,
 
+        /// Serve from a ring of `inx worker` nodes (`--peers` / `--discover`).
+        #[command(flatten)]
+        dist: DistArgs,
+
         #[command(flatten)]
         sampling: SamplingArgs,
 
@@ -1127,6 +1137,10 @@ enum Commands {
         /// shows what MTP actually earns against plain decode.
         #[command(flatten)]
         speculative: SpeculativeArgs,
+
+        /// Bench a ring of `inx worker` nodes (`--peers` / `--discover`).
+        #[command(flatten)]
+        dist: DistArgs,
     },
 
     /// Perplexity of a model on a text file (llama-perplexity style).
@@ -1332,8 +1346,8 @@ async fn main() -> Result<()> {
     // `OnceLock` at load time, so setting them later would be silently ignored.
     // Every subcommand that loads a model carries a `ModelLoadArgs`.
     match &cli.command {
-        Commands::Serve { load, tune, .. } => {
-            load.apply_env(); tune.apply_env();
+        Commands::Serve { load, tune, dist, .. } => {
+            load.apply_env(); tune.apply_env(); dist.export_env();
             // --parallel N needs one paged KV block table per request.
             let par = std::env::var("INFERNIX_PARALLEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
             if par >= 2 && std::env::var("INFERNIX_PAGED_KV").is_err() {
@@ -1344,7 +1358,7 @@ async fn main() -> Result<()> {
         _ => {}
     }
     match &cli.command {
-        Commands::Bench { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
+        Commands::Bench { load, tune, dist, .. } => { load.apply_env(); tune.apply_env(); dist.export_env(); }
         Commands::Perplexity { load, tune, .. } => { load.apply_env(); tune.apply_env(); }
         _ => {}
     }
@@ -1383,6 +1397,7 @@ async fn main() -> Result<()> {
             speculative,
             server_extra,
             tune: _,
+            dist: _,
         } => {
             export_speculative_env(&speculative);
             export_server_extra_env(&server_extra);
@@ -2932,6 +2947,7 @@ async fn main() -> Result<()> {
             load,
             speculative,
             tune: _,
+            dist: _,
         } => {
             let ctx_size = load.ctx_size;
             // Speculative knobs (`--spec-type draft-mtp`) reach bench_gpu
@@ -2949,6 +2965,10 @@ async fn main() -> Result<()> {
             let cuda_ok = infernix_tensor::cuda::is_cuda_available();
             #[cfg(not(feature = "cuda"))]
             let cuda_ok = false;
+            if infernix_engine::backends::distributed::requested() {
+                let path = resolve_model_path(&model);
+                return bench_dist(&path, n_prompt, seq_len, &output_fmt);
+            }
             if !cuda_ok || std::env::var("INX_FORCE_CPU").is_ok() {
                 let path = resolve_model_path(&model);
                 if !path.exists() {
@@ -3779,6 +3799,46 @@ fn run_cpu(
     Ok(())
 }
 
+/// `inx bench --peers/--discover`: pp / tg through the ring.
+fn bench_dist(path: &std::path::Path, n_prompt: usize, n_gen: usize, output: &str) -> anyhow::Result<()> {
+    let token = std::env::var("INX_DIST_TOKEN").ok().filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--peers/--discover need --dist-token (or INX_DIST_TOKEN)"))?;
+    let peers = infernix_engine::backends::distributed::ring_peers();
+    if peers.is_empty() { anyhow::bail!("no workers: give --peers or start `inx worker` nodes on the LAN"); }
+    let gguf = infernix_model::GgufReader::open(path)?;
+    let mem = std::env::var("INX_DIST_MEM_GB").ok().and_then(|v| v.parse::<f64>().ok());
+    let head = infernix_engine::dist::node::local_node("head", mem);
+    let t_load = std::time::Instant::now();
+    let mut ring = infernix_engine::dist::head::DistModel::build(path, &peers, &token, &head)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    let vocab = gguf.vocab_size().max(1000) as u32;
+    let ids: Vec<u32> = (0..n_prompt.max(1) as u32).map(|i| 1000 + (i * 2654435761u32 >> 8) % (vocab - 2000).max(1)).collect();
+    let t0 = std::time::Instant::now();
+    let mut logits = ring.forward(&ids, 0)?;
+    let pp_s = t0.elapsed().as_secs_f64();
+    let r0 = ring.remote_secs;
+    let t1 = std::time::Instant::now();
+    for i in 0..n_gen {
+        let t = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+        logits = ring.forward(&[t], ids.len() + i)?;
+    }
+    let tg_s = t1.elapsed().as_secs_f64();
+    let (pp, tg) = (ids.len() as f64 / pp_s.max(1e-9), n_gen as f64 / tg_s.max(1e-9));
+    let wait = 100.0 * (ring.remote_secs - r0) / tg_s.max(1e-9);
+    if output == "json" {
+        println!("{}", serde_json::json!({"backend": "distributed", "nodes": peers.len() + 1, "model": path.display().to_string(),
+            "load_s": load_s, "n_prompt": ids.len(), "pp_tok_s": pp, "n_gen": n_gen, "tg_tok_s": tg, "tg_remote_wait_pct": wait}));
+    } else {
+        println!("═══════════════════════════════════════════════════");
+        println!("  inx bench   (distributed ring, {} node(s))", peers.len() + 1);
+        println!("═══════════════════════════════════════════════════");
+        println!("  Model:   {}  (ring built in {load_s:.1}s)", path.display());
+        println!("  pp{:<5} {:>9.1} tok/s   ({:.2}s)", ids.len(), pp, pp_s);
+        println!("  tg{:<5} {:>9.1} tok/s   ({:.2}s, {wait:.0}% waiting on remote stages)", n_gen, tg, tg_s);
+    }
+    Ok(())
+}
+
 /// `inx bench` on the CPU backend: llama-bench's pp / tg numbers from the
 /// same session `inx run` and `inx serve` use.
 fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, output: &str) -> anyhow::Result<()> {
@@ -3843,22 +3903,12 @@ fn run_distributed(
     if peers.is_empty() && dist.active() {
         anyhow::bail!("no workers: give --peers or start `inx worker` nodes on the LAN");
     }
-    let prompt = match (&interactive.prompt, &interactive.file) {
-        (Some(p), _) => p.clone(),
-        (None, Some(f)) => std::fs::read_to_string(f)?,
-        _ => anyhow::bail!("the CPU / distributed run needs -p/--prompt or -f/--file (no REPL yet)"),
+    let one_shot = match (&interactive.prompt, &interactive.file) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(f)) => Some(std::fs::read_to_string(f)?),
+        _ => None,
     };
-    let mut msgs = Vec::new();
-    if let Some(s) = system {
-        msgs.push(infernix_core::ChatMessage { role: "system".into(), content: s.into(),
-                                               name: None, tool_calls: None, tool_call_id: None });
-    }
-    msgs.push(infernix_core::ChatMessage { role: "user".into(), content: prompt.clone(),
-                                           name: None, tool_calls: None, tool_call_id: None });
-    let text = if chat_tmpl.is_some() {
-        infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), &msgs, &[], true)
-    } else { prompt };
-    let ids = tokenizer.encode(&text, true)?;
+    let repl = interactive.interactive || one_shot.is_none();
 
     let head = infernix_engine::dist::node::local_node("head", dist.mem_gb());
     let t0 = std::time::Instant::now();
@@ -3867,28 +3917,78 @@ fn run_distributed(
 
     let sampler = infernix_engine::Sampler::from_params(sampling.to_params());
     let eos = tokenizer.eos_token_ids();
-    let max_new = sampling.max_tokens().min(4096);
-    let mut all = ids.clone();
-    let t1 = std::time::Instant::now();
-    let mut logits = model.forward(&ids, 0)?;
-    let ttft = t1.elapsed().as_secs_f64();
-    let mut dec = tokenizer.stream_decoder();
-    let mut n_gen = 0usize;
-    let t2 = std::time::Instant::now();
-    for _ in 0..max_new {
-        let t = sampler.sample(&mut logits, &all) as u32;
-        if eos.contains(&t) { break; }
-        all.push(t);
-        n_gen += 1;
-        print!("{}", dec.push(t));
-        let _ = std::io::stdout().flush();
-        logits = model.forward(&[t], all.len() - 1)?;
+    let max_new = sampling.max_tokens().min(1 << 16);
+    let msg = |role: &str, content: String| infernix_core::ChatMessage {
+        role: role.into(), content, name: None, tool_calls: None, tool_call_id: None };
+    let mut msgs = Vec::new();
+    if let Some(s) = system { msgs.push(msg("system", s.to_string())); }
+
+    // One turn: render the conversation, resume from the prefix the ring
+    // already holds, stream the reply.
+    let mut turn = |model: &mut infernix_engine::dist::head::DistModel,
+                    msgs: &mut Vec<infernix_core::ChatMessage>, user: String| -> anyhow::Result<()> {
+        msgs.push(msg("user", user.clone()));
+        let text = if chat_tmpl.is_some() {
+            infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], true)
+        } else { user };
+        let ids = tokenizer.encode(&text, true)?;
+        // Conversation part without the generation tail: where hybrid models
+        // snapshot their state so the next turn resumes instead of restarting.
+        let boundary = chat_tmpl.and_then(|_| {
+            let stable = infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], false);
+            tokenizer.encode(&stable, true).ok()
+                .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p)).map(|p| p.len())
+        });
+        let t1 = std::time::Instant::now();
+        let (mut logits, pos0) = model.prefill(&ids, boundary)?;
+        let ttft = t1.elapsed().as_secs_f64();
+        let mut all = ids.clone();
+        let mut dec = tokenizer.stream_decoder();
+        let mut out = String::new();
+        let mut n_gen = 0usize;
+        let t2 = std::time::Instant::now();
+        let remote0 = model.remote_secs;
+        for _ in 0..max_new {
+            let t = sampler.sample(&mut logits, &all) as u32;
+            if eos.contains(&t) { break; }
+            all.push(t);
+            n_gen += 1;
+            let piece = dec.push(t);
+            print!("{piece}");
+            out.push_str(&piece);
+            let _ = std::io::stdout().flush();
+            if interactive.reverse_prompt.iter().any(|r| !r.is_empty() && out.ends_with(r.as_str())) { break; }
+            logits = model.forward(&[t], all.len() - 1)?;
+        }
+        let tail = dec.flush();
+        print!("{tail}");
+        out.push_str(&tail);
+        println!();
+        let dt = t2.elapsed().as_secs_f64();
+        eprintln!("  [dist: prompt {} tokens ({} reused) in {:.2}s, {} tokens in {:.2}s, {:.1} tok/s; waiting on remote stages {:.0}%]",
+                  ids.len(), pos0, ttft, n_gen, dt, n_gen as f64 / dt.max(1e-9),
+                  100.0 * (model.remote_secs - remote0) / (ttft + dt).max(1e-9));
+        msgs.push(msg("assistant", out));
+        Ok(())
+    };
+
+    if let Some(p) = one_shot { turn(&mut model, &mut msgs, p)?; }
+    if !repl { return Ok(()); }
+    eprintln!("[dist] chat: type a message; /clear starts over, /exit quits.");
+    let stdin = std::io::stdin();
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::BufRead::read_line(&mut stdin.lock(), &mut line)? == 0 { break; }
+        let line = format!("{}{}{}", interactive.in_prefix, line.trim_end_matches(['\n', '\r']), interactive.in_suffix);
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/clear" => { msgs.retain(|m| m.role == "system"); eprintln!("[dist] conversation cleared"); continue; }
+            _ => turn(&mut model, &mut msgs, line)?,
+        }
     }
-    println!("{}", dec.flush());
-    let dt = t2.elapsed().as_secs_f64();
-    eprintln!("\n  [dist: prompt {} tokens in {:.2}s, {} tokens in {:.2}s, {:.1} tok/s; waiting on remote stages {:.0}%]",
-              ids.len(), ttft, n_gen, dt, n_gen as f64 / dt.max(1e-9),
-              100.0 * model.remote_secs / (ttft + dt).max(1e-9));
     Ok(())
 }
 
@@ -4571,6 +4671,15 @@ fn bench_gpu(gguf: &infernix_model::GgufReader, n: usize, n_prompt: usize) -> Re
         let pp_warm = (n_prompt / 16).clamp(2, 8).min(n_prompt.saturating_sub(1));
         let prompt: Vec<u32> = (0..n_prompt).map(|i| (i % 256) as u32 + 1).collect();
         let mut samples = Vec::with_capacity(n_prompt);
+        // Batched: the whole prompt is ONE chunk starting at position 0, so the
+        // warm-up skip below dropped its only sample and pp read 0.0 tok/s.
+        // Warm with one untimed pass instead, then time a full second pass
+        // (position 0 again: KV is overwritten, recurrent state reset).
+        let pp_warm = if pp_batched {
+            model.prefill_prompt(&prompt, 0)?;
+            model.sync_gpu()?;
+            0
+        } else { pp_warm };
         let mut i = 0usize;
         while i < n_prompt {
             let end = (i + step).min(n_prompt);

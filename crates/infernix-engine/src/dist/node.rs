@@ -62,7 +62,80 @@ pub fn local_node(node_id: &str, mem_gb: Option<f64>) -> NodeInfo {
         threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         mem_bytes: available_mem_bytes(mem_gb),
         rdma: rdma_devices(),
+        gemv_gbps: measure_gemv_gbps(),
     }
+}
+
+/// Quantized-GEMV throughput of this host in GB/s of Q4_K weights: ~0.1 s,
+/// on the same kernels a stage runs (AVX2/AVX-512/NEON/scalar), over a matrix
+/// larger than the last-level cache so memory bandwidth counts. Cached.
+pub fn measure_gemv_gbps() -> f64 {
+    use std::sync::OnceLock;
+    static G: OnceLock<f64> = OnceLock::new();
+    *G.get_or_init(|| {
+        use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q4_K_BYTES, Q8_K_BYTES};
+        let (cols, rows) = (4096usize, 57344usize); // 132 MB of Q4_K: past any LLC
+        let rb = cols / QK_K * Q4_K_BYTES;
+        let mut w = vec![0u8; rows * rb];
+        for (i, b) in w.iter_mut().enumerate() { *b = (i.wrapping_mul(2654435761) >> 9) as u8; }
+        for blk in w.chunks_mut(Q4_K_BYTES) { blk[0] = 0; blk[1] = 0x14; blk[2] = 0; blk[3] = 0x10; }
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) / 8.0).collect();
+        let mut xq = vec![0u8; cols / QK_K * Q8_K_BYTES];
+        cpu_moe::quantize_row_q8_k(&x, &mut xq);
+        let mut y = vec![0f32; rows];
+        cpu_moe::cpu_gemv(CpuQuantFormat::Q4K, &w, &xq, cols, rows, &mut y);
+        let t = Instant::now();
+        let reps = 3;
+        for _ in 0..reps { cpu_moe::cpu_gemv(CpuQuantFormat::Q4K, &w, &xq, cols, rows, &mut y); }
+        let secs = t.elapsed().as_secs_f64().max(1e-6);
+        (reps * w.len()) as f64 / secs / 1e9
+    })
+}
+
+/// Layers per node in proportion to `speed`, each capped at `cap` (what its
+/// memory holds), the overflow redistributed to nodes with room left; then
+/// contiguous ranges in ring order. Every node with capacity gets at least one
+/// layer while there are layers to give. Falls back to the memory-weighted
+/// split when no speeds are known.
+pub fn partition_by_speed(n_layers: usize, speed: &[f64], cap: &[usize]) -> Vec<(usize, usize)> {
+    let n = speed.len();
+    if n == 0 { return Vec::new(); }
+    let mut share = vec![0usize; n];
+    let mut left = n_layers;
+    let mut open: Vec<usize> = (0..n).filter(|&i| cap[i] > 0).collect();
+    // Water-filling: hand out by speed among nodes with room, clamp, repeat.
+    while left > 0 && !open.is_empty() {
+        let tot: f64 = open.iter().map(|&i| speed[i].max(1e-3)).sum();
+        let mut given = 0usize;
+        let mut exact: Vec<(usize, f64)> = open.iter().map(|&i| (i, speed[i].max(1e-3) / tot * left as f64)).collect();
+        for (i, x) in exact.iter_mut() {
+            let take = (x.floor() as usize).min(cap[*i] - share[*i]);
+            share[*i] += take; given += take; *x -= take as f64;
+        }
+        // Largest remainders take the rounding leftovers.
+        exact.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (i, _) in &exact {
+            if given >= left { break; }
+            if share[*i] < cap[*i] { share[*i] += 1; given += 1; }
+        }
+        if given == 0 { break; }
+        left -= given.min(left);
+        open.retain(|&i| share[i] < cap[i]);
+    }
+    if left > 0 { share[0] += left; } // over capacity: the head takes the rest
+    // At least one layer per node with capacity, taken from the largest share.
+    for i in 0..n {
+        if share[i] == 0 && cap[i] > 0 {
+            if let Some(j) = (0..n).max_by_key(|&j| share[j]).filter(|&j| share[j] > 1) {
+                share[j] -= 1;
+                share[i] += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut lo = 0;
+    for s in share { out.push((lo, lo + s)); lo += s; }
+    out
 }
 
 /// OS name for the node report. A static musl build reports "linux" on a
@@ -159,5 +232,19 @@ mod tests {
         }
         assert_eq!(partition(16, &[6, 2]), vec![(0, 12), (12, 16)]);
         assert_eq!(partition(24, &[16, 4, 4]), vec![(0, 16), (16, 20), (20, 24)]);
+    }
+
+    #[test]
+    fn speed_split_respects_speed_and_capacity() {
+        use super::partition_by_speed;
+        // A fast PC and a 10x slower phone: the phone gets ~1/11 of the layers.
+        assert_eq!(partition_by_speed(24, &[50.0, 5.0], &[24, 24]), vec![(0, 22), (22, 24)]);
+        // The fast node cannot hold more than 10: the rest spills to the slow one.
+        assert_eq!(partition_by_speed(24, &[50.0, 5.0], &[10, 24]), vec![(0, 10), (10, 24)]);
+        // Equal speeds split evenly; contiguity and completeness hold.
+        let p = partition_by_speed(25, &[1.0, 1.0, 1.0], &[25, 25, 25]);
+        assert_eq!(p.first().unwrap().0, 0);
+        assert_eq!(p.last().unwrap().1, 25);
+        for w in p.windows(2) { assert_eq!(w[0].1, w[1].0); }
     }
 }

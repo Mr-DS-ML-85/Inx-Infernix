@@ -55,6 +55,35 @@ static PROF_MOE_UP_NS:   AtomicU64 = AtomicU64::new(0);  // up GEMV (Q4_K)
 static PROF_MOE_SWIG_NS: AtomicU64 = AtomicU64::new(0);  // swiglu + quantize
 static PROF_MOE_DOWN_NS: AtomicU64 = AtomicU64::new(0);  // down GEMV (Q6_K)
 
+/// Does GPU 0 have native `__dp4a` (Pascal cc 6.1 and newer)? The standard
+/// `gemv_q4k_mmvq` module cannot compile for pre-Pascal targets — raw
+/// `__dp4a` has no definition below cc 6.1 and NVRTC 11 builds with C++03,
+/// rejecting the module's `constexpr`. Those GPUs load the simulation
+/// variant `kepler_gemv_q4k_mmvq` instead; modern GPUs are untouched.
+/// Cached: the attribute is stable for the process lifetime.
+fn gpu_has_dp4a() -> bool {
+    static DP4A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DP4A.get_or_init(|| {
+        match infernix_tensor::cuda::device_compute_capability(0) {
+            Some((major, minor)) => (major, minor) >= (6, 1),
+            None => true, // undetectable: keep legacy native-module behavior
+        }
+    })
+}
+
+/// Module backing the mmvq fast-path GEMVs: the original (native dp4a) on
+/// Pascal+, the kepler_[kernel_name].cu simulation variant on Kepler.
+fn mmvq_module_name() -> &'static str {
+    static N: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if gpu_has_dp4a() {
+            "gemv_q4k_mmvq"
+        } else {
+            "kepler_gemv_q4k_mmvq"
+        }
+    })
+}
+
 fn init_debug_flags() {
     if std::env::var("INFERNIX_DEBUG_MITM").is_ok() {
         DEBUG_MITM.store(true, Ordering::Relaxed);
@@ -2883,6 +2912,11 @@ fn ncols_capable(fmt: FfnFormat, cols: usize) -> bool {
     let blk = match fmt {
         FfnFormat::Q4_K | FfnFormat::Q6_K => 256,
         FfnFormat::Q5_0 | FfnFormat::Q8_0 => 32,
+        // Generic block formats: `ncols_gemm_dq8` (dp4a, one launch per column).
+        FfnFormat::Gq(q) => {
+            return infernix_tensor::cuda::gemv_dq8_launch(q, cols).is_some()
+                && cols % q.block_weights() == 0;
+        }
         _ => return false,
     };
     cols % blk == 0
@@ -12652,7 +12686,7 @@ impl LlamaGpuModel {
     fn gpu_gemv_q5_0_mmvq(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                           rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 32 == 0, "mmvq Q5_0 needs cols%%32==0, got {cols}");
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q5_0_mmvq_q8_1_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q5_0_mmvq_q8_1_f32: {e}")))?;
@@ -12677,7 +12711,7 @@ impl LlamaGpuModel {
     fn gpu_gemv_q8_0_mmvq(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                           rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 32 == 0, "mmvq Q8_0 needs cols%%32==0, got {cols}");
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q8_0_mmvq_q8_1_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q8_0_mmvq_q8_1_f32: {e}")))?;
@@ -12702,7 +12736,7 @@ impl LlamaGpuModel {
     fn gpu_gemv_q6k_mmvq(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                          rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 256 == 0, "mmvq Q6_K needs cols%%256==0, got {cols}");
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q6k_mmvq_q8_1_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q6k_mmvq_q8_1_f32: {e}")))?;
@@ -12736,10 +12770,11 @@ impl LlamaGpuModel {
             FfnFormat::Q6_K => ("gemv_q6k_mmvq_ncols_f32", 256, 2u32),
             FfnFormat::Q5_0 => ("gemv_q5_0_mmvq_ncols_f32", 32, 4u32),
             FfnFormat::Q8_0 => ("gemv_q8_0_mmvq_ncols_f32", 32, 4u32),
+            FfnFormat::Gq(q) => return self.ncols_gemm_dq8(weight, output, rows, cols, q, ncols, act_stride_bytes),
             _ => return Ok(false),
         };
         debug_assert!(cols % blocks_div == 0, "{fname}: cols {cols} not %{blocks_div}");
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function(fname)
             .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
@@ -12758,6 +12793,37 @@ impl LlamaGpuModel {
         }.map(|_| true).map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))
     }
 
+    /// [`Self::ncols_gemm`] for the generic block formats (Q4_0, Q4_1, Q5_1,
+    /// Q2_K, Q3_K, Q5_K, IQ*...): the dp4a `gemv_dq8` kernel once per column
+    /// over the same Q8_1 activations. Without it a prompt in any of these
+    /// formats fell back to the token-at-a-time path (Qwen3.5-0.8B Q4_0: 280
+    /// tok/s, which made long tool-call prompts ~25x slower than plain ones).
+    #[allow(clippy::too_many_arguments)]
+    fn ncols_gemm_dq8(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>, rows: usize, cols: usize,
+                      q: infernix_tensor::ggml_quant::QFmt, ncols: usize, act_stride_bytes: u64) -> Result<bool> {
+        let Some((fname, _)) = infernix_tensor::cuda::gemv_dq8_launch(q, cols) else { return Ok(false) };
+        ensure_gemv_dq(&self.ctx)?;
+        let module = self.ctx.get_module("gemv_dq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_dq not loaded".into()))?;
+        let func = module.load_function(&fname)
+            .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
+        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        for c in 0..ncols {
+            let off = c * act_stride_bytes as usize;
+            let xq = buf.slice(off..);
+            let mut y = output.slice_mut(c * rows..(c + 1) * rows);
+            unsafe {
+                self.ctx.stream.launch_builder(&func)
+                    .arg(&mut y).arg(&xq).arg(weight)
+                    .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                    .arg(&0i32)
+                    .launch(cfg)
+            }.map_err(|e| InfernixError::BackendError(format!("{fname} col {c}: {e}")))?;
+        }
+        Ok(true)
+    }
+
     /// Q4_K mmvq FUSED gate+up + SwiGLU — port of llama.cpp `mul_mat_vec_q`
     /// has_fusion=true (mmvq.cu:526-668). Reads the SAME Q8_1 activation buffer
     /// against gate_w and up_w; writes silu(gate·x)*(up·x) per row. Caller MUST
@@ -12773,7 +12839,7 @@ impl LlamaGpuModel {
                                  output: &mut CudaSlice<f32>,
                                  rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 256 == 0);
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let num_blocks = (cols / 256) as i32;
         let buf = unsafe { &*self.q8_1_act_buf.get() };
@@ -12843,7 +12909,7 @@ impl LlamaGpuModel {
                                   output: &mut CudaSlice<f32>,
                                   rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 32 == 0);
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q5_0_mmvq_gate_up_silu_mul_nrows2_f32")
             .map_err(|e| InfernixError::BackendError(
@@ -12883,7 +12949,7 @@ impl LlamaGpuModel {
                                     output: &mut CudaSlice<f32>,
                                     rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 256 == 0);
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q4k_mmvq_n2_gate_up_silu_mul_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_n2_gate_up_silu_mul_f32: {e}")))?;
@@ -12924,7 +12990,7 @@ impl LlamaGpuModel {
                              rows: usize, cols: usize,
                              act_stride_bytes: u64) -> Result<()> {
         debug_assert!(cols % 256 == 0);
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q4k_mmvq_n2_q8_1_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_n2_q8_1_f32: {e}")))?;
@@ -13051,7 +13117,7 @@ impl LlamaGpuModel {
     fn gpu_gemv_q4k_mmvq(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                          rows: usize, cols: usize) -> Result<()> {
         debug_assert!(cols % 256 == 0, "mmvq Q4_K needs cols%%256==0, got {cols}");
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         // P3.1: opt-in nwarps=4 path. Ada has plenty of SMs that can host
         // 128-thread blocks; the extra warps hide dp4a latency vs nwarps=2.
@@ -13136,7 +13202,7 @@ impl LlamaGpuModel {
             _ => return Ok(false),
         };
         self.gpu_quantize_q8_1(input, cols)?;
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function(kernel)
             .map_err(|e| InfernixError::BackendError(format!("{kernel}: {e}")))?;
@@ -14359,7 +14425,7 @@ impl LlamaGpuModel {
                                 &mut (*mo).ids, &mut (*mo).w, n_expert, n_used, m)?;
 
         let np = m * n_used;
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| be("moe", "gemv_q4k_mmvq not loaded".into()))?;
         let lf = |n: &str| module.load_function(n).map_err(|e| be(n, e.to_string()));
         let one = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
@@ -14578,7 +14644,7 @@ impl LlamaGpuModel {
         let (gs, us, ds) = (cache.g_stride as u64, cache.u_stride as u64, cache.d_stride as u64);
         let c = cache as *mut GpuExpertCache;
         let v = unsafe { (*c).vx.as_mut().ok_or_else(|| be("verify moe", "scratch not allocated".into()))? };
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| be("verify moe", "gemv_q4k_mmvq not loaded".into()))?;
         let qmod = self.ctx.get_module("quantize_q8_1")
             .ok_or_else(|| be("verify moe", "quantize_q8_1 not loaded".into()))?;
@@ -14636,7 +14702,7 @@ impl LlamaGpuModel {
                                  n_ff: usize, cols: usize, hidden_dim: usize, down_fmt: FfnFormat,
                                  n_used: usize, w: &CudaSlice<f32>,
                                  hidden: &mut CudaSlice<f32>) -> Result<()> {
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let qmod = self.ctx.get_module("quantize_q8_1")
             .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
@@ -14859,7 +14925,7 @@ impl LlamaGpuModel {
                 self.gpu_quantize_q8_1_row_at(gate_sc, inter, col, col)?;
             }
             self.gpu_gemv_q4k_mmvq_id_ncols_w(&dview, eout, group_slots, slot_idx, c, g_act_stride)?;
-            if self.ctx.get_module("gemv_q4k_mmvq").is_some() {
+            if self.ctx.get_module(mmvq_module_name()).is_some() {
                 // Full-length dst: memcpy_dtoh_* requires dst.len() >= src.len().
                 let mut probe = vec![0f32; up_sc.len()];
                 self.ctx.memcpy_dtoh_f32(&up_sc, &mut probe)
@@ -15101,7 +15167,7 @@ impl LlamaGpuModel {
         use cudarc::driver::DevicePtr;
         let be = |n: &'static str| move |e: cudarc::driver::DriverError|
             InfernixError::BackendError(format!("{n}: {e}"));
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let lf = |n: &str| module.load_function(n).map_err(|e| InfernixError::BackendError(format!("{n}: {e}")));
         let (cols, n_ff, hd) = (gate.cols, gate.rows, down.rows);
@@ -15649,7 +15715,7 @@ impl LlamaGpuModel {
                            ids: &CudaSlice<i32>, k_idx: usize) -> Result<()> {
         debug_assert!(matches!(wv.fmt, FfnFormat::Q4_K));
         debug_assert!(wv.cols % 256 == 0);
-        let module = self.ctx.get_module("gemv_q4k_mmvq")
+        let module = self.ctx.get_module(mmvq_module_name())
             .ok_or_else(|| InfernixError::BackendError("gemv_q4k_mmvq not loaded".into()))?;
         let func = module.load_function("gemv_q4k_mmvq_id_q8_1_f32")
             .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq_id_q8_1_f32: {e}")))?;

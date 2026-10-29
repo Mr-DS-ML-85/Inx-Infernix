@@ -29,6 +29,9 @@ pub struct DistModel {
     /// reconnects (its KV cache is gone) the ring re-prefills from these.
     history: Vec<u32>,
     token: String,
+    /// Head's own recurrent snapshot and the position it (and every stage's) holds.
+    snap: Option<Vec<(Vec<f32>, Vec<f32>)>>,
+    snap_pos: Option<usize>,
 }
 
 fn be(s: String) -> InfernixError { InfernixError::BackendError(s) }
@@ -59,15 +62,27 @@ impl DistModel {
 
         let mut mem = vec![head.mem_bytes];
         mem.extend(links.iter().map(|(_, n, _)| n.mem_bytes));
-        let parts = super::node::partition(n_layers, &mem);
+        let mut speed = vec![head.gemv_gbps];
+        speed.extend(links.iter().map(|(_, n, _)| n.gemv_gbps));
+        // Layers by measured speed, each node capped at what its memory holds
+        // (avg layer bytes from the file; 15% kept for KV and activations).
+        // Workers that report no speed (older builds) fall back to memory.
+        let layer_bytes = (file_size / n_layers.max(1) as u64).max(1);
+        let cap: Vec<usize> = mem.iter().map(|&m| ((m as f64 * 0.85) / layer_bytes as f64) as usize).collect();
+        let by_speed = speed.iter().all(|&s| s > 0.0) && std::env::var("INX_DIST_SPLIT").as_deref() != Ok("memory");
+        let parts = if by_speed { super::node::partition_by_speed(n_layers, &speed, &cap) }
+                    else { super::node::partition(n_layers, &mem) };
         let (h_lo, h_hi) = parts[0];
-        eprintln!("[dist] {n_layers} layers over {} node(s), memory-weighted ring:", parts.len());
-        eprintln!("[dist]   head ({}, {:.1} GB): layers {h_lo}..{h_hi}", head.node_id, head.mem_bytes as f64 / 1e9);
+        eprintln!("[dist] {n_layers} layers over {} node(s), {} ring:", parts.len(),
+                  if by_speed { "speed-weighted (memory-capped)" } else { "memory-weighted" });
+        eprintln!("[dist]   head ({}, {:.1} GB, {:.1} GB/s): layers {h_lo}..{h_hi}", head.node_id,
+                  head.mem_bytes as f64 / 1e9, head.gemv_gbps);
 
         let name = model_path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let mut stages = Vec::new();
         for ((addr, node, mut link), &(lo, hi)) in links.into_iter().zip(parts[1..].iter()) {
-            eprintln!("[dist]   {addr} ({} {}, {:.1} GB): layers {lo}..{hi}", node.node_id, node.os, node.mem_bytes as f64 / 1e9);
+            eprintln!("[dist]   {addr} ({} {}, {:.1} GB, {:.1} GB/s): layers {lo}..{hi}", node.node_id, node.os,
+                      node.mem_bytes as f64 / 1e9, node.gemv_gbps);
             let load = LoadShard { model: name.clone(), file_size, n_tensors: gguf.tensors.len(), lo, hi };
             proto::send_json(&mut link, Kind::Load, &load)?;
             stages.push(RemoteStage { addr, node, lo, hi, link, load });
@@ -82,7 +97,8 @@ impl DistModel {
                                       msg.get("error").and_then(|e| e.as_str()).unwrap_or("?"))));
             }
         }
-        Ok(DistModel { local, stages, n_layers, remote_secs: 0.0, history: Vec::new(), token: token.to_string() })
+        Ok(DistModel { local, stages, n_layers, remote_secs: 0.0, history: Vec::new(), token: token.to_string(),
+                        snap: None, snap_pos: None })
     }
 
     /// Logits for the last of `ids`, which occupy positions `pos0..`. A stage
@@ -97,12 +113,62 @@ impl DistModel {
             Err((Some(i), e)) => {
                 eprintln!("[dist] stage {} lost ({e}); reconnecting", self.stages[i].addr);
                 self.reconnect(i)?;
+                self.snap_pos = None; // the new session holds no snapshot
                 let all = self.history.clone();
                 self.forward_once(&all, 0).map_err(|(_, e)| e)
             }
             Err((None, e)) => Err(e),
         }
     }
+
+    /// Tokens the ring has processed, in position order.
+    pub fn history(&self) -> &[u32] { &self.history }
+
+    /// Save (`restore == false`) or restore every stage's recurrent state.
+    fn snapshot_all(&mut self, op: &str) -> Result<()> {
+        if !self.is_recurrent() { return Ok(()); }
+        if op == "save" { self.snap = Some(self.local.state_snapshot()); }
+        else if let Some(s) = self.snap.as_ref() { let s = s.clone(); self.local.state_restore(&s); }
+        for st in self.stages.iter_mut() {
+            proto::send_json(&mut st.link, Kind::Snapshot, &serde_json::json!({"op": op}))?;
+            let (k, b) = st.link.recv()?;
+            if k != Kind::Ok {
+                let v: serde_json::Value = proto::parse_json(&b).unwrap_or_default();
+                return Err(be(format!("{}: snapshot {op}: {}", st.addr, v.get("error").and_then(|e| e.as_str()).unwrap_or("?"))));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a whole prompt, reusing what the ring already holds, and return the
+    /// last row's logits plus how many tokens were reused. `boundary` is where
+    /// the conversation ends and the generation tail starts (tokens): the
+    /// recurrent state is snapshotted there, because the next turn re-renders
+    /// that tail as history and only the conversation part is reusable.
+    /// Attention-only rings just cut their KV at the common prefix.
+    pub fn prefill(&mut self, ids: &[u32], boundary: Option<usize>) -> Result<(Vec<f32>, usize)> {
+        let common = self.history.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        let mut pos0 = common;
+        if self.is_recurrent() && common < self.history.len() {
+            pos0 = 0;
+            if let Some(p) = self.snap_pos.filter(|&p| p <= common) {
+                if self.snapshot_all("restore").is_ok() { pos0 = p; }
+            }
+        }
+        let b = boundary.filter(|&b| b > pos0 && b < ids.len() && self.is_recurrent());
+        if let Some(b) = b {
+            self.forward(&ids[pos0..b], pos0)?;
+            self.snapshot_all("save")?;
+            self.snap_pos = Some(b);
+            Ok((self.forward(&ids[b..], b)?, pos0))
+        } else {
+            Ok((self.forward(&ids[pos0..], pos0)?, pos0))
+        }
+    }
+
+    /// Recurrent layers anywhere in the ring (Qwen3.5 / 3.8): a resumed prompt
+    /// must extend the history exactly, the state cannot rewind.
+    pub fn is_recurrent(&self) -> bool { self.local.is_recurrent() }
 
     fn reconnect(&mut self, i: usize) -> Result<()> {
         let s = &mut self.stages[i];

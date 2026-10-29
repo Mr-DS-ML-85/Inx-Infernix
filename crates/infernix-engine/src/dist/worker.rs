@@ -23,8 +23,9 @@ pub fn serve(cfg: WorkerConfig) -> Result<()> {
     let listener = TcpListener::bind(&cfg.listen)
         .map_err(|e| InfernixError::BackendError(format!("worker bind {}: {e}", cfg.listen)))?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(super::node::WORKER_PORT);
-    eprintln!("[worker] {} ({} {} / {} threads / {:.1} GB offered{}) listening on {}",
+    eprintln!("[worker] {} ({} {} / {} threads / {:.1} GB offered / {:.1} GB/s Q4_K / {} kernels{}) listening on {}",
               cfg.node.node_id, cfg.node.os, cfg.node.arch, cfg.node.threads, cfg.node.mem_bytes as f64 / 1e9,
+              cfg.node.gemv_gbps, crate::cpu_moe::cpu_kernels_label(),
               if cfg.node.rdma.is_empty() { String::new() } else { format!(" / RDMA devices: {}", cfg.node.rdma.join(",")) },
               cfg.listen);
     if !cfg.node.rdma.is_empty() {
@@ -78,6 +79,8 @@ fn session(cfg: &WorkerConfig, link: &mut TcpLink) -> Result<()> {
     proto::send_json(link, Kind::Hello, &serde_json::json!({"version": proto::VERSION, "node": cfg.node}))?;
 
     let mut stage: Option<LlamaModel> = None;
+    // Recurrent state saved at a prompt boundary (`Snapshot` save/restore).
+    let mut snap: Option<Vec<(Vec<f32>, Vec<f32>)>> = None;
     let mut experts: Option<super::experts::ExpertStore> = None;
     loop {
         let (k, b) = match link.recv() { Ok(x) => x, Err(_) => return Ok(()) };
@@ -155,6 +158,18 @@ fn session(cfg: &WorkerConfig, link: &mut TcpLink) -> Result<()> {
                 match r {
                     Ok(out) => link.send(Kind::Hidden, &proto::f32_bytes(&out))?,
                     Err(e) => proto::send_json(link, Kind::Err, &serde_json::json!({"error": e.to_string()}))?,
+                }
+            }
+            Kind::Snapshot => {
+                let v: serde_json::Value = proto::parse_json(&b)?;
+                let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("");
+                match (op, stage.as_mut()) {
+                    ("save", Some(m)) => { snap = Some(m.state_snapshot()); proto::send_json(link, Kind::Ok, &serde_json::json!({}))?; }
+                    ("restore", Some(m)) => match snap.as_ref() {
+                        Some(sv) => { m.state_restore(sv); proto::send_json(link, Kind::Ok, &serde_json::json!({}))?; }
+                        None => proto::send_json(link, Kind::Err, &serde_json::json!({"error": "no snapshot"}))?,
+                    },
+                    _ => proto::send_json(link, Kind::Err, &serde_json::json!({"error": "bad snapshot request"}))?,
                 }
             }
             other => {
