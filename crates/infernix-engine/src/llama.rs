@@ -19,9 +19,11 @@ use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
 enum Mat {
     F32(Vec<f32>),
     Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: WBytes },
-    /// Q8_0 blocks (`cpu_q8`): every format and width the Q4_K / Q6_K
-    /// kernels cannot take, requantized at load.
+    /// Q8_0 blocks (`cpu_q8`): every format and width the native kernels
+    /// cannot take, requantized at load.
     Q8 { rows: usize, cols: usize, data: WBytes },
+    /// Q4_0 / Q4_1 / Q5_0 / Q5_1 as stored (`cpu_kq` 32-block kernels).
+    B32 { q: infernix_tensor::ggml_quant::QFmt, rows: usize, cols: usize, data: WBytes },
 }
 
 /// Weight bytes: a range of the GGUF mapping when the tensor is used in its
@@ -127,6 +129,10 @@ impl Mat {
                 debug_assert!(*cols == k && *rows == n);
                 CpuStorage::from_vec(crate::cpu_q8::matmul(data, a, m, k, n))
             }
+            Mat::B32 { q, rows, cols, data } => {
+                debug_assert!(*cols == k && *rows == n);
+                CpuStorage::from_vec(crate::cpu_q8::matmul_b32(*q, data, a, m, k, n))
+            }
             Mat::F32(w) => ops::matmul_transb(a, w, m, k, n),
             Mat::Q { fmt, rows, cols, data } => {
                 debug_assert!(*cols == k && *rows == n);
@@ -148,7 +154,7 @@ impl Mat {
     }
 
     fn bytes(&self) -> usize {
-        match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } | Mat::Q8 { data, .. } => data.len() }
+        match self { Mat::F32(w) => w.len() * 4, Mat::Q { data, .. } | Mat::Q8 { data, .. } | Mat::B32 { data, .. } => data.len() }
     }
 
     fn is_empty(&self) -> bool { self.bytes() == 0 }
@@ -159,6 +165,10 @@ impl Mat {
         match self {
             Mat::F32(w) => w.get(r * width..(r + 1) * width).map(|x| x.to_vec()),
             Mat::Q8 { rows, cols, data } => (r < *rows).then(|| crate::cpu_q8::decode_row(data, *cols, r)),
+            Mat::B32 { q, rows, cols, data } => (r < *rows).then(|| {
+                let rb = q.row_bytes(*cols);
+                infernix_tensor::ggml_quant::decode(*q, &data[r * rb..(r + 1) * rb], *cols)
+            }),
             Mat::Q { fmt, rows, cols, data } => {
                 if r >= *rows { return None; }
                 use infernix_tensor::ggml_quant::QFmt;
@@ -205,6 +215,17 @@ fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
                     if let Some(fmt @ (CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)) = crate::dist::experts::cpu_fmt(info.dtype) {
                         let data = WBytes::tensor(gguf, name)?;
                         return Ok(Mat::Q { fmt, rows, cols, data });
+                    }
+                }
+                // Native kernels for the remaining common formats, as stored.
+                if let Some(q) = infernix_tensor::ggml_quant::QFmt::from_dtype(info.dtype) {
+                    if crate::cpu_kq::supported_k(q) && cols % QK_K == 0 {
+                        let data = WBytes::tensor(gguf, name)?;
+                        return Ok(Mat::Q { fmt: CpuQuantFormat::Gq(q), rows, cols, data });
+                    }
+                    if crate::cpu_kq::supported_32(q) && cols % 32 == 0 {
+                        let data = WBytes::tensor(gguf, name)?;
+                        return Ok(Mat::B32 { q, rows, cols, data });
                     }
                 }
                 // Everything else that is quantized or half precision: Q8_0.
@@ -404,7 +425,7 @@ impl LlamaModel {
                 Some(n) => load_mat(gguf, &n, quant)?,
                 // Tied head: reuse the table when a fast kernel takes its
                 // format, else load it as a matrix (Q8_0 for Q5_0, Q4_0...).
-                None if with_embed && matches!(embed_tokens, Mat::Q8 { .. }
+                None if with_embed && matches!(embed_tokens, Mat::Q8 { .. } | Mat::B32 { .. }
                     | Mat::Q { fmt: CpuQuantFormat::Q4K | CpuQuantFormat::Q6K, .. }) => embed_tokens.clone(),
                 None => load_mat(gguf, &embed_name, quant)?,
             }

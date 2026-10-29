@@ -33,14 +33,47 @@ pub fn tier() -> u8 {
     *T.get_or_init(|| {
         let req = std::env::var("INX_CPU_ISA").unwrap_or_default().to_ascii_lowercase();
         if req == "scalar" { return 0; }
-        // HWCAP first; some vendor kernels leave asimddp out of the auxiliary
-        // vector but list it in /proc/cpuinfo.
-        let dot = std::arch::is_aarch64_feature_detected!("dotprod")
-            || std::fs::read_to_string("/proc/cpuinfo").map(|c| c.lines()
-                .any(|l| l.starts_with("Features") && l.split_whitespace().any(|f| f == "asimddp")))
-                .unwrap_or(false);
+        // HWCAP when the kernel reports it; otherwise ask the hardware itself.
+        let dot = std::arch::is_aarch64_feature_detected!("dotprod") || probe_sdot();
         if dot && req != "neon" { 2 } else { 1 }
     })
+}
+
+static SIGILL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SIGILL during the probe: note it and step over the 4-byte instruction.
+extern "C" fn on_sigill(_sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    SIGILL_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: the kernel passes a valid ucontext_t for an SA_SIGINFO handler.
+    unsafe { (*(uc as *mut libc::ucontext_t)).uc_mcontext.pc += 4; }
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn exec_sdot() -> i32 {
+    vaddvq_s32(sdot(vdupq_n_s32(0), vdupq_n_s8(2), vdupq_n_s8(3)))
+}
+
+/// Unified dot-product detection that does not trust the OS: execute one
+/// `sdot` under a temporary SIGILL handler. A core without the instruction
+/// traps, the handler skips it and records "no". Works on every ARM core and
+/// vendor kernel — including those that leave `asimddp` out of HWCAP and
+/// `/proc/cpuinfo` (older MediaTek / Exynos builds) — with no per-chip table
+/// and no child process.
+pub fn probe_sdot() -> bool {
+    use std::sync::atomic::Ordering;
+    // SAFETY: plain sigaction install/restore around one instruction.
+    unsafe {
+        let mut new: libc::sigaction = std::mem::zeroed();
+        new.sa_sigaction = on_sigill as usize;
+        new.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut new.sa_mask);
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGILL, &new, &mut old) != 0 { return false; }
+        SIGILL_SEEN.store(false, Ordering::SeqCst);
+        std::hint::black_box(exec_sdot());
+        libc::sigaction(libc::SIGILL, &old, std::ptr::null_mut());
+        !SIGILL_SEEN.load(Ordering::SeqCst)
+    }
 }
 
 /// Whether the `sdot` kernels are in use.
@@ -235,4 +268,57 @@ pub unsafe fn q6k_dot_mr(n: usize, vx: &[u8], ys: &[&[u8]], out: &mut [f32]) {
 /// `out[r] = <Q8_0 row, per-32 activation row r>` on the best tier.
 pub unsafe fn q8_0_dot_mr(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     if has_dotprod() { q8_0_dot_mr_dot(nb, w, ys, out) } else { q8_0_dot_mr_base(nb, w, ys, out) }
+}
+
+
+// ── Integer cores of the native K-quant / 32-block kernels (`cpu_kq`) ──
+// Codes `u` are unsigned and <= 31, so they are valid int8 lanes for `sdot`.
+
+macro_rules! neon_isums {
+    ($feat:literal, $dot:ident, $k:ident, $b32:ident) => {
+#[target_feature(enable = $feat)]
+unsafe fn $k(u: &[u8; 256], y: &[u8], s: &[i32; 16]) -> i32 {
+    let mut t = 0i32;
+    for sub in 0..16 {
+        let a = vld1q_s8(u.as_ptr().add(16 * sub) as *const i8);
+        let b = vld1q_s8(y.as_ptr().add(16 * sub) as *const i8);
+        t += s[sub] * vaddvq_s32($dot(vdupq_n_s32(0), a, b));
+    }
+    t
+}
+
+#[target_feature(enable = $feat)]
+unsafe fn $b32(u: &[u8; 32], a: &[u8]) -> (i32, i32) {
+    let (u0, u1) = (vld1q_s8(u.as_ptr() as *const i8), vld1q_s8(u.as_ptr().add(16) as *const i8));
+    let (a0, a1) = (vld1q_s8(a.as_ptr() as *const i8), vld1q_s8(a.as_ptr().add(16) as *const i8));
+    let ones = vdupq_n_s8(1);
+    let ua = $dot($dot(vdupq_n_s32(0), u0, a0), u1, a1);
+    let sa = $dot($dot(vdupq_n_s32(0), ones, a0), ones, a1);
+    (vaddvq_s32(ua), vaddvq_s32(sa))
+}
+    };
+}
+neon_isums!("neon,dotprod", sdot, scaled_isum_k_dot, isum32_dot);
+neon_isums!("neon", sdot_base, scaled_isum_k_base, isum32_base);
+
+/// `sum_sub s[sub] * sum(u*y)` over a 256-weight block, on the best tier.
+pub unsafe fn scaled_isum_k(u: &[u8; 256], y: &[u8], s: &[i32; 16]) -> i32 {
+    if has_dotprod() { scaled_isum_k_dot(u, y, s) } else { scaled_isum_k_base(u, y, s) }
+}
+
+/// (`sum u*a`, `sum a`) over 32 weights, on the best tier.
+pub unsafe fn isum32(u: &[u8; 32], a: &[u8]) -> (i32, i32) {
+    if has_dotprod() { isum32_dot(u, a) } else { isum32_base(u, a) }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    /// Where the OS reports the dot product correctly (qemu does, for any
+    /// -cpu model), the SIGILL probe must give the same answer.
+    #[test]
+    fn sdot_probe_agrees_with_hwcap() {
+        assert_eq!(super::probe_sdot(), std::arch::is_aarch64_feature_detected!("dotprod"));
+        // The handler is restored: a second probe behaves the same.
+        assert_eq!(super::probe_sdot(), std::arch::is_aarch64_feature_detected!("dotprod"));
+    }
 }
