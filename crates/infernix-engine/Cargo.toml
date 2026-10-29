@@ -8,6 +8,7 @@ default = []
 cuda = ["infernix-tensor/cuda", "dep:cudarc"]
 
 [dependencies]
+libc = "0.2"
 infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
 infernix-model = { path = "../infernix-model" }

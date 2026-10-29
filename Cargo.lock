@@ -1362,6 +1362,7 @@ dependencies = [
  "infernix-core",
  "infernix-model",
  "infernix-tensor",
+ "libc",
  "memmap2",
  "rand 0.8.6",
  "rayon",

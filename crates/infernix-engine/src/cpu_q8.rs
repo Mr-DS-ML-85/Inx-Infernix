@@ -13,8 +13,10 @@ use rayon::prelude::*;
 
 /// Bytes of one Q8_0 weight block (f16 d + 32 i8), GGML layout.
 pub const W_BLOCK: usize = 34;
-/// Bytes of one activation block (f32 d + 32 i8).
-pub const A_BLOCK: usize = 36;
+/// Bytes of one activation block: f32 d, 32 i8, i32 sum of the 32 codes (the
+/// min / offset term of the Q4_0 / Q4_1 / Q5_* kernels, computed once per
+/// activation instead of once per weight row).
+pub const A_BLOCK: usize = 40;
 /// Most activation rows one multi-row kernel call takes.
 const MR: usize = 8;
 
@@ -38,7 +40,13 @@ pub fn quantize_act(x: &[f32], out: &mut [u8]) {
         let d = amax / 127.0;
         let id = if d > 0.0 { 1.0 / d } else { 0.0 };
         o[..4].copy_from_slice(&d.to_le_bytes());
-        for (q, v) in o[4..].iter_mut().zip(b) { *q = (v * id).round().clamp(-127.0, 127.0) as i8 as u8; }
+        let mut sum = 0i32;
+        for (q, v) in o[4..36].iter_mut().zip(b) {
+            let c = (v * id).round().clamp(-127.0, 127.0) as i8;
+            *q = c as u8;
+            sum += c as i32;
+        }
+        o[36..40].copy_from_slice(&sum.to_le_bytes());
     }
 }
 
@@ -143,6 +151,34 @@ pub fn gemm(data: &[u8], act: &[u8], m: usize, cols: usize, rows: usize, y: &mut
             }
         }
     });
+}
+
+/// `a [m x cols] @ Wᵀ` for a native 32-block matrix (Q4_0 / Q4_1 / Q5_0 /
+/// Q5_1, `cpu_kq`): same activations and row-parallel shape as Q8_0.
+pub fn matmul_b32(q: infernix_tensor::ggml_quant::QFmt, data: &[u8], a: &[f32], m: usize, cols: usize, rows: usize) -> Vec<f32> {
+    let nb = cols / 32;
+    let (rb, ab) = (q.row_bytes(cols), nb * A_BLOCK);
+    let mut act = vec![0u8; m * ab];
+    act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+    let xs: Vec<&[u8]> = (0..m).map(|t| &act[t * ab..(t + 1) * ab]).collect();
+    let mut y = vec![0f32; m * rows];
+    let chunk = rows.div_ceil(rayon::current_num_threads().max(1) * 4).max(16);
+    let yp = y.as_mut_ptr() as usize;
+    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+        let mut tmp = [0f32; MR];
+        for r in ci * chunk..((ci + 1) * chunk).min(rows) {
+            let w = &data[r * rb..(r + 1) * rb];
+            for g in (0..m).step_by(MR) {
+                let ge = (g + MR).min(m);
+                crate::cpu_kq::dot_32_mr(q, nb, w, &xs[g..ge], &mut tmp[..ge - g]);
+                for t in g..ge {
+                    // SAFETY: each (t, r) is written by exactly one task.
+                    unsafe { *(yp as *mut f32).add(t * rows + r) = tmp[t - g]; }
+                }
+            }
+        }
+    });
+    y
 }
 
 /// `a [m x cols] @ Wᵀ` for a Q8_0 matrix.

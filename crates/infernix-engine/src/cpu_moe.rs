@@ -614,6 +614,8 @@ pub fn cpu_isa_detected() -> CpuIsa {
 pub fn cpu_kernels_label() -> String {
     #[cfg(target_arch = "aarch64")]
     { return match crate::cpu_neon::tier() { 2 => "NEON+dotprod".into(), 1 => "NEON (no dotprod)".into(), _ => "scalar".into() }; }
+    #[cfg(target_arch = "arm")]
+    { return "scalar (32-bit ARM build: on a 64-bit phone use the arm64 binary)".into(); }
     #[allow(unreachable_code)]
     format!("{:?}", cpu_isa())
 }
@@ -1010,6 +1012,15 @@ q6k_dot_512_mr!(vec_dot_q6_k_q8_k_avx512_mr, "avx512f,avx512bw,avx512vl", dp_bw)
 /// SIMD multi-row kernels for Q4_K / Q6_K on AVX-512; otherwise one
 /// [`dot_product`] per row (the weight row is then still hot in L1).
 pub fn dot_product_mr(fmt: CpuQuantFormat, n: usize, weights: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    // Native K-quant kernels (Q2_K / Q3_K / Q5_K): unpack once for all rows.
+    if let CpuQuantFormat::Gq(q) = fmt {
+        if crate::cpu_kq::supported_k(q) {
+            for (g, o) in ys.chunks(crate::cpu_kq::MR).zip(out.chunks_mut(crate::cpu_kq::MR)) {
+                crate::cpu_kq::dot_k_mr(q, n, weights, g, o);
+            }
+            return;
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if crate::cpu_neon::tier() >= 1 {
@@ -1157,6 +1168,11 @@ pub fn dot_product(fmt: CpuQuantFormat, n: usize, weights: &[u8], x_q8k: &[u8]) 
                 }
             }
             vec_dot_q6_k_q8_k_scalar(n, weights, x_q8k)
+        }
+        CpuQuantFormat::Gq(q) if crate::cpu_kq::supported_k(q) => {
+            let mut o = [0f32; 1];
+            crate::cpu_kq::dot_k_mr(q, n, weights, &[x_q8k], &mut o);
+            o[0]
         }
         CpuQuantFormat::Gq(q) => vec_dot_gq_q8_k(q, n, weights, x_q8k),
     }

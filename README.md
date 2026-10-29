@@ -84,7 +84,7 @@ useful.
 
 ## 📦 Install
 
-Prebuilt binaries for **v0.2.0** are on the
+Prebuilt binaries for **v0.2.1** are on the
 [releases page](https://git.furylogic.com/Mr-DS-ML-85/Infernix/releases) (with `SHA256SUMS`):
 
 | Binary | Runs on | Backend |
@@ -292,10 +292,11 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
   DeltaNet state at the conversation boundary, so a follow-up turn only prefills the new
   message (serve reports it in `cached_tokens`).
 - Weights stay quantized and are used straight from the memory-mapped GGUF (no second
-  copy in RAM). Q4_K / Q6_K run their own SIMD kernels; Q8_0 runs as stored; other formats
-  and widths (Q5_0, Q4_0, Q5_K, Q3_K, Q2_K, F16, Qwen2.5's 896-wide rows...) are converted
-  to Q8_0 at load — correct, but larger in RAM than the file (native kernels for them are
-  in progress). Attention and the DeltaNet recurrence run on all cores.
+  copy in RAM). Native SIMD kernels for Q4_K, Q6_K, Q8_0, Q2_K, Q3_K, Q5_K, Q4_0, Q4_1,
+  Q5_0 and Q5_1, all used as stored; only the rest (IQ*, F16 / BF16, odd widths) are
+  converted to Q8_0 at load. Attention and the DeltaNet recurrence run on all cores.
+  Qwen3.5-0.8B generation (tok/s): Q4_0 53.0, Q5_0 53.0, Q3_K_M 50.0, Q5_K_M 49.5,
+  Q8_0 47.2.
 
 `inx bench -ngl 0 -p 256 -n 64`, Ryzen 7 7700 (AVX-512 VNNI, DDR5):
 
@@ -316,8 +317,11 @@ Termux): [docs/BUILDING.md](docs/BUILDING.md).
 Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) in two tiers: `sdot` on cores with the
 dot-product extension (Cortex-A55/A75/A76+, Apple M, Graviton 2+), and baseline NEON
 (`smull` + `sadalp`) on older ARMv8.0 cores (Cortex-A53/A57/A72/A73, e.g. Snapdragon
-680). Both are verified against the scalar reference under `qemu-aarch64` with
-Cortex-A53 and newer CPU models; `inx bench` prints which tier is in use. ARM Linux takes
+680). The tier comes from the hardware itself, not a chip table: unless the OS reports
+the dot product, one `sdot` is executed under a temporary SIGILL handler, so vendor
+kernels that hide the feature (e.g. Helio G80 phones) still get it. Both tiers are
+verified against the scalar reference under `qemu-aarch64` on Cortex-A53, A55, A76 and
+newer models; `inx bench` prints which tier is in use. ARM Linux takes
 a plain static binary, Android a static PIE with 64-byte TLS; both recipes and a Termux
 troubleshooting table are in [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -513,7 +517,9 @@ MoE experts run in any of these formats without requantization to Q4_K:
 
 Prompts in every one of these formats take the batched prefill path (`gemv_dq8` per
 column for chunks of up to 8, the f16 tensor-core GEMM above that). The dense CPU
-backend (`-ngl 0`, workers) runs Q4_K / Q6_K / Q8_0 natively and converts the rest to
+backend (`-ngl 0`, workers) runs Q4_K / Q6_K / Q8_0 / Q2_K / Q3_K / Q5_K / Q4_0 / Q4_1 /
+Q5_0 / Q5_1 natively (unpack once per block, int8 dot, up to 8 token rows per weight
+read; host MoE experts in the K-quants use the same kernels) and converts the rest to
 Q8_0 at load.
 
 OLMoE experts re-encoded (PPL / decode tok/s): Q4_K 28.95 / 251, IQ4_NL 29.07 /
@@ -656,7 +662,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] **P2.3 N-gram speculative decode** — context lookup (`ngram-simple`) fused with MTP, exact under sampling
 - [x] **Batched CPU GEMM** — Q4_K / Q6_K / Q8_0 multi-row kernels (prefill, verify, `--pof`)
 - [x] **P2.4 Batched prefill** — tensor-core GEMM + FA2 attention; every GGUF format (`bench` pp fixed)
-- [ ] Native CPU kernels for Q2_K / Q3_K / Q5_K / Q4_0 (today converted to Q8_0)
+- [x] Native CPU kernels for Q2_K / Q3_K / Q5_K / Q4_0 / Q4_1 / Q5_0 / Q5_1 (x86 AVX2, ARM NEON)
 - [x] **VRAM hot-expert cache** (`INX_GPUEXPERT=1`) — top-k routed experts in VRAM, LRU slots; Ornith-1.5-35B decode **33.5 → 60.3 tok/s** (1.8×, arch-agnostic)
 
 ### Phase 3 — KV + attention (IN PROGRESS)
@@ -685,7 +691,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] CPU backend for run / serve / bench; NEON kernels for AArch64 (sdot + baseline tiers)
 - [x] Distributed `serve` / `bench` / REPL on the ring, speed-weighted split, hybrid prefix snapshots, link timeouts
 - [x] Release binaries: Linux x64 (CUDA / CPU), Linux arm64 / armv7, Android arm64 / armv7
-- [ ] Expert parallelism re-validated in the REPL and `serve` with a MoE model
+- [x] Expert parallelism re-validated in the REPL and `serve` (Ornith-35B + a worker holding 1/5 of the experts)
 - [ ] GPU-streamed prefill for `--pof` host layers (time to first token)
 - [ ] i8mm (`smmla`) prefill kernels on ARM; measured numbers from phones / Pi / homelab
 - [ ] GPU pipeline stages, RDMA verbs transport
