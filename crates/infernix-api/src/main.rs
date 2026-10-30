@@ -170,6 +170,11 @@ struct TemplateArgs {
 /// in the task list).
 #[derive(Args, Clone, Debug)]
 struct ModelLoadArgs {
+    /// CPU worker threads (0 = one per core). Shared by run, serve and bench.
+    /// [llama.cpp -t/--threads]
+    #[arg(short = 't', long = "threads", default_value_t = 0)]
+    threads: usize,
+
     // ── Context + GPU placement ─────────────────────────────────────────
     /// Context length (0 = use model default). [llama.cpp -c/--ctx-size, vLLM --max-model-len]
     #[arg(short = 'c', long = "ctx-size", visible_aliases = ["max-model-len"], default_value_t = 0)]
@@ -326,10 +331,6 @@ struct ModelLoadArgs {
 /// Generation-time runtime knobs (llama.cpp `main` + `llama-cli`).
 #[derive(Args, Clone, Debug, Default)]
 struct RuntimeArgs {
-    /// CPU thread count for ops not on GPU. [llama.cpp -t/--threads]
-    #[arg(short = 't', long = "threads", default_value_t = 0)]
-    threads: usize,
-
     /// Don't stop generation on EOS. [llama.cpp --ignore-eos]
     #[arg(long = "ignore-eos")]
     ignore_eos: bool,
@@ -686,6 +687,12 @@ impl Tunables {
 
 impl ModelLoadArgs {
     fn apply_env(&self) {
+        if self.threads > 0 {
+            std::env::set_var("INFERNIX_THREADS", self.threads.to_string());
+            // Rayon reads this when its global pool forms, so set it before
+            // anything parallel runs.
+            std::env::set_var("RAYON_NUM_THREADS", self.threads.to_string());
+        }
         // Env-var bridge for the flags that configure engine-side policy. The
         // engine reads these through `OnceLock`, so they must be set before the
         // model is built — hence "apply early", not "read at use site".
@@ -1116,7 +1123,7 @@ enum Commands {
         #[arg(long = "ubatch-size", default_value_t = 512)]
         n_ubatch: usize,
 
-        /// Number of repeats (mean ± stddev reported). [llama-bench --repetitions]
+        /// Number of repeats (median ± sd reported, after one warm-up). [llama-bench --repetitions]
         #[arg(long = "repetitions", visible_aliases = ["reps"], default_value_t = 1)]
         repetitions: usize,
 
@@ -2942,7 +2949,7 @@ async fn main() -> Result<()> {
             n_prompt,
             n_batch,
             n_ubatch,
-            repetitions: _,
+            repetitions,
             output: output_fmt,
             load,
             speculative,
@@ -2965,26 +2972,21 @@ async fn main() -> Result<()> {
             let cuda_ok = infernix_tensor::cuda::is_cuda_available();
             #[cfg(not(feature = "cuda"))]
             let cuda_ok = false;
+            // Same resolution as `run`: local path, cached file, short name,
+            // or `owner/repo[:QUANT]` (downloaded on first use).
+            let path = match resolve_or_pull(&model, None, None) {
+                Ok(p) => p,
+                Err(e) => { eprintln!("{e:#}"); std::process::exit(1); }
+            };
             if infernix_engine::backends::distributed::requested() {
-                let path = resolve_model_path(&model);
                 return bench_dist(&path, n_prompt, seq_len, &output_fmt);
             }
             if !cuda_ok || std::env::var("INX_FORCE_CPU").is_ok() {
-                let path = resolve_model_path(&model);
-                if !path.exists() {
-                    eprintln!("Model not found: {}", path.display());
-                    std::process::exit(1);
-                }
-                return bench_cpu_backend(&path, n_prompt, seq_len, &output_fmt);
+                return bench_cpu_backend(&path, n_prompt, seq_len, repetitions, &output_fmt);
             }
 
             #[cfg(feature = "cuda")]
             {
-                let path = resolve_model_path(&model);
-                if !path.exists() {
-                    eprintln!("Model not found: {}", path.display());
-                    std::process::exit(1);
-                }
 
                 let use_gpu = infernix_tensor::cuda::is_cuda_available();
                 let backend = if use_gpu { "GPU (CUDA)" } else { "CPU" };
@@ -3841,7 +3843,51 @@ fn bench_dist(path: &std::path::Path, n_prompt: usize, n_gen: usize, output: &st
 
 /// `inx bench` on the CPU backend: llama-bench's pp / tg numbers from the
 /// same session `inx run` and `inx serve` use.
-fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, output: &str) -> anyhow::Result<()> {
+/// Median and sample standard deviation of `xs` (sd 0 for one sample).
+fn median_sd(xs: &[f64]) -> (f64, f64) {
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    let med = if n == 0 { 0.0 } else if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+    let mean = v.iter().sum::<f64>() / n.max(1) as f64;
+    let sd = if n > 1 { (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt() } else { 0.0 };
+    (med, sd)
+}
+
+/// Peak resident set size of this process in bytes (Linux / Android).
+fn peak_rss_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = s.lines().find(|l| l.starts_with("VmHWM:"))?
+        .split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(kb * 1024)
+}
+
+/// Best-effort device state for a bench record: hottest thermal zone (°C) and
+/// current frequency of every core (MHz). Android often hides some of this;
+/// missing values are simply left out.
+fn device_snapshot() -> serde_json::Value {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok()
+        .and_then(|s| s.trim().parse::<f64>().ok());
+    let mut temp: Option<f64> = None;
+    if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+        for e in rd.flatten() {
+            if let Some(t) = read(&e.path().join("temp")) {
+                // Zones report millidegrees; anything outside 0..150 °C is not a sensor reading.
+                let c = if t > 1000.0 { t / 1000.0 } else { t };
+                if (0.0..150.0).contains(&c) { temp = Some(temp.map_or(c, |m: f64| m.max(c))); }
+            }
+        }
+    }
+    let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let freqs: Vec<u64> = (0..ncpu).filter_map(|i| read(std::path::Path::new(
+        &format!("/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq"))).map(|k| (k / 1000.0) as u64)).collect();
+    serde_json::json!({"max_temp_c": temp, "cpu_mhz": freqs})
+}
+
+/// CPU-backend bench with llama-bench semantics: pp is a fresh prompt of
+/// `n_prompt` tokens, tg is `n_gen` decode steps from an empty context, each
+/// repeated `reps` times after one warm-up, reported as median ± sd.
+fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, reps: usize, output: &str) -> anyhow::Result<()> {
     let gguf = infernix_model::GgufReader::open(path)?;
     let t_load = std::time::Instant::now();
     let mut sess = infernix_engine::cpu_session::CpuSession::load(&gguf)?;
@@ -3849,30 +3895,60 @@ fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, outp
     let vocab = gguf.vocab_size().max(1000) as u32;
     // Deterministic pseudo-random prompt over the ordinary-token range.
     let ids: Vec<u32> = (0..n_prompt.max(1) as u32).map(|i| 1000 + (i * 2654435761u32 >> 8) % (vocab - 2000).max(1)).collect();
-    let t0 = std::time::Instant::now();
-    let (mut logits, _) = sess.prefill(&ids);
-    let pp_s = t0.elapsed().as_secs_f64();
-    let t1 = std::time::Instant::now();
-    for _ in 0..n_gen {
-        let t = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
-        logits = sess.step(t);
-    }
-    let tg_s = t1.elapsed().as_secs_f64();
-    let pp = ids.len() as f64 / pp_s.max(1e-9);
-    let tg = n_gen as f64 / tg_s.max(1e-9);
-    let gb = sess.model.weight_bytes() as f64 / 1e9;
+    let argmax = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+    let reps = reps.max(1);
+    let threads = infernix_engine::cpu_moe::worker_threads();
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let isa = infernix_engine::cpu_moe::cpu_kernels_label();
+    let dev0 = device_snapshot();
+
+    // Warm-up: touch every weight page and spin the pool up once.
+    sess.clear();
+    let (l, _) = sess.prefill(&ids[..ids.len().min(16)]);
+    let mut t = argmax(&l);
+    for _ in 0..4 { t = argmax(&sess.step(t)); }
+
+    let (mut pp, mut tg) = (Vec::new(), Vec::new());
+    for _ in 0..reps {
+        sess.clear();
+        let t0 = std::time::Instant::now();
+        let _ = sess.prefill(&ids);
+        pp.push(ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9));
+        if n_gen > 0 {
+            sess.clear();
+            let (l, _) = sess.prefill(&ids[..1]);
+            let mut t = argmax(&l);
+            let t1 = std::time::Instant::now();
+            for _ in 0..n_gen { t = argmax(&sess.step(t)); }
+            tg.push(n_gen as f64 / t1.elapsed().as_secs_f64().max(1e-9));
+        }
+    }
+    let (pp_med, pp_sd) = median_sd(&pp);
+    let (tg_med, tg_sd) = median_sd(&tg);
+    let gb = sess.model.weight_bytes() as f64 / 1e9;
+    let rss = peak_rss_bytes();
+    let dev1 = device_snapshot();
+    let build = env!("INX_GIT_SHA");
     if output == "json" {
-        println!("{}", serde_json::json!({"backend": "cpu", "isa": isa, "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-            "model": path.display().to_string(), "weights_gb": gb, "load_s": load_s,
-            "n_prompt": ids.len(), "pp_tok_s": pp, "n_gen": n_gen, "tg_tok_s": tg}));
+        println!("{}", serde_json::json!({"backend": "cpu", "isa": isa, "threads": threads, "cores": cores,
+            "build": build,
+            "model": path.display().to_string(), "weights_gb": gb, "load_s": load_s, "peak_rss_bytes": rss,
+            "reps": reps, "n_prompt": ids.len(), "pp_tok_s": pp_med, "pp_sd": pp_sd, "pp_runs": pp,
+            "n_gen": n_gen, "tg_tok_s": tg_med, "tg_sd": tg_sd, "tg_runs": tg,
+            "device_before": dev0, "device_after": dev1}));
     } else {
         println!("═══════════════════════════════════════════════════");
-        println!("  inx bench   (CPU backend, {isa}, {} threads)", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+        println!("  inx bench   (CPU backend, {isa}, {threads} threads of {cores} cores)");
         println!("═══════════════════════════════════════════════════");
-        println!("  Model:   {}  ({gb:.2} GB in RAM, loaded in {load_s:.1}s)", path.display());
-        println!("  pp{:<5} {:>9.1} tok/s   ({:.2}s)", ids.len(), pp, pp_s);
-        println!("  tg{:<5} {:>9.1} tok/s   ({:.2}s)", n_gen, tg, tg_s);
+        println!("  Model:   {}  ({gb:.2} GB weights, loaded in {load_s:.1}s)", path.display());
+        println!("  Build:   {build}   reps: {reps} (+1 warm-up), median ± sd");
+        println!("  pp{:<5} {:>9.1} ± {:<5.1} tok/s", ids.len(), pp_med, pp_sd);
+        if n_gen > 0 { println!("  tg{:<5} {:>9.1} ± {:<5.1} tok/s", n_gen, tg_med, tg_sd); }
+        if let Some(r) = rss { println!("  Peak RAM: {:.2} GB", r as f64 / 1e9); }
+        let temp = |d: &serde_json::Value| d["max_temp_c"].as_f64();
+        if let (Some(a), Some(b)) = (temp(&dev0), temp(&dev1)) {
+            println!("  Temp:    {a:.0} °C → {b:.0} °C");
+        }
     }
     Ok(())
 }
@@ -4074,11 +4150,6 @@ fn export_sampling_env(s: &SamplingArgs) {
 /// `serve` so both paths honor the same flags. Returns flags that are
 /// accepted but not yet wired to a live code path, for the acceptance report.
 fn export_runtime_env(r: &RuntimeArgs) {
-    if r.threads > 0 {
-        std::env::set_var("INFERNIX_THREADS", r.threads.to_string());
-        // Rayon (CPU parallel backend) reads this before its global pool forms.
-        std::env::set_var("RAYON_NUM_THREADS", r.threads.to_string());
-    }
     if r.ignore_eos {
         std::env::set_var("INFERNIX_IGNORE_EOS", "1");
     }
@@ -4100,10 +4171,6 @@ fn export_runtime_env(r: &RuntimeArgs) {
 /// deferred until a feature ships, and what changes nothing this run.
 fn print_runtime_acceptance_report(r: &RuntimeArgs) {
     let live = [
-        (
-            "threads (rayon pool size via RAYON_NUM_THREADS)",
-            r.threads > 0,
-        ),
         (
             "ignore_eos (run path stops only on reverse-prompt / max_tokens)",
             r.ignore_eos,

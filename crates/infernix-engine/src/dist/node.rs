@@ -59,7 +59,7 @@ pub fn local_node(node_id: &str, mem_gb: Option<f64>) -> NodeInfo {
         os: host_os(),
         arch: std::env::consts::ARCH.to_string(),
         backend: "cpu".into(),
-        threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        threads: crate::cpu_moe::worker_threads(),
         mem_bytes: available_mem_bytes(mem_gb),
         rdma: rdma_devices(),
         gemv_gbps: measure_gemv_gbps(),

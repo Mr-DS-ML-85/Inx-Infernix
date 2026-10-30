@@ -610,6 +610,10 @@ pub fn cpu_isa_detected() -> CpuIsa {
     CpuIsa::Scalar
 }
 
+/// Worker threads the CPU kernels actually run on (the Rayon pool, which
+/// `-t` / `RAYON_NUM_THREADS` size), not the core count.
+pub fn worker_threads() -> usize { rayon::current_num_threads().max(1) }
+
 /// Human-readable name of the host kernel set in use (x86 tier or Arm NEON).
 pub fn cpu_kernels_label() -> String {
     #[cfg(target_arch = "aarch64")]
