@@ -2,7 +2,9 @@
 #   test       x86-64 unit tests + CPU and CUDA builds (no GPU needed)
 #   arm        AArch64 kernels under qemu: baseline NEON, sdot, sdot + i8mm
 #   gpu-smoke  CUDA run + bench on the homelab GT710 (runner label `gt710`);
-#              only on master, so pull requests never wait on the one GPU
+#              only on master pushes, and only when the repository variable
+#              GPU_RUNNER is `true` (set it once a gt710 runner is registered;
+#              without one the job would wait forever)
 # Runner setup: docs/CI.md.
 name: CI
 
@@ -55,7 +57,7 @@ jobs:
         run: bash scripts/ci/test-arm.sh
 
   gpu-smoke:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && vars.GPU_RUNNER == 'true'
     needs: test
     runs-on: gt710
     steps:
