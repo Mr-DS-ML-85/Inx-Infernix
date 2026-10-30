@@ -92,3 +92,25 @@ Notes:
 - The ARM job installs `qemu-user` inside its container.
 - A full `test` + `arm` run builds the workspace twice (x86 and aarch64).
   The Actions cache keeps `~/.cargo` and the target dirs between runs.
+
+## Troubleshooting
+
+**`actions/checkout` fails: `Could not resolve host: gitea`.** The runner was
+registered with Gitea's internal Docker address (`http://gitea:3000`) and
+passes it to every job, but act_runner starts job containers on Docker's
+default network, where `gitea` does not resolve. Put the jobs on Gitea's
+network in the runner's `config.yaml`, restart the runner, and re-run the job:
+
+```bash
+docker inspect gitea --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}'
+```
+
+```yaml
+container:
+  network: gitea_default   # the name printed above
+```
+
+Alternatively, register the runner with the public URL
+(`--instance https://git.furylogic.com`) if the homelab can reach its own
+domain. The release job's publish step uses the same address, so it needs the
+same fix.
