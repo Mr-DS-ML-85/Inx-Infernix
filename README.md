@@ -322,7 +322,8 @@ hottest thermal zone. The model argument resolves like `run` (path, short name, 
 column was measured after the prompt.
 
 Build instructions for Linux, Windows, macOS, ARM64 Linux and Android (static PIE for
-Termux): [docs/BUILDING.md](docs/BUILDING.md).
+Termux): [docs/BUILDING.md](docs/BUILDING.md). CI (x86 tests, ARM NEON tiers under qemu, a
+CUDA smoke test on a GT710) and tag-driven releases: [docs/CI.md](docs/CI.md).
 
 **ARM (phones, Raspberry Pi, Apple, Graviton).** AArch64 builds run NEON kernels for
 Q4_K, Q6_K and Q8_0 (multi-row, like the x86 ones) in two tiers: `sdot` on cores with the
