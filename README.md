@@ -310,6 +310,14 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
 Decode on the larger two is at the DRAM bandwidth limit. AVX2 laptops and AVX-512
 laptops (Intel 11th gen) pick their kernel tier automatically (`--cpu-isa` to override).
 
+`inx bench` on the CPU follows llama-bench: pp is a fresh prompt, tg decodes from an empty
+context, `--reps N` repeats both after one warm-up and reports median ± sd, and `-t N` sets
+the worker threads (shared with `run` and `serve`). The banner shows the threads actually
+used, the build commit and peak RAM; `-o json` adds per-run values, CPU clocks and the
+hottest thermal zone. The model argument resolves like `run` (path, short name, or
+`owner/repo[:QUANT]`, downloaded on first use). The table above predates this: its tg
+column was measured after the prompt.
+
 Build instructions for Linux, Windows, macOS, ARM64 Linux and Android (static PIE for
 Termux): [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -324,6 +332,13 @@ verified against the scalar reference under `qemu-aarch64` on Cortex-A53, A55, A
 newer models; `inx bench` prints which tier is in use. ARM Linux takes
 a plain static binary, Android a static PIE with 64-byte TLS; both recipes and a Termux
 troubleshooting table are in [docs/BUILDING.md](docs/BUILDING.md).
+
+First phone numbers (v0.2.1, Qwen3.5-0.8B Q4_K_M, CPU): Galaxy S23 Ultra pp512 50.3 /
+tg128 10.7 tok/s (REPL 16 tok/s), Galaxy A56 63.6 / 7.9, Galaxy A13 (Helio G80, 32-bit
+Android on a 64-bit kernel, arm64 binary) pp128 17.7 / tg32 5.2. Decode uses about a sixth
+of the phones' memory bandwidth, so the CPU kernels are the next target; GPU and NPU
+backends are deferred. Why, and what each vendor's GPU/NPU would need:
+[docs/MOBILE_ACCELERATORS.md](docs/MOBILE_ACCELERATORS.md).
 
 **Release binaries** (v0.2.0): Linux x64 (CUDA, and a static CPU-only build), Linux
 arm64 / armv7, Android arm64 / armv7 (Termux from F-Droid).
@@ -403,6 +418,10 @@ inx serve model.gguf --discover 3 --dist-token SECRET --port 8080   # find worke
 inx bench model.gguf --peers 192.168.1.20:50052 --dist-token SECRET -p 128 -n 64
 ```
 
+- **LAN only for now.** Workers authenticate with the shared token over plain TCP;
+  activations are not encrypted, so never expose a worker port to the internet. RDMA,
+  Wi-Fi/WAN latency, Matrix-style federation and what "private" can mean on other
+  people's hardware: [docs/FEDERATION_RDMA.md](docs/FEDERATION_RDMA.md).
 - **Layers by speed, capped by memory.** Every node measures its quantized-GEMV
   throughput at start (~0.1 s, past the CPU cache) and the ring hands out layers in
   proportion to it, each node capped at what its memory holds (`--dist-mem-gb` to set
