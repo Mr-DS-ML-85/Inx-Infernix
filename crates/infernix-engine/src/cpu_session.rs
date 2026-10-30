@@ -88,8 +88,8 @@ impl CpuSession {
             // Chunks stop at the snapshot point so the state there is captured.
             let end = (pos + PREFILL_CHUNK).min(if pos < snap_at { snap_at } else { ids.len() });
             let chunk = &ids[pos..end];
-            let h = self.model.embed(chunk);
-            let h = self.model.run_layers(h, pos, chunk.len());
+            let m = &mut self.model;
+            let h = crate::cpu_moe::in_pool(|| { let h = m.embed(chunk); m.run_layers(h, pos, chunk.len()) });
             pos = end;
             self.history.extend_from_slice(chunk);
             if recurrent && pos == snap_at {
@@ -103,10 +103,14 @@ impl CpuSession {
     /// Append one token and return the logits after it.
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
         let pos = self.history.len();
-        let h = self.model.embed(&[tok]);
-        let h = self.model.run_layers(h, pos, 1);
+        let m = &mut self.model;
+        let logits = crate::cpu_moe::in_pool(|| {
+            let h = m.embed(&[tok]);
+            let h = m.run_layers(h, pos, 1);
+            m.head_logits(&h, 1)
+        });
         self.history.push(tok);
-        self.model.head_logits(&h, 1)
+        logits
     }
 
     /// Prefill `ids`, then sample up to `max_new` tokens. `on_token` sees each

@@ -21,6 +21,14 @@ use infernix_engine::InfernixEngine;
 
 mod parsers;
 mod server;
+#[cfg(any(target_env = "musl", test))]
+mod musl_alloc;
+
+/// Static musl builds: keep large freed blocks instead of unmapping them
+/// (see `musl_alloc`).
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: musl_alloc::LargeCache = musl_alloc::LargeCache::new();
 
 #[derive(Parser)]
 #[command(
