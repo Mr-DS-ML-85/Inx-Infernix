@@ -307,7 +307,10 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
 | Qwen3-1.7B | Q8_0 | 172 | 23 |
 | Qwen3.5-2B | Q4_K_M | 149 | 31 |
 
-Decode on the larger two is at the DRAM bandwidth limit. AVX2 laptops and AVX-512
+Decode on the larger two is at the DRAM bandwidth limit. The static musl builds (Linux
+static, ARM, Android) carry a small large-block cache over musl's allocator, which otherwise
+maps and unmaps buffers every token (~100 mmap/munmap pairs per token); with it the static
+x86 build decodes Qwen3.5-0.8B at 63–73 tok/s instead of 45–51, within ~5% of glibc. AVX2 laptops and AVX-512
 laptops (Intel 11th gen) pick their kernel tier automatically (`--cpu-isa` to override).
 
 `inx bench` on the CPU follows llama-bench: pp is a fresh prompt, tg decodes from an empty

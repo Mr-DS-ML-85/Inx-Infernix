@@ -1073,14 +1073,13 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
     let xrow = (cols / QK_K) * Q8_K_BYTES;
     debug_assert!(weights.len() >= rows * row_bytes && xq.len() >= m * xrow && y.len() >= m * rows);
     let xs: Vec<&[u8]> = (0..m).map(|t| &xq[t * xrow..(t + 1) * xrow]).collect();
-    use rayon::prelude::*;
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = worker_threads();
     let chunk = rows.div_ceil(nthreads * 4).max(8);
     let yp = y.as_mut_ptr() as usize;
     #[cfg(target_arch = "aarch64")]
     let mm2 = m >= 2 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)
         && crate::cpu_neon::has_i8mm();
-    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+    par_for(rows.div_ceil(chunk), |ci| {
         let mut tmp = [0f32; MR_MAX];
         let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
         #[allow(unused_mut)]
@@ -1238,23 +1237,18 @@ pub fn cpu_gemv(
     debug_assert!(weights.len() >= rows * row_bytes);
     debug_assert!(y.len() >= rows);
 
-    use rayon::prelude::*;
-
     // Larger chunk (64 rows) since the outer expert-level rayon already
     // gives us 8-way parallelism. Bigger chunks → less work-stealing churn.
     const CHUNK: usize = 64;
 
-    y[..rows]
-        .par_chunks_mut(CHUNK)
-        .enumerate()
-        .for_each(|(chunk_idx, y_chunk)| {
-            let r_start = chunk_idx * CHUNK;
-            for (i, y_slot) in y_chunk.iter_mut().enumerate() {
-                let r = r_start + i;
-                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
-                *y_slot = dot_product(fmt, cols, row, x_q8k);
-            }
-        });
+    let yp = y.as_mut_ptr() as usize;
+    par_for(rows.div_ceil(CHUNK), |ci| {
+        for r in ci * CHUNK..((ci + 1) * CHUNK).min(rows) {
+            let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+            // SAFETY: each row index is written by exactly one chunk.
+            unsafe { *(yp as *mut f32).add(r) = dot_product(fmt, cols, row, x_q8k); }
+        }
+    });
 }
 
 /// Flat multi-expert GEMV — the fix for the nested-rayon under-utilization.
@@ -2077,19 +2071,39 @@ use std::sync::OnceLock;
 
 
 struct PoolShared {
-    /// Bumped by the dispatcher to publish a new job. Workers observe a change
-    /// with Acquire ordering, which synchronizes the job/n_chunks writes below.
-    generation: AtomicU64,
+    /// One word for the current job: generation (24 bits) | chunk count (20)
+    /// | next unclaimed chunk (20). A chunk is claimed with a CAS on this word,
+    /// so a worker that stalls between seeing a job and claiming from it can
+    /// never take a chunk of the following job: the generation no longer
+    /// matches. (Separate generation / next / n_chunks atomics allowed exactly
+    /// that, running a later job's chunk through an earlier, freed closure.)
+    state: AtomicU64,
     /// Thin pointer to a `&(dyn Fn(usize) + Sync)` living on the dispatcher's
-    /// stack for the duration of the call (dispatch blocks until done).
+    /// stack. Read only after a successful claim, when the job cannot be over:
+    /// its dispatcher waits for every claimed chunk.
     job: AtomicPtr<()>,
-    n_chunks: AtomicUsize,
-    next: AtomicUsize,
     done: AtomicUsize,
     stop: AtomicBool,
     /// Count of workers currently parked; lets the dispatcher skip unpark
     /// syscalls entirely during steady-state decode (when workers stay hot).
     n_parked: AtomicUsize,
+}
+
+const ST_IDX_BITS: u32 = 20;
+const ST_N_BITS: u32 = 20;
+const ST_MASK: u64 = (1 << 20) - 1;
+
+#[inline]
+fn st_gen(s: u64) -> u64 { s >> (ST_IDX_BITS + ST_N_BITS) }
+#[inline]
+fn st_n(s: u64) -> usize { ((s >> ST_IDX_BITS) & ST_MASK) as usize }
+#[inline]
+fn st_next(s: u64) -> usize { (s & ST_MASK) as usize }
+
+thread_local! {
+    /// Set on pool workers and on a dispatcher while it runs chunks: a
+    /// dispatch from inside a chunk runs inline instead of re-entering.
+    static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Spin budget before a worker parks. ~a few ms on modern x86, mirroring
@@ -2109,15 +2123,15 @@ pub struct SpinPool {
     shared: std::sync::Arc<PoolShared>,
     handles: Vec<std::thread::JoinHandle<()>>,
     nthreads: usize,
+    /// One dispatcher at a time (the pool has a single job slot).
+    lock: std::sync::Mutex<()>,
 }
 
 impl SpinPool {
     fn new(nthreads: usize) -> Self {
         let shared = std::sync::Arc::new(PoolShared {
-            generation: AtomicU64::new(0),
+            state: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
-            n_chunks: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             n_parked: AtomicUsize::new(0),
@@ -2126,9 +2140,9 @@ impl SpinPool {
         // Worker 0 is the dispatcher (main caller); spawn nthreads-1 helpers.
         for _ in 1..nthreads {
             let sh = shared.clone();
-            handles.push(std::thread::spawn(move || worker_loop(sh)));
+            handles.push(std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); worker_loop(sh) }));
         }
-        SpinPool { shared, handles, nthreads }
+        SpinPool { shared, handles, nthreads, lock: std::sync::Mutex::new(()) }
     }
 
     pub fn threads(&self) -> usize { self.nthreads }
@@ -2138,6 +2152,13 @@ impl SpinPool {
     /// `nthreads` lanes do work. `f` must be `Sync` (called from many threads).
     pub fn dispatch<F: Fn(usize) + Sync>(&self, n_chunks: usize, f: F) {
         if n_chunks == 0 { return; }
+        // Nested (from inside a chunk) or a one-thread pool: run inline.
+        if self.nthreads <= 1 || IN_POOL.with(|c| c.get()) {
+            for c in 0..n_chunks { f(c); }
+            return;
+        }
+        assert!(n_chunks as u64 <= ST_MASK, "spin pool: {n_chunks} chunks > {ST_MASK}");
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = &self.shared;
         // Publish the job. `f_ref` is a fat `&dyn` on our stack; we pass a THIN
         // pointer to it (`&f_ref`) so AtomicPtr can hold it without fat-pointer
@@ -2145,17 +2166,18 @@ impl SpinPool {
         let f_ref: &(dyn Fn(usize) + Sync) = &f;
         let f_ref_ptr: *const &(dyn Fn(usize) + Sync) = &f_ref;
         s.done.store(0, Ordering::Relaxed);
-        s.next.store(0, Ordering::Relaxed);
-        s.n_chunks.store(n_chunks, Ordering::Relaxed);
         s.job.store(f_ref_ptr as *mut (), Ordering::Relaxed);
-        s.generation.fetch_add(1, Ordering::Release);
+        let gen = (st_gen(s.state.load(Ordering::Relaxed)) + 1) & 0xFF_FFFF;
+        s.state.store((gen << (ST_IDX_BITS + ST_N_BITS)) | ((n_chunks as u64) << ST_IDX_BITS), Ordering::Release);
         // Wake any parked workers (no-op cost when none are parked, i.e. during
         // active decode). park_timeout is the backstop if this races.
         if s.n_parked.load(Ordering::Acquire) > 0 {
             for h in &self.handles { h.thread().unpark(); }
         }
         // Dispatcher participates as a worker.
-        run_chunks(s, n_chunks, &f);
+        IN_POOL.with(|c| c.set(true));
+        run_chunks(s, gen);
+        IN_POOL.with(|c| c.set(false));
         // Barrier: wait for all chunks to be retired.
         while s.done.load(Ordering::Acquire) < n_chunks { cpu_relax(); }
     }
@@ -2164,18 +2186,22 @@ impl SpinPool {
 impl Drop for SpinPool {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.generation.fetch_add(1, Ordering::Release);
         for h in &self.handles { h.thread().unpark(); }
         for h in self.handles.drain(..) { let _ = h.join(); }
     }
 }
 
+/// Claim and run chunks of generation `gen` until none are left.
 #[inline]
-fn run_chunks(s: &PoolShared, n_chunks: usize, f: &(dyn Fn(usize) + Sync)) {
+fn run_chunks(s: &PoolShared, gen: u64) {
     loop {
-        let c = s.next.fetch_add(1, Ordering::Relaxed);
-        if c >= n_chunks { break; }
-        f(c);
+        let cur = s.state.load(Ordering::Acquire);
+        if st_gen(cur) != gen || st_next(cur) >= st_n(cur) { break; }
+        if s.state.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() { continue; }
+        // SAFETY: a chunk of `gen` is claimed and not yet retired, so its
+        // dispatcher is still waiting and the closure is alive.
+        let f: &(dyn Fn(usize) + Sync) = unsafe { *(s.job.load(Ordering::Acquire) as *const &(dyn Fn(usize) + Sync)) };
+        f(st_next(cur));
         s.done.fetch_add(1, Ordering::Release);
     }
 }
@@ -2185,9 +2211,9 @@ fn worker_loop(s: std::sync::Arc<PoolShared>) {
     loop {
         // Wait for a new generation, spinning hot then parking.
         let mut spins = 0u64;
-        loop {
-            let g = s.generation.load(Ordering::Acquire);
-            if g != last_gen { last_gen = g; break; }
+        let gen = loop {
+            let g = st_gen(s.state.load(Ordering::Acquire));
+            if g != last_gen { break g; }
             if s.stop.load(Ordering::Relaxed) { return; }
             spins += 1;
             if spins < SPIN_ROUNDS {
@@ -2196,35 +2222,51 @@ fn worker_loop(s: std::sync::Arc<PoolShared>) {
                 s.n_parked.fetch_add(1, Ordering::Release);
                 // Double-check generation after registering as parked to avoid
                 // missing a publish that raced with us.
-                if s.generation.load(Ordering::Acquire) == last_gen
+                if st_gen(s.state.load(Ordering::Acquire)) == last_gen
                     && !s.stop.load(Ordering::Relaxed) {
                     std::thread::park_timeout(std::time::Duration::from_micros(200));
                 }
                 s.n_parked.fetch_sub(1, Ordering::Release);
                 spins = 0;
             }
-        }
-        if s.stop.load(Ordering::Relaxed) { return; }
-        let n_chunks = s.n_chunks.load(Ordering::Acquire);
-        let job = s.job.load(Ordering::Acquire) as *const &(dyn Fn(usize) + Sync);
-        if job.is_null() { continue; }
-        // SAFETY: the dispatcher keeps `f_ref` alive until all chunks retire.
-        let f: &(dyn Fn(usize) + Sync) = unsafe { *job };
-        run_chunks(&s, n_chunks, f);
+        };
+        last_gen = gen;
+        run_chunks(&s, gen);
     }
 }
 
-/// Global MoE spin pool. Size from `INX_MOE_THREADS`, else available_parallelism.
+/// Global spin pool. Size from `INX_MOE_THREADS`, else the worker-thread
+/// count (`-t`, default one per core).
 pub fn moe_pool() -> &'static SpinPool {
     static POOL: OnceLock<SpinPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let n = std::env::var("INX_MOE_THREADS").ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or_else(|| std::thread::available_parallelism()
-                .map(|n| n.get()).unwrap_or(8));
+            .unwrap_or_else(worker_threads);
         SpinPool::new(n)
     })
+}
+
+/// Run `f` on a Rayon worker (one hand-off) so the parallel regions inside it
+/// are joined from within the pool. Called from an outside thread, every
+/// Rayon region would otherwise inject its job and put the caller to sleep
+/// until a worker finished it: a full wake-up per region, ~200 per decode step.
+pub fn in_pool<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    if spinpool_enabled() || rayon::current_thread_index().is_some() { return f(); }
+    rayon::join(f, || ()).0
+}
+
+/// `f(i)` for `i in 0..n` in parallel: on the hot spin pool when it is on
+/// (no park/wake per call, which is what a decode step's ~200 small
+/// parallel regions pay for on Rayon), else on Rayon.
+pub fn par_for<F: Fn(usize) + Sync + Send>(n: usize, f: F) {
+    if spinpool_enabled() {
+        moe_pool().dispatch(n, f);
+    } else {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().for_each(f);
+    }
 }
 
 /// Whether the persistent spin pool is enabled (`INX_SPINPOOL=1`). Cached.

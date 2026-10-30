@@ -80,12 +80,14 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// floats each). One task per (row, head); returns `[n, nh * hd]`.
 pub(crate) fn attend(q: &[f32], ck: &[f32], cv: &[f32], n: usize, nh: usize, nkv: usize,
                      hd: usize, pos0: usize) -> Vec<f32> {
-    use rayon::prelude::*;
     let kvd = nkv * hd;
     let grp = (nh / nkv).max(1);
     let scale = 1.0 / (hd as f32).sqrt();
     let mut att = vec![0f32; n * nh * hd];
-    att.par_chunks_mut(hd).enumerate().for_each(|(idx, o)| {
+    let ap = att.as_mut_ptr() as usize;
+    crate::cpu_moe::par_for(n * nh, |idx| {
+        // SAFETY: each (row, head) task owns its own hd-wide output slice.
+        let o = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(idx * hd), hd) };
         let (t, hh) = (idx / nh, idx % nh);
         let lim = pos0 + t;
         let kh = hh / grp;
@@ -1167,7 +1169,10 @@ mod q35 {
                         let op = o_all.as_mut_ptr() as usize;
                         let (xc_all, bg_all) = (&xc_all[..], &bg_all[..]);
                         let heads = |state: &mut [f32], src: Option<&[f32]>| {
-                            state.par_chunks_mut(sk * sk).enumerate().for_each(|(h, s)| {
+                            let sp = state.as_mut_ptr() as usize;
+                            crate::cpu_moe::par_for(state.len() / (sk * sk), |h| {
+                                // SAFETY: each head task owns its sk x sk state block.
+                                let s = unsafe { std::slice::from_raw_parts_mut((sp as *mut f32).add(h * sk * sk), sk * sk) };
                                 if let Some(src) = src { s.copy_from_slice(&src[h * sk * sk..(h + 1) * sk * sk]); }
                                 let kh = h % hk;
                                 for t in 0..n {
@@ -1379,13 +1384,15 @@ mod cpu_prof {
         super::MM_NS.swap(0, Relaxed); super::MM_BYTES.swap(0, Relaxed);
         let (mut te, mut tl, mut th) = (0f64, 0f64, 0f64);
         for i in 0..20 {
-            let t0 = std::time::Instant::now();
-            let h = m.embed(&[2000 + i]);
-            let t1 = std::time::Instant::now();
-            let h = m.run_layers(h, 32 + i as usize, 1);
-            let t2 = std::time::Instant::now();
-            let _ = m.head_logits(&h, 1);
-            let t3 = std::time::Instant::now();
+            let (t0, t1, t2, t3) = crate::cpu_moe::in_pool(|| {
+                let t0 = std::time::Instant::now();
+                let h = m.embed(&[2000 + i]);
+                let t1 = std::time::Instant::now();
+                let h = m.run_layers(h, 32 + i as usize, 1);
+                let t2 = std::time::Instant::now();
+                let _ = m.head_logits(&h, 1);
+                (t0, t1, t2, std::time::Instant::now())
+            });
             te += (t1 - t0).as_secs_f64(); tl += (t2 - t1).as_secs_f64(); th += (t3 - t2).as_secs_f64();
         }
         let (ns, by) = (super::MM_NS.load(Relaxed), super::MM_BYTES.load(Relaxed));

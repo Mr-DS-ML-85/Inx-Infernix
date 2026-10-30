@@ -135,11 +135,11 @@ pub fn gemm(data: &[u8], act: &[u8], m: usize, cols: usize, rows: usize, y: &mut
     let nb = cols / 32;
     let (rb, ab) = (nb * W_BLOCK, nb * A_BLOCK);
     let xs: Vec<&[u8]> = (0..m).map(|t| &act[t * ab..(t + 1) * ab]).collect();
-    let chunk = rows.div_ceil(rayon::current_num_threads().max(1) * 4).max(16);
+    let chunk = rows.div_ceil(crate::cpu_moe::worker_threads() * 4).max(16);
     let yp = y.as_mut_ptr() as usize;
     #[cfg(target_arch = "aarch64")]
     let mm2 = m >= 2 && crate::cpu_neon::has_i8mm();
-    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+    crate::cpu_moe::par_for(rows.div_ceil(chunk), |ci| {
         let mut tmp = [0f32; MR];
         let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
         #[allow(unused_mut)]
@@ -181,18 +181,28 @@ pub fn gemm(data: &[u8], act: &[u8], m: usize, cols: usize, rows: usize, y: &mut
     });
 }
 
+/// Quantize the `m` rows of `a` into `act`: inline for a few rows (decode,
+/// verify), where a parallel hand-off costs more than the work.
+fn quantize_rows(a: &[f32], cols: usize, ab: usize, act: &mut [u8]) {
+    if a.len() <= 4 * cols {
+        for (o, x) in act.chunks_mut(ab).zip(a.chunks(cols)) { quantize_act(x, o); }
+    } else {
+        act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+    }
+}
+
 /// `a [m x cols] @ Wᵀ` for a native 32-block matrix (Q4_0 / Q4_1 / Q5_0 /
 /// Q5_1, `cpu_kq`): same activations and row-parallel shape as Q8_0.
 pub fn matmul_b32(q: infernix_tensor::ggml_quant::QFmt, data: &[u8], a: &[f32], m: usize, cols: usize, rows: usize) -> Vec<f32> {
     let nb = cols / 32;
     let (rb, ab) = (q.row_bytes(cols), nb * A_BLOCK);
     let mut act = vec![0u8; m * ab];
-    act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+    quantize_rows(a, cols, ab, &mut act);
     let xs: Vec<&[u8]> = (0..m).map(|t| &act[t * ab..(t + 1) * ab]).collect();
     let mut y = vec![0f32; m * rows];
-    let chunk = rows.div_ceil(rayon::current_num_threads().max(1) * 4).max(16);
+    let chunk = rows.div_ceil(crate::cpu_moe::worker_threads() * 4).max(16);
     let yp = y.as_mut_ptr() as usize;
-    (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
+    crate::cpu_moe::par_for(rows.div_ceil(chunk), |ci| {
         let mut tmp = [0f32; MR];
         for r in ci * chunk..((ci + 1) * chunk).min(rows) {
             let w = &data[r * rb..(r + 1) * rb];
@@ -213,7 +223,7 @@ pub fn matmul_b32(q: infernix_tensor::ggml_quant::QFmt, data: &[u8], a: &[f32], 
 pub fn matmul(data: &[u8], a: &[f32], m: usize, cols: usize, rows: usize) -> Vec<f32> {
     let ab = cols / 32 * A_BLOCK;
     let mut act = vec![0u8; m * ab];
-    act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+    quantize_rows(a, cols, ab, &mut act);
     let mut y = vec![0f32; m * rows];
     gemm(data, &act, m, cols, rows, &mut y);
     y
