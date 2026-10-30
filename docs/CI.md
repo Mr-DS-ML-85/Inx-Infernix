@@ -82,6 +82,10 @@ Jobs need a registered `act_runner`. It has two labels:
    ```
 4. The runner shows as idle under **Settings → Actions → Runners**. The next
    push runs CI.
+5. For the GPU job: once a runner with the `gt710` label is registered, add
+   the repository variable `GPU_RUNNER` = `true` (**Settings → Actions →
+   Variables**). Until then `gpu-smoke` is skipped instead of waiting for a
+   runner that does not exist.
 
 Notes:
 - The `gt710` job runs on the host as the runner's user: it installs rustup
