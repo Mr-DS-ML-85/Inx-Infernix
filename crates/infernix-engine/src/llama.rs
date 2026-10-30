@@ -1342,6 +1342,25 @@ mod verify_tests {
 mod cpu_prof {
     use super::LlamaModel;
 
+    /// Last-row logits of a 48-token prefill written as raw f32, to compare
+    /// kernel sets on a real model (ignored; `INX_TEST_MODEL=<gguf>
+    /// INX_DUMP=<file>`, e.g. once with `INX_CPU_ISA=dotprod` and once without).
+    #[test]
+    #[ignore]
+    fn dump_prefill_logits() {
+        let path = std::env::var("INX_TEST_MODEL").expect("INX_TEST_MODEL");
+        let out = std::env::var("INX_DUMP").expect("INX_DUMP");
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).unwrap();
+        let nl = LlamaModel::gguf_layer_count(&g);
+        let mut m = LlamaModel::from_gguf_range(&g, 0, nl, true, true, true).unwrap();
+        let prompt: Vec<u32> = (0..48).map(|i| 1000 + 37 * i).collect();
+        let h = m.embed(&prompt);
+        let h = m.run_layers(h, 0, prompt.len());
+        let l = m.head_logits(&h, prompt.len());
+        let bytes: Vec<u8> = l.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&out, bytes).unwrap();
+    }
+
     /// Where a CPU decode step spends its time (ignored; `INX_TEST_MODEL`).
     #[test]
     #[ignore]

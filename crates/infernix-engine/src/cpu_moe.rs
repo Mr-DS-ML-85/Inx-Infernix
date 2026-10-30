@@ -617,7 +617,9 @@ pub fn worker_threads() -> usize { rayon::current_num_threads().max(1) }
 /// Human-readable name of the host kernel set in use (x86 tier or Arm NEON).
 pub fn cpu_kernels_label() -> String {
     #[cfg(target_arch = "aarch64")]
-    { return match crate::cpu_neon::tier() { 2 => "NEON+dotprod".into(), 1 => "NEON (no dotprod)".into(), _ => "scalar".into() }; }
+    { return match crate::cpu_neon::tier() {
+        2 if crate::cpu_neon::has_i8mm() => "NEON+dotprod+i8mm".into(),
+        2 => "NEON+dotprod".into(), 1 => "NEON (no dotprod)".into(), _ => "scalar".into() }; }
     #[cfg(target_arch = "arm")]
     { return "scalar (32-bit ARM build: on a 64-bit phone use the arm64 binary)".into(); }
     #[allow(unreachable_code)]
@@ -1075,9 +1077,42 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
     let nthreads = rayon::current_num_threads().max(1);
     let chunk = rows.div_ceil(nthreads * 4).max(8);
     let yp = y.as_mut_ptr() as usize;
+    #[cfg(target_arch = "aarch64")]
+    let mm2 = m >= 2 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)
+        && crate::cpu_neon::has_i8mm();
     (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
         let mut tmp = [0f32; MR_MAX];
-        for r in ci * chunk..((ci + 1) * chunk).min(rows) {
+        let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
+        #[allow(unused_mut)]
+        let mut r_start = r0;
+        // i8mm: two weight rows per pass (`smmla`), the odd one below.
+        #[cfg(target_arch = "aarch64")]
+        if mm2 {
+            let mut t1 = [0f32; crate::cpu_neon::MR];
+            while r_start + 1 < r1 {
+                let r = r_start;
+                let w0 = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let w1 = &weights[(r + 1) * row_bytes..(r + 2) * row_bytes];
+                for g in (0..m).step_by(crate::cpu_neon::MR) {
+                    let ge = (g + crate::cpu_neon::MR).min(m);
+                    let (o0, o1) = (&mut tmp[..ge - g], &mut t1[..ge - g]);
+                    // SAFETY: i8mm detected; shapes asserted in the kernel.
+                    unsafe { match fmt {
+                        CpuQuantFormat::Q4K => crate::cpu_neon::q4k_mm2(cols, w0, w1, &xs[g..ge], o0, o1),
+                        _ => crate::cpu_neon::q6k_mm2(cols, w0, w1, &xs[g..ge], o0, o1),
+                    } }
+                    for t in g..ge {
+                        // SAFETY: (t, r) pairs are disjoint across chunks (r ranges split).
+                        unsafe {
+                            *(yp as *mut f32).add(t * rows + r) = tmp[t - g];
+                            *(yp as *mut f32).add(t * rows + r + 1) = t1[t - g];
+                        }
+                    }
+                }
+                r_start += 2;
+            }
+        }
+        for r in r_start..r1 {
             let w = &weights[r * row_bytes..(r + 1) * row_bytes];
             for g in (0..m).step_by(MR_MAX) {
                 let ge = (g + MR_MAX).min(m);
@@ -2590,6 +2625,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// i8mm: the `smmla` two-row kernels against the scalar reference for
+    /// every activation-row count (odd counts pair the last row with itself),
+    /// and the full `cpu_gemm_rows` (odd weight-row count) against per-row dots.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn i8mm_kernels_match_scalar() {
+        if !crate::cpu_neon::has_i8mm() { eprintln!("no i8mm on this core: skipped"); return; }
+        let nblk = 4usize;
+        let n = nblk * QK_K;
+        let mut st = 0x7f4a7c15u32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st };
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+            let bb = fmt.bytes_per_qk();
+            let rows = 7usize;
+            let mut w: Vec<u8> = (0..rows * nblk * bb).map(|_| rnd() as u8).collect();
+            for blk in w.chunks_mut(bb) {
+                let d = half::f16::from_f32(0.0011).to_bits().to_le_bytes();
+                match fmt {
+                    CpuQuantFormat::Q4K => { blk[0..2].copy_from_slice(&d);
+                        blk[2..4].copy_from_slice(&half::f16::from_f32(0.0006).to_bits().to_le_bytes()); }
+                    _ => blk[208..210].copy_from_slice(&d),
+                }
+            }
+            let rb = nblk * bb;
+            let scalar = |r: usize, x: &[u8]| match fmt {
+                CpuQuantFormat::Q4K => vec_dot_q4_k_q8_k_scalar(n, &w[r * rb..(r + 1) * rb], x),
+                _ => vec_dot_q6_k_q8_k_scalar(n, &w[r * rb..(r + 1) * rb], x),
+            };
+            for m in 1..=8usize {
+                let xs: Vec<Vec<u8>> = (0..m).map(|_| {
+                    let x: Vec<f32> = (0..n).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+                    let mut q = vec![0u8; nblk * Q8_K_BYTES];
+                    quantize_row_q8_k(&x, &mut q);
+                    q
+                }).collect();
+                let refs: Vec<&[u8]> = xs.iter().map(|v| v.as_slice()).collect();
+                let (mut o0, mut o1) = (vec![0f32; m], vec![0f32; m]);
+                unsafe { match fmt {
+                    CpuQuantFormat::Q4K => crate::cpu_neon::q4k_mm2(n, &w[..rb], &w[rb..2 * rb], &refs, &mut o0, &mut o1),
+                    _ => crate::cpu_neon::q6k_mm2(n, &w[..rb], &w[rb..2 * rb], &refs, &mut o0, &mut o1),
+                } }
+                // Same integer sums and float order as the sdot kernel.
+                let (mut d0, mut d1) = (vec![0f32; m], vec![0f32; m]);
+                unsafe { match fmt {
+                    CpuQuantFormat::Q4K => { crate::cpu_neon::q4k_dot_mr_dot(n, &w[..rb], &refs, &mut d0);
+                                             crate::cpu_neon::q4k_dot_mr_dot(n, &w[rb..2 * rb], &refs, &mut d1); }
+                    _ => { crate::cpu_neon::q6k_dot_mr_dot(n, &w[..rb], &refs, &mut d0);
+                           crate::cpu_neon::q6k_dot_mr_dot(n, &w[rb..2 * rb], &refs, &mut d1); }
+                } }
+                for t in 0..m {
+                    for (r, o, e) in [(0usize, o0[t], d0[t]), (1, o1[t], d1[t])] {
+                        assert_eq!(o, e, "{fmt:?} m={m} t={t} w{r}: smmla vs sdot");
+                    }
+                }
+                // Whole GEMM: 7 weight rows (3 pairs + 1 single), m activation rows.
+                let xq: Vec<u8> = xs.concat();
+                let mut y = vec![0f32; m * rows];
+                cpu_gemm_rows(fmt, &w, &xq, m, n, rows, &mut y);
+                for t in 0..m { for r in 0..rows {
+                    let e = scalar(r, &xs[t]);
+                    assert!((y[t * rows + r] - e).abs() <= 1e-3 * e.abs().max(1.0), "{fmt:?} gemm m={m} t={t} r={r}");
+                } }
+            }
+        }
+    }
+
+    /// i8mm on a real model: every Q4_K / Q6_K matrix, kernel and GEMM driver,
+    /// must be bit-identical to the sdot path (a fused multiply-add here once
+    /// moved Qwen3.5-0.8B logits by 0.4 through 24 layers). Ignored;
+    /// `INX_TEST_MODEL=<gguf>`.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore]
+    fn i8mm_real_weights() {
+        use infernix_core::DType;
+        if !crate::cpu_neon::has_i8mm() { eprintln!("no i8mm on this core: skipped"); return; }
+        let path = std::env::var("INX_TEST_MODEL").expect("INX_TEST_MODEL");
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).unwrap();
+        let mut st = 0x2545f491u32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; (st % 2001) as f32 / 1000.0 - 1.0 };
+        let mut names: Vec<_> = g.tensors.values().filter(|t| t.shape.len() == 2).collect();
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut worst = (0f32, String::new());
+        for t in names {
+            let fmt = match t.dtype { DType::Q4_K => CpuQuantFormat::Q4K, DType::Q6_K => CpuQuantFormat::Q6K, _ => continue };
+            let n = t.shape[0];
+            let bytes = g.tensor_bytes(&t.name).unwrap();
+            let rb = n / QK_K * fmt.bytes_per_qk();
+            let m = 8usize;
+            let xs: Vec<Vec<u8>> = (0..m).map(|_| {
+                let x: Vec<f32> = (0..n).map(|_| rnd()).collect();
+                let mut q = vec![0u8; n / QK_K * Q8_K_BYTES];
+                quantize_row_q8_k(&x, &mut q);
+                q
+            }).collect();
+            let refs: Vec<&[u8]> = xs.iter().map(|v| v.as_slice()).collect();
+            for r in (0..16usize.min(t.shape[1])).step_by(2) {
+                let (w0, w1) = (&bytes[r * rb..(r + 1) * rb], &bytes[(r + 1) * rb..(r + 2) * rb]);
+                let (mut o0, mut o1, mut d0, mut d1) = (vec![0f32; m], vec![0f32; m], vec![0f32; m], vec![0f32; m]);
+                unsafe { match fmt {
+                    CpuQuantFormat::Q4K => { crate::cpu_neon::q4k_mm2(n, w0, w1, &refs, &mut o0, &mut o1);
+                        crate::cpu_neon::q4k_dot_mr_dot(n, w0, &refs, &mut d0); crate::cpu_neon::q4k_dot_mr_dot(n, w1, &refs, &mut d1); }
+                    _ => { crate::cpu_neon::q6k_mm2(n, w0, w1, &refs, &mut o0, &mut o1);
+                        crate::cpu_neon::q6k_dot_mr_dot(n, w0, &refs, &mut d0); crate::cpu_neon::q6k_dot_mr_dot(n, w1, &refs, &mut d1); }
+                } }
+                for k in 0..m { for (o, e) in [(o0[k], d0[k]), (o1[k], d1[k])] {
+                    let rel = (o - e).abs() / e.abs().max(1e-3);
+                    if rel > worst.0 { worst = (rel, format!("{} {fmt:?} n={n} r={r} t={k}: smmla {o} sdot {e}", t.name)); }
+                } }
+            }
+        }
+        // Whole GEMM driver with a prefill-sized batch, per tensor.
+        let mut worst_g = (0f32, String::new());
+        for t in g.tensors.values().filter(|t| t.shape.len() == 2) {
+            let fmt = match t.dtype { DType::Q4_K => CpuQuantFormat::Q4K, DType::Q6_K => CpuQuantFormat::Q6K, _ => continue };
+            let (n, rows) = (t.shape[0], t.shape[1].min(61));
+            let bytes = g.tensor_bytes(&t.name).unwrap();
+            let m = 48usize;
+            let xrow = n / QK_K * Q8_K_BYTES;
+            let mut xq = vec![0u8; m * xrow];
+            for k in 0..m {
+                let x: Vec<f32> = (0..n).map(|_| rnd()).collect();
+                quantize_row_q8_k(&x, &mut xq[k * xrow..(k + 1) * xrow]);
+            }
+            let mut y = vec![0f32; m * rows];
+            cpu_gemm_rows(fmt, bytes, &xq, m, n, rows, &mut y);
+            let rb = n / QK_K * fmt.bytes_per_qk();
+            for k in 0..m { for r in 0..rows {
+                let mut e = [0f32; 1];
+                dot_product_mr(fmt, n, &bytes[r * rb..(r + 1) * rb], &[&xq[k * xrow..(k + 1) * xrow]], &mut e);
+                let o = y[k * rows + r];
+                let rel = (o - e[0]).abs() / e[0].abs().max(1e-3);
+                if rel > worst_g.0 { worst_g = (rel, format!("{} {fmt:?} n={n} rows={rows} t={k} r={r}: gemm {o} dot {}", t.name, e[0])); }
+            } }
+        }
+        eprintln!("gemm worst relative diff: {:.3e}  ({})", worst_g.0, worst_g.1);
+        eprintln!("worst relative diff: {:.3e}  ({})", worst.0, worst.1);
+        assert!(worst.0 == 0.0 && worst_g.0 == 0.0, "{} / {}", worst.1, worst_g.1);
     }
 
     /// `cpu_gate_up_multi` must equal two `cpu_gemv_multi` calls, in both the

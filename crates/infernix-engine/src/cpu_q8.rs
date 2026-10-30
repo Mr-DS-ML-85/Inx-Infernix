@@ -137,9 +137,37 @@ pub fn gemm(data: &[u8], act: &[u8], m: usize, cols: usize, rows: usize, y: &mut
     let xs: Vec<&[u8]> = (0..m).map(|t| &act[t * ab..(t + 1) * ab]).collect();
     let chunk = rows.div_ceil(rayon::current_num_threads().max(1) * 4).max(16);
     let yp = y.as_mut_ptr() as usize;
+    #[cfg(target_arch = "aarch64")]
+    let mm2 = m >= 2 && crate::cpu_neon::has_i8mm();
     (0..rows.div_ceil(chunk)).into_par_iter().for_each(|ci| {
         let mut tmp = [0f32; MR];
-        for r in ci * chunk..((ci + 1) * chunk).min(rows) {
+        let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
+        #[allow(unused_mut)]
+        let mut r_start = r0;
+        // i8mm: two weight rows per pass (`smmla`), the odd one below.
+        #[cfg(target_arch = "aarch64")]
+        if mm2 {
+            const NM: usize = crate::cpu_neon::MR;
+            let (mut a0, mut a1) = ([0f32; NM], [0f32; NM]);
+            while r_start + 1 < r1 {
+                let r = r_start;
+                let (w0, w1) = (&data[r * rb..(r + 1) * rb], &data[(r + 1) * rb..(r + 2) * rb]);
+                for g in (0..m).step_by(NM) {
+                    let ge = (g + NM).min(m);
+                    // SAFETY: i8mm detected; shapes asserted in the kernel.
+                    unsafe { crate::cpu_neon::q8_0_mm2(nb, w0, w1, &xs[g..ge], &mut a0[..ge - g], &mut a1[..ge - g]); }
+                    for t in g..ge {
+                        // SAFETY: each (t, r) is written by exactly one task.
+                        unsafe {
+                            *(yp as *mut f32).add(t * rows + r) = a0[t - g];
+                            *(yp as *mut f32).add(t * rows + r + 1) = a1[t - g];
+                        }
+                    }
+                }
+                r_start += 2;
+            }
+        }
+        for r in r_start..r1 {
             let w = &data[r * rb..(r + 1) * rb];
             for g in (0..m).step_by(MR) {
                 let ge = (g + MR).min(m);
@@ -244,6 +272,46 @@ mod tests {
                 let e = dot_scalar(&w, a, nb);
                 assert!((o[r] - e).abs() <= 1e-3 * e.abs().max(1.0), "sdot r={r}: {} vs {e}", o[r]);
             }
+        }
+    }
+
+    /// AArch64 i8mm: `smmla` two-row Q8_0 kernel and the GEMM that pairs
+    /// weight rows (odd row count), against the scalar dot, for 1..=8 rows.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn i8mm_q8_matches_scalar() {
+        if !crate::cpu_neon::has_i8mm() { eprintln!("no i8mm on this core: skipped"); return; }
+        let (cols, rows) = (256usize, 5usize);
+        let nb = cols / 32;
+        let mut st = 0x1357bdfu32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; (st % 2001) as f32 / 1000.0 - 1.0 };
+        let w = quantize_weights(&(0..rows * cols).map(|_| rnd()).collect::<Vec<_>>());
+        let rb = nb * W_BLOCK;
+        for m in 1..=8usize {
+            let acts: Vec<Vec<u8>> = (0..m).map(|_| {
+                let mut a = vec![0u8; nb * A_BLOCK];
+                quantize_act(&(0..cols).map(|_| rnd()).collect::<Vec<_>>(), &mut a);
+                a
+            }).collect();
+            let refs: Vec<&[u8]> = acts.iter().map(|a| a.as_slice()).collect();
+            let (mut o0, mut o1) = (vec![0f32; m], vec![0f32; m]);
+            unsafe { crate::cpu_neon::q8_0_mm2(nb, &w[..rb], &w[rb..2 * rb], &refs, &mut o0, &mut o1) };
+            let (mut d0, mut d1) = (vec![0f32; m], vec![0f32; m]);
+            unsafe {
+                crate::cpu_neon::q8_0_dot_mr_dot(nb, &w[..rb], &refs, &mut d0);
+                crate::cpu_neon::q8_0_dot_mr_dot(nb, &w[rb..2 * rb], &refs, &mut d1);
+            }
+            for t in 0..m {
+                for (r, o, e) in [(0usize, o0[t], d0[t]), (1, o1[t], d1[t])] {
+                    assert!((o - e).abs() <= 1e-5 * e.abs().max(1.0), "m={m} t={t} w{r}: smmla {o} vs sdot {e}");
+                }
+            }
+            let mut y = vec![0f32; m * rows];
+            gemm(&w, &acts.concat(), m, cols, rows, &mut y);
+            for t in 0..m { for r in 0..rows {
+                let e = dot_scalar(&w[r * rb..(r + 1) * rb], &acts[t], nb);
+                assert!((y[t * rows + r] - e).abs() <= 1e-3 * e.abs().max(1.0), "gemm m={m} t={t} r={r}");
+            } }
         }
     }
 }
