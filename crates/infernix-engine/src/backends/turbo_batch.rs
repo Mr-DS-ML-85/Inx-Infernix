@@ -1,9 +1,14 @@
 //! Concurrent serving for the Turbo backend (`--parallel N`, llama-server
 //! `-np`). One worker thread owns the model between steps: it admits requests
-//! into reserved KV slots (one paged block-table row each), prefills each new
-//! request in its own slot, then advances every active request by one token
-//! per step with `forward_decode_batch` — one pass over the weights for all of
-//! them. Requests the batched step cannot serve (grammar-constrained ones) run
+//! into reserved KV slots (one paged block-table row each) and advances every
+//! decoding request by one token per step with `forward_decode_batch` — one
+//! pass over the weights for all of them.
+//!
+//! Prefill is chunked (`--parallel-prefill-chunk`, default 256 tokens): each
+//! step prefills at most one chunk of one admitted prompt and then runs the
+//! decode step, so a long prompt arriving mid-stream delays the other streams
+//! by one chunk per token instead of by its whole prefill. With nothing
+//! decoding, the whole prompt runs at once (best time to first token). Requests the batched step cannot serve (grammar-constrained ones) run
 //! alone in slot 0 through the ordinary single-sequence path once the batch
 //! has drained.
 
@@ -39,6 +44,10 @@ impl BatchHandle {
 struct Active<'t> {
     slot: usize,
     tokens: Vec<u32>,
+    /// Prompt tokens already prefilled; the request decodes once this
+    /// reaches `prompt_len`.
+    filled: usize,
+    prompt_len: usize,
     /// Position of `tokens.last()` (the token the next step forwards).
     pos: usize,
     generated: usize,
@@ -74,6 +83,7 @@ fn worker(
     rx: std::sync::mpsc::Receiver<Job>,
 ) {
     let tok = &tok;
+    let chunk = prefill_chunk();
     let mut pending: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     loop {
@@ -95,27 +105,44 @@ fn worker(
             while active.len() < slots && pending.front().map_or(false, |j| j.req.grammar.is_none()) {
                 let job = pending.pop_front().unwrap();
                 let slot = (0..slots).find(|s| active.iter().all(|a| a.slot != *s)).unwrap();
-                match admit(&model, tok, slot, job) {
-                    Ok(Some(a)) => active.push(a),
-                    Ok(None) => {}
+                match admit(tok, slot, job) {
+                    Ok(a) => active.push(a),
                     Err((tx, e)) => { let _ = tx.blocking_send(Err(e)); }
                 }
             }
         }
         if active.is_empty() { continue; }
 
-        // One batched decode step. Column c is slot c, so idle slots below the
-        // highest active one ride along with a dummy token at position 0.
+        // Chunked prefill: one chunk of the oldest admitted prompt.
+        let decoding = active.iter().any(|a| a.filled == a.prompt_len);
+        if let Some(i) = active.iter().position(|a| a.filled < a.prompt_len) {
+            let keep = prefill_step(&model, &mut active[i], if decoding { chunk } else { 0 });
+            if !keep {
+                let a = active.remove(i);
+                let mut g = model.lock().unwrap();
+                if let Some(m) = g.as_mut() { m.paged_slot_free(a.slot); }
+            }
+        }
+        if !active.iter().any(|a| a.filled == a.prompt_len) { continue; }
+
+        // One batched decode step. Column c is slot c. Idle slots below the
+        // highest active one ride along with a dummy token at position 0; a
+        // slot still prefilling rides at its next prompt position, which its
+        // next chunk overwrites, so its cached prefix stays intact.
         let width = active.iter().map(|a| a.slot).max().unwrap() + 1;
         let mut toks = vec![0u32; width];
         let mut pos = vec![0usize; width];
-        for a in &active { toks[a.slot] = *a.tokens.last().unwrap(); pos[a.slot] = a.pos; }
+        for a in &active {
+            if a.filled == a.prompt_len { toks[a.slot] = *a.tokens.last().unwrap(); pos[a.slot] = a.pos; }
+            else { pos[a.slot] = a.filled; }
+        }
+        let dec: Vec<usize> = (0..active.len()).filter(|&i| active[i].filled == active[i].prompt_len).collect();
         let step: Result<Vec<Vec<f32>>> = (|| {
             let mut g = model.lock().unwrap();
             let m = g.as_mut().ok_or_else(|| InfernixError::BackendError("no model".into()))?;
             m.set_active_slot(None);
             m.forward_decode_batch(&toks, &pos)?;
-            let rows: Vec<usize> = active.iter().map(|a| a.slot).collect();
+            let rows: Vec<usize> = dec.iter().map(|&i| active[i].slot).collect();
             m.batch_logits_rows(&rows)
         })();
         let logits = match step {
@@ -131,7 +158,8 @@ fn worker(
             }
         };
         let mut done: Vec<usize> = Vec::new();
-        for (i, (a, mut lg)) in active.iter_mut().zip(logits).enumerate() {
+        for (&i, mut lg) in dec.iter().zip(logits) {
+            let a = &mut active[i];
             a.pos += 1;
             let t = a.sampler.sample(&mut lg, &a.tokens) as u32;
             if !emit(a, t) { done.push(i); }
@@ -142,6 +170,12 @@ fn worker(
             if let Some(m) = g.as_mut() { m.paged_slot_free(a.slot); }
         }
     }
+}
+
+/// Tokens a new prompt prefills per scheduler step while others decode.
+fn prefill_chunk() -> usize {
+    std::env::var("INFERNIX_PARALLEL_PREFILL_CHUNK").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256)
 }
 
 /// Push token `t` to the request; false when the request is finished.
@@ -157,13 +191,13 @@ fn emit(a: &mut Active, t: u32) -> bool {
     !(stop_hit || a.generated >= a.max_new)
 }
 
-/// Prefill `job` into `slot` and sample its first token.
+/// Tokenize `job` into an `Active` for `slot`; its prompt is prefilled by
+/// `prefill_step` over the next scheduler steps.
 fn admit<'t>(
-    model: &Arc<Mutex<Option<LlamaGpuModel>>>,
     tok: &'t TokenizerWrapper,
     slot: usize,
     job: Job,
-) -> std::result::Result<Option<Active<'t>>, (TokenTx, InfernixError)> {
+) -> std::result::Result<Active<'t>, (TokenTx, InfernixError)> {
     let Job { req, tx } = job;
     let prompt = match tok.encode(&req.prompt, true) {
         Ok(p) if !p.is_empty() => p,
@@ -171,30 +205,41 @@ fn admit<'t>(
         Err(e) => return Err((tx, e)),
     };
     let sampler = Sampler::from_params(SamplingParams::from_request(&req));
-    let first: Result<u32> = (|| {
-        let mut g = model.lock().unwrap();
-        let m = g.as_mut().ok_or_else(|| InfernixError::BackendError("no model".into()))?;
-        m.set_active_slot(Some(slot));
-        let r = m.prefill_prompt(&prompt, 0).and_then(|_| m.last_logits());
-        m.set_active_slot(None);
-        let mut lg = r?;
-        Ok(sampler.sample(&mut lg, &prompt) as u32)
-    })();
-    let first = match first { Ok(t) => t, Err(e) => return Err((tx, e)) };
-    let pos = prompt.len();
-    let mut a = Active {
-        slot, tokens: prompt, pos, generated: 0,
+    Ok(Active {
+        slot, prompt_len: prompt.len(), filled: 0, tokens: prompt, pos: 0, generated: 0,
         max_new: req.max_tokens.max(1),
         sampler, eos: tok.eos_token_ids(),
         stop: req.stop.clone().unwrap_or_default(),
         text: String::new(), dec: tok.stream_decoder(), tx,
-    };
-    if !emit(&mut a, first) {
+    })
+}
+
+/// Prefill the next `chunk` prompt tokens of `a` (0 = all that remain) in its
+/// slot; when the prompt completes, sample and emit the first token. False
+/// when the request is finished (error, client gone, or done at once).
+fn prefill_step(model: &Arc<Mutex<Option<LlamaGpuModel>>>, a: &mut Active, chunk: usize) -> bool {
+    let end = if chunk == 0 { a.prompt_len } else { (a.filled + chunk).min(a.prompt_len) };
+    let r: Result<Option<u32>> = (|| {
         let mut g = model.lock().unwrap();
-        if let Some(m) = g.as_mut() { m.paged_slot_free(slot); }
-        return Ok(None);
+        let m = g.as_mut().ok_or_else(|| InfernixError::BackendError("no model".into()))?;
+        m.set_active_slot(Some(a.slot));
+        let r = m.prefill_prompt(&a.tokens[a.filled..end], a.filled).and_then(|_| {
+            if end < a.prompt_len { return Ok(None); }
+            let mut lg = m.last_logits()?;
+            Ok(Some(a.sampler.sample(&mut lg, &a.tokens) as u32))
+        });
+        m.set_active_slot(None);
+        r
+    })();
+    match r {
+        Ok(None) => { a.filled = end; true }
+        Ok(Some(first)) => {
+            a.filled = end;
+            a.pos = a.prompt_len;
+            emit(a, first)
+        }
+        Err(e) => { let _ = a.tx.blocking_send(Err(e)); false }
     }
-    Ok(Some(a))
 }
 
 /// A request the batched step cannot serve, alone in slot 0.

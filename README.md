@@ -329,7 +329,11 @@ dot-product extension (Cortex-A55/A75/A76+, Apple M, Graviton 2+), and baseline 
 the dot product, one `sdot` is executed under a temporary SIGILL handler, so vendor
 kernels that hide the feature (e.g. Helio G80 phones) still get it. Both tiers are
 verified against the scalar reference under `qemu-aarch64` on Cortex-A53, A55, A76 and
-newer models; `inx bench` prints which tier is in use. ARM Linux takes
+newer models; `inx bench` prints which tier is in use. Cores with i8mm (Cortex-A510 /
+A710 / X2 and later, e.g. Galaxy S23 and A56, Neoverse V1/N2, Apple M2+) also run prompt
+processing through `smmla`, two weight rows by two tokens per instruction, detected the
+same way; results are bit-identical to the `sdot` path (`--cpu-isa dotprod` turns it
+off). Phone speed-ups are not measured yet. ARM Linux takes
 a plain static binary, Android a static PIE with 64-byte TLS; both recipes and a Termux
 troubleshooting table are in [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -368,6 +372,15 @@ harnesses) as well as chat clients:
 - **Prefix cache**: each turn reuses the previous turn's KV and recurrent state (message
   checkpoints for hybrid models). `usage.prompt_tokens_details.cached_tokens` reports the
   reuse; `stream_options.include_usage` adds a usage chunk to streams.
+- **Concurrent requests** (`--parallel N --paged-kv`, llama-server `-np`): each request
+  gets its own paged KV slot, requests join and leave between steps (continuous
+  batching), and every decoding one advances in one batched pass over the weights. A new
+  prompt is prefilled in chunks (`--parallel-prefill-chunk`, default 256 tokens)
+  interleaved with the decode steps, so running streams keep flowing. Measured on an
+  RTX 4060 with Qwen2.5-0.5B, a stream decoding while a 1,200-token prompt arrived stalled
+  for at most 33 ms (172 ms unchunked); the new request's first token came at 0.20 s
+  (0.17 s unchunked). Outputs are identical either way. Needs the generic layer stack
+  (not yet the hybrid Qwen3.5 forward).
 - `max_completion_tokens` and `max_tokens` are both accepted; `chat_template_kwargs`
   (e.g. `{"enable_thinking": false}`) and `reasoning_effort` reach the template.
 - **Speculation** (`--spec-type draft-mtp,ngram-simple`) works for sampling requests and
@@ -702,7 +715,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 ### Phase 5 — Beyond 800 tok/s
 - [ ] EAGLE-3 speculative
 - [x] MTP (NextN drafter, `--spec-type draft-mtp` / `--mtp-shared`) — correct; gated off where it does not pay
-- [ ] Continuous batching + chunked prefill
+- [x] Continuous batching + chunked prefill (`serve --parallel N`, generic layer stack)
 - [ ] Multi-GPU tensor parallel
 - [x] Distributed pipeline parallel (`inx worker`, `--peers` / `--discover`) — quantized CPU stages, reconnect
 - [x] MoE expert parallelism over the network (`--expert-peers`) with the GPU expert cache
@@ -712,7 +725,8 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [x] Release binaries: Linux x64 (CUDA / CPU), Linux arm64 / armv7, Android arm64 / armv7
 - [x] Expert parallelism re-validated in the REPL and `serve` (Ornith-35B + a worker holding 1/5 of the experts)
 - [ ] GPU-streamed prefill for `--pof` host layers (time to first token)
-- [ ] i8mm (`smmla`) prefill kernels on ARM; measured numbers from phones / Pi / homelab
+- [x] i8mm (`smmla`) prefill kernels on ARM (Q4_K / Q6_K / Q8_0, bit-identical to sdot)
+- [ ] Measured i8mm numbers from phones / Pi / homelab
 - [ ] GPU pipeline stages, RDMA verbs transport
 
 ## 🤝 Design Rules
