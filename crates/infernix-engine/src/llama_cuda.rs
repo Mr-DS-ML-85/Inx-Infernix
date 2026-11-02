@@ -1066,6 +1066,14 @@ pub const PREFILL_SUPER_M_GPU: usize = 2048;
 /// Routed-MoE prefill chunk on the GPU expert tier: `--prefill-chunk`
 /// (multiple of 256, 256..=16384), else `PREFILL_SUPER_M_GPU`.
 #[cfg(feature = "cuda")]
+/// `-ub` / `--ubatch-size` (`INX_UBATCH`): most prompt tokens per forward
+/// call (llama.cpp's physical batch). Unset = no extra cap.
+pub fn ubatch_cap() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("INX_UBATCH").ok().and_then(|v| v.parse().ok())
+        .filter(|&v: &usize| v >= 1).unwrap_or(usize::MAX))
+}
+
 pub fn prefill_chunk_gpu() -> usize {
     std::env::var("INFERNIX_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
@@ -22079,7 +22087,7 @@ impl LlamaGpuModel {
                 let gpu_tier = self.gpu_expert_cache.is_some() && self.ctx.has_module("prefill");
                 let step = if dense { gemm_w.unwrap_or_else(prefill_width) }
                            else if gpu_tier { prefill_chunk_gpu() } else { PREFILL_SUPER_M };
-                let step = step.min(self.oe_prefill_cap());
+                let step = step.min(self.oe_prefill_cap()).min(ubatch_cap());
                 // `--prefill-verify`: the per-token forward over the same prompt
                 // is the reference; the batched chunker then recomputes it from
                 // a reset state (pos0 == 0 zeroes the recurrent layers in both
@@ -22174,7 +22182,7 @@ impl LlamaGpuModel {
                 Some(pb) if pb.gemm => pb.max_n,
                 _ => prefill_width(),
             };
-            let width = width.min(self.oe_prefill_cap());
+            let width = width.min(self.oe_prefill_cap()).min(ubatch_cap());
             let mut i = 0usize;
             while i < tokens.len() {
                 let end = (i + width).min(tokens.len());
