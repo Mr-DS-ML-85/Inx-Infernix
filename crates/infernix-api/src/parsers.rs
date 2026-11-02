@@ -410,10 +410,17 @@ fn find_balanced_object_after(s: &str, key: &str) -> Option<String> {
 /// then tool calls on the remainder. `reasoning` toggles the `<think>` splitter
 /// (`--reasoning off` / `--reasoning-format none` pass `false`); `tools` toggles
 /// the `<tool_call>` extractor (off when the request sent no tools, so a literal
-/// `<tool_call>` in prose is preserved as content).
-pub fn parse_complete(text: &str, reasoning: bool, tools: bool) -> ParsedMessage {
+/// `<tool_call>` in prose is preserved as content). `opens_in_reasoning`: the
+/// prompt ended inside `<think>` (the template opened it), so a reply that
+/// never closes the thought — e.g. cut by `max_tokens` — is all reasoning,
+/// as llama.cpp reports it.
+pub fn parse_complete(text: &str, reasoning: bool, tools: bool, opens_in_reasoning: bool) -> ParsedMessage {
     let (reasoning_content, rest) = if reasoning {
-        split_reasoning(text)
+        if opens_in_reasoning && !text.contains(THINK_OPEN) && !text.contains(THINK_CLOSE) {
+            (Some(text.trim().to_string()), String::new())
+        } else {
+            split_reasoning(text)
+        }
     } else {
         (None, text.to_string())
     };
@@ -731,6 +738,7 @@ mod tests {
             "<think>need weather</think><tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"NYC\"}}</tool_call>",
             true,
             true,
+            false,
         );
         assert_eq!(p.reasoning_content.as_deref(), Some("need weather"));
         assert_eq!(p.content, None);
@@ -739,8 +747,23 @@ mod tests {
     }
 
     #[test]
+    fn complete_opened_thought_cut_short_is_reasoning() {
+        // Template ended the prompt with `<think>`; max_tokens cut the thought.
+        let p = parse_complete("The user asks X. The answer is", true, false, true);
+        assert_eq!(p.reasoning_content.as_deref(), Some("The user asks X. The answer is"));
+        assert_eq!(p.content, None);
+        // Closed thought: split as usual.
+        let p = parse_complete("think</think>Paris", true, false, true);
+        assert_eq!(p.reasoning_content.as_deref(), Some("think"));
+        assert_eq!(p.content.as_deref(), Some("Paris"));
+        // No opened thought: plain text stays content.
+        let p = parse_complete("Paris", true, false, false);
+        assert_eq!(p.content.as_deref(), Some("Paris"));
+    }
+
+    #[test]
     fn complete_reasoning_disabled_keeps_inline() {
-        let p = parse_complete("<think>x</think>hello", false, false);
+        let p = parse_complete("<think>x</think>hello", false, false, false);
         assert_eq!(p.reasoning_content, None);
         assert_eq!(p.content.as_deref(), Some("<think>x</think>hello"));
     }

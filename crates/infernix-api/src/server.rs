@@ -250,6 +250,43 @@ struct ChatCompletionResponse {
     model: String,
     choices: Vec<ChatChoice>,
     usage: UsageInfo,
+    /// llama.cpp server `timings` (prompt / generation counts and speeds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timings: Option<Timings>,
+}
+
+/// llama.cpp-compatible per-request timings.
+#[derive(Serialize)]
+struct Timings {
+    cache_n: usize,
+    prompt_n: usize,
+    prompt_ms: f64,
+    prompt_per_token_ms: f64,
+    prompt_per_second: f64,
+    predicted_n: usize,
+    predicted_ms: f64,
+    predicted_per_token_ms: f64,
+    predicted_per_second: f64,
+}
+
+impl Timings {
+    /// From the engine's result: prefill = time to first token, the rest is
+    /// generation. None when the backend did not record a prefill time.
+    fn from_gen(gen: &infernix_core::GenerationResult, cached: usize) -> Option<Self> {
+        if gen.time_to_first_token_ms <= 0.0 { return None; }
+        let prompt_n = gen.prompt_tokens.saturating_sub(cached);
+        let prompt_ms = gen.time_to_first_token_ms;
+        let predicted_n = gen.completion_tokens;
+        let predicted_ms = (gen.total_time_ms - prompt_ms).max(0.0);
+        let per = |ms: f64, n: usize| if n > 0 { ms / n as f64 } else { 0.0 };
+        let rate = |ms: f64, n: usize| if ms > 0.0 { n as f64 * 1000.0 / ms } else { 0.0 };
+        Some(Timings {
+            cache_n: cached, prompt_n, prompt_ms,
+            prompt_per_token_ms: per(prompt_ms, prompt_n), prompt_per_second: rate(prompt_ms, prompt_n),
+            predicted_n, predicted_ms,
+            predicted_per_token_ms: per(predicted_ms, predicted_n), predicted_per_second: rate(predicted_ms, predicted_n),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -821,13 +858,14 @@ async fn chat_completions(
         Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()).into_response()
     } else {
         // Non-streaming
+        let opens_in_reasoning = request.prompt.trim_end().ends_with(crate::parsers::THINK_OPEN);
         let result = state.engine.generate(&request).await;
         match result {
             Ok(gen) => {
                 // Split the raw output into reasoning / content / tool_calls.
                 // With both toggles off this is a cheap passthrough (content =
                 // the full text, no tool_calls, no reasoning_content).
-                let parsed = crate::parsers::parse_complete(&gen.text(), do_reasoning, do_tools);
+                let parsed = crate::parsers::parse_complete(&gen.text(), do_reasoning, do_tools, opens_in_reasoning);
                 let has_tools = !parsed.tool_calls.is_empty();
                 // OpenAI reports finish_reason "tool_calls" when the turn ends in
                 // a function call; otherwise keep the backend's reason.
@@ -858,6 +896,8 @@ async fn chat_completions(
                         u.prompt_tokens_details.cached_tokens = u.prompt_tokens_details.cached_tokens.min(gen.prompt_tokens);
                         u
                     },
+                    timings: Timings::from_gen(&gen, infernix_engine::LAST_PROMPT_CACHED
+                        .load(std::sync::atomic::Ordering::Relaxed).min(gen.prompt_tokens)),
                 };
                 (StatusCode::OK, Json(resp)).into_response()
             }

@@ -23455,6 +23455,7 @@ impl LlamaGpuModel {
         // (both the gpu_argmax and the host-sampling paths clone_dtoh, which
         // syncs the stream — no explicit sync needed)
         let first = self.pick_next_token(tokens, sampler, &mut grammar)?;
+        crate::LAST_PREFILL_US.store(pf0.elapsed().as_micros() as u64, Ordering::Relaxed);
         all_tokens.push(first);
         self.total_tokens += 1;
         if DEBUG_TOKENS.load(Ordering::Relaxed) {

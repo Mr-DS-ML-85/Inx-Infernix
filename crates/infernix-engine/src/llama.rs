@@ -375,13 +375,14 @@ impl LlamaModel {
         // else is refused here instead of producing wrong text.
         use crate::rope_type::RopeType;
         let rope = RopeType::for_arch(arch);
-        let is_q35 = arch == "qwen35";
+        let is_q35 = matches!(arch, "qwen35" | "qwen35moe");
         let supported = is_q35 || matches!(arch, "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" | "granite"
                                  | "internlm2" | "minicpm" | "seed_oss");
         if !supported || (!is_q35 && !matches!(rope, Some(RopeType::Norm) | Some(RopeType::Neox))) {
             return Err(infernix_core::InfernixError::ModelLoadError(format!(
                 "the CPU forward does not implement the '{arch}' architecture yet \
-                 (supported: llama, mistral, qwen2, qwen3 and similar dense decoders)")));
+                 (supported: llama, mistral, qwen2, qwen3 and similar dense decoders, \
+                 qwen35 / qwen35moe)")));
         }
         let rope_adjacent = rope == Some(RopeType::Norm);
         let num_layers = gguf.get_usize(&format!("{arch}.block_count"))
@@ -976,8 +977,153 @@ mod q35 {
     pub struct Layer {
         attn_norm: Vec<f32>,
         post_norm: Vec<f32>,
-        ffn_gate: Mat, ffn_up: Mat, ffn_down: Mat,
+        ffn: Ffn,
         mixer: Mixer,
+    }
+
+    /// Feed-forward block: dense SwiGLU (qwen35) or routed experts plus a
+    /// sigmoid-gated shared expert (qwen35moe, llama.cpp `build_layer_ffn`).
+    pub enum Ffn {
+        Dense { gate: Mat, up: Mat, down: Mat },
+        Moe(Moe),
+    }
+
+    use crate::cpu_moe::{CpuQuantFormat, QK_K};
+
+    /// One role (gate / up / down) of all routed experts: the 3-D GGUF tensor
+    /// as stored (mapped, not copied); expert `e` at `e * stride`.
+    pub struct Experts { fmt: CpuQuantFormat, data: super::WBytes, stride: usize, cols: usize, rows: usize }
+
+    impl Experts {
+        fn load(g: &GgufReader, name: &str) -> Result<Self> {
+            let info = g.tensors.get(name).ok_or_else(|| infernix_core::InfernixError::ModelLoadError(
+                format!("{name}: missing")))?;
+            if info.shape.len() != 3 {
+                return Err(infernix_core::InfernixError::ModelLoadError(format!("{name}: not a 3-D expert tensor")));
+            }
+            let (cols, rows, ne) = (info.shape[0], info.shape[1], info.shape[2]);
+            let fmt = crate::dist::experts::cpu_fmt(info.dtype).filter(|_| cols % QK_K == 0)
+                .ok_or_else(|| infernix_core::InfernixError::ModelLoadError(format!(
+                    "{name}: {:?} with {cols} columns has no CPU expert kernel", info.dtype)))?;
+            let data = super::WBytes::tensor(g, name)?;
+            let stride = data.len() / ne.max(1);
+            Ok(Experts { fmt, data, stride, cols, rows })
+        }
+        fn slab(&self, e: usize) -> &[u8] { &self.data[e * self.stride..(e + 1) * self.stride] }
+    }
+
+    pub struct Moe {
+        /// Router [n_expert, d] in f32 (exact, as on the GPU path).
+        router: Mat,
+        gate: Experts, up: Experts, down: Experts,
+        n_expert: usize, n_used: usize, w_scale: f32,
+        /// Shared expert (gate, up, down, width) and its per-token gate [d].
+        shexp: Option<(Mat, Mat, Mat, usize)>,
+        shexp_gate: Option<Vec<f32>>,
+    }
+
+    impl Moe {
+        fn load(g: &GgufReader, a: &str, p: &str, quant: bool) -> Result<Self> {
+            let gate = Experts::load(g, &format!("{p}.ffn_gate_exps.weight"))?;
+            let up = Experts::load(g, &format!("{p}.ffn_up_exps.weight"))?;
+            let down = Experts::load(g, &format!("{p}.ffn_down_exps.weight"))?;
+            let n_expert = g.get_usize(&format!("{a}.expert_count")).unwrap_or(gate.data.len() / gate.stride.max(1));
+            let n_used = g.get_usize(&format!("{a}.expert_used_count")).unwrap_or(8).clamp(1, n_expert.max(1));
+            let w_scale = g.get_f32(&format!("{a}.expert_weights_scale")).filter(|w| *w > 0.0).unwrap_or(1.0);
+            let shexp = if g.tensors.contains_key(&format!("{p}.ffn_up_shexp.weight")) {
+                let w = g.get_usize(&format!("{a}.expert_shared_feed_forward_length")).unwrap_or(up.rows);
+                Some((load_mat(g, &format!("{p}.ffn_gate_shexp.weight"), quant)?,
+                      load_mat(g, &format!("{p}.ffn_up_shexp.weight"), quant)?,
+                      load_mat(g, &format!("{p}.ffn_down_shexp.weight"), quant)?, w))
+            } else { None };
+            let shexp_gate = g.load_tensor_f32(&format!("{p}.ffn_gate_inp_shexp.weight")).ok();
+            Ok(Moe { router: load_mat(g, &format!("{p}.ffn_gate_inp.weight"), false)?,
+                     gate, up, down, n_expert, n_used, w_scale, shexp, shexp_gate })
+        }
+
+        fn bytes(&self) -> usize {
+            self.router.bytes() + self.gate.data.len() + self.up.data.len() + self.down.data.len()
+                + self.shexp.as_ref().map_or(0, |(a, b, c, _)| a.bytes() + b.bytes() + c.bytes())
+        }
+
+        /// `x [n, d]` -> FFN output `[n, d]`. Routing as llama.cpp
+        /// `build_moe_ffn(SILU, norm_w = true, w_scale, SOFTMAX)`: softmax over
+        /// all experts, top-k, renormalized by the (clamped) top-k sum, times
+        /// `expert_weights_scale`. Tokens are grouped per expert, so a prompt
+        /// reads each selected expert once for all of its tokens.
+        fn forward(&self, x: &[f32], n: usize, d: usize) -> Vec<f32> {
+            let ne = self.n_expert;
+            let logits = self.router.mm(x, n, d, ne);
+            let logits = logits.as_slice();
+            let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+            for t in 0..n {
+                let l = &logits[t * ne..(t + 1) * ne];
+                let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut p: Vec<f32> = l.iter().map(|v| (v - mx).exp()).collect();
+                let s: f32 = p.iter().sum();
+                for v in p.iter_mut() { *v /= s; }
+                let mut idx: Vec<usize> = (0..ne).collect();
+                idx.select_nth_unstable_by(self.n_used - 1, |&a, &b| p[b].total_cmp(&p[a]));
+                let top = &idx[..self.n_used];
+                let wsum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103515625e-5);
+                for &e in top { by_expert[e].push((t, p[e] * self.w_scale / wsum)); }
+            }
+            // Q8_K rows of x, once.
+            let xrow = (d / QK_K) * crate::cpu_moe::Q8_K_BYTES;
+            let mut xq = vec![0u8; n * xrow];
+            for t in 0..n { crate::cpu_moe::quantize_row_q8_k(&x[t * d..(t + 1) * d], &mut xq[t * xrow..(t + 1) * xrow]); }
+            let active: Vec<usize> = (0..ne).filter(|&e| !by_expert[e].is_empty()).collect();
+            use rayon::prelude::*;
+            let parts: Vec<(usize, Vec<f32>)> = active.par_iter().map(|&e| {
+                let toks = &by_expert[e];
+                let m = toks.len();
+                let (inter, out_d) = (self.gate.rows, self.down.rows);
+                let mut sel = vec![0u8; m * xrow];
+                for (i, &(t, _)) in toks.iter().enumerate() {
+                    sel[i * xrow..(i + 1) * xrow].copy_from_slice(&xq[t * xrow..(t + 1) * xrow]);
+                }
+                let mut down = vec![0f32; m * out_d];
+                if m == 1 {
+                    crate::cpu_moe::cpu_expert_chain(self.gate.fmt, self.up.fmt, self.down.fmt,
+                        self.gate.slab(e), self.up.slab(e), self.down.slab(e), &sel, d, inter, out_d, &mut down);
+                } else {
+                    let (mut g, mut u) = (vec![0f32; m * inter], vec![0f32; m * inter]);
+                    crate::cpu_moe::cpu_gemm_rows(self.gate.fmt, self.gate.slab(e), &sel, m, self.gate.cols, inter, &mut g);
+                    crate::cpu_moe::cpu_gemm_rows(self.up.fmt, self.up.slab(e), &sel, m, self.up.cols, inter, &mut u);
+                    let irow = (inter / QK_K) * crate::cpu_moe::Q8_K_BYTES;
+                    let mut aq = vec![0u8; m * irow];
+                    for i in 0..m {
+                        crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut g[i * inter..(i + 1) * inter],
+                            &u[i * inter..(i + 1) * inter], &mut aq[i * irow..(i + 1) * irow]);
+                    }
+                    crate::cpu_moe::cpu_gemm_rows(self.down.fmt, self.down.slab(e), &aq, m, inter, out_d, &mut down);
+                }
+                (e, down)
+            }).collect();
+            let mut out = vec![0f32; n * d];
+            for (e, down) in parts {
+                for (i, &(t, w)) in by_expert[e].iter().enumerate() {
+                    let o = &mut out[t * d..(t + 1) * d];
+                    for (a, v) in o.iter_mut().zip(&down[i * d..(i + 1) * d]) {
+                        // Same non-finite guard as the host-MoE accumulator.
+                        if v.is_finite() { *a += w * v; }
+                    }
+                }
+            }
+            if let Some((sg, su, sd, w)) = &self.shexp {
+                let gte = sg.mm(x, n, d, *w).as_slice().to_vec();
+                let upv = su.mm(x, n, d, *w).as_slice().to_vec();
+                let act: Vec<f32> = gte.iter().zip(&upv).map(|(a, b)| silu(*a) * b).collect();
+                let sh = sd.mm(&act, n, *w, d);
+                let sh = sh.as_slice();
+                for t in 0..n {
+                    let gate = self.shexp_gate.as_ref()
+                        .map_or(1.0, |gv| sigmoid(super::dot(gv, &x[t * d..(t + 1) * d])));
+                    for i in 0..d { out[t * d + i] += gate * sh[t * d + i]; }
+                }
+            }
+            out
+        }
     }
 
     impl Layer {
@@ -987,7 +1133,10 @@ mod q35 {
                 Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, .. } =>
                     wqkv.bytes() + wz.bytes() + wbeta.bytes() + walpha.bytes() + wout.bytes(),
             };
-            m + self.ffn_gate.bytes() + self.ffn_up.bytes() + self.ffn_down.bytes()
+            m + match &self.ffn {
+                Ffn::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+                Ffn::Moe(moe) => moe.bytes(),
+            }
         }
     }
 
@@ -1008,7 +1157,7 @@ mod q35 {
 
     impl Q35 {
         pub fn load(g: &GgufReader, lo: usize, hi: usize, quant: bool) -> Result<Self> {
-            let a = "qwen35";
+            let a = g.architecture().to_string();
             let u = |k: &str, d: usize| g.get_usize(&format!("{a}.{k}")).unwrap_or(d);
             let hidden = u("embedding_length", 4096);
             let n_head = u("attention.head_count", 16);
@@ -1060,9 +1209,15 @@ mod q35 {
                 layers.push(Layer {
                     attn_norm: f(format!("{p}.attn_norm.weight"))?,
                     post_norm: f(format!("{p}.post_attention_norm.weight"))?,
-                    ffn_gate: load_mat(g, &format!("{p}.ffn_gate.weight"), quant)?,
-                    ffn_up: load_mat(g, &format!("{p}.ffn_up.weight"), quant)?,
-                    ffn_down: load_mat(g, &format!("{p}.ffn_down.weight"), quant)?,
+                    ffn: if g.tensors.contains_key(&format!("{p}.ffn_gate_inp.weight")) {
+                        Ffn::Moe(Moe::load(g, &a, &p, quant)?)
+                    } else {
+                        Ffn::Dense {
+                            gate: load_mat(g, &format!("{p}.ffn_gate.weight"), quant)?,
+                            up: load_mat(g, &format!("{p}.ffn_up.weight"), quant)?,
+                            down: load_mat(g, &format!("{p}.ffn_down.weight"), quant)?,
+                        }
+                    },
                     mixer,
                 });
             }
@@ -1221,11 +1376,19 @@ mod q35 {
                 t_mix += (t_f - t_l).as_secs_f64();
                 // FFN behind post_attention_norm, residual from before it.
                 rms(&h, &layer.post_norm, eps, &mut x);
-                let gate = layer.ffn_gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
-                let up = layer.ffn_up.mm(&x, n, d, self.ffn).as_slice().to_vec();
-                let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-                let down = layer.ffn_down.mm(&act, n, self.ffn, d);
-                for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
+                match &layer.ffn {
+                    Ffn::Dense { gate, up, down } => {
+                        let gate = gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                        let up = up.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                        let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+                        let down = down.mm(&act, n, self.ffn, d);
+                        for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
+                    }
+                    Ffn::Moe(moe) => {
+                        let out = moe.forward(&x, n, d);
+                        for (a, b) in h.iter_mut().zip(&out) { *a += b; }
+                    }
+                }
                 t_ffn += t_f.elapsed().as_secs_f64();
             }
             if prof {

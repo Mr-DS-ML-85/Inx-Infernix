@@ -8,6 +8,9 @@ pub mod backend;
 /// how many of its tokens came from the prefix cache instead of a prefill.
 pub static LAST_PROMPT_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static LAST_PROMPT_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Prefill time of the last generation, in microseconds, through the first
+/// sampled token (llama.cpp `timings.prompt_ms`). Set by the GPU path.
+pub static LAST_PREFILL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub mod backends;
 pub mod block_allocator;
 pub mod sampler;
