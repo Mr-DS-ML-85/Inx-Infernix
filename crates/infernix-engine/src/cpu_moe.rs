@@ -1111,18 +1111,34 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
                 r_start += 2;
             }
         }
-        for r in r_start..r1 {
-            let w = &weights[r * row_bytes..(r + 1) * row_bytes];
+        // Tiles of GEMM_RT weight rows run over each group of activation rows
+        // while that group is still in L1: every activation row is read once
+        // per tile instead of once per weight row.
+        let rt = gemm_row_tile();
+        let mut r = r_start;
+        while r < r1 {
+            let re = (r + rt).min(r1);
             for g in (0..m).step_by(MR_MAX) {
                 let ge = (g + MR_MAX).min(m);
-                dot_product_mr(fmt, cols, w, &xs[g..ge], &mut tmp[..ge - g]);
-                for t in g..ge {
-                    // SAFETY: (t, r) pairs are disjoint across chunks (r ranges split).
-                    unsafe { *(yp as *mut f32).add(t * rows + r) = tmp[t - g]; }
+                for rr in r..re {
+                    let w = &weights[rr * row_bytes..(rr + 1) * row_bytes];
+                    dot_product_mr(fmt, cols, w, &xs[g..ge], &mut tmp[..ge - g]);
+                    for t in g..ge {
+                        // SAFETY: (t, rr) pairs are disjoint across chunks (r ranges split).
+                        unsafe { *(yp as *mut f32).add(t * rows + rr) = tmp[t - g]; }
+                    }
                 }
             }
+            r = re;
         }
     });
+}
+
+/// Weight rows per tile in `cpu_gemm_rows` (`INX_GEMM_ROW_TILE`, default 16).
+fn gemm_row_tile() -> usize {
+    static T: OnceLock<usize> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("INX_GEMM_ROW_TILE").ok().and_then(|v| v.parse().ok())
+        .filter(|&v: &usize| v >= 1).unwrap_or(16))
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -2537,6 +2553,39 @@ mod tests {
 
     /// Timing of the batched GEMM on a 27B FFN-sized Q4_K matrix (ignored:
     /// run with `--ignored --nocapture`).
+    /// Prompt-shaped GEMM (Qwen3.5-0.8B FFN, 1024 -> 3584) at 64 / 256
+    /// tokens, in integer GOPS. Ignored; run with --nocapture.
+    #[test]
+    #[ignore]
+    fn bench_prefill_gemm() {
+        for fmt in [CpuQuantFormat::Q4K, CpuQuantFormat::Q6K] {
+            let (cols, rows) = (1024usize, 3584usize);
+            let bb = fmt.bytes_per_qk();
+            let rb = cols / QK_K * bb;
+            let mut w = vec![0u8; rows * rb];
+            for (i, b) in w.iter_mut().enumerate() { *b = (i * 2654435761usize >> 7) as u8; }
+            for blk in w.chunks_mut(bb) {
+                let d = half::f16::from_f32(0.001).to_bits().to_le_bytes();
+                if fmt == CpuQuantFormat::Q4K { blk[0..2].copy_from_slice(&d); } else { blk[208..210].copy_from_slice(&d); }
+            }
+            let xrow = cols / QK_K * Q8_K_BYTES;
+            for m in [64usize, 256] {
+                let mut xq = vec![0u8; m * xrow];
+                for t in 0..m {
+                    let x: Vec<f32> = (0..cols).map(|i| ((i * 31 + t) % 17) as f32 / 8.0 - 1.0).collect();
+                    quantize_row_q8_k(&x, &mut xq[t * xrow..(t + 1) * xrow]);
+                }
+                let mut y = vec![0f32; m * rows];
+                cpu_gemm_rows(fmt, &w, &xq, m, cols, rows, &mut y);
+                let reps = 20;
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps { crate::cpu_moe::in_pool(|| cpu_gemm_rows(fmt, &w, &xq, m, cols, rows, &mut y)); }
+                let per = t0.elapsed().as_secs_f64() / reps as f64;
+                eprintln!("{fmt:?} m={m:3}: {:.3} ms  {:.0} GOPS", per * 1e3, 2.0 * (m * rows * cols) as f64 / per / 1e9);
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_gemm_rows() {

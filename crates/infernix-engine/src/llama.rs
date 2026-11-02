@@ -138,8 +138,19 @@ impl Mat {
                 let mut out = vec![0f32; m * n];
                 let xrow = (cols / QK_K) * Q8_K_BYTES;
                 let mut xq = vec![0u8; m * xrow];
-                for i in 0..m {
-                    cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], &mut xq[i * xrow..(i + 1) * xrow]);
+                if m <= 4 {
+                    for i in 0..m {
+                        cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], &mut xq[i * xrow..(i + 1) * xrow]);
+                    }
+                } else {
+                    // A prompt chunk: one row per task (serial, this was ~half
+                    // the matmul time of a prefill).
+                    let xp = xq.as_mut_ptr() as usize;
+                    cpu_moe::par_for(m, |i| {
+                        // SAFETY: row i of xq is written by this task only.
+                        let o = unsafe { std::slice::from_raw_parts_mut((xp as *mut u8).add(i * xrow), xrow) };
+                        cpu_moe::quantize_row_q8_k(&a[i * k..(i + 1) * k], o);
+                    });
                 }
                 if m == 1 {
                     cpu_moe::cpu_gemv(*fmt, data, &xq, *cols, *rows, &mut out);
