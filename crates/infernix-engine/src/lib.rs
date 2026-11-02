@@ -32,6 +32,7 @@ pub mod distributed;
 pub mod dist;
 pub mod rope_type;
 pub mod rope_scaling;
+pub mod kv_store;
 pub mod multimodal;
 pub mod models;
 pub mod pipeline;
