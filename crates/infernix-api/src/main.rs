@@ -183,6 +183,45 @@ struct ModelLoadArgs {
     #[arg(short = 't', long = "threads", default_value_t = 0)]
     threads: usize,
 
+    // ── RoPE context extension (llama.cpp names) ───────────────────────
+    /// RoPE scaling: none | linear | yarn (default: the model's metadata).
+    /// [llama.cpp --rope-scaling]
+    #[arg(long = "rope-scaling")]
+    rope_scaling: Option<String>,
+
+    /// Context extension factor (scale = 1/N). [llama.cpp --rope-scale]
+    #[arg(long = "rope-scale")]
+    rope_scale: Option<f32>,
+
+    /// RoPE base frequency (default: the model's). [llama.cpp --rope-freq-base]
+    #[arg(long = "rope-freq-base")]
+    rope_freq_base: Option<f32>,
+
+    /// RoPE frequency scale (overrides --rope-scale). [llama.cpp --rope-freq-scale]
+    #[arg(long = "rope-freq-scale")]
+    rope_freq_scale: Option<f32>,
+
+    /// YaRN: context the model was trained on (default: metadata, else its
+    /// context length). [llama.cpp --yarn-orig-ctx]
+    #[arg(long = "yarn-orig-ctx")]
+    yarn_orig_ctx: Option<usize>,
+
+    /// YaRN extrapolation mix (default 1 with yarn). [llama.cpp --yarn-ext-factor]
+    #[arg(long = "yarn-ext-factor")]
+    yarn_ext_factor: Option<f32>,
+
+    /// YaRN magnitude on cos/sin (default 0.1·ln(factor)+1). [llama.cpp --yarn-attn-factor]
+    #[arg(long = "yarn-attn-factor")]
+    yarn_attn_factor: Option<f32>,
+
+    /// YaRN high correction dim (default 1). [llama.cpp --yarn-beta-slow]
+    #[arg(long = "yarn-beta-slow")]
+    yarn_beta_slow: Option<f32>,
+
+    /// YaRN low correction dim (default 32). [llama.cpp --yarn-beta-fast]
+    #[arg(long = "yarn-beta-fast")]
+    yarn_beta_fast: Option<f32>,
+
     // ── Context + GPU placement ─────────────────────────────────────────
     /// Context length (0 = use model default). [llama.cpp -c/--ctx-size, vLLM --max-model-len]
     #[arg(short = 'c', long = "ctx-size", visible_aliases = ["max-model-len"], default_value_t = 0)]
@@ -696,6 +735,17 @@ impl Tunables {
 
 impl ModelLoadArgs {
     fn apply_env(&self) {
+        // RoPE / YaRN overrides, read by `rope_scaling::RopeScaling::from_gguf`.
+        let set = |k: &str, v: Option<String>| if let Some(v) = v { std::env::set_var(k, v); };
+        set("INX_ROPE_SCALING", self.rope_scaling.clone());
+        set("INX_ROPE_SCALE", self.rope_scale.map(|v| v.to_string()));
+        set("INX_ROPE_FREQ_BASE", self.rope_freq_base.map(|v| v.to_string()));
+        set("INX_ROPE_FREQ_SCALE", self.rope_freq_scale.map(|v| v.to_string()));
+        set("INX_YARN_ORIG_CTX", self.yarn_orig_ctx.map(|v| v.to_string()));
+        set("INX_YARN_EXT_FACTOR", self.yarn_ext_factor.map(|v| v.to_string()));
+        set("INX_YARN_ATTN_FACTOR", self.yarn_attn_factor.map(|v| v.to_string()));
+        set("INX_YARN_BETA_SLOW", self.yarn_beta_slow.map(|v| v.to_string()));
+        set("INX_YARN_BETA_FAST", self.yarn_beta_fast.map(|v| v.to_string()));
         if self.threads > 0 {
             std::env::set_var("INFERNIX_THREADS", self.threads.to_string());
             // Rayon reads this when its global pool forms, so set it before

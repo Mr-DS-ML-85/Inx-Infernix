@@ -296,8 +296,11 @@ pub struct LlamaModel {
     pub layer_lo: usize,
     /// RoPE pairs adjacent elements (llama family) instead of split halves.
     rope_adjacent: bool,
-    /// Llama-3.1+ `rope_freqs`: per-pair divisor of the rotation frequency.
+    /// Llama-3.1+ `rope_freqs`: per-pair divisor of the rotation frequency
+    /// (YaRN / linear scaling folded in, see `rope_scaling`).
     rope_freqs: Option<Vec<f32>>,
+    /// YaRN `mscale^2` on the attention logits, applied to Q (1 otherwise).
+    rope_q_scale: f32,
     /// Qwen3.5 / 3.6 / 3.8 hybrid (Gated DeltaNet + gated attention) layers,
     /// used instead of `layers` when the arch is `qwen35`.
     q35: Option<q35::Q35>,
@@ -398,9 +401,11 @@ impl LlamaModel {
         let rms_norm_eps = gguf.metadata.get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .and_then(|v| v.as_f32())
             .unwrap_or(1e-5);
-        let rope_theta = gguf.metadata.get(&format!("{arch}.rope.freq_base"))
+        let rscale = crate::rope_scaling::RopeScaling::from_gguf(gguf);
+        if rscale.active() && lo == 0 { eprintln!("[rope] scaling: {}", rscale.describe()); }
+        let rope_theta = rscale.base(gguf.metadata.get(&format!("{arch}.rope.freq_base"))
             .and_then(|v| v.as_f32())
-            .unwrap_or(10000.0);
+            .unwrap_or(10000.0));
 
         tracing::info!(
             "Loading Llama: {num_layers} layers, {num_heads} heads, {num_kv_heads} KV heads, \
@@ -500,12 +505,19 @@ impl LlamaModel {
             v: Vec::new(),
         }).collect();
 
-        let rope_freqs = gguf.load_tensor_f32("rope_freqs.weight").ok();
+        let mut rope_freqs = gguf.load_tensor_f32("rope_freqs.weight").ok();
+        // YaRN / linear: per-pair multipliers m_i fold into the divisors.
+        if rscale.freq_scale != 1.0 && !is_q35 {
+            let m = rscale.pair_multipliers(head_dim, rope_theta);
+            let ff = rope_freqs.get_or_insert_with(|| vec![1.0; head_dim / 2]);
+            for (x, mi) in ff.iter_mut().zip(&m) { *x /= *mi; }
+        }
+        let rope_q_scale = rscale.logit_scale();
         let kv_cache: Vec<KvLayerCache> = if is_q35 {
             (lo..hi).map(|_| KvLayerCache { k: Vec::new(), v: Vec::new() }).collect()
         } else { kv_cache };
         Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo,
-                  rope_adjacent, rope_freqs, q35 })
+                  rope_adjacent, rope_freqs, rope_q_scale, q35 })
     }
 
     /// Forward pass: given token IDs, return logits for the last position.
@@ -788,6 +800,8 @@ impl LlamaModel {
                 rope_row(&mut q_data[i * q_dim..(i + 1) * q_dim], head_dim, pos, self.spec.rope_theta, self.rope_adjacent, ff);
                 rope_row(&mut k_data[i * kv_dim..(i + 1) * kv_dim], head_dim, pos, self.spec.rope_theta, self.rope_adjacent, ff);
             }
+            // YaRN magnitude: mscale on both Q and K = mscale^2 on the logits.
+            if self.rope_q_scale != 1.0 { for x in q_data.iter_mut() { *x *= self.rope_q_scale; } }
 
             // Store K/V in cache (cut back to start_pos first)
             let cache = &mut self.kv_cache[layer_idx];
@@ -981,6 +995,9 @@ mod q35 {
         pub layers: Vec<Layer>,
         hidden: usize, ffn: usize,
         n_head: usize, n_kv: usize, head_dim: usize, n_rot: usize, theta: f32,
+        /// Per-pair frequency multipliers (YaRN / linear; ones otherwise) and
+        /// the logit factor applied to Q (`rope_scaling`).
+        rope_mul: Vec<f32>, q_scale: f32,
         d_conv: usize, s_k: usize, h_k: usize, h_v: usize,
         /// Set by `begin_verify`: the next `run` is a speculative batch whose
         /// recurrent effect `commit_verify` settles to the accepted prefix.
@@ -998,7 +1015,10 @@ mod q35 {
             let n_kv = u("attention.head_count_kv", 2);
             let head_dim = u("attention.key_length", 256);
             let n_rot = u("rope.dimension_count", head_dim / 4);
-            let theta = g.metadata.get(&format!("{a}.rope.freq_base")).and_then(|v| v.as_f32()).unwrap_or(1e7);
+            let rs = crate::rope_scaling::RopeScaling::from_gguf(g);
+            let theta = rs.base(g.metadata.get(&format!("{a}.rope.freq_base")).and_then(|v| v.as_f32()).unwrap_or(1e7));
+            let rope_mul = rs.pair_multipliers(n_rot, theta);
+            let q_scale = rs.logit_scale();
             let d_conv = u("ssm.conv_kernel", 4);
             let s_k = u("ssm.state_size", 128);
             let h_k = u("ssm.group_count", 16);
@@ -1046,7 +1066,7 @@ mod q35 {
                     mixer,
                 });
             }
-            Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, d_conv, s_k, h_k, h_v,
+            Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, rope_mul, q_scale, d_conv, s_k, h_k, h_v,
                       verify: false, verify_cols: 0 })
         }
 
@@ -1087,7 +1107,7 @@ mod q35 {
                         for t in 0..n {
                             let pos = (pos0 + t) as f32;
                             for i in 0..half {
-                                let fr = self.theta.powf(-2.0 * i as f32 / self.n_rot as f32);
+                                let fr = self.theta.powf(-2.0 * i as f32 / self.n_rot as f32) * self.rope_mul[i];
                                 let (sn, cs) = (pos * fr).sin_cos();
                                 for (buf, heads) in [(&mut q, nh), (&mut k, nkv)] {
                                     for hh in 0..heads {
@@ -1099,6 +1119,7 @@ mod q35 {
                                 }
                             }
                         }
+                        if self.q_scale != 1.0 { for x in q.iter_mut() { *x *= self.q_scale; } }
                         let c = &mut kv[li];
                         let kvd = nkv * hd;
                         c.k.truncate(pos0 * kvd); c.v.truncate(pos0 * kvd);
@@ -1109,7 +1130,6 @@ mod q35 {
                     }
                     Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, conv_w, dt_bias, ssm_a, ssm_norm,
                                  conv_state, ssm_state, scratch, conv0, log_x, log_xc, log_bg } => {
-                        use rayon::prelude::*;
                         let (sk, hk, hv, dc) = (self.s_k, self.h_k, self.h_v, self.d_conv);
                         let key_dim = hk * sk;
                         let vdim = hv * sk;

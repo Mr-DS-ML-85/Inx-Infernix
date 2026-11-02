@@ -830,7 +830,8 @@ impl Qwen35Dims {
         let n_expert_used = g("expert_used_count", if n_expert > 0 { 8 } else { 0 });
         let rms_eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-6);
-        let rope_freq_base = gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1e7);
+        let rope_freq_base = crate::rope_scaling::RopeScaling::from_gguf(gguf)
+            .base(gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1e7));
         Self {
             n_embd,
             vocab: gguf.vocab_size(),
@@ -3152,6 +3153,9 @@ pub struct LlamaGpuModel {
     vg: Option<Box<VerifyGraph>>,
     /// Partial offload: the host-side first layers (`--pof`).
     cpu_front: Option<Box<CpuFront>>,
+    /// Qwen3.5 partial RoPE: per-pair frequency multipliers ([rope_dim/2],
+    /// YaRN or linear scaling; all ones without). None on other paths.
+    rope_pair_mul: Option<CudaSlice<f32>>,
     vg_mode: bool,
     vg_off: bool,
     verify_all_logits: bool,
@@ -3549,9 +3553,9 @@ pub(crate) fn dense_graph_blockers(
         }
         if let Some(t) = gguf.get_str(&key("rope.scaling.type")) {
             let factor = gguf.get_f32(&key("rope.scaling.factor")).unwrap_or(1.0);
-            // Linear scaling is a uniform frequency divisor, folded into the
-            // freq-factor path at load; YaRN & co. need ramps + attn factors.
-            if t != "none" && t != "linear" && factor != 1.0 {
+            // Linear and YaRN reduce to per-pair frequency factors plus an
+            // attention-logit factor (`rope_scaling`); others are not implemented.
+            if t != "none" && t != "linear" && t != "yarn" && factor != 1.0 {
                 out.push(format!("RoPE scaling '{t}' (factor {factor}) is not implemented"));
             }
         }
@@ -3760,6 +3764,9 @@ pub struct ArchVariant {
     /// Most arches leave this 0; Granite/Llama4 set non-zero.
     /// GGUF key: `<arch>.attention.scale`. Ref qwen35moe.cpp:341.
     pub f_attention_scale: f32,
+    /// YaRN: `mscale^2` on the attention logits (1 without YaRN). See
+    /// `rope_scaling`; folded in by `attention_scale_or_default`.
+    pub rope_logit_scale: f32,
 
     /// SSM 1D-conv kernel width (typically 4). GGUF: `<arch>.ssm.conv_kernel`.
     pub ssm_d_conv: u32,
@@ -3817,6 +3824,7 @@ impl Default for ArchVariant {
             n_ff_exp: 0,
             n_ff_shexp: 0,
             f_attention_scale: 0.0,
+            rope_logit_scale: 1.0,
             ssm_d_conv: 0,
             ssm_d_inner: 0,
             ssm_d_state: 0,
@@ -4158,6 +4166,7 @@ impl ArchVariant {
             v.f_attention_scale =
                 gguf.get_f32(&format!("{}.attention.scale", arch)).unwrap_or(0.0);
         }
+        v.rope_logit_scale = crate::rope_scaling::RopeScaling::from_gguf(gguf).logit_scale();
         // Universal SWA-pattern read. Any arch that ships a sliding window
         // (gemma2/3: pattern 6; cohere2: 4; openai-moe: 2; mistral-family
         // every-layer) gets windowed decode attention via `swa_per_layer`,
@@ -4190,11 +4199,12 @@ impl ArchVariant {
     /// back to the standard `1/sqrt(head_dim)` when the GGUF doesn't override.
     #[inline]
     pub fn attention_scale_or_default(&self, head_dim: usize) -> f32 {
-        if self.f_attention_scale > 0.0 {
+        let base = if self.f_attention_scale > 0.0 {
             self.f_attention_scale
         } else {
             1.0f32 / (head_dim as f32).sqrt()
-        }
+        };
+        base * self.rope_logit_scale
     }
 
     /// qwen35moe / qwen3next tensor inventory validator. Walks the GGUF and
@@ -6331,6 +6341,7 @@ impl LlamaGpuModel {
         let rope_theta = gguf.get_f32(&format!("{}.rope.freq_base", arch))
             .or_else(|| gguf.get_f32("general.rope.freq_base"))
             .unwrap_or(10000.0);
+        let rope_theta = crate::rope_scaling::RopeScaling::from_gguf(gguf).base(rope_theta);
 
         // MoE metadata (0 = dense model)
         let n_expert = gguf.get_usize(&format!("{}.expert_count", arch)).unwrap_or(0);
@@ -6445,16 +6456,17 @@ impl LlamaGpuModel {
         // is invisible on short prompts and wrong everywhere the low
         // frequencies matter. Pair index d survives the NORM row remap, so the
         // factors apply unchanged.
-        // Linear RoPE scaling (`rope.scaling.type = linear`) divides every
-        // frequency by the same factor, so it composes with the per-pair
-        // factors as a plain multiply.
-        let linear_rope = match gguf.get_str(&format!("{arch}.rope.scaling.type")) {
-            Some("linear") => gguf.get_f32(&format!("{arch}.rope.scaling.factor"))
-                .filter(|&f| f > 0.0 && f != 1.0),
-            _ => None,
-        };
+        // Linear RoPE scaling and YaRN (`rope_scaling`) are per-pair
+        // frequency multipliers, so they compose with the per-pair divisors:
+        // divisor_i / m_i. YaRN's magnitude goes on the attention scale.
+        let rscale = crate::rope_scaling::RopeScaling::from_gguf(gguf);
+        let rope_mul = (rscale.freq_scale != 1.0)
+            .then(|| rscale.pair_multipliers(head_dim, rope_theta));
+        if rscale.active() {
+            eprintln!("[rope] scaling: {}", rscale.describe());
+        }
         let has_rope_freqs = gguf.tensors.contains_key("rope_freqs.weight");
-        let rope_freq_factors = if arch_variant.use_rope && (has_rope_freqs || linear_rope.is_some()) {
+        let rope_freq_factors = if arch_variant.use_rope && (has_rope_freqs || rope_mul.is_some()) {
             let mut data = if has_rope_freqs {
                 gguf.load_tensor_f32("rope_freqs.weight")?
             } else {
@@ -6465,8 +6477,8 @@ impl LlamaGpuModel {
                     "rope_freqs.weight has {} entries, expected head_dim/2 = {}",
                     data.len(), head_dim / 2)));
             }
-            if let Some(f) = linear_rope {
-                for x in data.iter_mut() { *x *= f; }
+            if let Some(m) = &rope_mul {
+                for (x, mi) in data.iter_mut().zip(m) { *x /= *mi; }
             }
             if !ctx.has_module("rope_longrope") {
                 ctx.load_ptx("rope_longrope", infernix_tensor::cuda::ROPE_LONGROPE_KERNEL)
@@ -7680,6 +7692,7 @@ impl LlamaGpuModel {
         } else { None };
 
         Ok(Self {
+            rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
@@ -8545,7 +8558,17 @@ impl LlamaGpuModel {
                                      n_layers: lay_off, hidden: dims.n_embd }))
         } else { None };
 
+        // Qwen3.5 partial RoPE scaling (YaRN / linear): per-pair multipliers
+        // for the rope_multi_partial kernels; magnitude via the attention scale.
+        let rope_pair_mul = {
+            let rs = crate::rope_scaling::RopeScaling::from_gguf(gguf);
+            if rs.active() { eprintln!("[rope] scaling: {}", rs.describe()); }
+            let m = rs.pair_multipliers(dims.rope_dim, dims.rope_freq_base);
+            Some(ctx.host_to_device(&m).map_err(InfernixError::BackendError)?)
+        };
+
         Ok(Self {
+            rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
             verify_all_logits: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
@@ -16641,7 +16664,9 @@ impl LlamaGpuModel {
                 self.ctx.stream.launch_builder(&f)
                     .arg(buf).arg(&b.pos4).arg(sections)
                     .arg(&(heads as i32)).arg(&(hd as i32)).arg(&(dims.rope_dim as i32))
-                    .arg(&freq_base).arg(&1i32).arg(&(stride as i32))
+                    .arg(&freq_base).arg(self.rope_pair_mul.as_ref().ok_or_else(|| InfernixError::BackendError(
+                        "rope_multi_partial: per-pair multipliers missing".into()))?)
+                    .arg(&1i32).arg(&(stride as i32))
                     .launch(LaunchConfig { grid_dim: (((heads * half + 255) / 256) as u32, n as u32, 1),
                                            block_dim: (256, 1, 1), shared_mem_bytes: 0 })
             }.map_err(be("rope"))?;
@@ -16964,7 +16989,9 @@ impl LlamaGpuModel {
             self.ctx.stream.launch_builder(&func)
                 .arg(data).arg(pos).arg(sections)
                 .arg(&(num_heads as i32)).arg(&(head_dim as i32)).arg(&(n_rot as i32))
-                .arg(&freq_base).arg(&is_imrope_i)
+                .arg(&freq_base).arg(self.rope_pair_mul.as_ref().ok_or_else(|| InfernixError::BackendError(
+                    "rope_multi_partial: per-pair multipliers missing".into()))?)
+                .arg(&is_imrope_i)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("rope_multi_partial: {e}")))
     }
@@ -24287,7 +24314,8 @@ impl LlamaGpuModel {
         let head_dim = n_attn / num_heads;
         let rope_dim = gguf.get_usize(&format!("{arch}.rope.dimension_count"))
             .unwrap_or(head_dim).min(head_dim);
-        let rope_freq_base = gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0);
+        let rope_freq_base = crate::rope_scaling::RopeScaling::from_gguf(gguf)
+            .base(gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0));
         // shared_head_norm: the final RMSNorm applied to h' BEFORE the shared
         // lm_head. Without it the LM head sees the module's raw residual and
         // argmax degenerates (measured: token 0 wins every draft).
@@ -24426,7 +24454,8 @@ impl LlamaGpuModel {
             .ok().and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1).clamp(1, 4);
 
-        let proposer = crate::mtp::MtpProposer::new(weights, eps, depth)?;
+        let mut proposer = crate::mtp::MtpProposer::new(weights, eps, depth)?;
+        proposer.set_rope_scaling(&crate::rope_scaling::RopeScaling::from_gguf(gguf));
         tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth} routed={routed_info}");
         // GPU drafter (INFERNIX_MTP_GPU=1). Built from the SAME tensors, in
         // their GGUF format, and arch-derived exactly like the CPU proposer —

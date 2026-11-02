@@ -3274,6 +3274,7 @@ extern "C" __global__ void rope_multi_partial_f32(
     const int* __restrict__ sections,   // [4] section pair-counts (sum == n_rot/2)
     int num_heads, int head_dim, int n_rot,
     float freq_base,
+    const float* __restrict__ freq_mul, // [n_rot/2] per-pair multiplier (YaRN; ones otherwise)
     int is_imrope
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3306,7 +3307,7 @@ extern "C" __global__ void rope_multi_partial_f32(
     int pos = pos_buf[pos_stream];
 
     float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
-    float theta = (float)pos * powf(theta_scale, (float)d);
+    float theta = (float)pos * powf(theta_scale, (float)d) * freq_mul[d];
 
     float cos_val, sin_val;
     sincosf(theta, &sin_val, &cos_val);
@@ -3324,6 +3325,7 @@ extern "C" __global__ void rope_multi_partial_n_f32(
     const int* __restrict__ sections,   // [4] section pair-counts (sum == n_rot/2)
     int num_heads, int head_dim, int n_rot,
     float freq_base,
+    const float* __restrict__ freq_mul, // [n_rot/2] per-pair multiplier (YaRN; ones otherwise)
     int is_imrope,
     int stride
 ) {
@@ -3361,7 +3363,7 @@ extern "C" __global__ void rope_multi_partial_n_f32(
     int pos = pos_buf[pos_stream];
 
     float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
-    float theta = (float)pos * powf(theta_scale, (float)d);
+    float theta = (float)pos * powf(theta_scale, (float)d) * freq_mul[d];
 
     float cos_val, sin_val;
     sincosf(theta, &sin_val, &cos_val);
