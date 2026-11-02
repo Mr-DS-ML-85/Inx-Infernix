@@ -238,7 +238,7 @@ fn rms_norm_per_head_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
 /// and stream 3 = pos_buf[3] = same text position), so a single `pos` is
 /// correct here.
 fn apply_imrope_inplace(x: &mut [f32], n_head: usize, head_dim: usize,
-                        rope_dim: usize, pos: usize, freq_base: f32) {
+                        rope_dim: usize, pos: usize, freq_base: f32, mul: &[f32]) {
     if rope_dim == 0 { return; }
     let half_rot = rope_dim / 2;
     if half_rot == 0 { return; }
@@ -247,7 +247,7 @@ fn apply_imrope_inplace(x: &mut [f32], n_head: usize, head_dim: usize,
     for h in 0..n_head {
         let base = h * head_dim;
         for d in 0..half_rot {
-            let theta = p * theta_scale.powf(d as f32);
+            let theta = p * theta_scale.powf(d as f32) * mul.get(d).copied().unwrap_or(1.0);
             let (c, si) = (theta.cos(), theta.sin());
             let i0 = base + d;
             let i1 = base + d + half_rot;
@@ -360,6 +360,11 @@ pub struct MtpProposer {
     kv_v: Vec<Vec<f32>>,
     /// Statistics.
     pub stats: MtpStats,
+    /// RoPE context extension (YaRN / linear) shared with the trunk:
+    /// per-pair frequency multipliers ([rope_dim/2], empty = none) and the
+    /// attention-logit factor.
+    rope_mul: Vec<f32>,
+    logit_scale: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -379,7 +384,17 @@ impl MtpProposer {
             kv_k: Vec::new(),
             kv_v: Vec::new(),
             stats: MtpStats::default(),
+            rope_mul: Vec::new(),
+            logit_scale: 1.0,
         })
+    }
+
+    /// Use the trunk's RoPE scaling (`rope_scaling::RopeScaling`).
+    pub fn set_rope_scaling(&mut self, rs: &crate::rope_scaling::RopeScaling) {
+        self.rope_mul = if rs.freq_scale != 1.0 {
+            rs.pair_multipliers(self.weights.rope_dim, self.weights.rope_freq_base)
+        } else { Vec::new() };
+        self.logit_scale = rs.logit_scale();
     }
 
     /// Clear the module KV cache (call at each new draft step, since the draft
@@ -485,9 +500,9 @@ impl MtpProposer {
         // llama.cpp's IM_ROPE mode rotates consecutive pairs, NOT the
         // split-half GPT-NeoX layout).
         if with_q {
-            apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos, w.rope_freq_base);
+            apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos, w.rope_freq_base, &self.rope_mul);
         }
-        apply_imrope_inplace(&mut k, num_kv_heads, head_dim, w.rope_dim, pos, w.rope_freq_base);
+        apply_imrope_inplace(&mut k, num_kv_heads, head_dim, w.rope_dim, pos, w.rope_freq_base, &self.rope_mul);
 
         // Append K/V to the module's own cache at index == absolute position.
         self.kv_k.push(k);
@@ -527,7 +542,7 @@ impl MtpProposer {
         let num_kv_heads = (n_kv_dim / head_dim).max(1);
         let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
         let cache_len = self.kv_k.len();
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let scale = self.logit_scale / (head_dim as f32).sqrt();
 
         let mut attn_out = vec![0.0f32; n_attn];
         for h in 0..n_head {
