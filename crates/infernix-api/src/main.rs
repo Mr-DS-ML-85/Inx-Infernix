@@ -826,6 +826,18 @@ impl ModelLoadArgs {
         // cache-type vars first, then the kv-type match unconditionally
         // overwrote them — `--cache-type-k q8_0` was silently ignored).
         let effective_kv = self.effective_kv_type();
+        // CPU forward (CPU backend, the --pof host layers, ARM): K and V
+        // types separately, llama.cpp names (`kv_store::KvFmt`). --kv-type
+        // maps onto them.
+        let (ck, cv) = match self.kv_type.as_deref() {
+            Some("int8") => ("q8_0".to_string(), "q8_0".to_string()),
+            Some("int4") => ("q4_0".to_string(), "q4_0".to_string()),
+            Some("k8v4") => ("q8_0".to_string(), "q4_0".to_string()),
+            Some(t) => (t.to_string(), t.to_string()),
+            None => (self.cache_type_k.clone(), self.cache_type_v.clone()),
+        };
+        std::env::set_var("INX_CACHE_TYPE_K", ck);
+        std::env::set_var("INX_CACHE_TYPE_V", cv);
         if let Some(kv) = &self.kv_type {
             if let Some(mapped) = cache_type_to_kv(&self.cache_type_k) {
                 // Only when the user actually set --cache-type-k (default f16).
@@ -1220,9 +1232,13 @@ enum Commands {
         /// Text file to score.
         #[arg(short = 'f', long = "file")]
         file: String,
-        /// Tokens to evaluate (the text is truncated to this many).
-        #[arg(long = "ppl-tokens", default_value_t = 1024)]
-        n_tokens: usize,
+        /// Streaming mode (no -c): tokens to evaluate (the text is truncated
+        /// to this many; default 1024).
+        #[arg(long = "ppl-tokens")]
+        n_tokens: Option<usize>,
+        /// With -c: at most this many chunks (default all). [llama.cpp --chunks]
+        #[arg(long = "chunks")]
+        chunks: Option<usize>,
         /// Do not score the first N predictions (context warm-up).
         #[arg(long = "ppl-skip", default_value_t = 0)]
         skip: usize,
@@ -2914,8 +2930,19 @@ async fn main() -> Result<()> {
         }
 
         #[allow(unused_variables)]
-        Commands::Perplexity { model, file, n_tokens, skip, window, protocol, ratios, load, tune: _ } => {
+        Commands::Perplexity { model, file, n_tokens, chunks, skip, window, protocol, ratios, load, tune: _ } => {
             load.export_env();
+            // llama-perplexity semantics for -c (chunks of n_ctx, second half
+            // scored), and the CPU backend for -ngl 0 / no GPU. The GPU
+            // streaming mode below keeps its OpusEdge protocols.
+            #[cfg(feature = "cuda")]
+            let gpu_ok = infernix_tensor::cuda::is_cuda_available() && std::env::var("INX_FORCE_CPU").is_err();
+            #[cfg(not(feature = "cuda"))]
+            let gpu_ok = false;
+            if protocol == "stream" && (load.ctx_size > 0 || !gpu_ok) {
+                return perplexity_run(&model, &file, load.ctx_size, chunks, n_tokens.unwrap_or(1024), skip, gpu_ok);
+            }
+            let n_tokens = n_tokens.unwrap_or(1024);
             if protocol == "subset" {
                 // Signals only: the full pass must not evict anything.
                 std::env::set_var("INX_KV_CACHE", "opusedge");
@@ -4009,6 +4036,102 @@ fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, reps
             println!("  Temp:    {a:.0} °C → {b:.0} °C");
         }
     }
+    Ok(())
+}
+
+/// Negative log-likelihoods of `toks[i + 1]` given `toks[..=i]` for
+/// `i in from..toks.len() - 1`, on the CPU forward: one prefill from position
+/// 0 (which resets recurrent state), then the LM head in row batches.
+fn ppl_nll_cpu(model: &mut infernix_engine::llama::LlamaModel, toks: &[u32], from: usize) -> Vec<f64> {
+    let n = toks.len();
+    let h = infernix_engine::cpu_moe::in_pool(|| { let h = model.embed(toks); model.run_layers(h, 0, n) });
+    let vocab = model.spec.vocab_size;
+    let mut out = Vec::with_capacity(n - 1 - from);
+    let mut r = from;
+    while r < n - 1 {
+        let r1 = (r + 32).min(n - 1);
+        let lg = model.head_logits_rows(&h, r, r1);
+        for (i, row) in lg.chunks(vocab).enumerate() {
+            let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = mx + row.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+            out.push(lse - row[toks[r + i + 1] as usize] as f64);
+        }
+        r = r1;
+    }
+    out
+}
+
+/// Same on the GPU, token by token from position 0 (resets recurrent state).
+#[cfg(feature = "cuda")]
+fn ppl_nll_gpu(model: &mut infernix_engine::llama_cuda::LlamaGpuModel, toks: &[u32], from: usize) -> anyhow::Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for t in 0..toks.len() - 1 {
+        if t == 0 { model.embed_and_forward(toks[0], 0)?; } else { model.embed_and_forward_decode(toks[t], t)?; }
+        if t < from { continue; }
+        let lg = model.logits_host()?;
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = mx + lg.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+        out.push(lse - lg[toks[t + 1] as usize] as f64);
+    }
+    Ok(out)
+}
+
+/// `inx perplexity` with llama.cpp `llama-perplexity` semantics when `-c N`
+/// is given: the text is split into chunks of N tokens, each evaluated from a
+/// fresh state, the second half of each chunk scored (the first half is its
+/// context), BOS re-inserted at each chunk start when the model uses one;
+/// running `[i]ppl` estimates and `Final estimate: PPL = x +/- e`. Without
+/// `-c`: one stream of `n_tokens` tokens, predictions from `skip` on scored.
+fn perplexity_run(model: &str, file: &str, n_ctx: usize, chunks: Option<usize>, n_tokens: usize,
+                  skip: usize, gpu: bool) -> anyhow::Result<()> {
+    let path = resolve_or_pull(model, None, None)?;
+    let gguf = infernix_model::GgufReader::open(&path)?;
+    let tokenizer = infernix_model::TokenizerWrapper::load_auto(&gguf, None)?;
+    let text = std::fs::read_to_string(file)?;
+    let toks = tokenizer.encode(&text, true)?;
+    let bos = (toks.len() > tokenizer.encode(&text, false)?.len()).then(|| toks[0]);
+    #[cfg(feature = "cuda")]
+    let mut gpu_model = if gpu { Some(infernix_engine::llama_cuda::LlamaGpuModel::from_gguf(&gguf, 0)?) } else { None };
+    #[cfg(not(feature = "cuda"))]
+    let _ = gpu;
+    #[cfg(feature = "cuda")]
+    let mut cpu = if gpu_model.is_none() { Some(infernix_engine::cpu_session::CpuSession::load(&gguf)?) } else { None };
+    #[cfg(not(feature = "cuda"))]
+    let mut cpu = Some(infernix_engine::cpu_session::CpuSession::load(&gguf)?);
+    let backend = if cpu.is_some() { format!("CPU, {}", infernix_engine::cpu_moe::cpu_kernels_label()) } else { "GPU".into() };
+    let mut eval = |t: &[u32], from: usize| -> anyhow::Result<Vec<f64>> {
+        if let Some(s) = cpu.as_mut() { return Ok(ppl_nll_cpu(&mut s.model, t, from)); }
+        #[cfg(feature = "cuda")]
+        if let Some(m) = gpu_model.as_mut() { return ppl_nll_gpu(m, t, from); }
+        anyhow::bail!("no backend")
+    };
+    let t0 = std::time::Instant::now();
+    let (mut sum, mut sum2, mut cnt) = (0f64, 0f64, 0usize);
+    if n_ctx > 0 {
+        if toks.len() < 2 * n_ctx {
+            anyhow::bail!("you need at least {} tokens to evaluate perplexity with a context of {n_ctx}                            (the file has {})", 2 * n_ctx, toks.len());
+        }
+        let n_chunk = (toks.len() / n_ctx).min(chunks.unwrap_or(usize::MAX)).max(1);
+        eprintln!("[ppl] {backend}: {n_chunk} chunks of {n_ctx} tokens, scoring the second half of each");
+        for c in 0..n_chunk {
+            let mut chunk = toks[c * n_ctx..(c + 1) * n_ctx].to_vec();
+            if let Some(b) = bos { chunk[0] = b; }
+            for nll in eval(&chunk, n_ctx / 2)? { sum += nll; sum2 += nll * nll; cnt += 1; }
+            eprint!("[{}]{:.4},", c + 1, (sum / cnt as f64).exp());
+        }
+        eprintln!();
+    } else {
+        let n = toks.len().min(n_tokens.max(2));
+        eprintln!("[ppl] {backend}: {n} tokens from {file}, scoring predictions {skip}..{}", n - 1);
+        for nll in eval(&toks[..n], skip.min(n - 2))? { sum += nll; sum2 += nll * nll; cnt += 1; }
+    }
+    let mean = sum / cnt.max(1) as f64;
+    let ppl = mean.exp();
+    // llama-perplexity's uncertainty: standard error of the mean NLL, carried through exp.
+    let var = (sum2 / cnt.max(1) as f64 - mean * mean).max(0.0);
+    let err = if cnt > 1 { ppl * (var / (cnt - 1) as f64).sqrt() } else { 0.0 };
+    println!("Final estimate: PPL = {ppl:.4} +/- {err:.5}  over {cnt} tokens  ({:.1} tok/s)",
+             (cnt as f64) / t0.elapsed().as_secs_f64());
     Ok(())
 }
 

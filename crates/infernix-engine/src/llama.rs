@@ -65,7 +65,7 @@ impl WBytes {
 
 /// 8-lane dot product (separate accumulators so it vectorizes).
 #[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
     let (ra, rb) = (ca.remainder(), cb.remainder());
@@ -78,9 +78,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Causal GQA attention on the host for `n` new rows at positions
 /// `pos0..pos0+n` over a cache of `pos0 + n` K/V rows (`kvd = nkv * hd`
 /// floats each). One task per (row, head); returns `[n, nh * hd]`.
-pub(crate) fn attend(q: &[f32], ck: &[f32], cv: &[f32], n: usize, nh: usize, nkv: usize,
-                     hd: usize, pos0: usize) -> Vec<f32> {
-    let kvd = nkv * hd;
+pub(crate) fn attend(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore,
+                     n: usize, nh: usize, nkv: usize, hd: usize, pos0: usize) -> Vec<f32> {
     let grp = (nh / nkv).max(1);
     let scale = 1.0 / (hd as f32).sqrt();
     let mut att = vec![0f32; n * nh * hd];
@@ -95,7 +94,7 @@ pub(crate) fn attend(q: &[f32], ck: &[f32], cv: &[f32], n: usize, nh: usize, nkv
         let mut sc = vec![0f32; lim + 1];
         let mut mx = f32::NEG_INFINITY;
         for (j, sj) in sc.iter_mut().enumerate() {
-            let s = dot(qv, &ck[j * kvd + kh * hd..j * kvd + (kh + 1) * hd]) * scale;
+            let s = ck.dot(j, kh * hd, qv) * scale;
             *sj = s;
             if s > mx { mx = s; }
         }
@@ -103,9 +102,7 @@ pub(crate) fn attend(q: &[f32], ck: &[f32], cv: &[f32], n: usize, nh: usize, nkv
         for sj in sc.iter_mut() { *sj = (*sj - mx).exp(); sum += *sj; }
         let inv = 1.0 / sum;
         for (j, sj) in sc.iter().enumerate() {
-            let w = sj * inv;
-            let vr = &cv[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-            for (oo, vv) in o.iter_mut().zip(vr) { *oo += w * vv; }
+            cv.axpy(j, kh * hd, sj * inv, o);
         }
     });
     att
@@ -272,9 +269,21 @@ struct LayerWeights {
 }
 
 /// Per-layer KV cache for incremental generation.
+/// K and V rows in the `-ctk` / `-ctv` formats (`kv_store`).
 struct KvLayerCache {
-    k: Vec<f32>,  // (num_kv_heads * head_dim) accumulated over sequence
-    v: Vec<f32>,
+    k: crate::kv_store::KvStore,
+    v: crate::kv_store::KvStore,
+}
+
+impl KvLayerCache {
+    /// Empty cache for rows of `nkv * hd` values, types from `-ctk` / `-ctv`.
+    fn new(nkv: usize, hd: usize) -> Result<Self> {
+        use crate::kv_store::{KvFmt, KvStore};
+        let e = |m: String| infernix_core::InfernixError::ModelLoadError(m);
+        let fk = KvFmt::from_env("INX_CACHE_TYPE_K").map_err(e)?;
+        let fv = KvFmt::from_env("INX_CACHE_TYPE_V").map_err(e)?;
+        Ok(KvLayerCache { k: KvStore::new(fk, nkv * hd, hd).map_err(e)?, v: KvStore::new(fv, nkv * hd, hd).map_err(e)? })
+    }
 }
 
 /// Full Llama model with all weights loaded into memory.
@@ -501,10 +510,10 @@ impl LlamaModel {
         };
 
         // Initialize empty KV cache for each layer
-        let kv_cache: Vec<KvLayerCache> = (0..layers.len()).map(|_| KvLayerCache {
-            k: Vec::new(),
-            v: Vec::new(),
-        }).collect();
+        let kv_cache: Vec<KvLayerCache> = if is_q35 { Vec::new() } else {
+            (0..layers.len()).map(|_| KvLayerCache::new(num_kv_heads, head_dim))
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let mut rope_freqs = gguf.load_tensor_f32("rope_freqs.weight").ok();
         // YaRN / linear: per-pair multipliers m_i fold into the divisors.
@@ -514,9 +523,13 @@ impl LlamaModel {
             for (x, mi) in ff.iter_mut().zip(&m) { *x /= *mi; }
         }
         let rope_q_scale = rscale.logit_scale();
-        let kv_cache: Vec<KvLayerCache> = if is_q35 {
-            (lo..hi).map(|_| KvLayerCache { k: Vec::new(), v: Vec::new() }).collect()
-        } else { kv_cache };
+        let kv_cache: Vec<KvLayerCache> = match q35.as_ref() {
+            Some(q) => {
+                let (nkv, hd) = q.kv_shape();
+                (lo..hi).map(|_| KvLayerCache::new(nkv, hd)).collect::<Result<Vec<_>>>()?
+            }
+            None => kv_cache,
+        };
         Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo,
                   rope_adjacent, rope_freqs, rope_q_scale, q35 })
     }
@@ -806,10 +819,10 @@ impl LlamaModel {
 
             // Store K/V in cache (cut back to start_pos first)
             let cache = &mut self.kv_cache[layer_idx];
-            cache.k.truncate(start_pos * kv_dim);
-            cache.v.truncate(start_pos * kv_dim);
-            cache.k.extend_from_slice(&k_data);
-            cache.v.extend_from_slice(&v_data);
+            cache.k.truncate(start_pos);
+            cache.v.truncate(start_pos);
+            cache.k.push(&k_data);
+            cache.v.push(&v_data);
 
             // Attention: Q attends to all cached K/V
             let total_len = start_pos + seq_len;
@@ -848,6 +861,15 @@ impl LlamaModel {
     }
 
     /// Final RMSNorm + LM head on the last of `seq_len` hidden rows.
+    /// Logits of rows `r0..r1` of `h` (`[rows, vocab]`), for scoring every
+    /// position of a prefill (perplexity) without one huge vocab buffer.
+    pub fn head_logits_rows(&self, h: &[f32], r0: usize, r1: usize) -> Vec<f32> {
+        let hidden = self.spec.hidden_size;
+        let rows = &h[r0 * hidden..r1 * hidden];
+        let normed = ops::rms_norm(rows, &self.norm, self.spec.rms_norm_eps);
+        self.lm_head.mm(normed.as_slice(), r1 - r0, hidden, self.spec.vocab_size).as_slice().to_vec()
+    }
+
     pub fn head_logits(&self, h: &[f32], seq_len: usize) -> Vec<f32> {
         let hidden = self.spec.hidden_size;
         let h_normed = ops::rms_norm(h, &self.norm, self.spec.rms_norm_eps);
@@ -945,6 +967,21 @@ mod q35 {
             /// Per verify column: raw conv input, normalized q|k|v, (beta, g).
             log_x: Vec<f32>, log_xc: Vec<f32>, log_bg: Vec<f32>,
         },
+    }
+
+    /// `f(a[i], b[i])` over two equal-length vectors, in parallel blocks when
+    /// large (activations of a prefill chunk: ~1M SiLUs per layer).
+    fn par_zip(a: &mut [f32], b: &[f32], f: impl Fn(&mut f32, f32) + Sync) {
+        const B: usize = 16384;
+        if a.len() <= B { for (x, y) in a.iter_mut().zip(b) { f(x, *y); } return; }
+        let ap = a.as_mut_ptr() as usize;
+        let n = a.len();
+        crate::cpu_moe::par_for(n.div_ceil(B), |i| {
+            let (lo, hi) = (i * B, ((i + 1) * B).min(n));
+            // SAFETY: blocks are disjoint.
+            let a = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(lo), hi - lo) };
+            for (x, y) in a.iter_mut().zip(&b[lo..hi]) { f(x, *y); }
+        });
     }
 
     /// One Gated DeltaNet head step on state `s` (`[s_k][s_v]`):
@@ -1126,6 +1163,11 @@ mod q35 {
         }
     }
 
+    impl Q35 {
+        /// (KV heads, head dim) of the attention layers' cache rows.
+        pub fn kv_shape(&self) -> (usize, usize) { (self.n_kv, self.head_dim) }
+    }
+
     impl Layer {
         pub fn bytes(&self) -> usize {
             let m = match &self.mixer {
@@ -1277,8 +1319,8 @@ mod q35 {
                         if self.q_scale != 1.0 { for x in q.iter_mut() { *x *= self.q_scale; } }
                         let c = &mut kv[li];
                         let kvd = nkv * hd;
-                        c.k.truncate(pos0 * kvd); c.v.truncate(pos0 * kvd);
-                        c.k.extend_from_slice(&k); c.v.extend_from_slice(&v);
+                        c.k.truncate(pos0); c.v.truncate(pos0);
+                        c.k.push(&k); c.v.push(&v);
                         let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, pos0);
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
@@ -1309,28 +1351,47 @@ mod q35 {
                         // [state | x_t] + SiLU, L2-normalized q/k, (beta, g).
                         let mut xc_all = vec![0f32; n * conv_dim];
                         let mut bg_all = vec![0f32; n * hv * 2];
-                        for t in 0..n {
-                            let xt = &qkv[t * conv_dim..(t + 1) * conv_dim];
-                            let xc = &mut xc_all[t * conv_dim..(t + 1) * conv_dim];
-                            for c in 0..conv_dim {
-                                let st = &mut conv_state[c * (dc - 1)..(c + 1) * (dc - 1)];
-                                let w = &conv_w[c * dc..(c + 1) * dc];
-                                let mut acc = xt[c] * w[dc - 1];
-                                for i in 0..dc - 1 { acc += st[i] * w[i]; }
-                                for i in 0..dc.saturating_sub(2) { st[i] = st[i + 1]; }
-                                if dc >= 2 { st[dc - 2] = xt[c]; }
-                                xc[c] = silu(acc);
-                            }
-                            // L2-normalize q and k per head: x / sqrt(sum x^2 + eps).
-                            for hh in 0..2 * hk {
-                                let v = &mut xc[hh * sk..(hh + 1) * sk];
-                                let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + eps).sqrt();
-                                v.iter_mut().for_each(|a| *a *= r);
-                            }
-                            for h in 0..hv {
-                                bg_all[(t * hv + h) * 2] = sigmoid(beta[t * hv + h]);
-                                bg_all[(t * hv + h) * 2 + 1] = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
-                            }
+                        // The conv is independent per channel: one task per
+                        // block of channels runs its whole time series.
+                        {
+                            const CB: usize = 64;
+                            let (xp, sp) = (xc_all.as_mut_ptr() as usize, conv_state.as_mut_ptr() as usize);
+                            let qkv = &qkv[..];
+                            crate::cpu_moe::par_for(conv_dim.div_ceil(CB), |cb| {
+                                for c in cb * CB..((cb + 1) * CB).min(conv_dim) {
+                                    // SAFETY: channel c's state and output column are touched by this task only.
+                                    let st = unsafe { std::slice::from_raw_parts_mut((sp as *mut f32).add(c * (dc - 1)), dc - 1) };
+                                    let w = &conv_w[c * dc..(c + 1) * dc];
+                                    for t in 0..n {
+                                        let xv = qkv[t * conv_dim + c];
+                                        let mut acc = xv * w[dc - 1];
+                                        for i in 0..dc - 1 { acc += st[i] * w[i]; }
+                                        for i in 0..dc.saturating_sub(2) { st[i] = st[i + 1]; }
+                                        if dc >= 2 { st[dc - 2] = xv; }
+                                        unsafe { *(xp as *mut f32).add(t * conv_dim + c) = silu(acc); }
+                                    }
+                                }
+                            });
+                        }
+                        // L2-normalize q and k per head (x / sqrt(sum x^2 + eps))
+                        // and the (beta, g) gates, per token.
+                        {
+                            let (xp, bp) = (xc_all.as_mut_ptr() as usize, bg_all.as_mut_ptr() as usize);
+                            let (beta, alpha) = (&beta[..], &alpha[..]);
+                            crate::cpu_moe::par_for(n, |t| {
+                                // SAFETY: token t's row of xc_all and bg_all belong to this task.
+                                let xc = unsafe { std::slice::from_raw_parts_mut((xp as *mut f32).add(t * conv_dim), conv_dim) };
+                                let bg = unsafe { std::slice::from_raw_parts_mut((bp as *mut f32).add(t * hv * 2), hv * 2) };
+                                for hh in 0..2 * hk {
+                                    let v = &mut xc[hh * sk..(hh + 1) * sk];
+                                    let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + eps).sqrt();
+                                    v.iter_mut().for_each(|a| *a *= r);
+                                }
+                                for h in 0..hv {
+                                    bg[h * 2] = sigmoid(beta[t * hv + h]);
+                                    bg[h * 2 + 1] = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
+                                }
+                            });
                         }
                         if vmode {
                             log_x.extend_from_slice(&qkv);
@@ -1367,7 +1428,7 @@ mod q35 {
                         // Gated RMSNorm per value head: norm(o) * silu(z).
                         let mut normed = vec![0f32; n * vdim];
                         rms(&o_all, ssm_norm, eps, &mut normed);
-                        for (y, zz) in normed.iter_mut().zip(&z) { *y *= silu(*zz); }
+                        par_zip(&mut normed, &z, |y, zz| *y *= silu(zz));
                         wout.mm(&normed, n, vdim, d).as_slice().to_vec()
                     }
                 };
@@ -1378,9 +1439,9 @@ mod q35 {
                 rms(&h, &layer.post_norm, eps, &mut x);
                 match &layer.ffn {
                     Ffn::Dense { gate, up, down } => {
-                        let gate = gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                        let mut act = gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
                         let up = up.mm(&x, n, d, self.ffn).as_slice().to_vec();
-                        let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+                        par_zip(&mut act, &up, |g, u| *g = silu(*g) * u);
                         let down = down.mm(&act, n, self.ffn, d);
                         for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
                     }
