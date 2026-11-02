@@ -183,6 +183,52 @@ struct ModelLoadArgs {
     #[arg(short = 't', long = "threads", default_value_t = 0)]
     threads: usize,
 
+    // ── Batching, checkpoints, loading (llama.cpp names) ───────────────
+    /// Physical batch: most prompt tokens per forward call (CPU prompt
+    /// chunk; caps the GPU prefill chunk). [llama.cpp -ub/--ubatch-size]
+    #[arg(long = "ubatch-size", default_value_t = 512)]
+    ubatch_size: usize,
+
+    /// Recurrent-state checkpoints kept for prefix reuse on hybrid models
+    /// (CPU session; GPU radix cache pool). [llama.cpp -ctxcp/--ctx-checkpoints]
+    #[arg(long = "ctx-checkpoints", visible_aliases = ["ctxcp", "swa-checkpoints"], default_value_t = 32)]
+    ctx_checkpoints: usize,
+
+    /// Minimum tokens between checkpoints within one prompt (0 = no
+    /// minimum). [llama.cpp -cms/--checkpoint-min-step]
+    #[arg(long = "checkpoint-min-step", visible_aliases = ["cms"], default_value_t = 8192)]
+    checkpoint_min_step: usize,
+
+    /// Host-RAM prompt cache across requests, MiB. inx has none yet, so
+    /// only 0 (disabled, as inx behaves) is accepted. [llama.cpp -cram/--cache-ram]
+    #[arg(long = "cache-ram", visible_aliases = ["cram"], allow_hyphen_values = true)]
+    cache_ram: Option<i64>,
+
+    /// Context shift on overflow: inx never shifts (it stops at -c), which
+    /// is llama.cpp's default too. [llama.cpp --context-shift]
+    #[arg(long = "context-shift")]
+    context_shift: bool,
+    /// [llama.cpp --no-context-shift] (the default, accepted).
+    #[arg(long = "no-context-shift")]
+    no_context_shift: bool,
+
+    /// Flash attention: on | off | auto. inx's attention kernels are always
+    /// fused (flash-style), so on/auto describe it and off is refused.
+    /// [llama.cpp -fa/--flash-attn]
+    #[arg(long = "flash-attn", visible_aliases = ["fa"], default_value = "auto")]
+    flash_attn: String,
+
+    /// Model loading: auto | none | mmap | mlock | mmap+mlock | dio.
+    /// mlock locks the weights in RAM; none/dio read them into memory
+    /// (no direct I/O path: plain reads, as llama.cpp falls back to).
+    /// [llama.cpp -lm/--load-mode]
+    #[arg(long = "load-mode", visible_aliases = ["lm"], default_value = "auto")]
+    load_mode: String,
+
+    /// Lock the model in RAM (= --load-mode mmap+mlock). [llama.cpp --mlock]
+    #[arg(long = "mlock")]
+    mlock: bool,
+
     // ── RoPE context extension (llama.cpp names) ───────────────────────
     /// RoPE scaling: none | linear | yarn (default: the model's metadata).
     /// [llama.cpp --rope-scaling]
@@ -735,6 +781,36 @@ impl Tunables {
 
 impl ModelLoadArgs {
     fn apply_env(&self) {
+        // Batching / checkpoints / loading (llama.cpp semantics, see the flags).
+        std::env::set_var("INX_UBATCH", self.ubatch_size.max(1).to_string());
+        std::env::set_var("INX_CTX_CKPTS", self.ctx_checkpoints.to_string());
+        std::env::set_var("INX_CKPT_MIN_STEP", self.checkpoint_min_step.to_string());
+        if std::env::var("INX_RADIX_CKPTS").is_err() {
+            std::env::set_var("INX_RADIX_CKPTS", self.ctx_checkpoints.max(2).to_string());
+        }
+        let refuse = |msg: String| -> ! { eprintln!("error: {msg}"); std::process::exit(2) };
+        if let Some(n) = self.cache_ram {
+            if n != 0 {
+                refuse(format!("--cache-ram {n}: inx has no host-RAM prompt cache across requests yet; \
+                                only --cache-ram 0 (disabled) is supported"));
+            }
+        }
+        if self.context_shift {
+            refuse("--context-shift is not implemented; inx stops at the context limit (llama.cpp's default)".into());
+        }
+        match self.flash_attn.to_ascii_lowercase().as_str() {
+            "on" | "auto" | "1" | "true" => {}
+            "off" | "0" | "false" => refuse("--flash-attn off: inx has no non-fused attention path; \
+                                             its kernels are always flash-style (use on or auto)".into()),
+            o => refuse(format!("--flash-attn {o}: expected on, off or auto")),
+        }
+        let mode = if self.mlock { "mmap+mlock".to_string() } else { self.load_mode.to_ascii_lowercase() };
+        match mode.as_str() {
+            "auto" | "mmap" => {}
+            "none" | "dio" => std::env::set_var("INFERNIX_MMAP", "0"),
+            "mlock" | "mmap+mlock" => std::env::set_var("INX_MLOCK", "1"),
+            o => refuse(format!("--load-mode {o}: expected auto, none, mmap, mlock, mmap+mlock or dio")),
+        }
         // RoPE / YaRN overrides, read by `rope_scaling::RopeScaling::from_gguf`.
         let set = |k: &str, v: Option<String>| if let Some(v) = v { std::env::set_var(k, v); };
         set("INX_ROPE_SCALING", self.rope_scaling.clone());
@@ -1189,10 +1265,6 @@ enum Commands {
         #[arg(short = 'b', long = "batch-size", default_value_t = 2048)]
         n_batch: usize,
 
-        /// Physical micro-batch size (== llama-bench -ub / --ubatch-size).
-        /// Placeholder until continuous batching lands.
-        #[arg(long = "ubatch-size", default_value_t = 512)]
-        n_ubatch: usize,
 
         /// Number of repeats (median ± sd reported, after one warm-up). [llama-bench --repetitions]
         #[arg(long = "repetitions", visible_aliases = ["reps"], default_value_t = 1)]
@@ -1347,6 +1419,13 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
         ("-hff", "--hf-file"),
         ("-hft", "--hf-token"),
         ("-rea", "--reasoning"),
+        ("-ub", "--ubatch-size"),
+        ("-ubatch-size", "--ubatch-size"),
+        ("-ctxcp", "--ctx-checkpoints"),
+        ("-cms", "--checkpoint-min-step"),
+        ("-cram", "--cache-ram"),
+        ("-fa", "--flash-attn"),
+        ("-lm", "--load-mode"),
     ];
     args.into_iter()
         .map(|a| {
@@ -3034,7 +3113,6 @@ async fn main() -> Result<()> {
             seq_len,
             n_prompt,
             n_batch,
-            n_ubatch,
             repetitions,
             output: output_fmt,
             load,
@@ -3095,7 +3173,7 @@ async fn main() -> Result<()> {
                 println!("  -p / n_prompt: {n_prompt}   (prompt-processing tokens)");
                 println!("  -n / n_gen:    {seq_len}   (generation tokens)");
                 println!("  -b / n_batch:  {n_batch}   (logical batch — placeholder)");
-                println!("  -ub:           {n_ubatch}  (micro-batch — placeholder)");
+                println!("  -ub:           {}  (prompt tokens per forward call)", load.ubatch_size);
                 println!("  -c / ctx_size: {ctx_size}");
                 println!("  Flags: {flags_desc}");
                 println!();

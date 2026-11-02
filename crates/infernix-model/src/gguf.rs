@@ -149,6 +149,37 @@ pub struct GgufReader {
     data_offset: usize,
 }
 
+/// `--load-mode mlock|mmap+mlock` / `--mlock` (`INX_MLOCK=1`): map the file
+/// once per process, lock it in RAM (llama.cpp `llama_mlock`), and hand the
+/// same mapping to every later open of that path. A refused lock (usually
+/// RLIMIT_MEMLOCK) is a warning, as in llama.cpp, not an error.
+fn locked_map(path: &Path, file: &File) -> Result<Option<Arc<Mmap>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    if !matches!(std::env::var("INX_MLOCK").as_deref(), Ok("1")) { return Ok(None); }
+    static LOCKED: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Mmap>>>> = OnceLock::new();
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut g = LOCKED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = g.get(&key) { return Ok(Some(m.clone())); }
+    let m = Arc::new(unsafe { Mmap::map(file) }
+        .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?);
+    #[cfg(unix)]
+    {
+        // SAFETY: the range is the live mapping we hold an Arc to.
+        let rc = unsafe { libc::mlock(m.as_ptr() as *const libc::c_void, m.len()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("warning: failed to mlock {} bytes of {}: {err}\n\
+                       Try increasing RLIMIT_MEMLOCK ('ulimit -l' as root, or LimitMEMLOCK= for a service).",
+                      m.len(), path.display());
+        } else {
+            eprintln!("[load] mlock: {:.2} GB of {} locked in RAM", m.len() as f64 / 1e9, path.display());
+        }
+    }
+    g.insert(key, m.clone());
+    Ok(Some(m))
+}
+
 impl GgufReader {
     /// Open and parse a GGUF file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -157,8 +188,11 @@ impl GgufReader {
             format!("Cannot open {}: {}", path.display(), e)
         ))?;
 
-        let mmap = Arc::new(unsafe { Mmap::map(&file) }
-            .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?);
+        let mmap = match locked_map(path, &file)? {
+            Some(m) => m,
+            None => Arc::new(unsafe { Mmap::map(&file) }
+                .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?),
+        };
 
         let mut reader = std::io::Cursor::new(&mmap[..]);
 
