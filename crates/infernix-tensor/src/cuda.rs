@@ -1752,7 +1752,11 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             unsigned int* dst = (unsigned int*)&S.Xs[r * MQ_LD + sb * 32];
             int isum = 0;
             #pragma unroll
-            for (int j = 0; j < 8; j++) { dst[j] = xr[u][j]; isum = __dp4a((int)xr[u][j], 0x01010101, isum); }
+            for (int j = 0; j < 8; j++) isum = __dp4a((int)xr[u][j], 0x01010101, isum);
+            // 128-bit stores: eight scalar words at r*36 + sb*8 + j hit the
+            // same banks 4-way across a warp's (r, sb) tasks.
+            reinterpret_cast<uint4*>(dst)[0] = make_uint4(xr[u][0], xr[u][1], xr[u][2], xr[u][3]);
+            reinterpret_cast<uint4*>(dst)[1] = make_uint4(xr[u][4], xr[u][5], xr[u][6], xr[u][7]);
             S.Xd[r][sb] = pg_h2f((unsigned short)(xr[u][8] & 0xFFFFu));
             S.Xsum[r][sb] = pg_h2f((unsigned short)(xr[u][8] >> 16));
             S.Xsi[r][sb] = isum;
@@ -1771,27 +1775,39 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             unsigned int* dhi = dlo + 8;
             if (row < rows) {
                 int sub = (k % 256) / 32;                      // even
+                unsigned int lo[8], hi[8];
                 #pragma unroll
                 for (int j = 0; j < 8; j++) {
-                    dlo[j] = wr[j] & 0x0F0F0F0Fu;
-                    dhi[j] = (wr[j] >> 4) & 0x0F0F0F0Fu;
+                    lo[j] = wr[j] & 0x0F0F0F0Fu;
+                    hi[j] = (wr[j] >> 4) & 0x0F0F0F0Fu;
                 }
+                reinterpret_cast<uint4*>(dlo)[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                reinterpret_cast<uint4*>(dlo)[1] = make_uint4(lo[4], lo[5], lo[6], lo[7]);
+                reinterpret_cast<uint4*>(dhi)[0] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+                reinterpret_cast<uint4*>(dhi)[1] = make_uint4(hi[4], hi[5], hi[6], hi[7]);
                 float d = pg_h2f((unsigned short)(wr[8] & 0xFFFFu));
                 float dmin = pg_h2f((unsigned short)(wr[8] >> 16));
-                unsigned char scb[12];
-                #pragma unroll
-                for (int j = 0; j < 12; j++) scb[j] = (unsigned char)(wr[9 + j / 4] >> (8 * (j % 4)));
+                // Scale bytes straight from the prefetched words: an indexed
+                // byte array with this runtime sub-block index lived in local
+                // memory.
+                const unsigned int w9 = wr[9], w10 = wr[10], w11 = wr[11];
+                auto scb = [&](int i) -> int {
+                    const unsigned int w = i < 4 ? w9 : (i < 8 ? w10 : w11);
+                    return (int)((w >> (8 * (i & 3))) & 0xFFu);
+                };
                 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     int sb2 = sub + h, s, m;
-                    if (sb2 < 4) { s = scb[sb2] & 63; m = scb[sb2 + 4] & 63; }
+                    if (sb2 < 4) { s = scb(sb2) & 63; m = scb(sb2 + 4) & 63; }
                     else {
-                        s = (scb[sb2 + 4] & 0xF) | ((scb[sb2 - 4] >> 6) << 4);
-                        m = (scb[sb2 + 4] >> 4)  | ((scb[sb2]     >> 6) << 4);
+                        s = (scb(sb2 + 4) & 0xF) | ((scb(sb2 - 4) >> 6) << 4);
+                        m = (scb(sb2 + 4) >> 4)  | ((scb(sb2)     >> 6) << 4);
                     }
-                    S.Ws[r][2 * pr + h][0] = d * (float)s;
-                    S.Ws[r][2 * pr + h][1] = d * (float)s;
-                    S.Wm[r][2 * pr + h] = dmin * (float)m;
+                    if (!q4d4) {
+                        S.Ws[r][2 * pr + h][0] = d * (float)s;
+                        S.Ws[r][2 * pr + h][1] = d * (float)s;
+                        S.Wm[r][2 * pr + h] = dmin * (float)m;
+                    }
                     S.Wsi[r][2 * pr + h] = s; S.Wmi[r][2 * pr + h] = m;
                     S.Wm8[r][2 * pr + h] = (unsigned char)m;
                 }
