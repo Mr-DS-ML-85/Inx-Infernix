@@ -3883,6 +3883,28 @@ extern "C" __global__ void gdn_conv_silu_tiled_f32(
         for (int j = 0; j < dm1; j++) conv_state[(long long)c * dm1 + j] = win[j];
     }
 }
+
+// Multi-sequence decode: one token per column, column `col` of x
+// ([n][conv_dim]) convolved against its own sequence's state at
+// states[col], rewritten in place with silu(conv(x)). Grid
+// (ceil(conv_dim/256), n).
+extern "C" __global__ void gdn_conv_silu_multi_f32(
+    float* __restrict__ x, const unsigned long long* __restrict__ states,
+    const float* __restrict__ w, int conv_dim, int d_conv
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, col = blockIdx.y;
+    if (c >= conv_dim) return;
+    const int dm1 = d_conv - 1;
+    float* st = (float*)states[col] + (long long)c * dm1;
+    const float* wc = w + (long long)c * d_conv;
+    float* xr = x + (long long)col * conv_dim;
+    const float xn = xr[c];
+    float acc = xn * wc[dm1];
+    for (int j = 0; j < dm1; j++) acc += st[j] * wc[j];
+    for (int j = 0; j + 1 < dm1; j++) st[j] = st[j + 1];
+    if (dm1 > 0) st[dm1 - 1] = xn;
+    xr[c] = acc / (1.0f + expf(-acc));
+}
 "#;
 
 /// **Qwen 3.5 Gated DeltaNet single-token step** — the linear-attention
@@ -3986,7 +4008,7 @@ extern "C" __global__ void gdn_step_gda_qwen35_f32(
 // registers between the reduction and the write-back. v1 ran one serial
 // thread per column (S_v*H_v threads, two dependent passes): latency-bound,
 // not bandwidth-bound. Requires S_v % 32 == 0 and S_v <= 256.
-extern "C" __global__ void __launch_bounds__(256) gdn_step_gda_qwen35_v2(
+__device__ __forceinline__ void gdn_v2_body(
     float* __restrict__ state, float* __restrict__ out,
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ g, const float* __restrict__ beta,
@@ -4041,6 +4063,30 @@ extern "C" __global__ void __launch_bounds__(256) gdn_step_gda_qwen35_v2(
         }
     }
     if (grp == 0) out[(long)h * S_v + s2] = scale * (g_exp * sq + d * kqt);
+}
+extern "C" __global__ void __launch_bounds__(256) gdn_step_gda_qwen35_v2(
+    float* __restrict__ state, float* __restrict__ out,
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    float scale, int S_v, int H_v, int H_k
+) {
+    gdn_v2_body(state, out, q, k, v, g, beta, scale, S_v, H_v, H_k);
+}
+
+// Multi-sequence decode (`--parallel`): one token for each of gridDim.z
+// independent sequences. Column c reads q/k/v from row c of xc ([n][conv_dim],
+// post conv/L2), its gates from row c of g/beta ([n][H_v]), steps the state
+// at states[c] (one per batch slot) and writes row c of out ([n][H_v*S_v]).
+extern "C" __global__ void __launch_bounds__(256) gdn_step_multi_qwen35_v2(
+    const unsigned long long* __restrict__ states, float* __restrict__ out,
+    const float* __restrict__ xc, int conv_dim, int key_dim,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    float scale, int S_v, int H_v, int H_k
+) {
+    const int c = blockIdx.z;
+    const float* x = xc + (long long)c * conv_dim;
+    gdn_v2_body((float*)states[c], out + (long long)c * H_v * S_v, x, x + key_dim, x + 2 * key_dim,
+                g + (long long)c * H_v, beta + (long long)c * H_v, scale, S_v, H_v, H_k);
 }
 
 // Prefill: the v2 step over every token of a chunk in ONE launch, with this

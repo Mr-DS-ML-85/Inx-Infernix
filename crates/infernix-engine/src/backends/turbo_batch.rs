@@ -137,13 +137,28 @@ fn worker(
             else { pos[a.slot] = a.filled; }
         }
         let dec: Vec<usize> = (0..active.len()).filter(|&i| active[i].filled == active[i].prompt_len).collect();
-        let step: Result<Vec<Vec<f32>>> = (|| {
+        // A lone decoding request takes the single-sequence decode (with its
+        // captured graph) in its own slot; the slot stays active across steps
+        // so the graph is reused until the batch changes.
+        let solo = active.len() == 1 && dec.len() == 1;
+        // All decoding requests greedy: argmax on the GPU, ids only.
+        let all_greedy = dec.iter().all(|&i| active[i].sampler.is_greedy());
+        let step: Result<Picked> = (|| {
             let mut g = model.lock().unwrap();
             let m = g.as_mut().ok_or_else(|| InfernixError::BackendError("no model".into()))?;
+            if solo {
+                let a = &active[dec[0]];
+                m.set_active_slot(Some(a.slot));
+                m.embed_and_forward(*a.tokens.last().unwrap(), a.pos)?;
+                return Ok(Picked::Logits(vec![m.last_logits()?]));
+            }
             m.set_active_slot(None);
             m.forward_decode_batch(&toks, &pos)?;
             let rows: Vec<usize> = dec.iter().map(|&i| active[i].slot).collect();
-            m.batch_logits_rows(&rows)
+            if all_greedy {
+                if let Some(ids) = m.batch_argmax_rows(&rows)? { return Ok(Picked::Ids(ids)); }
+            }
+            Ok(Picked::Logits(m.batch_logits_rows(&rows)?))
         })();
         let logits = match step {
             Ok(l) => l,
@@ -158,10 +173,15 @@ fn worker(
             }
         };
         let mut done: Vec<usize> = Vec::new();
-        for (&i, mut lg) in dec.iter().zip(logits) {
+        let picked: Vec<u32> = match logits {
+            Picked::Ids(ids) => ids,
+            Picked::Logits(rows) => dec.iter().zip(rows).map(|(&i, mut lg)| {
+                active[i].sampler.sample(&mut lg, &active[i].tokens) as u32
+            }).collect(),
+        };
+        for (&i, t) in dec.iter().zip(picked) {
             let a = &mut active[i];
             a.pos += 1;
-            let t = a.sampler.sample(&mut lg, &a.tokens) as u32;
             if !emit(a, t) { done.push(i); }
         }
         for i in done.into_iter().rev() {
@@ -171,6 +191,10 @@ fn worker(
         }
     }
 }
+
+/// One decode step's result: logits rows to sample on the host, or the
+/// greedy ids already taken on the GPU.
+enum Picked { Logits(Vec<Vec<f32>>), Ids(Vec<u32>) }
 
 /// Tokens a new prompt prefills per scheduler step while others decode.
 fn prefill_chunk() -> usize {
@@ -208,7 +232,7 @@ fn admit<'t>(
     Ok(Active {
         slot, prompt_len: prompt.len(), filled: 0, tokens: prompt, pos: 0, generated: 0,
         max_new: req.max_tokens.max(1),
-        sampler, eos: tok.eos_token_ids(),
+        sampler, eos: if req.ignore_eos { Vec::new() } else { tok.eos_token_ids() },
         stop: req.stop.clone().unwrap_or_default(),
         text: String::new(), dec: tok.stream_decoder(), tx,
     })
