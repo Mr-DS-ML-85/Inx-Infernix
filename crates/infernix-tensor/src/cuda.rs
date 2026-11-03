@@ -4781,6 +4781,129 @@ extern "C" __global__ void __launch_bounds__(NT) gdn_chunk_wy_bf_qwen35(
         sh[(long long)r * GD + c0 + c] = Ss[r * SLD + c];
     }
 }
+
+extern "C" __global__ void __launch_bounds__(NT) gdn_wy_prep_bf_qwen35(
+    float* __restrict__ wy, const float* __restrict__ xc, int conv_dim, int key_dim,
+    const float* __restrict__ g, const float* __restrict__ beta, int H_v, int H_k, int n
+) {
+    __shared__ __align__(16) float Ks[GC * KLD];
+    __shared__ __align__(16) float Qs[GC * KLD];
+    __shared__ __align__(16) float Vs[GC * KLD];
+    __shared__ __align__(16) float Bk[GC * KLD];
+    __shared__ float Am[GC * TLD], Tm[GC * TLD];
+    __shared__ float gam[GC], bet[GC];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int h = blockIdx.x, hk = h % H_k, t0 = blockIdx.y * GC;
+    const int nt = min(GC, n - t0);
+    float* Ug = wy;
+    float* Wg = wy + (long long)n * H_v * GD;
+    float* Pg = wy + 2LL * n * H_v * GD;
+    float* Gg = Pg + (long long)n * H_v * GC;
+
+    for (int i = tid; i < GC * (GD / 4); i += NT) {
+        const int r = i / (GD / 4), c4 = (i % (GD / 4)) * 4;
+        float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), qv = kv, vv = kv;
+        if (r < nt) {
+            const float* row = xc + (long long)(t0 + r) * conv_dim;
+            qv = *reinterpret_cast<const float4*>(row + (long long)hk * GD + c4);
+            kv = *reinterpret_cast<const float4*>(row + key_dim + (long long)hk * GD + c4);
+            vv = *reinterpret_cast<const float4*>(row + 2LL * key_dim + (long long)h * GD + c4);
+        }
+        *reinterpret_cast<float4*>(&Ks[r * KLD + c4]) = kv;
+        *reinterpret_cast<float4*>(&Qs[r * KLD + c4]) = qv;
+        *reinterpret_cast<float4*>(&Vs[r * KLD + c4]) = vv;
+    }
+    if (warp == 0) {
+        float gv = lane < nt ? g[(long long)(t0 + lane) * H_v + h] : 0.f;
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const float y = __shfl_up_sync(0xffffffffu, gv, o);
+            if (lane >= o) gv += y;
+        }
+        if (lane < GC) {
+            gam[lane] = gv;
+            bet[lane] = lane < nt ? beta[(long long)(t0 + lane) * H_v + h] : 0.f;
+            if (lane < nt) Gg[(long long)(t0 + lane) * H_v + h] = gv;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < GC * GD; i += NT) {
+        const int r = i / GD, c = i % GD;
+        Vs[r * KLD + c] *= bet[r];
+        Bk[r * KLD + c] = Ks[r * KLD + c] * bet[r] * __expf(gam[r]);
+    }
+
+    // A = masked β e^Δγ KKᵀ (to shared) and P = masked e^Δγ QKᵀ (to global).
+    for (int job = warp; job < 4; job += GDN_NW) {
+        const float* L = job < 2 ? Ks : Qs;
+        const int n0 = (job & 1) * 8;
+        float cp[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        #pragma unroll
+        for (int k0 = 0; k0 < GD; k0 += 16) {
+            const float* la = L + gq * KLD + k0 + 2 * tq;
+            const float a[8] = {la[0], la[1], la[8 * KLD], la[8 * KLD + 1],
+                                la[8], la[9], la[8 * KLD + 8], la[8 * KLD + 9]};
+            // B(k, n) = K[n0 + n][k]: pairs along k are contiguous.
+            const float* kbp = Ks + (n0 + gq) * KLD + k0 + 2 * tq;
+            const float b[4] = {kbp[0], kbp[1], kbp[8], kbp[9]};
+            mma_bf3(cp[(k0 / 16) & 1], a, b);
+        }
+        float c[4];
+        #pragma unroll
+        for (int e = 0; e < 4; e++) c[e] = cp[0][e] + cp[1][e];
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int i = gq + (e >> 1) * 8, j = n0 + 2 * tq + (e & 1);
+            if (job < 2) Am[i * TLD + j] = j < i ? bet[i] * __expf(gam[i] - gam[j]) * c[e] : 0.f;
+            else if (i < nt)
+                Pg[((long long)(t0 + i) * H_v + h) * GC + j] = j <= i ? __expf(gam[i] - gam[j]) * c[e] : 0.f;
+        }
+    }
+    __syncthreads();
+    if (tid < GC) {
+        const int j = tid;
+        float x[GC];
+        #pragma unroll
+        for (int i = 0; i < GC; i++) {
+            float s = i == j ? 1.f : 0.f;
+            #pragma unroll
+            for (int jj = 0; jj < i; jj++) s -= Am[i * TLD + jj] * x[jj];
+            x[i] = i < j ? 0.f : s;
+            Tm[i * TLD + j] = x[i];
+        }
+    }
+    __syncthreads();
+
+    // Ũ = T·(β⊙V), W = T·(βe^γ⊙K): warp w owns columns 32w..32w+31.
+    #pragma unroll
+    for (int nb = 0; nb < 4; nb++) {
+        const int n0 = warp * 32 + nb * 8;
+        float u[4] = {0.f, 0.f, 0.f, 0.f}, w[4] = {0.f, 0.f, 0.f, 0.f};
+        {
+            const float* ta = Tm + gq * TLD + 2 * tq;
+            const float a[8] = {ta[0], ta[1], ta[8 * TLD], ta[8 * TLD + 1],
+                                ta[8], ta[9], ta[8 * TLD + 8], ta[8 * TLD + 9]};
+            const float* vb = Vs + 2 * tq * KLD + n0 + gq;
+            const float* kb2 = Bk + 2 * tq * KLD + n0 + gq;
+            const float bu[4] = {vb[0], vb[KLD], vb[8 * KLD], vb[9 * KLD]};
+            const float bw[4] = {kb2[0], kb2[KLD], kb2[8 * KLD], kb2[9 * KLD]};
+            mma_bf3(u, a, bu);
+            mma_bf3(w, a, bw);
+        }
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int i = gq + hh * 8;
+            if (i < nt) {
+                const long long o = ((long long)(t0 + i) * H_v + h) * GD + n0 + 2 * tq;
+                *reinterpret_cast<float2*>(&Ug[o]) = make_float2(u[2 * hh], u[2 * hh + 1]);
+                *reinterpret_cast<float2*>(&Wg[o]) = make_float2(w[2 * hh], w[2 * hh + 1]);
+            }
+        }
+    }
+}
+
 "#;
 
 /// **Per-head L2 normalization** — used by Gated DeltaNet to replace softmax.
