@@ -8098,26 +8098,41 @@ __device__ __forceinline__ void attn_gqa_body(
             for (int e = 0; e < EPL; e++) o[h][e] *= al;
         }
         const int gend = min(32, je - g0);
-        #pragma unroll 4
-        for (int k = 0; k < gend; k++) {
-            const int jj = g0 + k;
-            const int vs = bt == nullptr ? jj : oe_slot_q(bt, block_size, jj);
-            float v[EPL];
-            const unsigned short* vr = vc + (size_t)vs * kv_dim + (size_t)kvh * HD + lane * EPL;
-            if (EPL == 2) {
-                const unsigned int w = __ldg((const unsigned int*)vr);
-                v[0] = f16_to_f32_q8((unsigned short)(w & 0xFFFFu)); v[EPL - 1] = f16_to_f32_q8((unsigned short)(w >> 16));
-            } else {
-                const uint2 w = __ldg((const uint2*)vr);
-                v[0] = f16_to_f32_q8((unsigned short)(w.x & 0xFFFFu)); v[1] = f16_to_f32_q8((unsigned short)(w.x >> 16));
-                v[2 % EPL] = f16_to_f32_q8((unsigned short)(w.y & 0xFFFFu)); v[3 % EPL] = f16_to_f32_q8((unsigned short)(w.y >> 16));
+        // V rows in batches of VB: issue every load of the batch first (all in
+        // flight at once), then the FMAs. A load-then-use loop over a runtime
+        // trip count kept one global load in flight per warp, ~375 ns a key.
+        constexpr int VB = 8;
+        #pragma unroll 1
+        for (int k0 = 0; k0 < gend; k0 += VB) {
+            uint2 vw[VB];
+            #pragma unroll
+            for (int b = 0; b < VB; b++) {
+                const int jj = g0 + k0 + b;
+                vw[b] = make_uint2(0u, 0u);
+                if (k0 + b < gend) {
+                    const int vs = bt == nullptr ? jj : oe_slot_q(bt, block_size, jj);
+                    const unsigned short* vr = vc + (size_t)vs * kv_dim + (size_t)kvh * HD + lane * EPL;
+                    if (EPL == 2) vw[b].x = __ldg((const unsigned int*)vr);
+                    else vw[b] = __ldg((const uint2*)vr);
+                }
             }
             #pragma unroll
-            for (int h = 0; h < 8; h++) {
-                if (h < G) {
-                    const float pk = __shfl_sync(0xffffffffu, p[h], k);
-                    #pragma unroll
-                    for (int e = 0; e < EPL; e++) o[h][e] += pk * v[e];
+            for (int b = 0; b < VB; b++) {
+                float v[EPL];
+                v[0] = f16_to_f32_q8((unsigned short)(vw[b].x & 0xFFFFu));
+                v[1] = f16_to_f32_q8((unsigned short)(vw[b].x >> 16));
+                if (EPL == 4) {
+                    v[2 % EPL] = f16_to_f32_q8((unsigned short)(vw[b].y & 0xFFFFu));
+                    v[3 % EPL] = f16_to_f32_q8((unsigned short)(vw[b].y >> 16));
+                }
+                // Lanes past gend hold p = 0, so a padded slot adds nothing.
+                #pragma unroll
+                for (int h = 0; h < 8; h++) {
+                    if (h < G) {
+                        const float pk = __shfl_sync(0xffffffffu, p[h], (k0 + b) & 31);
+                        #pragma unroll
+                        for (int e = 0; e < EPL; e++) o[h][e] += pk * v[e];
+                    }
                 }
             }
         }

@@ -19947,7 +19947,8 @@ impl LlamaGpuModel {
                 let blocks = (rows / nh) * nkv;
                 let (mut ns, mut part) = (1u32, 0u64);
                 if let Some(a) = self.attn_split.as_ref() {
-                    let want = (2 * a.sms).div_ceil(blocks).clamp(1, 16);
+                    let want = std::env::var("INX_GQA_SPLITS").ok().and_then(|v| v.parse().ok())
+                        .unwrap_or((2 * a.sms).div_ceil(blocks).clamp(1, 16));
                     let fit = a.cap / (rows * (hd + 2));
                     let n = want.min(fit).min(self.max_seq_len.div_ceil(32));
                     if n > 1 {
