@@ -16926,7 +16926,10 @@ impl LlamaGpuModel {
             let m = self.ctx.get_module("gdn_chunk");
             if let (true, Some(fp), Some(fs)) = (wy_on,
                 m.as_ref().and_then(|m| m.load_function("gdn_wy_prep_qwen35").ok()),
-                m.as_ref().and_then(|m| m.load_function("gdn_chunk_wy_qwen35").ok())) {
+                m.as_ref().and_then(|m| m.load_function(
+                    if std::env::var("INX_GDN_BF").map(|v| v != "0").unwrap_or(true) {
+                        "gdn_chunk_wy_bf_qwen35"
+                    } else { "gdn_chunk_wy_qwen35" }).ok())) {
                 unsafe {
                     self.ctx.stream.launch_builder(&fp)
                         .arg(&mut *wy).arg(xc)
