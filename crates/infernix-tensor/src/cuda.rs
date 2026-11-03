@@ -1345,7 +1345,7 @@ __device__ __forceinline__ void gemv_dq8_body(
 }
 
 // Multi-column dp4a variant: each decoded weight group is applied to `ncols`
-// (<= 8) activation columns (column c at xq + c*x_stride, output row c at
+// (<= 16) activation columns (column c at xq + c*x_stride, output row c at
 // y + c*y_stride), so the weights stream once for all of them instead of
 // once per column (MMVQ-style; batched decode and N-column prefill).
 template <int FMT>
@@ -1360,9 +1360,9 @@ __device__ __forceinline__ void gemv_dq8n_body(
     const int bw = gq_bw(FMT), bb = gq_bb(FMT);
     const unsigned char* r = W + (size_t)row * row_bytes;
     unsigned char* buf = wbuf[warp];
-    float acc[8];
+    float acc[16];
     #pragma unroll
-    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    for (int c = 0; c < 16; c++) acc[c] = 0.0f;
     for (int c0 = 0; c0 < cols; c0 += GQ_CHUNK) {
         const int nw = min(GQ_CHUNK, cols - c0);
         const int nbytes = nw / bw * bb;
@@ -1378,7 +1378,7 @@ __device__ __forceinline__ void gemv_dq8n_body(
             gq_deq32_i8(FMT, buf, lane * 32, q4, d, m);
             const int g = (c0 >> 5) + lane;
             #pragma unroll
-            for (int c = 0; c < 8; c++) {
+            for (int c = 0; c < 16; c++) {
                 if (c < ncols) {
                     const unsigned char* xb = xq + (size_t)c * x_stride + (size_t)g * 36;
                     const int* xw = (const int*)xb;
@@ -1394,7 +1394,7 @@ __device__ __forceinline__ void gemv_dq8n_body(
         __syncwarp();
     }
     #pragma unroll
-    for (int c = 0; c < 8; c++) {
+    for (int c = 0; c < 16; c++) {
         if (c < ncols) {
             float v = acc[c];
             #pragma unroll
