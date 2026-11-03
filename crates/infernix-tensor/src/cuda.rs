@@ -1134,7 +1134,27 @@ extern "C" __global__ void rope_f32(
 #[cfg(feature = "cuda")]
 /// `PREFILL_KERNEL` with the generic GGML decoder it calls for formats past Q6_K.
 pub fn prefill_kernel_source() -> String {
-    crate::ggml_quant::cuda_source() + PREFILL_KERNEL
+    crate::ggml_quant::cuda_source() + PREFILL_KERNEL + &small_tile_q8mma()
+}
+
+/// A second instantiation of the int8 GEMM (`prefill_gemm_q8mma_s`) with a
+/// 64-row x 32-token block tile and 32x16 warp tiles (128 threads), for
+/// decode batches: the prefill tile (128x64) gives a narrow matrix only a
+/// handful of blocks per call. Generated from the same source with the tile
+/// macros redefined and the kernel-local names suffixed.
+fn small_tile_q8mma() -> String {
+    let a = PREFILL_KERNEL.find("// Block tile MQ_BM weight rows").expect("q8mma tile section");
+    let b = PREFILL_KERNEL.find("extern \"C\" __global__ void mq_splitk_reduce(").expect("q8mma end");
+    let sec = &PREFILL_KERNEL[a..b];
+    let sec = sec.replace("#define MQ_BM 128", "#define MQ_BM 64")
+        .replace("#define MQ_BN 64", "#define MQ_BN 32")
+        .replace("#define MQ_WNT 32", "#define MQ_WNT 16")
+        .replace("mq_frags(", "mq_frags_s(")
+        .replace("MqStage", "MqStageS")
+        .replace("prefill_gemm_q8mma(", "prefill_gemm_q8mma_s(");
+    let undef = ["MQ_BM", "MQ_BN", "MQ_WNT", "MQ_NI", "MQ_NT", "MQ_W6U", "MQ_XU", "MQ_STAGE_BYTES"]
+        .iter().map(|m| format!("#undef {m}\n")).collect::<String>();
+    format!("\n{undef}{sec}\n")
 }
 
 /// Decode-in-kernel GEMV for any GGML weight type (`ggml_quant` codes): one

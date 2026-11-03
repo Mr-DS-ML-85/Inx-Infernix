@@ -2716,13 +2716,14 @@ pub const LEGACY_BATCH_MAX: usize = 32;
 /// Batch width up to which the N-column GEMV step is used before the
 /// tensor-core GEMM multi path (`INX_BATCH_GEMV_MAX`).
 fn batch_gemv_max() -> usize {
-    batch_gemv_max_or(12)
+    batch_gemv_max_or(PREFILL_MAX_N)
 }
 
 /// Same, with a per-stack default. Measured crossovers (RTX 4060): dense
-/// Qwen2.5-0.5B GEMV ahead through 12 columns (16-column gemv_dq8n: 6.9 vs
-/// 7.6 ms at 12, 8.1 vs 7.7 at 16); qwen35 0.8B through 6 (its GDN layers'
-/// per-column work makes the GEMM step win sooner).
+/// Qwen2.5-0.5B GEMV ahead through 8 columns (5.0 ms at 8; the small-tile
+/// GEMM step 6.4 ms at 9 against the 16-column GEMV's 6.9 at 12); qwen35
+/// 0.8B through 6 (its GDN layers' per-column work makes the GEMM step win
+/// sooner).
 fn batch_gemv_max_or(default: usize) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("INX_BATCH_GEMV_MAX").ok().and_then(|v| v.parse().ok()))
@@ -22023,7 +22024,7 @@ impl LlamaGpuModel {
     }
 
     /// int8 tensor-core GEMM over a Q8_1 input (see `prefill_gemm_q8mma`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, non_snake_case)]
     fn prefill_gemm_q8(&self, w: &CudaSlice<u8>, rows: usize, cols: usize, fmt: FfnFormat,
                        xq: &CudaSlice<u8>, y: &mut CudaSlice<f32>, n: usize,
                        y_stride: usize, accumulate: bool, what: &str) -> Result<()> {
@@ -22032,30 +22033,30 @@ impl LlamaGpuModel {
         let row_bytes = (cols / weights_per_block(fmt)) * ffn_block_bytes(fmt);
         let module = self.ctx.get_module("prefill")
             .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
-        let func = module.load_function("prefill_gemm_q8mma")
-            .map_err(|e| InfernixError::BackendError(format!("prefill_gemm_q8mma: {e}")))?;
-        // Two pipeline stages of `MqStage` (sizes static_assert'ed in the
-        // kernel): over the 48 KB default, so the function opts in to the
-        // larger limit. MQ_BN must match the kernel's token tile.
-        const MQ_BM: u32 = 128;
-        const MQ_BN: u32 = 64;
-        const MQ_WNT: u32 = 32;
-        const MQ_NT: u32 = (MQ_BM / 32) * (MQ_BN / MQ_WNT) * 32;
-        const MQ_STAGE_BYTES: u32 = {
+        // Small batches (decode steps) take the 64x32-tile instantiation:
+        // twice the blocks per matrix and two blocks per SM.
+        let small = n <= 32 && std::env::var_os("INX_NO_SMALL_TILE").is_none();
+        let kname = if small { "prefill_gemm_q8mma_s" } else { "prefill_gemm_q8mma" };
+        let func = module.load_function(kname)
+            .map_err(|e| InfernixError::BackendError(format!("{kname}: {e}")))?;
+        // Tile of the chosen instantiation (mirrors the kernel macros).
+        let (MQ_BM, MQ_BN, MQ_WNT): (u32, u32, u32) = if small { (64, 32, 16) } else { (128, 64, 32) };
+        let MQ_NT: u32 = (MQ_BM / 32) * (MQ_BN / MQ_WNT) * 32;
+        let MQ_STAGE_BYTES: u32 = {
             let (sb, ld) = (4u32, 144u32);
             let g = MQ_BM * sb * 16 + MQ_BN * sb * 8;
             let d = MQ_BM * sb * 9 + MQ_BN * sb * 2;
             MQ_BM * ld + MQ_BN * ld + MQ_BN * sb * 4 + MQ_BM * 8 + if g > d { g } else { d }
         };
+        // Two pipeline stages: over the 48 KB default for the big tile, so
+        // each function opts in to the larger limit once.
         static OPTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        OPTED.get_or_init(|| {
+        static OPTED_S: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        (if small { &OPTED_S } else { &OPTED }).get_or_init(|| {
             let _ = func.set_attribute(
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 (2 * MQ_STAGE_BYTES) as i32);
         });
-        // Split-K when the row x token tiles cannot fill the SMs (decode
-        // batches, narrow models): blocks also split K, write partial sums,
-        // and a reduce adds them in a fixed order.
         let tiles = rows.div_ceil(MQ_BM as usize) * n.div_ceil(MQ_BN as usize);
         let ksteps = cols / 128;
         let sms = self.sm_count();
