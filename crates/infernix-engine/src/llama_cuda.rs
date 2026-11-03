@@ -2716,12 +2716,13 @@ pub const LEGACY_BATCH_MAX: usize = 32;
 /// Batch width up to which the N-column GEMV step is used before the
 /// tensor-core GEMM multi path (`INX_BATCH_GEMV_MAX`).
 fn batch_gemv_max() -> usize {
-    batch_gemv_max_or(PREFILL_MAX_N)
+    batch_gemv_max_or(12)
 }
 
 /// Same, with a per-stack default. Measured crossovers (RTX 4060): dense
-/// Qwen2.5-0.5B GEMV ahead through 8 columns; qwen35 0.8B through 6 (its
-/// GDN layers' per-column work makes the GEMM step win sooner).
+/// Qwen2.5-0.5B GEMV ahead through 12 columns (16-column gemv_dq8n: 6.9 vs
+/// 7.6 ms at 12, 8.1 vs 7.7 at 16); qwen35 0.8B through 6 (its GDN layers'
+/// per-column work makes the GEMM step win sooner).
 fn batch_gemv_max_or(default: usize) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("INX_BATCH_GEMV_MAX").ok().and_then(|v| v.parse().ok()))
@@ -12984,7 +12985,7 @@ impl LlamaGpuModel {
     fn gpu_gemv_mmvq_ncols_at(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                               rows: usize, cols: usize, fmt: FfnFormat,
                               ncols: usize, act_stride_bytes: u64, col0: usize) -> Result<bool> {
-        debug_assert!((1..=8).contains(&ncols), "ncols {ncols} out of 1..=8");
+        debug_assert!((1..=16).contains(&ncols), "ncols {ncols} out of 1..=16");
         let (fname, blocks_div, by) = match fmt {
             FfnFormat::Q4_K => ("gemv_q4k_mmvq_ncols_f32", 256, 2u32),
             FfnFormat::Q6_K => ("gemv_q6k_mmvq_ncols_f32", 256, 2u32),
@@ -13035,8 +13036,8 @@ impl LlamaGpuModel {
         let buf = &buf_all.slice(col0 * act_stride_bytes as usize..);
         let mut out_view = output.slice_mut(col0 * rows..);
         let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        // All columns in one weight pass (gemv_dq8n, <= 8 columns).
-        if ncols > 1 && ncols <= 8 {
+        // All columns in one weight pass (gemv_dq8n, <= 16 columns).
+        if ncols > 1 && ncols <= 16 {
             if let Ok(fnn) = module.load_function(&fname.replace("gemv_dq8_", "gemv_dq8n_")) {
                 unsafe {
                     self.ctx.stream.launch_builder(&fnn)
@@ -22963,11 +22964,13 @@ impl LlamaGpuModel {
     fn ncols_gemm(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                   rows: usize, cols: usize, fmt: FfnFormat, ncols: usize,
                   act_stride_bytes: u64, layer_idx: usize, what: &str) -> Result<()> {
-        // Past PREFILL_MAX_N columns: chunks of it, one weight pass each.
+        // Past the kernel's column cap: chunks, one weight pass each (16 for
+        // the decode-in-kernel gemv_dq8n formats, PREFILL_MAX_N for mmvq).
+        let cap = if matches!(fmt, FfnFormat::Gq(_)) { 16 } else { PREFILL_MAX_N };
         let mut ok = true;
         let mut c0 = 0;
         while ok && c0 < ncols {
-            let k = (ncols - c0).min(PREFILL_MAX_N);
+            let k = (ncols - c0).min(cap);
             ok = self.gpu_gemv_mmvq_ncols_at(weight, output, rows, cols, fmt, k, act_stride_bytes, c0)?;
             c0 += k;
         }
