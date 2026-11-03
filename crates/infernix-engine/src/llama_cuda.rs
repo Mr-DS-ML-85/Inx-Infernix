@@ -23291,9 +23291,11 @@ impl LlamaGpuModel {
         // becomes a no-op and the live forward runs every step instead.
         let any_cpu_moe = self.layers.iter().any(|l| matches!(l.ffn,
             FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_)));
-        // Batch slots: a captured graph would bake in one slot's table row.
+        // Batch slots: the graph bakes in the active slot's table row, and
+        // set_active_slot drops it whenever that slot changes. With slots but
+        // no active one there is no single row to bake in.
         let slots = self.paged_kv.as_ref().map_or(false, |pk| !pk.slots.is_empty());
-        if any_cpu_moe || slots {
+        if any_cpu_moe || (slots && self.active_slot.is_none()) {
             self.graph_captured = true;
             self.decode_graph = None;
             tracing::debug!("[GRAPH] skipped — CPU MoE active, host compute incompatible with capture");
