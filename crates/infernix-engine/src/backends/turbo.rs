@@ -91,7 +91,7 @@ impl Backend for TurboBackend {
         // through batched decode steps.
         let parallel = std::env::var("INFERNIX_PARALLEL").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)
-            .min(crate::llama_cuda::PREFILL_MAX_N);
+            .min(model.max_batch_slots());
         let mut batch_ok = false;
         if parallel >= 2 {
             if !model.batch_decode_capable() {

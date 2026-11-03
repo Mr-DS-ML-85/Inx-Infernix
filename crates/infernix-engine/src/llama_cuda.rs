@@ -2704,6 +2704,11 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
 /// llama.cpp MMVQ section).
 pub const PREFILL_MAX_N: usize = 8;
 
+/// Most concurrent sequences a batched decode step can carry: models whose
+/// batch step runs its projections on the tensor-core GEMM (qwen35 family)
+/// go past the N-column GEMV cap of `PREFILL_MAX_N`.
+pub const MAX_BATCH_SLOTS: usize = 64;
+
 
 /// Columns per batched-prefill chunk when the tensor-core GEMM path is live.
 /// The GEMM reuses each dequantized 64x64 weight tile across 64 tokens, so the
@@ -7432,7 +7437,7 @@ impl LlamaGpuModel {
         );
         let pos_buf = ctx.alloc_i32(1).map_err(|e| InfernixError::BackendError(e))?;
         // One entry per batch row (`batch_argmax_rows`); single-sequence argmax uses [0].
-        let argmax_out_buf = ctx.alloc_i32(PREFILL_MAX_N).map_err(|e| InfernixError::BackendError(e))?;
+        let argmax_out_buf = ctx.alloc_i32(MAX_BATCH_SLOTS).map_err(|e| InfernixError::BackendError(e))?;
         // Two-pass argmax: ARGMAX_NPARTS partials (one {val,idx} per pass-1 block).
         let argmax_part_val = ctx.alloc_f32(ARGMAX_NPARTS).map_err(|e| InfernixError::BackendError(e))?;
         let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(|e| InfernixError::BackendError(e))?;
@@ -8144,7 +8149,7 @@ impl LlamaGpuModel {
             ctx.alloc_u8(q8_1_bytes).map_err(InfernixError::BackendError)?
         );
         let pos_buf         = ctx.alloc_i32(1).map_err(InfernixError::BackendError)?;
-        let argmax_out_buf  = ctx.alloc_i32(PREFILL_MAX_N).map_err(InfernixError::BackendError)?;
+        let argmax_out_buf  = ctx.alloc_i32(MAX_BATCH_SLOTS).map_err(InfernixError::BackendError)?;
         let argmax_part_val = ctx.alloc_f32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
         let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
 
@@ -8962,7 +8967,7 @@ impl LlamaGpuModel {
     /// Logits land in `logits_buf` row c (`batch_logits_rows`).
     pub fn forward_qwen35_decode_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
         let n = tokens.len();
-        if positions.len() != n || n > PREFILL_MAX_N || self.q35_slot_state.len() < n || self.active_slot.is_some() {
+        if positions.len() != n || n > self.max_batch_slots() || self.q35_slot_state.len() < n || self.active_slot.is_some() {
             return Err(InfernixError::BackendError(format!(
                 "qwen35 decode batch: {n} columns, {} positions, {} slot states, active slot {:?}",
                 positions.len(), self.q35_slot_state.len(), self.active_slot)));
@@ -11034,9 +11039,19 @@ impl LlamaGpuModel {
                     &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
-                self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
-                self.ncols_gemm(&head.buf, &mut *logits_ptr, head.rows, head.cols,
-                                head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
+                if m > PREFILL_MAX_N {
+                    // Past the N-column GEMV cap: the int8 GEMM, rows of
+                    // logits_buf as its output columns.
+                    let bq = (&mut *b_ptr).xq.as_mut().ok_or_else(|| InfernixError::BackendError(
+                        "qwen35 decode batch: GEMM activations missing".into()))?;
+                    self.prefill_quantize(&(*(sup_ptr as *const Qwen35Super)).norm, bq, m, n_embd)?;
+                    self.prefill_gemm_q8(&head.buf, head.rows, head.cols, head.fmt,
+                        &*(bq as *const CudaSlice<u8>), &mut *logits_ptr, m, head.rows, false, "lm_head_batch")?;
+                } else {
+                    self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
+                    self.ncols_gemm(&head.buf, &mut *logits_ptr, head.rows, head.cols,
+                                    head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
+                }
             } else if !self.prefill_skip_head {
                 let last = (*(sup_ptr as *const Qwen35Super)).hidden
                     .slice((m - 1) * n_embd..m * n_embd);
@@ -19198,6 +19213,20 @@ impl LlamaGpuModel {
 
     /// Whether `forward_decode_batch` can run on this model: generic layer
     /// stack, f16 paged KV, dense or VRAM-resident MoE FFNs.
+    /// Most sequences one batched decode step can carry on this model.
+    pub fn max_batch_slots(&self) -> usize {
+        match self.qwen35moe.as_ref() {
+            // The multi-sequence chunk forward takes the GEMM path past
+            // PREFILL_MAX_N columns; its LM head then needs the int8 GEMM.
+            Some(d) if d.output_head.as_ref().is_some_and(|h| Self::prefill_q8_dense_ok(h.fmt, h.cols))
+                && d.scratch.as_ref().and_then(|sc| sc.batch.as_ref()).is_some_and(|b| b.xq.is_some()) => {
+                let w = d.scratch.as_ref().and_then(|sc| sc.batch.as_ref()).map_or(PREFILL_MAX_N, |b| b.max_n);
+                w.min(MAX_BATCH_SLOTS)
+            }
+            _ => PREFILL_MAX_N,
+        }
+    }
+
     pub fn batch_decode_capable(&self) -> bool {
         if let Some(d) = self.qwen35moe.as_ref() {
             // qwen35 hybrid: the chunk forward in multi-sequence mode. Its
@@ -21679,6 +21708,15 @@ impl LlamaGpuModel {
 
     /// The int8 tensor-core GEMM handles this weight (needs a whole number of
     /// 128-wide K tiles).
+    /// D4 activations (one scale per 128) for this GEMM. Also in multi-
+    /// sequence decode steps: the Q4_K/Q6_K fast unpack paths need D4, and
+    /// without them a 16-wide step ran 1.4x slower. Precision is llama.cpp
+    /// MMQ's (batch_parity: logits within 0.43 of the single-sequence decode,
+    /// top-1 identical; per-32 scales would give 0.25).
+    fn use_d4(&self, cols: usize) -> bool {
+        prefill_d4(cols)
+    }
+
     fn prefill_q8_ok(fmt: FfnFormat, cols: usize) -> bool {
         matches!(fmt, FfnFormat::Q8_0 | FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q6_K)
             && cols % 128 == 0
@@ -21708,7 +21746,7 @@ impl LlamaGpuModel {
         let module = self.ctx.get_module("quantize_q8_1")
             .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
         let total = n * dim;
-        if prefill_d4(dim) {
+        if self.use_d4(dim) {
             // One scale per 128 values (see quantize_q8_1_d4_blocks).
             let f = module.load_function("quantize_q8_1_d4_blocks")
                 .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_d4_blocks: {e}")))?;
@@ -21765,7 +21803,7 @@ impl LlamaGpuModel {
                 .arg(y).arg(xq).arg(w)
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
-                .arg(&(accumulate as i32)).arg(&(prefill_d4(cols) as i32))
+                .arg(&(accumulate as i32)).arg(&(self.use_d4(cols) as i32))
                 .launch(LaunchConfig { grid_dim: (rows.div_ceil(MQ_BM as usize) as u32, n.div_ceil(MQ_BN as usize) as u32, 1),
                                        block_dim: (MQ_NT, 1, 1), shared_mem_bytes: 2 * MQ_STAGE_BYTES })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
