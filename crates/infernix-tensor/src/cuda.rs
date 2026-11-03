@@ -1605,27 +1605,30 @@ __device__ __forceinline__ void mq_mma16(int* c, unsigned int a0, unsigned int a
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
-extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
+// Block tile 64 weight rows x MQ_BN tokens, 8 warps (2 x 4) of 32x32: each
+// unpacked weight tile serves 128 tokens.
+#define MQ_BN 128
+extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
     float* __restrict__ Y, const unsigned char* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate,
     int d4
 ) {
     __shared__ __align__(16) signed char Wq[64 * MQ_LD];
-    __shared__ __align__(16) signed char Xs[64 * MQ_LD];
+    __shared__ __align__(16) signed char Xs[MQ_BN * MQ_LD];
     __shared__ float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
-    __shared__ float Xd[64][MQ_SB], Xsum[64][MQ_SB];
+    __shared__ float Xd[MQ_BN][MQ_SB], Xsum[MQ_BN][MQ_SB];
     // D4 Q4_K path: integer 6-bit scales/mins, per-row d/dmin of the k-step,
     // and each 32-block's integer activation sum.
-    __shared__ int Wsi[64][MQ_SB], Wmi[64][MQ_SB], Xsi[64][MQ_SB];
+    __shared__ int Wsi[64][MQ_SB], Wmi[64][MQ_SB], Xsi[MQ_BN][MQ_SB];
     __shared__ float Wdd[64], Wdm[64];
     const bool q4d4 = (fmt == 3) && d4;
     const bool q6d4 = (fmt == 4) && d4;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int m_blk = blockIdx.x * 64, n_blk = blockIdx.y * 64;
-    const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const int m_blk = blockIdx.x * 64, n_blk = blockIdx.y * MQ_BN;
+    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
     const int xrow_bytes = (cols / 32) * 36;
     const bool q6 = (fmt == 4);
 
@@ -1637,25 +1640,55 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
             #pragma unroll
             for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f;
 
-    for (int k0 = 0; k0 < cols; k0 += MQ_BK) {
-        // Activations: 64 tokens x MQ_SB Q8_1 blocks.
-        for (int i = tid; i < 64 * MQ_SB; i += 128) {
-            int r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
-            unsigned int* dst = (unsigned int*)&Xs[r * MQ_LD + sb * 32];
+    // Register double buffer: the next k-step's activation blocks (and Q4_K
+    // weight bytes) are loaded from global memory into registers while this
+    // k-step's MMAs run, then stored to shared memory after the barrier.
+    // MQ_BN x MQ_SB activation tasks over 256 threads = 2 per thread; 64 x
+    // MQ_SB/2 Q4_K tasks = 1 per thread of the first 128.
+    unsigned int xr[2][9];
+    unsigned int wr[12];
+    auto load_x = [&](int kb) {
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            int i = tid + u * 256, r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
             if (tok < n) {
-                const unsigned char* blk = Xq + (size_t)tok * xrow_bytes + (size_t)(k0 / 32 + sb) * 36;
-                const unsigned int* src = (const unsigned int*)blk;
-                int isum = 0;
+                const unsigned int* src = (const unsigned int*)(Xq + (size_t)tok * xrow_bytes + (size_t)(kb / 32 + sb) * 36);
                 #pragma unroll
-                for (int j = 0; j < 8; j++) { dst[j] = src[j]; isum = __dp4a((int)src[j], 0x01010101, isum); }
-                Xd[r][sb] = pg_ld_h(blk + 32);
-                Xsum[r][sb] = pg_ld_h(blk + 34);
-                Xsi[r][sb] = isum;
+                for (int j = 0; j < 9; j++) xr[u][j] = src[j];
             } else {
                 #pragma unroll
-                for (int j = 0; j < 8; j++) dst[j] = 0u;
-                Xd[r][sb] = 0.0f; Xsum[r][sb] = 0.0f; Xsi[r][sb] = 0;
+                for (int j = 0; j < 9; j++) xr[u][j] = 0u;
             }
+        }
+    };
+    auto load_w4 = [&](int kb) {
+        int r = tid >> 1, pr = tid & 1, row = m_blk + r, k = kb + pr * 64;
+        if (tid < 128 && row < rows) {
+            const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(k / 256) * 144;
+            int sub = (k % 256) / 32;
+            const uint4* qv = (const uint4*)(b + 16 + 32 * (sub / 2));
+            uint4 v0 = qv[0], v1 = qv[1];
+            wr[0] = v0.x; wr[1] = v0.y; wr[2] = v0.z; wr[3] = v0.w;
+            wr[4] = v1.x; wr[5] = v1.y; wr[6] = v1.z; wr[7] = v1.w;
+            const unsigned int* hd = (const unsigned int*)b;
+            wr[8] = hd[0]; wr[9] = hd[1]; wr[10] = hd[2]; wr[11] = hd[3];
+        }
+    };
+    load_x(0);
+    if (fmt == 3) load_w4(0);
+
+    for (int k0 = 0; k0 < cols; k0 += MQ_BK) {
+        // Activations: 64 tokens x MQ_SB Q8_1 blocks, from the registers.
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            int i = tid + u * 256, r = i / MQ_SB, sb = i % MQ_SB;
+            unsigned int* dst = (unsigned int*)&Xs[r * MQ_LD + sb * 32];
+            int isum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) { dst[j] = xr[u][j]; isum = __dp4a((int)xr[u][j], 0x01010101, isum); }
+            Xd[r][sb] = pg_h2f((unsigned short)(xr[u][8] & 0xFFFFu));
+            Xsum[r][sb] = pg_h2f((unsigned short)(xr[u][8] >> 16));
+            Xsi[r][sb] = isum;
         }
         // Weights: 64 rows x MQ_SB sub-blocks, unpacked to int8 + scales.
         if (fmt == 3) {
@@ -1663,24 +1696,23 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
           // 32 contiguous, 16-byte-aligned quant bytes (low nibbles = first
           // sub-block, high = second): two 16-byte loads, and the int8 lanes
           // fall out four at a time as w & 0x0F0F0F0F / (w >> 4) & 0x0F0F0F0F.
-          for (int i = tid; i < 64 * (MQ_SB / 2); i += 128) {
-            int r = i / (MQ_SB / 2), pr = i % (MQ_SB / 2), row = m_blk + r;
+          if (tid < 128) {
+            int r = tid >> 1, pr = tid & 1, row = m_blk + r;
             int k = k0 + pr * 64;
             unsigned int* dlo = (unsigned int*)&Wq[r * MQ_LD + pr * 64];
             unsigned int* dhi = dlo + 8;
             if (row < rows) {
-                const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(k / 256) * 144;
                 int sub = (k % 256) / 32;                      // even
-                const uint4* qv = (const uint4*)(b + 16 + 32 * (sub / 2));
-                uint4 v0 = qv[0], v1 = qv[1];
-                unsigned int w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
                 #pragma unroll
                 for (int j = 0; j < 8; j++) {
-                    dlo[j] = w[j] & 0x0F0F0F0Fu;
-                    dhi[j] = (w[j] >> 4) & 0x0F0F0F0Fu;
+                    dlo[j] = wr[j] & 0x0F0F0F0Fu;
+                    dhi[j] = (wr[j] >> 4) & 0x0F0F0F0Fu;
                 }
-                float d = pg_ld_h(b), dmin = pg_ld_h(b + 2);
-                const unsigned char* scb = b + 4;
+                float d = pg_h2f((unsigned short)(wr[8] & 0xFFFFu));
+                float dmin = pg_h2f((unsigned short)(wr[8] >> 16));
+                unsigned char scb[12];
+                #pragma unroll
+                for (int j = 0; j < 12; j++) scb[j] = (unsigned char)(wr[9 + j / 4] >> (8 * (j % 4)));
                 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     int sb2 = sub + h, s, m;
@@ -1705,7 +1737,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
             }
           }
         } else
-        for (int i = tid; i < 64 * MQ_SB; i += 128) {
+        for (int i = tid; i < 64 * MQ_SB; i += 256) {
             int r = i / MQ_SB, sb = i % MQ_SB, row = m_blk + r;
             signed char q[32]; float sc[2] = {0.0f, 0.0f}, mn = 0.0f;
             if (row < rows) {
@@ -1737,6 +1769,10 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
             }
         }
         __syncthreads();
+        if (k0 + MQ_BK < cols) {
+            load_x(k0 + MQ_BK);
+            if (fmt == 3) load_w4(k0 + MQ_BK);
+        }
 
         if (q4d4) {
             // One activation scale per k-step (128 values): the four sub-block
@@ -3625,6 +3661,51 @@ extern "C" __global__ void gdn_conv_silu_batch_f32(
         x[at] = acc / (1.0f + expf(-acc));
     }
     for (int j = 0; j < dm1; j++) st[j] = win[j];
+}
+
+// Token-tiled variant: the (d_conv-1) inputs preceding each tile of `tt`
+// tokens are first copied (unconvolved) into `halo[tile][j][c]` -- tile 0's
+// from the conv state -- so every tile then convolves in parallel and in
+// place. The last tile's window ends holding the chunk's final inputs, which
+// become the new state. Grid (ceil(conv_dim/128), tiles).
+extern "C" __global__ void gdn_conv_halo_f32(
+    float* __restrict__ halo, const float* __restrict__ x, const float* __restrict__ conv_state,
+    int conv_dim, int d_conv, int n, int tt
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, tile = blockIdx.y;
+    if (c >= conv_dim) return;
+    const int dm1 = d_conv - 1, t0 = tile * tt;
+    for (int j = 0; j < dm1; j++) {
+        const int t = t0 - dm1 + j;
+        halo[((long long)tile * dm1 + j) * conv_dim + c] =
+            t >= 0 ? x[(long long)t * conv_dim + c] : conv_state[(long long)c * dm1 + (dm1 + t)];
+    }
+}
+
+extern "C" __global__ void gdn_conv_silu_tiled_f32(
+    float* __restrict__ x, float* __restrict__ conv_state, const float* __restrict__ w,
+    const float* __restrict__ halo, int conv_dim, int d_conv, int n, int tt
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, tile = blockIdx.y;
+    if (c >= conv_dim) return;
+    const int dm1 = d_conv - 1, t0 = tile * tt, t1 = min(n, t0 + tt);
+    float wc[9], win[8];
+    for (int j = 0; j <= dm1; j++) wc[j] = w[(long long)c * d_conv + j];
+    for (int j = 0; j < dm1; j++) win[j] = halo[((long long)tile * dm1 + j) * conv_dim + c];
+    for (int t = t0; t < t1; t++) {
+        const long long at = (long long)t * conv_dim + c;
+        const float xn = x[at];
+        float acc = xn * wc[dm1];
+        for (int j = 0; j < dm1; j++) acc += win[j] * wc[j];
+        for (int j = 0; j + 1 < dm1; j++) win[j] = win[j + 1];
+        win[dm1 - 1] = xn;
+        x[at] = acc / (1.0f + expf(-acc));
+    }
+    if (t1 == n) {
+        // Fewer than d_conv-1 tokens in the whole chunk: the halo already
+        // shifted the old state in, so `win` is still the right window.
+        for (int j = 0; j < dm1; j++) conv_state[(long long)c * dm1 + j] = win[j];
+    }
 }
 "#;
 
