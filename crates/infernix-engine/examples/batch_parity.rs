@@ -42,7 +42,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     m.set_active_slot(None);
     let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
 
-    for &w in &widths {
+    let only_time = std::env::var_os("BP_ONLY_TIME").is_some();
+    for &w in widths.iter().filter(|_| !only_time) {
         for s in 0..w { fill(&mut m, s)?; }
         m.forward_decode_batch(&vec![t; w], &vec![p - 1; w])?;
         let rows = m.batch_logits_rows(&(0..w).collect::<Vec<_>>())?;
@@ -60,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Replay check: the same step three times on fresh state (live, capture,
     // replay paths of a graphed batch) must give the same logits.
-    for &w in &widths {
+    for &w in widths.iter().filter(|_| !only_time) {
         let mut runs = Vec::new();
         for _ in 0..3 {
             for s in 0..w { fill(&mut m, s)?; }
