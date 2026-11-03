@@ -99,6 +99,23 @@ impl KvStore {
         if self.fmt == KvFmt::F32 { self.f32s.truncate(rows * self.row) } else { self.bytes.truncate(rows * self.row_bytes) }
     }
 
+    /// Keep only the rows whose `keep` entry is true, in order (KV eviction:
+    /// the freed rows are released, not just masked).
+    pub fn retain(&mut self, keep: &[bool]) {
+        let (unit, stride) = if self.fmt == KvFmt::F32 { (1usize, self.row) } else { (0, self.row_bytes) };
+        let mut w = 0usize;
+        for (r, &k) in keep.iter().enumerate().take(self.rows()) {
+            if !k { continue; }
+            if r != w {
+                if unit == 1 { self.f32s.copy_within(r * stride..(r + 1) * stride, w * stride); }
+                else { self.bytes.copy_within(r * stride..(r + 1) * stride, w * stride); }
+            }
+            w += 1;
+        }
+        self.truncate(w);
+        if unit == 1 { self.f32s.shrink_to(self.f32s.len().max(64)); } else { self.bytes.shrink_to(self.bytes.len().max(64)); }
+    }
+
     /// Append whole token rows (`x.len()` a multiple of the row width).
     pub fn push(&mut self, x: &[f32]) {
         debug_assert_eq!(x.len() % self.row, 0);

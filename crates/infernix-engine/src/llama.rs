@@ -456,6 +456,8 @@ pub struct LlamaModel {
     // KV cache for incremental generation
     kv_cache: Vec<KvLayerCache>,
     kv_seq_len: usize,
+    /// `--kv-cache opusedge`: KV eviction on the CPU path (see cpu_oe).
+    oe: Option<crate::cpu_oe::CpuOe>,
     /// Global index of `layers[0]`: a distributed stage holds only the layer
     /// range `[layer_lo, layer_lo + layers.len())` of the model.
     pub layer_lo: usize,
@@ -686,8 +688,10 @@ impl LlamaModel {
             }
             None => kv_cache,
         };
+        let ctx = std::env::var("INFERNIX_CTX_SIZE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192);
+        let oe = crate::cpu_oe::CpuOe::from_env(kv_cache.len(), ctx);
         Ok(Self { embed_tokens, lm_head, norm, layers, spec, kv_cache, kv_seq_len: 0, layer_lo: lo,
-                  rope_adjacent, rope_freqs, rope_q_scale, q35 })
+                  rope_adjacent, rope_freqs, rope_q_scale, q35, oe })
     }
 
     /// Forward pass: given token IDs, return logits for the last position.
@@ -926,7 +930,7 @@ impl LlamaModel {
 
     pub fn run_layers(&mut self, mut h: Vec<f32>, start_pos: usize, seq_len: usize) -> Vec<f32> {
         if let Some(q) = self.q35.as_mut() {
-            let out = q.run(h, start_pos, seq_len, &mut self.kv_cache, self.spec.rms_norm_eps);
+            let out = q.run(h, start_pos, seq_len, &mut self.kv_cache, self.oe.as_mut(), self.spec.rms_norm_eps);
             self.kv_seq_len = start_pos + seq_len;
             return out;
         }
@@ -975,10 +979,13 @@ impl LlamaModel {
 
             // Store K/V in cache (cut back to start_pos first)
             let cache = &mut self.kv_cache[layer_idx];
-            cache.k.truncate(start_pos);
-            cache.v.truncate(start_pos);
+            // OpusEdge: rows are the retained history, not positions 0..start_pos.
+            let r0 = match self.oe.as_mut() { Some(o) => o.begin(layer_idx, start_pos), None => start_pos };
+            cache.k.truncate(r0);
+            cache.v.truncate(r0);
             cache.k.push(&k_data);
             cache.v.push(&v_data);
+            if let Some(o) = self.oe.as_mut() { o.appended(layer_idx, start_pos, seq_len); }
 
             // Attention: Q attends to all cached K/V
             let total_len = start_pos + seq_len;
@@ -987,7 +994,20 @@ impl LlamaModel {
             // these as (batch = seq_len, seq_q = total, seq_k = seq_len), which
             // indexed past Q for any prompt longer than one token.
             let _ = total_len;
-            let attn_out = attend(&q_data, &cache.k, &cache.v, seq_len, num_heads, num_kv_heads, head_dim, start_pos);
+            let attn_out = attend(&q_data, &cache.k, &cache.v, seq_len, num_heads, num_kv_heads, head_dim, r0);
+            if let Some(o) = self.oe.as_mut() {
+                if o.wants_mass(layer_idx) {
+                    let sc = 1.0 / (head_dim as f32).sqrt();
+                    let m = if seq_len == 1 {
+                        crate::cpu_oe::decode_mass(&q_data, &cache.k, cache.k.rows(), num_heads, num_kv_heads, head_dim, sc)
+                    } else {
+                        crate::cpu_oe::chunk_mass(&q_data, &cache.k, r0, seq_len, num_heads, num_kv_heads, head_dim, sc,
+                                                  crate::cpu_oe::obs_window())
+                    };
+                    o.add_mass(layer_idx, &m);
+                }
+                if let Some(keep) = o.evict(layer_idx) { crate::cpu_oe::retain(&mut cache.k, &mut cache.v, &keep); }
+            }
 
             // Output projection
             let attn_proj = layer.o_proj.mm(&attn_out, seq_len, q_dim, hidden);
@@ -1459,7 +1479,8 @@ mod q35 {
         /// recurrent layer cannot rewind, so callers continue a sequence or
         /// restart it at 0.
         pub fn run(&mut self, mut h: Vec<f32>, pos0: usize, n: usize,
-                   kv: &mut [super::KvLayerCache], eps: f32) -> Vec<f32> {
+                   kv: &mut [super::KvLayerCache], mut oe: Option<&mut crate::cpu_oe::CpuOe>,
+                   eps: f32) -> Vec<f32> {
             let d = self.hidden;
             let mut x = vec![0f32; n * d];
             let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok();
@@ -1507,10 +1528,24 @@ mod q35 {
                         if self.q_scale != 1.0 { for x in q.iter_mut() { *x *= self.q_scale; } }
                         let c = &mut kv[li];
                         let kvd = nkv * hd;
-                        c.k.truncate(pos0); c.v.truncate(pos0);
+                        let r0 = match oe.as_deref_mut() { Some(o) => o.begin(li, pos0), None => pos0 };
+                        c.k.truncate(r0); c.v.truncate(r0);
                         c.k.push(&k); c.v.push(&v);
+                        if let Some(o) = oe.as_deref_mut() { o.appended(li, pos0, n); }
                         let ta = std::time::Instant::now();
-                        let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, pos0);
+                        let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, r0);
+                        if let Some(o) = oe.as_deref_mut() {
+                            if o.wants_mass(li) {
+                                let sc = 1.0 / (hd as f32).sqrt();
+                                let m = if n == 1 {
+                                    crate::cpu_oe::decode_mass(&q, &c.k, c.k.rows(), nh, nkv, hd, sc)
+                                } else {
+                                    crate::cpu_oe::chunk_mass(&q, &c.k, r0, n, nh, nkv, hd, sc, crate::cpu_oe::obs_window())
+                                };
+                                o.add_mass(li, &m);
+                            }
+                            if let Some(keep) = o.evict(li) { crate::cpu_oe::retain(&mut c.k, &mut c.v, &keep); }
+                        }
                         t_attn += ta.elapsed().as_secs_f64();
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()

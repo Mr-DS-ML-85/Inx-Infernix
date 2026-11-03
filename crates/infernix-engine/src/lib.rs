@@ -13,6 +13,7 @@ pub static LAST_PROMPT_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomi
 pub static LAST_PREFILL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub mod backends;
 pub mod block_allocator;
+pub mod cpu_oe;
 pub mod sampler;
 pub mod turboquant;
 pub mod mtp;
