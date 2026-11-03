@@ -17,7 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gguf = GgufReader::open(&path)?;
     let tok = TokenizerWrapper::load_auto(&gguf, None)?;
     let mut m = LlamaGpuModel::from_gguf(&gguf, 0)?;
-    let widths: Vec<usize> = [2usize, 8, 9, 16, 32].into_iter().filter(|&w| w <= m.max_batch_slots()).collect();
+    m.prepare_batching()?;
+    let maxw = std::env::var("BP_MAXW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let widths: Vec<usize> = [2usize, 8, 9, 16, 32].into_iter().filter(|&w| w <= m.max_batch_slots() && w <= maxw).collect();
     let slots = widths.iter().copied().max().unwrap_or(1) + 1;
     m.paged_reserve_slots(slots)?;
     let prompt = tok.encode("The quick brown fox jumps over the lazy dog. In a short paragraph, explain \
@@ -55,6 +57,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .fold(0f32, f32::max);
         println!("width {w:>2}: max|batch - single| = {worst:.4}, rows agreeing on top-1 {agree}/{w}, \
                   max spread across rows {spread:.4}");
+    }
+    // BP_TIME=N: N timed batch steps at each width (fresh slots, positions
+    // advancing) for profiling; prints ms per step.
+    if let Some(steps) = std::env::var("BP_TIME").ok().and_then(|v| v.parse::<usize>().ok()) {
+        for &w in &widths {
+            for s in 0..w { fill(&mut m, s)?; }
+            let t0 = std::time::Instant::now();
+            for i in 0..steps {
+                m.forward_decode_batch(&vec![t; w], &vec![p - 1 + i; w])?;
+                let _ = m.batch_argmax_rows(&(0..w).collect::<Vec<_>>())?;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / steps as f64;
+            println!("width {w:>2}: {ms:.2} ms/step, {:.0} tok/s", w as f64 * 1e3 / ms);
+        }
     }
     Ok(())
 }
