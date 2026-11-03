@@ -2369,7 +2369,9 @@ pub fn gateup_fuse_enabled() -> bool {
 ///
 /// One task per (expert slot, 256-row block): it computes that block's gate
 /// and up rows, then `fused_swiglu_quantize_q8_k` on them, writing Q8_K block
-/// `b` of slot `kx` at `out[kx*out_stride + b*Q8_K_BYTES ..]`. Q8_K blocks are
+/// `b` of slot `kx` at `out[kx*out_stride + b*Q8_K_BYTES ..]`. `act_stride
+/// == 0` shares `act`; otherwise slot kx reads row `act_idx[kx]` of
+/// `act_stride` bytes (several tokens, as in a verify or prefill step). Q8_K blocks are
 /// quantized independently, so the bytes equal the separate gate / up /
 /// swiglu passes; what changes is one fork-join instead of three and no f32
 /// gate/up round trip through memory.
@@ -2377,8 +2379,8 @@ pub fn gateup_fuse_enabled() -> bool {
 pub fn cpu_gate_up_swiglu_q8k(
     fmt_gate: CpuQuantFormat, gate: &[u8], gate_stride: usize,
     fmt_up: CpuQuantFormat, up: &[u8], up_stride: usize,
-    experts: &[usize], act: &[u8], cols: usize, inter: usize,
-    out: &mut [u8], out_stride: usize,
+    experts: &[usize], act: &[u8], act_stride: usize, act_idx: &[usize],
+    cols: usize, inter: usize, out: &mut [u8], out_stride: usize,
 ) {
     debug_assert!(inter % QK_K == 0);
     let rb = |f: CpuQuantFormat| (cols / QK_K) * f.bytes_per_qk();
@@ -2410,6 +2412,8 @@ pub fn cpu_gate_up_swiglu_q8k(
         par_for(experts.len() * nsub, |t| {
             let (kx, sb) = (t / nsub, t % nsub);
             let e = experts[kx];
+            let act = if act_stride == 0 { act }
+                      else { &act[act_idx[kx] * act_stride..(act_idx[kx] + 1) * act_stride] };
             let g = gu_addr as *mut f32;
             for i in 0..SUB {
                 let r = sb * SUB + i;
