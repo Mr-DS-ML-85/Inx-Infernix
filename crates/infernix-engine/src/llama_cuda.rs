@@ -19630,6 +19630,7 @@ impl LlamaGpuModel {
                    pos: &CudaSlice<i32>, bt: &CudaView<'_, i32>, has_bt: i32, bs: i32, n: usize,
                    nh: usize, nkv: usize, hd: usize, scale: f32, cap: f32, win: i32) -> Result<bool> {
         let name = match (hd, fa_acc16()) {
+            (64, false) => "prefill_fa2_f16_d64", (64, true) => "prefill_fa2h_f16_d64",
             (128, false) => "prefill_fa2_f16_d128", (256, false) => "prefill_fa2_f16_d256",
             (128, true) => "prefill_fa2h_f16_d128", (256, true) => "prefill_fa2h_f16_d256",
             _ => return Ok(false),
@@ -19672,6 +19673,7 @@ impl LlamaGpuModel {
         let nh = self.spec.num_heads;
         // head_dim 128/256: the one-block-per-head kernel (scores computed once).
         let fa2 = match (hd, fa_acc16()) {
+            (64, false) => Some("prefill_fa2_q_d64"), (64, true) => Some("prefill_fa2h_q_d64"),
             (128, false) => Some("prefill_fa2_q_d128"), (256, false) => Some("prefill_fa2_q_d256"),
             (128, true) => Some("prefill_fa2h_q_d128"), (256, true) => Some("prefill_fa2h_q_d256"),
             _ => None,
@@ -21682,6 +21684,24 @@ impl LlamaGpuModel {
             && cols % 128 == 0
     }
 
+    /// Formats the dense int8 GEMM (`prefill_gemm_q8mma`) unpacks: every
+    /// legacy and K-quant ggml block format plus IQ4_NL / IQ4_XS
+    /// (opt-in, `INX_Q8_ALLFMT=1`; otherwise those run on the f16 GEMM). The grouped MoE kernel keeps
+    /// `prefill_q8_ok`'s set.
+    fn prefill_q8_dense_ok(fmt: FfnFormat, cols: usize) -> bool {
+        use infernix_tensor::ggml_quant::QFmt;
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Default off: on narrow models (Qwen2.5-0.5B, 896 wide) the int8
+        // kernel under-fills the GPU and measured slower than the f16 GEMM
+        // for these formats (453 vs 421 ms per 8K prompt).
+        let all = *ALL.get_or_init(|| std::env::var("INX_Q8_ALLFMT").is_ok_and(|v| v == "1"));
+        Self::prefill_q8_ok(fmt, cols) || all && match fmt {
+            FfnFormat::Gq(QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_1 | QFmt::IQ4_NL) => cols % 128 == 0,
+            FfnFormat::Gq(QFmt::Q2_K | QFmt::Q3_K | QFmt::Q5_K | QFmt::IQ4_XS) => cols % 256 == 0,
+            _ => false,
+        }
+    }
+
     /// Quantize `n` rows of `dim` f32 activations into `xq` as Q8_1 (row r at
     /// byte r*(dim/32)*36) — the input of `prefill_gemm_q8`.
     fn prefill_quantize(&self, x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, n: usize, dim: usize) -> Result<()> {
@@ -21730,7 +21750,7 @@ impl LlamaGpuModel {
         const MQ_NT: u32 = (MQ_BM / 32) * (MQ_BN / MQ_WNT) * 32;
         const MQ_STAGE_BYTES: u32 = {
             let (sb, ld) = (4u32, 144u32);
-            let g = MQ_BM * sb * 12 + MQ_BN * sb * 4;
+            let g = MQ_BM * sb * 16 + MQ_BN * sb * 8;
             let d = MQ_BM * sb * 9 + MQ_BN * sb * 2;
             MQ_BM * ld + MQ_BN * ld + MQ_BN * sb * 4 + MQ_BM * 8 + if g > d { g } else { d }
         };
@@ -21758,7 +21778,7 @@ impl LlamaGpuModel {
                     x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, xq_ready: &mut bool,
                     y: &mut CudaSlice<f32>, n: usize, y_stride: usize, accumulate: bool,
                     what: &str) -> Result<()> {
-        if Self::prefill_q8_ok(fmt, cols) {
+        if Self::prefill_q8_dense_ok(fmt, cols) {
             if !*xq_ready {
                 self.prefill_quantize(x, xq, n, cols)?;
                 *xq_ready = true;
@@ -21858,7 +21878,10 @@ impl LlamaGpuModel {
         // OpusEdge ghosts need the CUDA-core kernels' ghost reads.
         let cap = self.arch_variant.attn_softcap;
         let win = self.attn_win.get();
-        if (cap > 0.0 || win > 0 || head_dim > 128) && head_dim % 16 == 0 && self.oe.is_none() {
+        // head_dim 64/128 take the pipelined FA2 kernel too (it beat the
+        // 16-query tiled kernel ~2x on Qwen2.5 at 8K tokens).
+        if (cap > 0.0 || win > 0 || head_dim > 128 || matches!(head_dim, 64 | 128))
+            && head_dim % 16 == 0 && self.oe.is_none() {
             let (kp, vp): (u64, u64) = {
                 use cudarc::driver::DevicePtr;
                 (k_cache.device_ptr(&self.ctx.stream).0 as u64, v_cache.device_ptr(&self.ctx.stream).0 as u64)
@@ -22395,8 +22418,9 @@ impl LlamaGpuModel {
         // Final norm + LM head for the LAST column only. Prefill discards
         // interior logits, so running the vocab-sized GEMV n times would be pure
         // waste — this is the one place the batched path does LESS work rather
-        // than the same work faster.
-        unsafe {
+        // than the same work faster. Not at all for a chunk that is not the
+        // prompt's last.
+        if !self.prefill_skip_head { unsafe {
             let pb = &*pb_ptr;
             let last = n - 1;
             let scratch = &mut *scratch_ptr;
@@ -22406,7 +22430,7 @@ impl LlamaGpuModel {
             let logits = &mut *logits_ptr;
             self.gpu_lm_head(&*(scratch_ptr as *const CudaSlice<f32>), &*lm_head_ptr, logits,
                              self.spec.vocab_size, hidden_dim)?;
-        }
+        } }
 
         Ok(())
     }
@@ -22573,7 +22597,11 @@ impl LlamaGpuModel {
             let mut i = 0usize;
             while i < tokens.len() {
                 let end = (i + width).min(tokens.len());
-                self.forward_prefill_chunk(&tokens[i..end], pos0 + i)?;
+                // Only the final chunk's logits are read (see prefill_skip_head).
+                self.prefill_skip_head = end < tokens.len();
+                let r = self.forward_prefill_chunk(&tokens[i..end], pos0 + i);
+                self.prefill_skip_head = false;
+                r?;
                 i = end;
             }
             return Ok(());
