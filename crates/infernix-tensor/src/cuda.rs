@@ -1134,7 +1134,81 @@ extern "C" __global__ void rope_f32(
 #[cfg(feature = "cuda")]
 /// `PREFILL_KERNEL` with the generic GGML decoder it calls for formats past Q6_K.
 pub fn prefill_kernel_source() -> String {
-    crate::ggml_quant::cuda_source() + PREFILL_KERNEL + &small_tile_q8mma()
+    crate::ggml_quant::cuda_source() + PREFILL_KERNEL + &small_tile_q8mma() + &gemv_mqd_source()
+}
+
+/// ggml_quant codes with a word-native `mq_unpack32w` decode, i.e. the
+/// formats `gemv_mqd_<code>` is instantiated for.
+pub const MQD_CODES: [u32; 10] = [1, 2, 5, 6, 7, 8, 9, 10, 18, 19];
+
+/// Direct-load dp4a GEMV for 1..8 Q8_1 activation columns, any format in
+/// [`MQD_CODES`]: weights decode straight from global memory into registers
+/// through the GEMM's `mq_unpack32w` (w = sc*q - mn per 16 or 32 values).
+/// The generic `gemv_dq8` stages every row chunk through shared memory and
+/// keeps one load round trip in flight per warp (Q3_K ffn_down 896x4864:
+/// 91 GB/s). Grid ceil(rows/8), block 256, one warp per row, one 32-value
+/// group per lane.
+fn gemv_mqd_source() -> String {
+    let body = r#"
+template <int FMT>
+__device__ __forceinline__ void gemv_mqd_body(
+    float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W,
+    int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const unsigned char* r = W + (size_t)row * row_bytes;
+    const int nb = cols / 32;
+    const bool s16 = mq_split16(FMT);
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    for (int g = lane; g < nb; g += 32) {
+        unsigned int qw[8]; float sc[2], mn[2];
+        mq_unpack32w(FMT, r, g * 32, qw, sc, mn);
+        const float m1 = s16 ? mn[1] : mn[0];
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            if (c < ncols) {
+                const unsigned char* xb = xq + (size_t)c * x_stride + (size_t)g * 36;
+                const int* xw = (const int*)xb;
+                int s0 = 0, s1 = 0, x0 = 0, x1 = 0;
+                #pragma unroll
+                for (int w = 0; w < 4; w++) {
+                    const int v = __ldg(xw + w);
+                    s0 = __dp4a((int)qw[w], v, s0); x0 = __dp4a(v, 0x01010101, x0);
+                }
+                #pragma unroll
+                for (int w = 4; w < 8; w++) {
+                    const int v = __ldg(xw + w);
+                    s1 = __dp4a((int)qw[w], v, s1); x1 = __dp4a(v, 0x01010101, x1);
+                }
+                acc[c] += pg_ld_h(xb + 32) * (sc[0] * (float)s0 + sc[1] * (float)s1
+                                              - mn[0] * (float)x0 - m1 * (float)x1);
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        if (c < ncols) {
+            float v = acc[c];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) {
+                float* dst = y + (size_t)c * y_stride + row;
+                *dst = accumulate ? *dst + v : v;
+            }
+        }
+    }
+}
+"#;
+    let wrappers: String = MQD_CODES.iter().map(|c| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_mqd_{c}(\
+         float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
+         int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride) \
+         {{ gemv_mqd_body<{c}>(y, xq, W, rows, cols, row_bytes, accumulate, ncols, x_stride, y_stride); }}\n")).collect();
+    body.to_string() + &wrappers
 }
 
 /// A second instantiation of the int8 GEMM (`prefill_gemm_q8mma_s`) with a
