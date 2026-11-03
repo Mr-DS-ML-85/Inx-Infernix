@@ -3188,6 +3188,16 @@ pub struct LlamaGpuModel {
     /// Set by `prefill_prompt` for every chunk but the last: nothing reads
     /// those logits, so the LM head (the largest tensor) is skipped.
     prefill_skip_head: bool,
+    /// qwen35 multi-sequence decode (`--parallel`): per-column positions of
+    /// the batch the chunk forward is running; column c is slot c.
+    q35_multi: Option<Vec<usize>>,
+    /// qwen35 recurrent state per batch slot: (conv, ssm) per layer. The
+    /// active slot's set is swapped into `conv_state`/`ssm_state` while it
+    /// prefills; batched decode steps each column against its own set.
+    q35_slot_state: Vec<(Vec<CudaSlice<f32>>, Vec<CudaSlice<f32>>)>,
+    /// Per layer: device arrays of the slots' (conv, ssm) state pointers,
+    /// read by the multi-sequence GDN kernels.
+    q35_state_ptrs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
     /// `[m x vocab]` staging for the per-column LM head during verify.
     verify_logits: Option<CudaSlice<f32>>,
 
@@ -7421,7 +7431,8 @@ impl LlamaGpuModel {
             ctx.alloc_u8(q8_1_bytes).map_err(|e| InfernixError::BackendError(e))?
         );
         let pos_buf = ctx.alloc_i32(1).map_err(|e| InfernixError::BackendError(e))?;
-        let argmax_out_buf = ctx.alloc_i32(1).map_err(|e| InfernixError::BackendError(e))?;
+        // One entry per batch row (`batch_argmax_rows`); single-sequence argmax uses [0].
+        let argmax_out_buf = ctx.alloc_i32(PREFILL_MAX_N).map_err(|e| InfernixError::BackendError(e))?;
         // Two-pass argmax: ARGMAX_NPARTS partials (one {val,idx} per pass-1 block).
         let argmax_part_val = ctx.alloc_f32(ARGMAX_NPARTS).map_err(|e| InfernixError::BackendError(e))?;
         let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(|e| InfernixError::BackendError(e))?;
@@ -7723,7 +7734,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, q35_multi: None, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8133,7 +8144,7 @@ impl LlamaGpuModel {
             ctx.alloc_u8(q8_1_bytes).map_err(InfernixError::BackendError)?
         );
         let pos_buf         = ctx.alloc_i32(1).map_err(InfernixError::BackendError)?;
-        let argmax_out_buf  = ctx.alloc_i32(1).map_err(InfernixError::BackendError)?;
+        let argmax_out_buf  = ctx.alloc_i32(PREFILL_MAX_N).map_err(InfernixError::BackendError)?;
         let argmax_part_val = ctx.alloc_f32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
         let argmax_part_idx = ctx.alloc_i32(ARGMAX_NPARTS).map_err(InfernixError::BackendError)?;
 
@@ -8601,7 +8612,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, q35_multi: None, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8939,6 +8950,39 @@ impl LlamaGpuModel {
         let r = self.qwen35_super_alloc(m, &mut data)
             .and_then(|_| self.qwen35_prefill_chunk_impl(tokens, pos0, &mut data));
         self.oe_batch_base.set(None);
+        self.qwen35moe = Some(data);
+        r
+    }
+
+    /// **qwen35 multi-sequence decode** (`--parallel N`): one token for each
+    /// of `tokens.len()` independent sequences, column c in slot c at
+    /// `positions[c]`. Every projection and FFN reads its weights once for
+    /// all columns; each column's GatedDeltaNet steps its own slot's
+    /// recurrent state and its attention reads its own slot's paged KV.
+    /// Logits land in `logits_buf` row c (`batch_logits_rows`).
+    pub fn forward_qwen35_decode_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
+        let n = tokens.len();
+        if positions.len() != n || n > PREFILL_MAX_N || self.q35_slot_state.len() < n || self.active_slot.is_some() {
+            return Err(InfernixError::BackendError(format!(
+                "qwen35 decode batch: {n} columns, {} positions, {} slot states, active slot {:?}",
+                positions.len(), self.q35_slot_state.len(), self.active_slot)));
+        }
+        if !self.batch_decode_capable() {
+            return Err(InfernixError::BackendError("qwen35 decode batch: model/KV setup not batchable".into()));
+        }
+        for (c, &p) in positions.iter().enumerate() {
+            if p + 1 > self.max_seq_len {
+                return Err(InfernixError::BackendError(format!(
+                    "context length exceeded: pos={p} >= max_seq_len={}", self.max_seq_len)));
+            }
+            self.paged_slot_ensure(c, p + 1)?;
+        }
+        let mut data = self.qwen35moe.take().ok_or_else(|| InfernixError::BackendError(
+            "qwen35 decode batch: data missing".into()))?;
+        self.q35_multi = Some(positions.to_vec());
+        let r = self.qwen35_super_alloc(n, &mut data)
+            .and_then(|_| self.qwen35_prefill_chunk_impl(tokens, positions[0], &mut data));
+        self.q35_multi = None;
         self.qwen35moe = Some(data);
         r
     }
@@ -9908,8 +9952,12 @@ impl LlamaGpuModel {
 
         // Positions for the chunk, staged once. Every position-dependent kernel
         // below reads from device memory, never from a host-computed argument.
-        let pos_all: Vec<i32> = (0..m).map(|i| (pos0 + i) as i32).collect();
-        let pos4_all: Vec<i32> = (0..m).flat_map(|i| [(pos0 + i) as i32; 4]).collect();
+        let multi_pos = self.q35_multi.clone();
+        let pos_all: Vec<i32> = match &multi_pos {
+            Some(p) => p.iter().map(|&x| x as i32).collect(),
+            None => (0..m).map(|i| (pos0 + i) as i32).collect(),
+        };
+        let pos4_all: Vec<i32> = pos_all.iter().flat_map(|&p| [p; 4]).collect();
         // Per-sub-chunk staging for `Qwen35Batch::pos`, which is `PREFILL_MAX_N`
         // wide and must be written whole.
         let mut pos_stage = vec![0i32; gemm_w.unwrap_or(PREFILL_MAX_N)];
@@ -9951,7 +9999,7 @@ impl LlamaGpuModel {
         }
 
         // Pos-0 recurrent reset, before any layer touches the state.
-        if pos0 == 0 && !self.vg_mode {
+        if pos0 == 0 && !self.vg_mode && multi_pos.is_none() {
             for il in 0..n_layer_trunk {
                 if self.arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true) {
                     self.ctx.stream.memset_zeros(&mut self.conv_state[il])
@@ -10153,7 +10201,10 @@ impl LlamaGpuModel {
                             // needs the state after EVERY column, so it keeps the
                             // per-column loop below.
                             let s_v = dims.head_k_dim;
-                            let batched = self.verify_snap_depth == 0
+                            // Multi-sequence decode: every column is its own
+                            // sequence, so the per-column loop with that
+                            // column's slot state.
+                            let batched = multi_pos.is_none() && self.verify_snap_depth == 0
                                 && s_v % 32 == 0 && s_v <= 256 && dims.d_conv <= 9
                                 && dims.head_k_dim == dims.head_v_dim;
                             if batched {
@@ -10172,9 +10223,34 @@ impl LlamaGpuModel {
                                     &(*(go as *const CudaSlice<f32>)).slice(0..n * vd), ssm_norm,
                                     &mut (*go).slice_mut(0..n * vd), n * nv, dims.head_v_dim)?;
                                 self.gpu_silu_mul_n(&mut b.zbuf, &*(go as *const CudaSlice<f32>), n * vd)?;
+                            } else if multi_pos.is_some() && s_v % 32 == 0 && s_v <= 256 && dims.d_conv <= 9
+                                && dims.head_k_dim == dims.head_v_dim && il < self.q35_state_ptrs.len() {
+                                // Multi-sequence decode: conv, L2, delta-rule step
+                                // for every column at once, each against its own
+                                // slot's state (pointer arrays), then the batched
+                                // norm and gate.
+                                let b = &mut *b_ptr;
+                                let vd = dims.value_dim;
+                                let (cp, sp) = &self.q35_state_ptrs[il];
+                                self.gpu_gdn_decode_multi(&mut b.wide, &mut b.gdn_out, cp, sp, ssm_conv1d,
+                                    &*(&b.gbuf as *const CudaSlice<f32>), &*(&b.beta as *const CudaSlice<f32>),
+                                    &dims, n, eps)?;
+                                let go = &mut b.gdn_out as *mut CudaSlice<f32>;
+                                self.gpu_rms_norm_rows_v(
+                                    &(*(go as *const CudaSlice<f32>)).slice(0..n * vd), ssm_norm,
+                                    &mut (*go).slice_mut(0..n * vd), n * nv, dims.head_v_dim)?;
+                                self.gpu_silu_mul_n(&mut b.zbuf, &*(go as *const CudaSlice<f32>), n * vd)?;
                             } else {
+                            let (cs0, ss0) = (conv_state as *mut CudaSlice<f32>, ssm_state as *mut CudaSlice<f32>);
+                            let q35s_ptr = &mut self.q35_slot_state
+                                as *mut Vec<(Vec<CudaSlice<f32>>, Vec<CudaSlice<f32>>)>;
                             for c in 0..n {
                                 let bc = &*(b_ptr as *const Qwen35Batch);
+                                let (conv_state, ssm_state): (&mut CudaSlice<f32>, &mut CudaSlice<f32>) =
+                                    if multi_pos.is_some() {
+                                        let st = &mut (&mut *q35s_ptr)[s0 + c];
+                                        (&mut st.0[il], &mut st.1[il])
+                                    } else { (&mut *cs0, &mut *ss0) };
                                 // qkv-mixed column → conv → silu → per-head L2
                                 self.ctx.stream.memcpy_dtod(
                                     &bc.wide.slice(c * dims.conv_dim..(c + 1) * dims.conv_dim),
@@ -10259,7 +10335,13 @@ impl LlamaGpuModel {
                             // Serial by necessity: column c must attend over columns
                             // 0..c, so its KV has to be resident first.
                             let kvd = dims.kv_dim;
-                            if use_gemm && kv_f16 && !kv_q8 && !kv_q4 && dims.head_dim <= 256 {
+                            if multi_pos.is_some() {
+                                self.qwen35_attn_multi(&mut *b_ptr, &dims,
+                                    &*(&sc.rope_sections as *const CudaSlice<i32>),
+                                    attn_q_norm, attn_k_norm,
+                                    &mut (&mut (*kc16_ptr))[il], &mut (&mut (*vc16_ptr))[il],
+                                    &pos4_all[s0 * 4..(s0 + n) * 4], n, freq_base)?;
+                            } else if use_gemm && kv_f16 && !kv_q8 && !kv_q4 && dims.head_dim <= 256 {
                                 self.qwen35_attn_batch(&mut *b_ptr, &dims,
                                     &*(&sc.rope_sections as *const CudaSlice<i32>),
                                     attn_q_norm, attn_k_norm,
@@ -10946,6 +11028,15 @@ impl LlamaGpuModel {
                     &(*(vbuf as *const CudaSlice<f32>)).slice((m - 1) * head.rows..m * head.rows),
                     &mut (*logits_ptr).slice_mut(0..head.rows))
                     .map_err(|e| InfernixError::BackendError(format!("verify logits tail: {e}")))?;
+            } else if multi_pos.is_some() {
+                // One logits row per sequence, into `logits_buf` row c.
+                self.gpu_rms_norm_rows_v(
+                    &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
+                    &(*dptr).output_norm,
+                    &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
+                self.ncols_gemm(&head.buf, &mut *logits_ptr, head.rows, head.cols,
+                                head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
             } else if !self.prefill_skip_head {
                 let last = (*(sup_ptr as *const Qwen35Super)).hidden
                     .slice((m - 1) * n_embd..m * n_embd);
@@ -10961,7 +11052,7 @@ impl LlamaGpuModel {
             // already in sup.norm-shaped scratch only for verify; here we
             // re-norm on the GPU into sup.norm (m rows) — one extra kernel,
             // and the host readback replaces a per-position GPU module replay.
-            if self.mtp.is_some() && !self.vg_mode {
+            if self.mtp.is_some() && !self.vg_mode && multi_pos.is_none() {
                 let hidden_all = (*(sup_ptr as *const Qwen35Super)).hidden
                     .slice(0..m * n_embd);
                 let sup_mut = &mut *(sup_ptr as *mut Qwen35Super);
@@ -16764,6 +16855,29 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    /// Multi-sequence decode attention: column c is slot c at its own
+    /// position. Batched Q/gate split, norms and RoPE, then the generic paged
+    /// batch store and decode attention (which index the block table by
+    /// column), then the sigmoid gate. Output b.zbuf [n x n_head*head_dim].
+    #[allow(clippy::too_many_arguments)]
+    fn qwen35_attn_multi(&self, b: &mut Qwen35Batch, dims: &Qwen35Dims,
+                         sections: &CudaSlice<i32>, q_norm: &CudaSlice<f32>, k_norm: &CudaSlice<f32>,
+                         k_cache: &mut CudaSlice<half::f16>, v_cache: &mut CudaSlice<half::f16>,
+                         pos4: &[i32], n: usize, freq_base: f32) -> Result<()> {
+        self.qwen35_attn_prep(b, dims, sections, q_norm, k_norm, pos4, n, freq_base)?;
+        let kvd = dims.kv_dim;
+        let hd_h = dims.head_dim * dims.n_head;
+        self.gpu_store_cache_paged_batch_f16(k_cache, &b.kbuf, kvd, &b.pos, n)?;
+        self.gpu_store_cache_paged_batch_f16(v_cache, &b.vbuf, kvd, &b.pos, n)?;
+        unsafe {
+            let bp = b as *mut Qwen35Batch;
+            self.gpu_attn_decode_paged_batch_f16(&(*bp).aq, k_cache, v_cache, &mut (*bp).zbuf, &(*bp).pos, n)?;
+            let zp = &mut b.zbuf as *mut CudaSlice<f32>;
+            self.gpu_fused_sigmoid_mul(&mut *zp, &*(zp as *const CudaSlice<f32>), &b.agate, n * hd_h)?;
+        }
+        Ok(())
+    }
+
     fn qwen35_attn_batch(&self, b: &mut Qwen35Batch, dims: &Qwen35Dims,
                          sections: &CudaSlice<i32>, q_norm: &CudaSlice<f32>, k_norm: &CudaSlice<f32>,
                          k_cache: &mut CudaSlice<half::f16>, v_cache: &mut CudaSlice<half::f16>,
@@ -16903,6 +17017,55 @@ impl LlamaGpuModel {
                 .launch(LaunchConfig { grid_dim: ((n * n_k_heads * 2) as u32, 1, 1),
                                        block_dim: (block, 1, 1), shared_mem_bytes: 0 })
         }.map_err(be("l2_norm_qk_batch"))?;
+        Ok(())
+    }
+
+    /// Multi-sequence GatedDeltaNet decode step: column c of `x` ([n][conv_dim])
+    /// is one token of the sequence whose conv/ssm state `conv_ptrs[c]` /
+    /// `ssm_ptrs[c]` point at. conv+SiLU, per-head L2 of q/k, delta-rule step;
+    /// output `out` [n][value_dim] before the output norm.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gdn_decode_multi(&self, x: &mut CudaSlice<f32>, out: &mut CudaSlice<f32>,
+                            conv_ptrs: &CudaSlice<u64>, ssm_ptrs: &CudaSlice<u64>, w: &CudaSlice<f32>,
+                            g: &CudaSlice<f32>, beta: &CudaSlice<f32>, dims: &Qwen35Dims,
+                            n: usize, eps: f32) -> Result<()> {
+        let be = |n: &'static str| move |e: cudarc::driver::DriverError|
+            InfernixError::BackendError(format!("{n}: {e}"));
+        let cm = self.ctx.get_module("gdn_conv_qwen35")
+            .ok_or_else(|| InfernixError::BackendError("gdn_conv_qwen35 not loaded".into()))?;
+        let f = cm.load_function("gdn_conv_silu_multi_f32").map_err(be("gdn_conv_silu_multi_f32"))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(&mut *x).arg(conv_ptrs).arg(w)
+                .arg(&(dims.conv_dim as i32)).arg(&(dims.d_conv as i32))
+                .launch(LaunchConfig { grid_dim: (dims.conv_dim.div_ceil(256) as u32, n as u32, 1),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("gdn_conv_silu_multi"))?;
+        let lm = self.ctx.get_module("l2_norm_per_head")
+            .ok_or_else(|| InfernixError::BackendError("l2_norm_per_head not loaded".into()))?;
+        let f = lm.load_function("l2_norm_qk_batch_f32").map_err(be("l2_norm_qk_batch_f32"))?;
+        let block = (dims.head_k_dim.min(256).next_power_of_two().max(32)) as u32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(&mut *x).arg(&(dims.conv_dim as i32)).arg(&(dims.key_dim as i32))
+                .arg(&(dims.head_k_dim as i32)).arg(&(dims.n_k_heads as i32)).arg(&eps)
+                .launch(LaunchConfig { grid_dim: ((n * dims.n_k_heads * 2) as u32, 1, 1),
+                                       block_dim: (block, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("l2_norm_qk_batch"))?;
+        let sm = self.ctx.get_module("gdn_step_qwen35")
+            .ok_or_else(|| InfernixError::BackendError("gdn_step_qwen35 not loaded".into()))?;
+        let f = sm.load_function("gdn_step_multi_qwen35_v2").map_err(be("gdn_step_multi_qwen35_v2"))?;
+        let s_v = dims.head_k_dim;
+        let scale: f32 = 1.0 / (s_v as f32).sqrt();
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(ssm_ptrs).arg(out).arg(&*x)
+                .arg(&(dims.conv_dim as i32)).arg(&(dims.key_dim as i32))
+                .arg(g).arg(beta).arg(&scale)
+                .arg(&(s_v as i32)).arg(&(dims.n_v_heads as i32)).arg(&(dims.n_k_heads as i32))
+                .launch(LaunchConfig { grid_dim: (dims.n_v_heads as u32, (s_v / 32) as u32, n as u32),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(be("gdn_step_multi"))?;
         Ok(())
     }
 
@@ -17687,6 +17850,37 @@ impl LlamaGpuModel {
 
     /// GPU argmax — downloads 1 i32 instead of 151K f32.
     /// Two-pass multi-block reduction (all 24 SMs) with a single-block fallback.
+    /// Greedy tokens for batch rows (`logits_buf` row per slot) taken on the
+    /// GPU: only the ids cross PCIe, not a vocabulary of logits per row.
+    /// `None` when the two-pass argmax kernels are unavailable.
+    pub fn batch_argmax_rows(&mut self, rows: &[usize]) -> Result<Option<Vec<u32>>> {
+        let Some(module) = self.ctx.get_module("gemv_f32_base").or_else(|| self.ctx.get_module("gemv_quant"))
+            else { return Ok(None) };
+        let (Ok(f_part), Ok(f_final)) = (module.load_function("argmax_partial"), module.load_function("argmax_final"))
+            else { return Ok(None) };
+        let v = self.spec.vocab_size;
+        if rows.len() > self.argmax_out_buf.len() || rows.iter().any(|&r| (r + 1) * v > self.logits_buf.len()) {
+            return Ok(None);
+        }
+        for (i, &r) in rows.iter().enumerate() {
+            let row = self.logits_buf.slice(r * v..(r + 1) * v);
+            unsafe {
+                self.ctx.stream.launch_builder(&f_part)
+                    .arg(&row).arg(&mut self.argmax_part_val).arg(&mut self.argmax_part_idx).arg(&(v as i32))
+                    .launch(LaunchConfig { grid_dim: (ARGMAX_NPARTS as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| InfernixError::BackendError(format!("argmax_partial: {e}")))?;
+            let mut out = self.argmax_out_buf.slice_mut(i..i + 1);
+            unsafe {
+                self.ctx.stream.launch_builder(&f_final)
+                    .arg(&self.argmax_part_val).arg(&self.argmax_part_idx).arg(&mut out).arg(&(ARGMAX_NPARTS as i32))
+                    .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| InfernixError::BackendError(format!("argmax_final: {e}")))?;
+        }
+        let ids = self.ctx.stream.clone_dtoh(&self.argmax_out_buf)
+            .map_err(|e| InfernixError::BackendError(format!("argmax dtoh: {e}")))?;
+        Ok(Some(ids[..rows.len()].iter().map(|&x| x as u32).collect()))
+    }
+
     pub fn gpu_argmax(&mut self) -> Result<u32> {
         let module = self.ctx.get_module("gemv_f32_base")
             .or_else(|| self.ctx.get_module("gemv_quant"))
@@ -18524,6 +18718,32 @@ impl LlamaGpuModel {
         let vocab = self.spec.vocab_size;
         self.logits_buf = self.ctx.alloc_f32(n_slots * vocab)
             .map_err(InfernixError::BackendError)?;
+        if self.qwen35moe.is_some() {
+            let mut slots = Vec::with_capacity(n_slots);
+            for _ in 0..n_slots {
+                let mut set = (Vec::new(), Vec::new());
+                for (src, dst) in [(&self.conv_state, &mut set.0), (&self.ssm_state, &mut set.1)] {
+                    for b in src.iter() {
+                        let mut z = self.ctx.alloc_f32(b.len()).map_err(InfernixError::BackendError)?;
+                        self.ctx.stream.memset_zeros(&mut z)
+                            .map_err(|e| InfernixError::BackendError(format!("slot state zero: {e}")))?;
+                        dst.push(z);
+                    }
+                }
+                slots.push(set);
+            }
+            self.q35_slot_state = slots;
+            let mut ptrs = Vec::with_capacity(self.conv_state.len());
+            for il in 0..self.conv_state.len() {
+                use cudarc::driver::DevicePtr;
+                let st = &self.ctx.stream;
+                let cp: Vec<u64> = self.q35_slot_state.iter().map(|s| s.0[il].device_ptr(st).0 as u64).collect();
+                let sp: Vec<u64> = self.q35_slot_state.iter().map(|s| s.1[il].device_ptr(st).0 as u64).collect();
+                ptrs.push((st.clone_htod(&cp).map_err(|e| InfernixError::BackendError(format!("state ptrs: {e}")))?,
+                           st.clone_htod(&sp).map_err(|e| InfernixError::BackendError(format!("state ptrs: {e}")))?));
+            }
+            self.q35_state_ptrs = ptrs;
+        }
         Ok(())
     }
 
@@ -18551,6 +18771,7 @@ impl LlamaGpuModel {
     pub fn forward_decode_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
         let n = tokens.len();
         if n == 0 { return Ok(()); }
+        if self.qwen35moe.is_some() { return self.forward_qwen35_decode_batch(tokens, positions); }
         if self.active_slot.is_some() {
             return Err(InfernixError::BackendError(
                 "forward_decode_batch: clear the active slot first (it needs every slot's table row)".into()));
@@ -18882,20 +19103,28 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     /// Logits rows for several batch slots, one device-to-host copy.
     pub fn batch_logits_rows(&self, slots: &[usize]) -> Result<Vec<Vec<f32>>> {
+        // Only the rows asked for: the buffer holds a row per reserved slot,
+        // and copying all of a 248K vocabulary for every slot each step cost
+        // more than the decode itself on small models.
         let v = self.spec.vocab_size;
-        let all = self.ctx.device_to_host(&self.logits_buf).map_err(InfernixError::BackendError)?;
         slots.iter().map(|&c| {
-            all.get(c * v..(c + 1) * v).map(|r| r.to_vec()).ok_or_else(|| InfernixError::BackendError(
-                format!("batch_logits: slot {c} beyond the logits buffer")))
+            if (c + 1) * v > self.logits_buf.len() {
+                return Err(InfernixError::BackendError(format!("batch_logits: slot {c} beyond the logits buffer")));
+            }
+            let mut row = vec![0f32; v];
+            self.ctx.memcpy_dtoh_f32_view(&self.logits_buf.slice(c * v..(c + 1) * v), &mut row)
+                .map_err(|e| InfernixError::BackendError(format!("batch_logits d2h: {e}")))?;
+            Ok(row)
         }).collect()
     }
 
     /// Logits of the last position a single-sequence forward produced.
     pub fn last_logits(&self) -> Result<Vec<f32>> {
         let v = self.spec.vocab_size;
-        let mut all = self.ctx.device_to_host(&self.logits_buf).map_err(InfernixError::BackendError)?;
-        all.truncate(v);
-        Ok(all)
+        let mut row = vec![0f32; v];
+        self.ctx.memcpy_dtoh_f32_view(&self.logits_buf.slice(0..v), &mut row)
+            .map_err(|e| InfernixError::BackendError(format!("last_logits d2h: {e}")))?;
+        Ok(row)
     }
 
     pub fn batch_logits(&self, c: usize) -> Result<Vec<f32>> {
@@ -18943,7 +19172,26 @@ impl LlamaGpuModel {
 
     /// Select the batch slot the single-sequence paths run in (None = the
     /// ordinary single table).
-    pub fn set_active_slot(&mut self, s: Option<usize>) { self.active_slot = s; }
+    pub fn set_active_slot(&mut self, s: Option<usize>) {
+        if self.active_slot == s { return; }
+        if !self.q35_slot_state.is_empty() {
+            // qwen35: swap the slot's recurrent state in (and the previous
+            // slot's back out). Buffers trade places, nothing is copied.
+            if let Some(p) = self.active_slot { self.q35_swap_state(p); }
+            if let Some(n) = s { self.q35_swap_state(n); }
+        }
+        // A captured decode graph holds the old slot's block-table row (and,
+        // for qwen35, its state buffers): re-capture for the new one.
+        if self.graph_captured { self.decode_graph = None; self.graph_captured = false; }
+        self.active_slot = s;
+    }
+
+    fn q35_swap_state(&mut self, s: usize) {
+        if let Some(st) = self.q35_slot_state.get_mut(s) {
+            std::mem::swap(&mut self.conv_state, &mut st.0);
+            std::mem::swap(&mut self.ssm_state, &mut st.1);
+        }
+    }
 
     /// Number of reserved batch slots (0 = single-sequence mode).
     pub fn batch_slots(&self) -> usize { self.paged_kv.as_ref().map_or(0, |pk| pk.slots.len()) }
@@ -18951,6 +19199,16 @@ impl LlamaGpuModel {
     /// Whether `forward_decode_batch` can run on this model: generic layer
     /// stack, f16 paged KV, dense or VRAM-resident MoE FFNs.
     pub fn batch_decode_capable(&self) -> bool {
+        if let Some(d) = self.qwen35moe.as_ref() {
+            // qwen35 hybrid: the chunk forward in multi-sequence mode. Its
+            // attention runs the generic paged batch kernels, sized by spec.
+            return self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none()
+                && self.paged_kv.is_some() && self.cpu_front.is_none() && self.mtp.is_none()
+                && self.qwen35_prefill_eligible()
+                && d.dims.head_dim == self.spec.head_dim && d.dims.n_head == self.spec.num_heads
+                && d.dims.n_head_kv == self.spec.num_kv_heads
+                && d.output_head.as_ref().is_some_and(|h| ncols_capable(h.fmt, h.cols));
+        }
         self.qwen35moe.is_none() && self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none()
             && self.paged_kv.is_some() && self.prefill_batch_reject_reason().is_none()
             && self.layers.iter().all(|l| matches!(l.ffn, FfnKind::Dense(_) | FfnKind::Moe(_) | FfnKind::MoeCpuFused(_)))
