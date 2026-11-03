@@ -149,7 +149,13 @@ impl Backend for TurboBackend {
             let (tx, mut rx) = tokio::sync::mpsc::channel(256);
             b.submit(super::turbo_batch::Job { req: request.clone(), tx })?;
             let mut tokens = Vec::new();
-            while let Some(t) = rx.recv().await { tokens.push(t?); }
+            // First token's arrival splits prompt from generation for the
+            // llama.cpp-style `timings` the API reports.
+            let mut ttft_ms = 0.0;
+            while let Some(t) = rx.recv().await {
+                if tokens.is_empty() { ttft_ms = start.elapsed().as_secs_f64() * 1000.0; }
+                tokens.push(t?);
+            }
             let prompt_tokens = self.tokenizer.lock().unwrap().as_ref()
                 .map(|t| t.encode(&request.prompt, true).map(|v| v.len()).unwrap_or(0)).unwrap_or(0);
             let completion_tokens = tokens.len();
@@ -159,7 +165,7 @@ impl Backend for TurboBackend {
                 model_id: request.model_id.clone(),
                 tokens, prompt_tokens, completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
-                time_to_first_token_ms: 0.0, total_time_ms: ms,
+                time_to_first_token_ms: ttft_ms, total_time_ms: ms,
                 tokens_per_second: if ms > 0.0 { completion_tokens as f64 / (ms / 1000.0) } else { 0.0 },
                 backend_used: "turbo".to_string(), quant_used: "none".to_string(),
                 finish_reason: if completion_tokens >= request.max_tokens { "length" } else { "stop" }.to_string(),
