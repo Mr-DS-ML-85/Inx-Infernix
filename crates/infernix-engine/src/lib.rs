@@ -23,6 +23,7 @@ pub mod cpu_moe;
 pub mod cpu_q8;
 pub mod cpu_kq;
 pub mod cpu_neon;
+pub mod cpu_tile;
 pub mod cpu_session;
 #[cfg(feature = "cuda")]
 pub(crate) mod x8_cache;

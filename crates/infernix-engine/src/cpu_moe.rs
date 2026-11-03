@@ -1111,6 +1111,22 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
                 r_start += 2;
             }
         }
+        // Row-interleaved tiles (cpu_tile, llama.cpp repack): a prompt's
+        // tokens all run against each unpacked tile of tile_rows() rows.
+        let tw = crate::cpu_tile::tile_rows();
+        if tw > 0 && m >= 4 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) && tiled_on() {
+            thread_local! { static TILE: std::cell::RefCell<crate::cpu_tile::Tile> = std::cell::RefCell::new(crate::cpu_tile::Tile::new()); }
+            // SAFETY: (t, r) pairs are disjoint across chunks (r ranges split).
+            let yall = unsafe { std::slice::from_raw_parts_mut(yp as *mut f32, m * rows) };
+            TILE.with(|t| {
+                let mut t = t.borrow_mut();
+                while r_start + tw <= r1 {
+                    t.build(fmt, weights, row_bytes, cols, r_start, tw);
+                    crate::cpu_tile::tile_gemm(&t, &xs, yall, rows, r_start);
+                    r_start += tw;
+                }
+            });
+        }
         // Tiles of GEMM_RT weight rows run over each group of activation rows
         // while that group is still in L1: every activation row is read once
         // per tile instead of once per weight row.
@@ -1132,6 +1148,12 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
             r = re;
         }
     });
+}
+
+/// The row-interleaved prompt GEMM (`INX_TILED_GEMM=0` turns it off for A/B).
+fn tiled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INX_TILED_GEMM").map(|v| v != "0").unwrap_or(true))
 }
 
 /// Weight rows per tile in `cpu_gemm_rows` (`INX_GEMM_ROW_TILE`, default 16).

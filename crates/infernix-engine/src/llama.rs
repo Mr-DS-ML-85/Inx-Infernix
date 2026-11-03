@@ -66,6 +66,28 @@ impl WBytes {
 /// 8-lane dot product (separate accumulators so it vectorizes).
 #[inline]
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::cpu_moe::{cpu_isa, CpuIsa};
+        match cpu_isa() {
+            // SAFETY: the ISA tier was detected.
+            CpuIsa::Avx512Vnni | CpuIsa::Avx512 => return unsafe { dot_avx512(a, b) },
+            CpuIsa::Avx2 => return unsafe { dot_avx2(a, b) },
+            _ => {}
+        }
+    }
+    dot_body(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_avx512(a: &[f32], b: &[f32]) -> f32 { dot_body(a, b) }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 { dot_body(a, b) }
+
+#[inline(always)]
+fn dot_body(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
     let (ra, rb) = (ca.remainder(), cb.remainder());
@@ -76,36 +98,159 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Causal GQA attention on the host for `n` new rows at positions
-/// `pos0..pos0+n` over a cache of `pos0 + n` K/V rows (`kvd = nkv * hd`
-/// floats each). One task per (row, head); returns `[n, nh * hd]`.
+/// `pos0..pos0+n` over a cache of `pos0 + n` K/V rows; returns `[n, nh * hd]`.
+///
+/// Flash-attention structure (llama.cpp's CPU flash-attn, algorithm only):
+/// one task per (KV head, block of query rows, cache range) walks its cache
+/// range once in tiles; each K/V tile is dequantized once and shared by every
+/// query row of the block and every query head of the GQA group, with an
+/// online softmax. With few query blocks (decode) the cache range is split
+/// across threads and the partial results merged by log-sum-exp.
 pub(crate) fn attend(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore,
                      n: usize, nh: usize, nkv: usize, hd: usize, pos0: usize) -> Vec<f32> {
+    let qb_rows: usize = std::env::var("INX_ATTN_QB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    #[allow(non_snake_case)] let QB = qb_rows;
+    const KT: usize = 32;
     let grp = (nh / nkv).max(1);
     let scale = 1.0 / (hd as f32).sqrt();
+    let total = pos0 + n;
+    let nqb = n.div_ceil(QB);
+    let base = nkv * nqb;
+    let threads = crate::cpu_moe::worker_threads();
+    let ns = if base >= threads { 1 } else { (2 * threads).div_ceil(base).min(total.div_ceil(KT)).max(1) };
+    let span = total.div_ceil(ns).div_ceil(KT) * KT;
+    let nq = QB * grp;
+    // Per task: nq x (m, l, acc[hd]).
+    let stride = hd + 2;
+    let mut parts = vec![0f32; base * ns * nq * stride];
+    let pp = parts.as_mut_ptr() as usize;
+    crate::cpu_moe::par_for(base * ns, |task| {
+        let (bt, sp) = (task / ns, task % ns);
+        let (kh, qb) = (bt / nqb, bt % nqb);
+        let (t0, t1) = (qb * QB, ((qb + 1) * QB).min(n));
+        // SAFETY: each task owns its slice of `parts`.
+        let part = unsafe { std::slice::from_raw_parts_mut((pp as *mut f32).add(task * nq * stride), nq * stride) };
+        for qi in 0..nq { part[qi * stride] = f32::NEG_INFINITY; }
+        let k_start = sp * span;
+        let k_end = ((sp + 1) * span).min(pos0 + t1);
+        attn_task(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end);
+    });
+    // Merge the cache-range splits: M = max m_s, L = sum e^(m_s-M) l_s,
+    // O = sum e^(m_s-M) acc_s / L.
     let mut att = vec![0f32; n * nh * hd];
     let ap = att.as_mut_ptr() as usize;
-    crate::cpu_moe::par_for(n * nh, |idx| {
-        // SAFETY: each (row, head) task owns its own hd-wide output slice.
-        let o = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(idx * hd), hd) };
-        let (t, hh) = (idx / nh, idx % nh);
-        let lim = pos0 + t;
-        let kh = hh / grp;
-        let qv = &q[idx * hd..(idx + 1) * hd];
-        let mut sc = vec![0f32; lim + 1];
-        let mut mx = f32::NEG_INFINITY;
-        for (j, sj) in sc.iter_mut().enumerate() {
-            let s = ck.dot(j, kh * hd, qv) * scale;
-            *sj = s;
-            if s > mx { mx = s; }
-        }
-        let mut sum = 0f32;
-        for sj in sc.iter_mut() { *sj = (*sj - mx).exp(); sum += *sj; }
-        let inv = 1.0 / sum;
-        for (j, sj) in sc.iter().enumerate() {
-            cv.axpy(j, kh * hd, sj * inv, o);
+    crate::cpu_moe::par_for(base, |bt| {
+        let (kh, qb) = (bt / nqb, bt % nqb);
+        let (t0, t1) = (qb * QB, ((qb + 1) * QB).min(n));
+        for t in t0..t1 {
+            for g in 0..grp {
+                let qi = (t - t0) * grp + g;
+                let hh = kh * grp + g;
+                let at = |s: usize| &parts[((bt * ns + s) * nq + qi) * stride..((bt * ns + s) * nq + qi + 1) * stride];
+                let mx = (0..ns).map(|s| at(s)[0]).fold(f32::NEG_INFINITY, f32::max);
+                // SAFETY: (t, hh) output slices are disjoint across tasks.
+                let o = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add((t * nh + hh) * hd), hd) };
+                let mut lsum = 0f32;
+                for s in 0..ns {
+                    let p = at(s);
+                    if p[0] == f32::NEG_INFINITY { continue; }
+                    let w = (p[0] - mx).exp();
+                    lsum += w * p[1];
+                    for (a, v) in o.iter_mut().zip(&p[2..]) { *a += w * v; }
+                }
+                let inv = 1.0 / lsum;
+                for a in o.iter_mut() { *a *= inv; }
+            }
         }
     });
     att
+}
+
+/// One flash-attention task (see `attend`), compiled per vector width.
+#[allow(clippy::too_many_arguments)]
+fn attn_task(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore, part: &mut [f32],
+             kh: usize, t0: usize, t1: usize, pos0: usize, nh: usize, grp: usize, hd: usize, scale: f32,
+             k_start: usize, k_end: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::cpu_moe::{cpu_isa, CpuIsa};
+        match cpu_isa() {
+            // SAFETY: the ISA tier was detected.
+            CpuIsa::Avx512Vnni | CpuIsa::Avx512 =>
+                return unsafe { attn_task_avx512(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end) },
+            CpuIsa::Avx2 =>
+                return unsafe { attn_task_avx2(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end) },
+            _ => {}
+        }
+    }
+    attn_task_body(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_task_avx512(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore, part: &mut [f32],
+                           kh: usize, t0: usize, t1: usize, pos0: usize, nh: usize, grp: usize, hd: usize, scale: f32,
+                           k_start: usize, k_end: usize) {
+    attn_task_body(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_task_avx2(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore, part: &mut [f32],
+                         kh: usize, t0: usize, t1: usize, pos0: usize, nh: usize, grp: usize, hd: usize, scale: f32,
+                         k_start: usize, k_end: usize) {
+    attn_task_body(q, ck, cv, part, kh, t0, t1, pos0, nh, grp, hd, scale, k_start, k_end)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn attn_task_body(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore, part: &mut [f32],
+                  kh: usize, t0: usize, t1: usize, pos0: usize, nh: usize, grp: usize, hd: usize, scale: f32,
+                  k_start: usize, k_end: usize) {
+    const KT: usize = 32;
+    let stride = hd + 2;
+    let mut kb = vec![0f32; KT * hd];
+    let mut vb = vec![0f32; KT * hd];
+    let mut sc = [0f32; KT];
+    let mut j0 = k_start;
+    while j0 < k_end {
+        let j1 = (j0 + KT).min(k_end);
+        for j in j0..j1 {
+            ck.read(j, kh * hd, &mut kb[(j - j0) * hd..(j - j0 + 1) * hd]);
+            cv.read(j, kh * hd, &mut vb[(j - j0) * hd..(j - j0 + 1) * hd]);
+        }
+        for t in t0..t1 {
+            let jl = j1.min(pos0 + t + 1);
+            if jl <= j0 { continue; }
+            for g in 0..grp {
+                let hh = kh * grp + g;
+                let qv = &q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
+                let qi = (t - t0) * grp + g;
+                let st = &mut part[qi * stride..(qi + 1) * stride];
+                let mut tmax = f32::NEG_INFINITY;
+                for j in j0..jl {
+                    let s = dot(qv, &kb[(j - j0) * hd..(j - j0 + 1) * hd]) * scale;
+                    sc[j - j0] = s;
+                    if s > tmax { tmax = s; }
+                }
+                let (m, rest) = st.split_at_mut(1);
+                let (l, acc) = rest.split_at_mut(1);
+                if tmax > m[0] {
+                    let corr = if m[0] == f32::NEG_INFINITY { 0.0 } else { (m[0] - tmax).exp() };
+                    if corr != 1.0 { for a in acc.iter_mut() { *a *= corr; } l[0] *= corr; }
+                    m[0] = tmax;
+                }
+                for j in j0..jl {
+                    let p = (sc[j - j0] - m[0]).exp();
+                    l[0] += p;
+                    for (a, v) in acc.iter_mut().zip(&vb[(j - j0) * hd..(j - j0 + 1) * hd]) { *a += p * v; }
+                }
+            }
+        }
+        j0 = j1;
+    }
 }
 
 /// Wall time and weight bytes of `Mat::mm` calls, for `INFERNIX_DBG_Q35_PROF`.
@@ -997,8 +1142,39 @@ mod q35 {
 
     /// One Gated DeltaNet head step on state `s` (`[s_k][s_v]`):
     /// S = g*S ; u = S^T k ; delta = b*(v - u) ; S += k delta^T ; o = S^T q*qs.
+    /// `gdn_head` compiled for the widest vector unit this CPU has (the crate
+    /// itself targets baseline x86-64, i.e. SSE2).
     #[allow(clippy::too_many_arguments)]
     fn gdn_head(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], b: f32, g: f32, qs: f32,
+                o: Option<&mut [f32]>, sk: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::cpu_moe::{cpu_isa, CpuIsa};
+            match cpu_isa() {
+                // SAFETY: the ISA tier was detected.
+                CpuIsa::Avx512Vnni | CpuIsa::Avx512 => return unsafe { gdn_head_avx512(s, q, k, v, b, g, qs, o, sk) },
+                CpuIsa::Avx2 => return unsafe { gdn_head_avx2(s, q, k, v, b, g, qs, o, sk) },
+                _ => {}
+            }
+        }
+        gdn_head_body(s, q, k, v, b, g, qs, o, sk)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gdn_head_avx512(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], b: f32, g: f32, qs: f32,
+                              o: Option<&mut [f32]>, sk: usize) { gdn_head_body(s, q, k, v, b, g, qs, o, sk) }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gdn_head_avx2(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], b: f32, g: f32, qs: f32,
+                            o: Option<&mut [f32]>, sk: usize) { gdn_head_body(s, q, k, v, b, g, qs, o, sk) }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn gdn_head_body(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], b: f32, g: f32, qs: f32,
                 o: Option<&mut [f32]>, sk: usize) {
         let mut u = [0f32; 512];
         let u = &mut u[..sk];
@@ -1289,6 +1465,7 @@ mod q35 {
             let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok();
             let t_run = std::time::Instant::now();
             let (mut t_mix, mut t_ffn) = (0f64, 0f64);
+            let (mut t_attn, mut t_rec, mut t_conv) = (0f64, 0f64, 0f64);
             for (li, layer) in self.layers.iter_mut().enumerate() {
                 let t_l = std::time::Instant::now();
                 rms(&h, &layer.attn_norm, eps, &mut x);
@@ -1332,7 +1509,9 @@ mod q35 {
                         let kvd = nkv * hd;
                         c.k.truncate(pos0); c.v.truncate(pos0);
                         c.k.push(&k); c.v.push(&v);
+                        let ta = std::time::Instant::now();
                         let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, pos0);
+                        t_attn += ta.elapsed().as_secs_f64();
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
                     }
@@ -1360,6 +1539,7 @@ mod q35 {
                         let qscale = 1.0 / (sk as f32).sqrt();
                         // Phase 1, every column: causal depthwise conv over
                         // [state | x_t] + SiLU, L2-normalized q/k, (beta, g).
+                        let tc = std::time::Instant::now();
                         let mut xc_all = vec![0f32; n * conv_dim];
                         let mut bg_all = vec![0f32; n * hv * 2];
                         // The conv is independent per channel: one task per
@@ -1404,6 +1584,8 @@ mod q35 {
                                 }
                             });
                         }
+                        t_conv += tc.elapsed().as_secs_f64();
+                        let tr = std::time::Instant::now();
                         if vmode {
                             log_x.extend_from_slice(&qkv);
                             log_xc.extend_from_slice(&xc_all);
@@ -1436,6 +1618,7 @@ mod q35 {
                         };
                         if vmode { heads(&mut scratch[..], Some(&ssm_state[..])); }
                         else { heads(&mut ssm_state[..], None); }
+                        t_rec += tr.elapsed().as_secs_f64();
                         // Gated RMSNorm per value head: norm(o) * silu(z).
                         let mut normed = vec![0f32; n * vdim];
                         rms(&o_all, ssm_norm, eps, &mut normed);
@@ -1466,9 +1649,10 @@ mod q35 {
             if prof {
                 use std::sync::atomic::Ordering::Relaxed;
                 let (ns, by) = (super::MM_NS.swap(0, Relaxed), super::MM_BYTES.swap(0, Relaxed));
-                eprintln!("[q35-prof] n={n} pos0={pos0} total={:.1}ms mixer={:.1}ms ffn={:.1}ms mm={:.1}ms ({:.1} GB/s)",
+                eprintln!("[q35-prof] n={n} pos0={pos0} total={:.1}ms mixer={:.1}ms ffn={:.1}ms mm={:.1}ms ({:.1} GB/s) \
+                           attn={:.1}ms gdn-rec={:.1}ms conv+gates={:.1}ms",
                           t_run.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
-                          ns as f64 / 1e6, by as f64 / ns.max(1) as f64);
+                          ns as f64 / 1e6, by as f64 / ns.max(1) as f64, t_attn * 1e3, t_rec * 1e3, t_conv * 1e3);
             }
             if self.verify { self.verify = false; self.verify_cols = n; }
             h
