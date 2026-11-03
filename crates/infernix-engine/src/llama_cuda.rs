@@ -19317,10 +19317,20 @@ impl LlamaGpuModel {
             let np = &mut (*pb).norm as *mut CudaSlice<f32>;
             self.gpu_rms_norm_rows_v(&(*pb).hidden.slice(0..n * hidden), &self.norm,
                 &mut (*np).slice_mut(0..n * hidden), n, hidden)?;
-            self.prefill_quantize(&*(np as *const CudaSlice<f32>), &mut (*pb).xq, n, hidden)?;
             let head = self.lm_head_q50.as_ref().ok_or_else(|| InfernixError::BackendError(
                 "batch LM head: Q5_0 head missing".into()))?;
             let lp = &mut self.logits_buf as *mut CudaSlice<f32>;
+            // Up to 8 columns: the N-column Q5_0 GEMV streams the head once at
+            // bandwidth; the tile GEMM spent ~3x that unpacking 64-token tiles
+            // for 8 live columns.
+            if n <= PREFILL_MAX_N {
+                self.gpu_quantize_q8_1(&*(np as *const CudaSlice<f32>), n * hidden)?;
+                if self.gpu_gemv_mmvq_ncols(head, &mut *lp, vocab, hidden, FfnFormat::Q5_0, n,
+                                            ((hidden / 32) * 36) as u64)? {
+                    return Ok(());
+                }
+            }
+            self.prefill_quantize(&*(np as *const CudaSlice<f32>), &mut (*pb).xq, n, hidden)?;
             self.prefill_gemm_q8(head, vocab, hidden, FfnFormat::Q5_0, &(*pb).xq,
                                  &mut *lp, n, vocab, false, "lm_head_batch")
         }
