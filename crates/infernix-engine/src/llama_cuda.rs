@@ -2713,6 +2713,12 @@ pub const MAX_BATCH_SLOTS: usize = 64;
 /// `PREFILL_MAX_N` columns, one weight pass per chunk).
 pub const LEGACY_BATCH_MAX: usize = 32;
 
+/// IQ4_NL direct-load GEMV (`INX_NO_IQ4_FAST=1`: the generic gemv_dq8).
+fn iq4nl_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INX_NO_IQ4_FAST").is_none())
+}
+
 /// Batch width up to which the N-column GEMV step is used before the
 /// tensor-core GEMM multi path (`INX_BATCH_GEMV_MAX`).
 fn batch_gemv_max() -> usize {
@@ -13037,6 +13043,19 @@ impl LlamaGpuModel {
         let buf = &buf_all.slice(col0 * act_stride_bytes as usize..);
         let mut out_view = output.slice_mut(col0 * rows..);
         let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // IQ4_NL, <= 8 columns: the direct-load kernel.
+        if q == infernix_tensor::ggml_quant::QFmt::IQ4_NL && ncols <= 8 && iq4nl_fast() {
+            if let Ok(fi) = module.load_function("gemv_iq4nl_n") {
+                unsafe {
+                    self.ctx.stream.launch_builder(&fi)
+                        .arg(&mut out_view).arg(buf).arg(weight)
+                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                        .arg(&0i32).arg(&(ncols as i32)).arg(&(act_stride_bytes as i32)).arg(&(rows as i32))
+                        .launch(cfg)
+                }.map_err(|e| InfernixError::BackendError(format!("gemv_iq4nl_n x{ncols}: {e}")))?;
+                return Ok(true);
+            }
+        }
         // All columns in one weight pass (gemv_dq8n, <= 16 columns).
         if ncols > 1 && ncols <= 16 {
             if let Ok(fnn) = module.load_function(&fname.replace("gemv_dq8_", "gemv_dq8n_")) {
@@ -13536,6 +13555,20 @@ impl LlamaGpuModel {
         // One column: dp4a over the Q8_1 activation (2-5x the f32 path).
         // INFERNIX_NO_DQ8 keeps the f32 kernel for A/B.
         if ncols == 1 && std::env::var("INFERNIX_NO_DQ8").is_err() {
+            if q == infernix_tensor::ggml_quant::QFmt::IQ4_NL && cols % 32 == 0 && iq4nl_fast() {
+                self.gpu_quantize_q8_1(input, cols)?;
+                let func = module.load_function("gemv_iq4nl_n")
+                    .map_err(|e| InfernixError::BackendError(format!("gemv_iq4nl_n: {e}")))?;
+                let xq = unsafe { &*self.q8_1_act_buf.get() };
+                let stride = ((cols / 32) * 36) as i32;
+                return unsafe {
+                    self.ctx.stream.launch_builder(&func)
+                        .arg(output).arg(xq).arg(data)
+                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                        .arg(&(accumulate as i32)).arg(&1i32).arg(&stride).arg(&(rows as i32))
+                        .launch(LaunchConfig { grid_dim: (rows.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_iq4nl_n: {e}")));
+            }
             if let Some((fname, _)) = infernix_tensor::cuda::gemv_dq8_launch(q, cols) {
                 self.gpu_quantize_q8_1(input, cols)?;
                 let func = module.load_function(&fname)

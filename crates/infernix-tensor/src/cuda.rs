@@ -1194,7 +1194,75 @@ pub fn gemv_dq_source() -> String {
         c = f.code())).collect::<String>();
     crate::ggml_quant::cuda_source() + GEMV_DQ_SMEM
         + &GEMV_DQ_KERNEL.replace("@WRAPPERS@", &wrappers).replace("@F32", &crate::ggml_quant::QFmt::F32.code().to_string())
+        + GEMV_IQ4NL_KERNEL
 }
+
+/// IQ4_NL GEMV for 1..8 Q8_1 activation columns, weights read straight from
+/// global memory (the generic gemv_dq8 stages every row through shared
+/// memory first: ~66 GB/s on an 896x896 matrix). One warp per row, each lane
+/// a 32-value group: 18-byte block = f16 d + 16 bytes of 4-bit indices into
+/// the IQ4_NL table (looked up four at a time with byte permutes).
+const GEMV_IQ4NL_KERNEL: &str = r#"
+__device__ __forceinline__ unsigned int iqn_ld32(const unsigned char* p) {
+    return (unsigned int)*(const unsigned short*)p | ((unsigned int)*(const unsigned short*)(p + 2) << 16);
+}
+__device__ __forceinline__ unsigned int iqn_lut(unsigned int v) {
+    const unsigned int t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
+    const unsigned int v7 = v & 0x07070707u;
+    const unsigned int sel = (v7 & 0x7u) | ((v7 >> 4) & 0x70u) | ((v7 >> 8) & 0x700u) | ((v7 >> 12) & 0x7000u);
+    const unsigned int lo = __byte_perm(t0, t1, sel), hi = __byte_perm(t2, t3, sel);
+    const unsigned int mask = ((v >> 3) & 0x01010101u) * 0xFFu;
+    return (lo & ~mask) | (hi & mask);
+}
+extern "C" __global__ void __launch_bounds__(256) gemv_iq4nl_n(
+    float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W,
+    int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const unsigned char* r = W + (size_t)row * row_bytes;
+    const int nb = cols / 32;
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    for (int g = lane; g < nb; g += 32) {
+        const unsigned char* b = r + (size_t)g * 18;
+        const float d = gq_h(b);
+        int q[8];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const unsigned int w = iqn_ld32(b + 2 + 4 * j);
+            q[j] = (int)iqn_lut(w & 0x0F0F0F0Fu);
+            q[j + 4] = (int)iqn_lut((w >> 4) & 0x0F0F0F0Fu);
+        }
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            if (c < ncols) {
+                const unsigned char* xb = xq + (size_t)c * x_stride + (size_t)g * 36;
+                // Q8_1 blocks are 36 bytes apart: 4-byte alignment only.
+                const int* xw = (const int*)xb;
+                int s = 0;
+                #pragma unroll
+                for (int w = 0; w < 8; w++) s = __dp4a(q[w], __ldg(xw + w), s);
+                acc[c] += d * gq_h(xb + 32) * (float)s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        if (c < ncols) {
+            float v = acc[c];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) {
+                float* dst = y + (size_t)c * y_stride + row;
+                *dst = accumulate ? *dst + v : v;
+            }
+        }
+    }
+}
+"#;
 
 /// dp4a `gemv_dq8` for `fmt` (one column, x as Q8_1 blocks): kernel name and
 /// dynamic smem, or None when the format has no integer form.
