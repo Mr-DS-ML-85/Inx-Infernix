@@ -128,6 +128,19 @@ impl KvStore {
         }
     }
 
+    /// `out = row j [off .. off + out.len()]` as f32 (same values `dot` and
+    /// `axpy` read).
+    #[inline]
+    pub fn read(&self, j: usize, off: usize, out: &mut [f32]) {
+        if self.fmt == KvFmt::F32 {
+            let b = j * self.row + off;
+            out.copy_from_slice(&self.f32s[b..b + out.len()]);
+            return;
+        }
+        out.iter_mut().for_each(|v| *v = 0.0);
+        self.axpy(j, off, 1.0, out);
+    }
+
     /// `out += w * row j [off .. off + out.len()]`.
     #[inline]
     pub fn axpy(&self, j: usize, off: usize, w: f32, out: &mut [f32]) {
