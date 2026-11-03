@@ -1605,13 +1605,19 @@ __device__ __forceinline__ void mq_mma16(int* c, unsigned int a0, unsigned int a
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
+// Block tile MQ_BM weight rows x MQ_BN tokens; warps of 32 rows x MQ_WNT
+// tokens (MQ_NI n8 tiles), (MQ_BM/32) x (MQ_BN/MQ_WNT) of them.
+#define MQ_BM 128
+#define MQ_BN 64
+#define MQ_WNT 32
+#define MQ_NI (MQ_WNT / 8)
 // m16n8k32 int8 fragments for a warp's 32x32 tile at k-offset kk, via
 // ldmatrix: each 8x8 b16 matrix is 8 rows x 16 int8, which is exactly the
 // MMA's per-lane layout (row lane/4, bytes 4*(lane%4)..+3). A: per mi the
 // four matrices are rows {+0,+8} x k {+0,+16}; B: per ni pair, tokens
 // {+0,+8} x k {+0,+16}. The 144-byte row stride keeps all 8 rows of a
 // matrix on distinct banks.
-__device__ __forceinline__ void mq_frags(unsigned int a[2][4], unsigned int b[4][2],
+__device__ __forceinline__ void mq_frags(unsigned int a[2][4], unsigned int b[MQ_NI][2],
                                          const signed char* Wq, const signed char* Xs,
                                          int wm, int wn, int kk, int lane) {
     #pragma unroll
@@ -1622,7 +1628,7 @@ __device__ __forceinline__ void mq_frags(unsigned int a[2][4], unsigned int b[4]
                      : "=r"(a[mi][0]), "=r"(a[mi][1]), "=r"(a[mi][2]), "=r"(a[mi][3]) : "r"(sa));
     }
     #pragma unroll
-    for (int np = 0; np < 2; np++) {
+    for (int np = 0; np < MQ_NI / 2; np++) {
         const signed char* p = Xs + (wn + np * 16 + (lane & 7) + (lane >> 4) * 8) * MQ_LD + kk + ((lane >> 3) & 1) * 16;
         const unsigned sb = (unsigned)__cvta_generic_to_shared(p);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -1630,26 +1636,29 @@ __device__ __forceinline__ void mq_frags(unsigned int a[2][4], unsigned int b[4]
     }
 }
 
-// Block tile 64 weight rows x MQ_BN tokens, 8 warps (2 x 4) of 32x32: each
-// unpacked weight tile serves 128 tokens.
-#define MQ_BN 128
+#define MQ_NT ((MQ_BM / 32) * (MQ_BN / MQ_WNT) * 32)
+#define MQ_W6U (MQ_BM * 8 / MQ_NT)
+#define MQ_XU (MQ_BN * MQ_SB / MQ_NT)
+// One pipeline stage. Fields only the generic (non-D4) path reads share
+// storage with those only the D4 paths read: a launch uses one or the
+// other.
 struct MqStage {
-    signed char Wq[64 * MQ_LD];
+    signed char Wq[MQ_BM * MQ_LD];
     signed char Xs[MQ_BN * MQ_LD];
-    float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
-    float Xd[MQ_BN][MQ_SB], Xsum[MQ_BN][MQ_SB];
-    // D4 paths: integer 6-bit scales/mins, per-row d/dmin of the k-step,
-    // and each 32-block's integer activation sum.
-    int Wsi[64][MQ_SB], Wmi[64][MQ_SB], Xsi[MQ_BN][MQ_SB];
-    float Wdd[64], Wdm[64];
-    // Q4_K D4 mins term, packed for __dp2a: the four 6-bit mins of a row as
-    // int8 x4 and the four activation sums of a token as int16 x4.
-    unsigned char Wm8[64][MQ_SB];
-    short Xs16[MQ_BN][MQ_SB];
+    float Xd[MQ_BN][MQ_SB];
+    float Wdd[MQ_BM], Wdm[MQ_BM];
+    union {
+        struct { float Ws[MQ_BM][MQ_SB][2]; float Wm[MQ_BM][MQ_SB]; float Xsum[MQ_BN][MQ_SB]; } g;
+        // D4: integer 6-bit scales/mins (Q6_K: the two half scales), the
+        // Q4_K mins packed int8 x4 and activation sums int16 x4 for __dp2a.
+        struct { int Wsi[MQ_BM][MQ_SB], Wmi[MQ_BM][MQ_SB]; unsigned char Wm8[MQ_BM][MQ_SB]; short Xs16[MQ_BN][MQ_SB]; } d;
+    };
 };
-// Host side launches with 2 * MQ_STAGE_BYTES of dynamic shared memory.
-static_assert(sizeof(MqStage) == 40704, "MqStage size changed: update MQ_STAGE_BYTES in llama_cuda.rs");
-extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
+#define MQ_STAGE_BYTES (MQ_BM * MQ_LD + MQ_BN * MQ_LD + MQ_BN * MQ_SB * 4 + MQ_BM * 8 \
+    + ((MQ_BM * MQ_SB * 12 + MQ_BN * MQ_SB * 4) > (MQ_BM * MQ_SB * 9 + MQ_BN * MQ_SB * 2) \
+       ? (MQ_BM * MQ_SB * 12 + MQ_BN * MQ_SB * 4) : (MQ_BM * MQ_SB * 9 + MQ_BN * MQ_SB * 2)))
+static_assert(sizeof(MqStage) == MQ_STAGE_BYTES, "MqStage layout changed: update mq_stage_bytes in llama_cuda.rs");
+extern "C" __global__ void __launch_bounds__(MQ_NT) prefill_gemm_q8mma(
     float* __restrict__ Y, const unsigned char* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate,
@@ -1665,30 +1674,30 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int m_blk = blockIdx.x * 64, n_blk = blockIdx.y * MQ_BN;
-    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
+    const int m_blk = blockIdx.x * MQ_BM, n_blk = blockIdx.y * MQ_BN;
+    const int wm = (warp / (MQ_BN / MQ_WNT)) * 32, wn = (warp % (MQ_BN / MQ_WNT)) * MQ_WNT;
     const int xrow_bytes = (cols / 32) * 36;
     const bool q6 = (fmt == 4);
 
-    float acc[2][4][4];
+    float acc[2][MQ_NI][4];
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < MQ_NI; j++)
             #pragma unroll
             for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f;
 
     // Register double buffer: the next k-step's activation blocks (and Q4_K
     // weight bytes) are loaded from global memory into registers while this
     // k-step's MMAs run, then stored to shared memory after the barrier.
-    // MQ_BN x MQ_SB activation tasks over 256 threads = 2 per thread; 64 x
-    // MQ_SB/2 Q4_K tasks = 1 per thread of the first 128.
-    unsigned int xr[2][9];
-    unsigned int wr[12];
+    // MQ_BN x MQ_SB activation tasks: 2 per thread; MQ_BM x MQ_SB/2 Q4_K
+    // tasks: 1 per thread of the first 2*MQ_BM.
+    unsigned int xr[MQ_XU][9];
+    unsigned int wr[3 * MQ_W6U + 3 > 12 ? 3 * MQ_W6U + 3 : 12];
     auto load_x = [&](int kb) {
         #pragma unroll
-        for (int u = 0; u < 2; u++) {
-            int i = tid + u * 256, r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
+        for (int u = 0; u < MQ_XU; u++) {
+            int i = tid + u * MQ_NT, r = i / MQ_SB, sb = i % MQ_SB, tok = n_blk + r;
             if (tok < n) {
                 const unsigned int* src = (const unsigned int*)(Xq + (size_t)tok * xrow_bytes + (size_t)(kb / 32 + sb) * 36);
                 #pragma unroll
@@ -1701,7 +1710,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
     };
     auto load_w4 = [&](int kb) {
         int r = tid >> 1, pr = tid & 1, row = m_blk + r, k = kb + pr * 64;
-        if (tid < 128 && row < rows) {
+        if (tid < 2 * MQ_BM && row < rows) {
             const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(k / 256) * 144;
             int sub = (k % 256) / 32;
             const uint4* qv = (const uint4*)(b + 16 + 32 * (sub / 2));
@@ -1722,8 +1731,8 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
     auto load_w6 = [&](int kb) {
         const int h = (kb % 256) / 128;
         #pragma unroll
-        for (int u = 0; u < 2; u++) {
-            int i = tid + u * 256, r = i >> 3, j = i & 7, row = m_blk + r;
+        for (int u = 0; u < MQ_W6U; u++) {
+            int i = tid + u * MQ_NT, r = i >> 3, j = i & 7, row = m_blk + r;
             if (row < rows) {
                 const unsigned char* b = W + (size_t)row * row_bytes + (size_t)(kb / 256) * 210;
                 wr[3 * u]     = ld32u(b + 64 * h + 4 * j);
@@ -1731,10 +1740,10 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                 wr[3 * u + 2] = ld32u(b + 128 + 32 * h + 4 * j);
             }
         }
-        if (tid < 64 && m_blk + tid < rows) {
+        if (tid < MQ_BM && m_blk + tid < rows) {
             const unsigned char* b = W + (size_t)(m_blk + tid) * row_bytes + (size_t)(kb / 256) * 210;
-            wr[6] = ld32u(b + 192 + 8 * h); wr[7] = ld32u(b + 196 + 8 * h);
-            wr[8] = *(const unsigned short*)(b + 208);
+            wr[3 * MQ_W6U] = ld32u(b + 192 + 8 * h); wr[3 * MQ_W6U + 1] = ld32u(b + 196 + 8 * h);
+            wr[3 * MQ_W6U + 2] = *(const unsigned short*)(b + 208);
         }
     };
     auto load_w = [&](int kb) {
@@ -1747,8 +1756,8 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
     auto store_stage = [&](MqStage& S, int k0) {
         // Activations: 64 tokens x MQ_SB Q8_1 blocks, from the registers.
         #pragma unroll
-        for (int u = 0; u < 2; u++) {
-            int i = tid + u * 256, r = i / MQ_SB, sb = i % MQ_SB;
+        for (int u = 0; u < MQ_XU; u++) {
+            int i = tid + u * MQ_NT, r = i / MQ_SB, sb = i % MQ_SB;
             unsigned int* dst = (unsigned int*)&S.Xs[r * MQ_LD + sb * 32];
             int isum = 0;
             #pragma unroll
@@ -1758,9 +1767,8 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             reinterpret_cast<uint4*>(dst)[0] = make_uint4(xr[u][0], xr[u][1], xr[u][2], xr[u][3]);
             reinterpret_cast<uint4*>(dst)[1] = make_uint4(xr[u][4], xr[u][5], xr[u][6], xr[u][7]);
             S.Xd[r][sb] = pg_h2f((unsigned short)(xr[u][8] & 0xFFFFu));
-            S.Xsum[r][sb] = pg_h2f((unsigned short)(xr[u][8] >> 16));
-            S.Xsi[r][sb] = isum;
-            S.Xs16[r][sb] = (short)isum;
+            if (q4d4 || q6d4) S.d.Xs16[r][sb] = (short)isum;
+            else S.g.Xsum[r][sb] = pg_h2f((unsigned short)(xr[u][8] >> 16));
         }
         // Weights: 64 rows x MQ_SB sub-blocks, unpacked to int8 + scales.
         if (fmt == 3) {
@@ -1768,7 +1776,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
           // 32 contiguous, 16-byte-aligned quant bytes (low nibbles = first
           // sub-block, high = second): two 16-byte loads, and the int8 lanes
           // fall out four at a time as w & 0x0F0F0F0F / (w >> 4) & 0x0F0F0F0F.
-          if (tid < 128) {
+          if (tid < 2 * MQ_BM) {
             int r = tid >> 1, pr = tid & 1, row = m_blk + r;
             int k = k0 + pr * 64;
             unsigned int* dlo = (unsigned int*)&S.Wq[r * MQ_LD + pr * 64];
@@ -1804,28 +1812,32 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                         m = (scb(sb2 + 4) >> 4)  | ((scb(sb2)     >> 6) << 4);
                     }
                     if (!q4d4) {
-                        S.Ws[r][2 * pr + h][0] = d * (float)s;
-                        S.Ws[r][2 * pr + h][1] = d * (float)s;
-                        S.Wm[r][2 * pr + h] = dmin * (float)m;
+                        S.g.Ws[r][2 * pr + h][0] = d * (float)s;
+                        S.g.Ws[r][2 * pr + h][1] = d * (float)s;
+                        S.g.Wm[r][2 * pr + h] = dmin * (float)m;
+                    } else {
+                        S.d.Wsi[r][2 * pr + h] = s;
+                        S.d.Wm8[r][2 * pr + h] = (unsigned char)m;
                     }
-                    S.Wsi[r][2 * pr + h] = s; S.Wmi[r][2 * pr + h] = m;
-                    S.Wm8[r][2 * pr + h] = (unsigned char)m;
                 }
                 if (pr == 0) { S.Wdd[r] = d; S.Wdm[r] = dmin; }
             } else {
                 #pragma unroll
                 for (int j = 0; j < 8; j++) { dlo[j] = 0u; dhi[j] = 0u; }
-                S.Ws[r][2 * pr][0] = S.Ws[r][2 * pr][1] = S.Ws[r][2 * pr + 1][0] = S.Ws[r][2 * pr + 1][1] = 0.0f;
-                S.Wm[r][2 * pr] = S.Wm[r][2 * pr + 1] = 0.0f;
-                S.Wsi[r][2 * pr] = S.Wsi[r][2 * pr + 1] = 0; S.Wmi[r][2 * pr] = S.Wmi[r][2 * pr + 1] = 0;
-                S.Wm8[r][2 * pr] = S.Wm8[r][2 * pr + 1] = 0;
+                if (!q4d4) {
+                    S.g.Ws[r][2 * pr][0] = S.g.Ws[r][2 * pr][1] = S.g.Ws[r][2 * pr + 1][0] = S.g.Ws[r][2 * pr + 1][1] = 0.0f;
+                    S.g.Wm[r][2 * pr] = S.g.Wm[r][2 * pr + 1] = 0.0f;
+                } else {
+                    S.d.Wsi[r][2 * pr] = S.d.Wsi[r][2 * pr + 1] = 0;
+                    S.d.Wm8[r][2 * pr] = S.d.Wm8[r][2 * pr + 1] = 0;
+                }
                 if (pr == 0) { S.Wdd[r] = 0.0f; S.Wdm[r] = 0.0f; }
             }
           }
         } else if (q6d4) {
             #pragma unroll
-            for (int u = 0; u < 2; u++) {
-                int i = tid + u * 256, r = i >> 3, j = i & 7;
+            for (int u = 0; u < MQ_W6U; u++) {
+                int i = tid + u * MQ_NT, r = i >> 3, j = i & 7;
                 unsigned int* dst = (unsigned int*)&S.Wq[r * MQ_LD + 4 * j];
                 if (m_blk + r < rows) {
                     const unsigned int l0 = wr[3 * u], l1 = wr[3 * u + 1], hb = wr[3 * u + 2];
@@ -1839,24 +1851,24 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                     dst[0] = dst[8] = dst[16] = dst[24] = 0u;
                 }
             }
-            if (tid < 64) {
+            if (tid < MQ_BM) {
                 const int r = tid;
                 if (m_blk + r < rows) {
                     #pragma unroll
                     for (int qq = 0; qq < MQ_SB; qq++) {
-                        const unsigned int w = wr[6 + qq / 2];
-                        S.Wsi[r][qq] = (int)(signed char)(w >> (16 * (qq & 1)));
-                        S.Wmi[r][qq] = (int)(signed char)(w >> (16 * (qq & 1) + 8));
+                        const unsigned int w = wr[3 * MQ_W6U + qq / 2];
+                        S.d.Wsi[r][qq] = (int)(signed char)(w >> (16 * (qq & 1)));
+                        S.d.Wmi[r][qq] = (int)(signed char)(w >> (16 * (qq & 1) + 8));
                     }
-                    S.Wdd[r] = pg_h2f((unsigned short)wr[8]);
+                    S.Wdd[r] = pg_h2f((unsigned short)wr[3 * MQ_W6U + 2]);
                 } else {
                     #pragma unroll
-                    for (int qq = 0; qq < MQ_SB; qq++) { S.Wsi[r][qq] = 0; S.Wmi[r][qq] = 0; }
+                    for (int qq = 0; qq < MQ_SB; qq++) { S.d.Wsi[r][qq] = 0; S.d.Wmi[r][qq] = 0; }
                     S.Wdd[r] = 0.0f;
                 }
             }
         } else
-        for (int i = tid; i < 64 * MQ_SB; i += 256) {
+        for (int i = tid; i < MQ_BM * MQ_SB; i += MQ_NT) {
             int r = i / MQ_SB, sb = i % MQ_SB, row = m_blk + r;
             signed char q[32]; float sc[2] = {0.0f, 0.0f}, mn = 0.0f;
             if (row < rows) {
@@ -1873,7 +1885,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                        | ((unsigned int)(unsigned char)q[4 * j + 1] << 8)
                        | ((unsigned int)(unsigned char)q[4 * j + 2] << 16)
                        | ((unsigned int)(unsigned char)q[4 * j + 3] << 24);
-            S.Ws[r][sb][0] = sc[0]; S.Ws[r][sb][1] = sc[1]; S.Wm[r][sb] = mn;
+            S.g.Ws[r][sb][0] = sc[0]; S.g.Ws[r][sb][1] = sc[1]; S.g.Wm[r][sb] = mn;
             if (q6d4) {
                 // Integer scales of the two 16-wide halves and the block d.
                 int s0 = 0, s1 = 0; float dq = 0.0f;
@@ -1883,7 +1895,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                     const signed char* scs = (const signed char*)(b + 192) + 8 * h;
                     s0 = scs[2 * qq]; s1 = scs[1 + 2 * qq]; dq = pg_ld_h(b + 208);
                 }
-                S.Wsi[r][sb] = s0; S.Wmi[r][sb] = s1;
+                S.d.Wsi[r][sb] = s0; S.d.Wmi[r][sb] = s1;
                 if (sb == 0) S.Wdd[r] = dq;
             }
         }
@@ -1894,27 +1906,27 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             // dots times their 6-bit scales, and the integer mins times the
             // integer activation sums, accumulate in int32; one float epilogue
             // per k-step instead of one per sub-block.
-            int ci[2][4][4];
+            int ci[2][MQ_NI][4];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++)
                 #pragma unroll
-                for (int ni = 0; ni < 4; ni++)
+                for (int ni = 0; ni < MQ_NI; ni++)
                     #pragma unroll
                     for (int r = 0; r < 4; r++) ci[mi][ni][r] = 0;
             #pragma unroll
             for (int sb = 0; sb < MQ_SB; sb++) {
                 const int kk = sb * 32;
-                unsigned int a[2][4], b[4][2];
+                unsigned int a[2][4], b[MQ_NI][2];
                 int wsi[2][2];
                 #pragma unroll
                 for (int mi = 0; mi < 2; mi++)
                     #pragma unroll
-                    for (int hh = 0; hh < 2; hh++) wsi[mi][hh] = C.Wsi[wm + mi * 16 + g + hh * 8][sb];
+                    for (int hh = 0; hh < 2; hh++) wsi[mi][hh] = C.d.Wsi[wm + mi * 16 + g + hh * 8][sb];
                 mq_frags(a, b, C.Wq, C.Xs, wm, wn, kk, lane);
                 #pragma unroll
                 for (int mi = 0; mi < 2; mi++)
                     #pragma unroll
-                    for (int ni = 0; ni < 4; ni++) {
+                    for (int ni = 0; ni < MQ_NI; ni++) {
                         int c[4] = {0, 0, 0, 0};
                         mq_mma(c, a[mi], b[ni]);
                         #pragma unroll
@@ -1924,7 +1936,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             #pragma unroll
             for (int mi = 0; mi < 2; mi++)
                 #pragma unroll
-                for (int ni = 0; ni < 4; ni++)
+                for (int ni = 0; ni < MQ_NI; ni++)
                     #pragma unroll
                     for (int r = 0; r < 4; r++) {
                         int row = wm + mi * 16 + g + (r >> 1) * 8;
@@ -1932,8 +1944,8 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
                         float dx = C.Xd[tok][0];
                         // Σ_sb min·Σx over the k-step: two dp2a on the packed
                         // int8 mins and int16 sums.
-                        const int wm4 = *(const int*)C.Wm8[row];
-                        const int x01 = *(const int*)&C.Xs16[tok][0], x23 = *(const int*)&C.Xs16[tok][2];
+                        const int wm4 = *(const int*)C.d.Wm8[row];
+                        const int x01 = *(const int*)&C.d.Xs16[tok][0], x23 = *(const int*)&C.d.Xs16[tok][2];
                         const int cm = __dp2a_lo(x01, wm4, __dp2a_hi(x23, wm4, 0));
                         acc[mi][ni][r] += dx * (C.Wdd[row] * (float)ci[mi][ni][r] - C.Wdm[row] * (float)cm);
                     }
@@ -1941,30 +1953,30 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             // Q6_K: two k16 MMAs per sub-block (one per 16-wide scale group),
             // scaled and summed in int32 across the k-step (D4 activations:
             // one activation scale per k-step; the -32 offset is in the codes).
-            int ci[2][4][4];
+            int ci[2][MQ_NI][4];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++)
                 #pragma unroll
-                for (int ni = 0; ni < 4; ni++)
+                for (int ni = 0; ni < MQ_NI; ni++)
                     #pragma unroll
                     for (int r = 0; r < 4; r++) ci[mi][ni][r] = 0;
             #pragma unroll
             for (int sb = 0; sb < MQ_SB; sb++) {
                 const int kk = sb * 32;
-                unsigned int a[2][4], b[4][2];
+                unsigned int a[2][4], b[MQ_NI][2];
                 int slo[2][2], shi[2][2];
                 #pragma unroll
                 for (int mi = 0; mi < 2; mi++)
                     #pragma unroll
                     for (int hh = 0; hh < 2; hh++) {
                         int row = wm + mi * 16 + g + hh * 8;
-                        slo[mi][hh] = C.Wsi[row][sb]; shi[mi][hh] = C.Wmi[row][sb];
+                        slo[mi][hh] = C.d.Wsi[row][sb]; shi[mi][hh] = C.d.Wmi[row][sb];
                     }
                 mq_frags(a, b, C.Wq, C.Xs, wm, wn, kk, lane);
                 #pragma unroll
                 for (int mi = 0; mi < 2; mi++)
                     #pragma unroll
-                    for (int ni = 0; ni < 4; ni++) {
+                    for (int ni = 0; ni < MQ_NI; ni++) {
                         int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
                         mq_mma16(cl, a[mi][0], a[mi][1], b[ni][0]);
                         mq_mma16(ch, a[mi][2], a[mi][3], b[ni][1]);
@@ -1978,7 +1990,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
             #pragma unroll
             for (int mi = 0; mi < 2; mi++)
                 #pragma unroll
-                for (int ni = 0; ni < 4; ni++)
+                for (int ni = 0; ni < MQ_NI; ni++)
                     #pragma unroll
                     for (int r = 0; r < 4; r++) {
                         int row = wm + mi * 16 + g + (r >> 1) * 8;
@@ -1989,29 +2001,29 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
         #pragma unroll
         for (int sb = 0; sb < MQ_SB; sb++) {
             const int kk = sb * 32;
-            unsigned int a[2][4], b[4][2];
+            unsigned int a[2][4], b[MQ_NI][2];
             // This lane's scales for the sub-block: 4 rows (2 m-tiles x g/g+8)
             // and 8 tokens (4 n-tiles x 2t/2t+1), hoisted out of the MAC loop.
-            float ws0[2][2], ws1[2][2], wmn[2][2], xd[4][2], xs[4][2];
+            float ws0[2][2], ws1[2][2], wmn[2][2], xd[MQ_NI][2], xs[MQ_NI][2];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++)
                 #pragma unroll
                 for (int hh = 0; hh < 2; hh++) {
                     int row = wm + mi * 16 + g + hh * 8;
-                    ws0[mi][hh] = C.Ws[row][sb][0]; ws1[mi][hh] = C.Ws[row][sb][1]; wmn[mi][hh] = C.Wm[row][sb];
+                    ws0[mi][hh] = C.g.Ws[row][sb][0]; ws1[mi][hh] = C.g.Ws[row][sb][1]; wmn[mi][hh] = C.g.Wm[row][sb];
                 }
             #pragma unroll
-            for (int ni = 0; ni < 4; ni++)
+            for (int ni = 0; ni < MQ_NI; ni++)
                 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     int tok = wn + ni * 8 + 2 * t + e;
-                    xd[ni][e] = C.Xd[tok][sb]; xs[ni][e] = C.Xsum[tok][sb];
+                    xd[ni][e] = C.Xd[tok][sb]; xs[ni][e] = C.g.Xsum[tok][sb];
                 }
             mq_frags(a, b, C.Wq, C.Xs, wm, wn, kk, lane);
             #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
                 #pragma unroll
-                for (int ni = 0; ni < 4; ni++) {
+                for (int ni = 0; ni < MQ_NI; ni++) {
                     if (!q6) {
                         int c[4] = {0, 0, 0, 0};
                         mq_mma(c, a[mi], b[ni]);
@@ -2056,7 +2068,7 @@ extern "C" __global__ void __launch_bounds__(256) prefill_gemm_q8mma(
     #pragma unroll
     for (int mi = 0; mi < 2; mi++)
         #pragma unroll
-        for (int ni = 0; ni < 4; ni++)
+        for (int ni = 0; ni < MQ_NI; ni++)
             #pragma unroll
             for (int r = 0; r < 4; r++) {
                 int row = m_blk + wm + mi * 16 + g + (r >> 1) * 8;
