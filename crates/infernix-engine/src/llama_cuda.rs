@@ -21441,6 +21441,15 @@ impl LlamaGpuModel {
             .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
         let func = module.load_function("prefill_gemm_q8mma")
             .map_err(|e| InfernixError::BackendError(format!("prefill_gemm_q8mma: {e}")))?;
+        // Two pipeline stages of `MqStage` (static_assert'ed in the kernel):
+        // over the 48 KB default, so the function opts in to the larger limit.
+        const MQ_STAGE_BYTES: u32 = 40704;
+        static OPTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        OPTED.get_or_init(|| {
+            let _ = func.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                (2 * MQ_STAGE_BYTES) as i32);
+        });
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(y).arg(xq).arg(w)
@@ -21448,7 +21457,7 @@ impl LlamaGpuModel {
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
                 .arg(&(accumulate as i32)).arg(&(prefill_d4(cols) as i32))
                 .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, n.div_ceil(128) as u32, 1),
-                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 2 * MQ_STAGE_BYTES })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
     }
 
