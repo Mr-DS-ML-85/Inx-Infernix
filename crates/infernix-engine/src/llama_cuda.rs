@@ -3203,6 +3203,11 @@ pub struct LlamaGpuModel {
     /// Split-K partial sums for `prefill_gemm_q8` (allocated on first use;
     /// None when it could not be).
     splitk_part: std::cell::OnceCell<Option<CudaSlice<f32>>>,
+    /// Captured `decode_batch_body` graphs by batch width; widths seen once
+    /// (run live before capture); set when a capture failed.
+    batch_graphs: std::collections::HashMap<usize, CudaGraph>,
+    batch_graph_seen: std::collections::HashSet<usize>,
+    batch_graph_off: bool,
     /// Per layer: device arrays of the slots' (conv, ssm) state pointers,
     /// read by the multi-sequence GDN kernels.
     q35_state_ptrs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
@@ -7742,7 +7747,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8620,7 +8625,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -18730,6 +18735,9 @@ impl LlamaGpuModel {
             self.decode_graph = None;
             self.graph_captured = false;
         }
+        // Batch graphs hold the old block table / logits pointers too.
+        self.batch_graphs.clear();
+        self.batch_graph_seen.clear();
         let per_seq = pk.num_blocks / n_slots;
         if per_seq == 0 {
             return Err(InfernixError::BackendError(format!(
@@ -18903,6 +18911,29 @@ impl LlamaGpuModel {
             }
         }
 
+        self.decode_batch_graphed(n)
+    }
+
+    /// GPU body of `forward_decode_batch` (layer stack + logits) for `n`
+    /// columns whose embeddings and positions are already in the batch
+    /// buffers. Launch-only — no host work — so it can be graph-captured.
+    fn decode_batch_body(&mut self, n: usize) -> Result<()> {
+        let hidden_dim = self.spec.hidden_size;
+        let head_dim   = self.spec.head_dim;
+        let num_heads  = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let kv_dim     = self.kv_dim;
+        let freq_base  = self.spec.rope_theta;
+        let q_rows     = num_heads * head_dim;
+        let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
+        let vocab = self.spec.vocab_size;
+        let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
+        let scratch_ptr = &mut self.scratch as *mut CudaSlice<f32>;
+        let logits_ptr = &mut self.logits_buf as *mut CudaSlice<f32>;
+        let lm_head_ptr = &self.lm_head as *const CudaSlice<half::f16>;
+        let k16_ptr = &mut self.k_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let v16_ptr = &mut self.v_cache_f16 as *mut Vec<CudaSlice<half::f16>>;
+        let _ = (head_dim, num_kv_heads, freq_base, per_head_qk_norm, q_rows);
         for (layer_idx, layer) in logical_layers(&self.layers, &self.layer_map) {
             self.attn_win.set(self.layer_window(layer_idx));
             if self.loop_norm_before.get(layer_idx) == Some(&true) { unsafe { let pb = &mut *pb_ptr; self.loop_norm_rows(&mut pb.hidden, &mut pb.norm, n)?; } }
@@ -18922,66 +18953,36 @@ impl LlamaGpuModel {
                 self.ncols_gemm(&layer.v_proj, &mut pb.v, layer.v_rows, layer.v_cols,
                                 layer.v_fmt, n, stride_h, layer_idx, "v_proj")?;
 
-                if let Some(ref qb) = layer.q_bias {
-                    for c in 0..n {
-                        let mut w = pb.q.slice_mut(c * q_rows..(c + 1) * q_rows);
-                        self.gpu_add_into_v(&mut w, qb, q_rows)?;
-                    }
-                }
-                if let Some(ref kb) = layer.k_bias {
-                    for c in 0..n {
-                        let mut w = pb.k.slice_mut(c * kv_dim..(c + 1) * kv_dim);
-                        self.gpu_add_into_v(&mut w, kb, kv_dim)?;
-                    }
-                }
-                if let Some(ref vb) = layer.v_bias {
-                    for c in 0..n {
-                        let mut w = pb.v.slice_mut(c * kv_dim..(c + 1) * kv_dim);
-                        self.gpu_add_into_v(&mut w, vb, kv_dim)?;
-                    }
-                }
+                // Biases and Q/K norms over all columns in one launch each
+                // (they were one launch per column).
+                if let Some(ref qb) = layer.q_bias { self.prefill_add_bias_n(&mut pb.q, qb, q_rows, n)?; }
+                if let Some(ref kb) = layer.k_bias { self.prefill_add_bias_n(&mut pb.k, kb, kv_dim, n)?; }
+                if let Some(ref vb) = layer.v_bias { self.prefill_add_bias_n(&mut pb.v, vb, kv_dim, n)?; }
                 if let Some(ref qn) = layer.q_norm {
                     let qp = &mut pb.q as *mut CudaSlice<f32>;
-                    for c in 0..n {
-                        let (lo, hi) = (c * q_rows, (c + 1) * q_rows);
-                        let src = (*(qp as *const CudaSlice<f32>)).slice(lo..hi);
-                        let mut dst = (*qp).slice_mut(lo..hi);
-                        if per_head_qk_norm {
-                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, num_heads, head_dim)?;
-                        } else {
-                            self.gpu_rms_norm_rows_v(&src, qn, &mut dst, 1, q_rows)?;
-                        }
+                    let src = (*(qp as *const CudaSlice<f32>)).slice(0..n * q_rows);
+                    let mut dst = (*qp).slice_mut(0..n * q_rows);
+                    if per_head_qk_norm {
+                        self.gpu_rms_norm_rows_v(&src, qn, &mut dst, n * num_heads, head_dim)?;
+                    } else {
+                        self.gpu_rms_norm_rows_v(&src, qn, &mut dst, n, q_rows)?;
                     }
                 }
                 if let Some(ref kn) = layer.k_norm {
                     let kp = &mut pb.k as *mut CudaSlice<f32>;
-                    for c in 0..n {
-                        let (lo, hi) = (c * kv_dim, (c + 1) * kv_dim);
-                        let src = (*(kp as *const CudaSlice<f32>)).slice(lo..hi);
-                        let mut dst = (*kp).slice_mut(lo..hi);
-                        if per_head_qk_norm {
-                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, num_kv_heads, head_dim)?;
-                        } else {
-                            self.gpu_rms_norm_rows_v(&src, kn, &mut dst, 1, kv_dim)?;
-                        }
+                    let src = (*(kp as *const CudaSlice<f32>)).slice(0..n * kv_dim);
+                    let mut dst = (*kp).slice_mut(0..n * kv_dim);
+                    if per_head_qk_norm {
+                        self.gpu_rms_norm_rows_v(&src, kn, &mut dst, n * num_kv_heads, head_dim)?;
+                    } else {
+                        self.gpu_rms_norm_rows_v(&src, kn, &mut dst, n, kv_dim)?;
                     }
                 }
 
-                // ── RoPE per column, then ONE store and ONE attention ──
-                // RoPE has to be per column because each sequence sits at its
-                // own absolute position. The store and the attention do not:
-                // the batched kernels read pos_buf[s] and block_table row s
-                // themselves, which is exactly what 2.2a verified. That turns
-                // 3S launches per layer into 2S + 2.
-                for c in 0..n {
-                    let pos_v = pb.pos.slice(c..c + 1);
-                    {
-                        let mut qw = pb.q.slice_mut(c * q_rows..(c + 1) * q_rows);
-                        self.gpu_rope_v(&mut qw, &pos_v, num_heads, head_dim, freq_base)?;
-                    }
-                    let mut kw = pb.k.slice_mut(c * kv_dim..(c + 1) * kv_dim);
-                    self.gpu_rope_v(&mut kw, &pos_v, num_kv_heads, head_dim, freq_base)?;
-                }
+                // ── RoPE for all columns, then ONE store and ONE attention ──
+                // Each sequence sits at its own absolute position; the kernels
+                // read pos[c] (and block-table row c) themselves.
+                self.prefill_rope_cols(pb, n)?;
                 let k16 = &mut *k16_ptr;
                 let v16 = &mut *v16_ptr;
                 self.gpu_store_cache_paged_batch_f16(&mut k16[layer_idx], &pb.k, kv_dim, &pb.pos, n)?;
@@ -19072,6 +19073,47 @@ impl LlamaGpuModel {
             }
         }
         Ok(())
+    }
+
+    /// Run `decode_batch_body(n)` through a CUDA graph per batch width: the
+    /// first step at a width runs live (lazy allocations happen outside any
+    /// capture), the second captures and replays, later ones replay. One
+    /// replay replaces ~15 launches per layer. Dense stacks only (MoE paths
+    /// do host work); INX_NO_BATCH_GRAPH=1 disables.
+    fn decode_batch_graphed(&mut self, n: usize) -> Result<()> {
+        let eligible = !self.batch_graph_off && self.oe.is_none() && self.cpu_front.is_none()
+            && self.layers.iter().all(|l| matches!(l.ffn, FfnKind::Dense(_)))
+            && std::env::var_os("INX_NO_BATCH_GRAPH").is_none();
+        if !eligible { return self.decode_batch_body(n); }
+        let stream_handle = infernix_tensor::cuda::raw_stream_handle(&self.ctx.stream);
+        if let Some(g) = self.batch_graphs.get(&n) {
+            return g.replay(stream_handle).map_err(|e| InfernixError::BackendError(format!("batch graph replay: {e}")));
+        }
+        if self.batch_graph_seen.insert(n) { return self.decode_batch_body(n); }
+        self.ctx.sync().map_err(InfernixError::BackendError)?;
+        let failed = std::cell::Cell::new(false);
+        let self_ptr = self as *mut LlamaGpuModel;
+        let captured = unsafe {
+            CudaGraph::capture(stream_handle, || {
+                if let Err(e) = (*self_ptr).decode_batch_body(n) {
+                    eprintln!("  [GRAPH] batch x{n} capture error: {e}");
+                    failed.set(true);
+                }
+            })
+        };
+        match captured {
+            Ok(g) if !failed.get() => {
+                g.replay(stream_handle).map_err(|e| InfernixError::BackendError(format!("batch graph replay: {e}")))?;
+                self.batch_graphs.insert(n, g);
+                if std::env::var_os("INFERNIX_DEBUG").is_some() { eprintln!("[GRAPH] batch x{n} captured"); }
+                Ok(())
+            }
+            _ => {
+                eprintln!("[GRAPH] batch x{n} capture failed; batched steps run live");
+                self.batch_graph_off = true;
+                self.decode_batch_body(n)
+            }
+        }
     }
 
     /// Self-check for batched multi-sequence decode (`INX_VALIDATE_BATCH=1`).
