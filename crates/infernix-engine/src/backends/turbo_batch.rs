@@ -149,7 +149,14 @@ fn worker(
             if solo {
                 let a = &active[dec[0]];
                 m.set_active_slot(Some(a.slot));
-                m.embed_and_forward(*a.tokens.last().unwrap(), a.pos)?;
+                // The graph-replaying decode (captured per active slot;
+                // set_active_slot drops it when the slot changes).
+                m.embed_and_forward_graph(*a.tokens.last().unwrap(), a.pos)?;
+                // Greedy: the argmax on the GPU, one id back instead of a
+                // vocabulary of logits per token.
+                if all_greedy {
+                    if let Some(ids) = m.batch_argmax_rows(&[0])? { return Ok(Picked::Ids(ids)); }
+                }
                 return Ok(Picked::Logits(vec![m.last_logits()?]));
             }
             m.set_active_slot(None);
