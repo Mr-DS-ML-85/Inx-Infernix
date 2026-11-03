@@ -1330,6 +1330,36 @@ impl HostQWeight3D {
         Ok(())
     }
 
+    /// Gate + up + SwiGLU + Q8_K requant for the selected experts, writing
+    /// slot kx's Q8_K activation at `out[kx*out_stride..]` — the input of the
+    /// down projection. One fused pass on plain slabs; the repacked 8-row
+    /// kernel (or `INX_NO_GATEUP_FUSE`) takes separate gate / up / SwiGLU
+    /// passes. Bytes are identical either way. Shared by every host MoE path.
+    fn host_gate_up_q8k(gate: &Self, up: &Self, experts: &[usize], act: &[u8],
+                        out: &mut [u8], out_stride: usize) -> Result<()> {
+        let (cols, inter) = (gate.cols, gate.rows);
+        if crate::cpu_moe::gateup_fuse_enabled() && gate.x8().is_none() && up.x8().is_none() && inter % crate::cpu_moe::QK_K == 0 {
+            crate::cpu_moe::cpu_gate_up_swiglu_q8k(
+                host_fmt(gate.fmt)?, &gate.data, gate.expert_stride as usize,
+                host_fmt(up.fmt)?, &up.data, up.expert_stride as usize,
+                experts, act, cols, inter, out, out_stride);
+            return Ok(());
+        }
+        let n = experts.len();
+        let mut g = vec![0f32; n * inter];
+        let mut u = vec![0f32; n * inter];
+        gate.host_gemv_multi(experts, act, 0, &mut g)?;
+        up.host_gemv_multi(experts, act, 0, &mut u)?;
+        if crate::cpu_moe::spinpool_enabled() {
+            crate::cpu_moe::swiglu_quantize_all_pool(&mut g, &u, out, n, inter, out_stride);
+        } else {
+            use rayon::prelude::*;
+            g.par_chunks_mut(inter).zip(u.par_chunks(inter)).zip(out.par_chunks_mut(out_stride))
+                .for_each(|((g, u), q)| crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q));
+        }
+        Ok(())
+    }
+
     /// Expert-grouped form of [`Self::host_gemv_multi`] (prefill host tier).
     #[allow(clippy::too_many_arguments)]
     fn host_gemv_grouped(&self, experts: &[u32], offsets: &[u32], act_idx: &[u32],
@@ -13949,13 +13979,8 @@ impl LlamaGpuModel {
         let _ = (gate_stride, up_stride, down_stride, fmt_gate, fmt_up, fmt_down);
         let experts: Vec<usize> = (0..n_used).map(|kx| ids_host[kx] as usize).collect();
         let g_stride = (inter / crate::cpu_moe::QK_K) * crate::cpu_moe::Q8_K_BYTES;
-        let mut g_all = vec![0f32; n_used * inter];
-        let mut u_all = vec![0f32; n_used * inter];
-        m.gate.host_gemv_multi(&experts, &x_q8k, 0, &mut g_all)?;
-        m.up.host_gemv_multi(&experts, &x_q8k, 0, &mut u_all)?;
         let mut gq_all = vec![0u8; n_used * g_stride];
-        g_all.par_chunks_mut(inter).zip(u_all.par_chunks(inter)).zip(gq_all.par_chunks_mut(g_stride))
-            .for_each(|((g, u), q)| crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q));
+        HostQWeight3D::host_gate_up_q8k(&m.gate, &m.up, &experts, &x_q8k, &mut gq_all, g_stride)?;
         let mut d_all = vec![0f32; n_used * hidden_dim];
         m.down.host_gemv_multi(&experts, &gq_all, g_stride, &mut d_all)?;
         let down_outs: Vec<&[f32]> = d_all.chunks(hidden_dim).collect();
@@ -15680,39 +15705,16 @@ impl LlamaGpuModel {
         let use_pool = crate::cpu_moe::spinpool_enabled();
         let nb_g = inter / crate::cpu_moe::QK_K;
         let g_q8k_stride = nb_g * crate::cpu_moe::Q8_K_BYTES;
-        let mut gate_all = vec![0f32; n_used * inter];
-        let mut up_all   = vec![0f32; n_used * inter];
         let mut g_q8k_all = vec![0u8; n_used * g_q8k_stride];
         let mut down_all = vec![0f32; n_used * hidden_dim];
         // Kernel choice (repacked 8-row vs per-row, spin pool vs rayon) lives in
         // `HostQWeight3D::host_gemv_multi`, shared by every CPU MoE path.
         let tg0 = if prof { Some(std::time::Instant::now()) } else { None };
-        routed.gate.host_gemv_multi(&experts, &x_q8k, 0, &mut gate_all)?;
-        let tg1 = if prof {
-            let t = std::time::Instant::now();
-            PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-            Some(t)
-        } else { None };
-        routed.up.host_gemv_multi(&experts, &x_q8k, 0, &mut up_all)?;
-        let tg2 = if prof {
-            let t = std::time::Instant::now();
-            PROF_MOE_UP_NS.fetch_add(t.duration_since(tg1.unwrap()).as_nanos() as u64, Ordering::Relaxed);
-            Some(t)
-        } else { None };
-        if use_pool {
-            crate::cpu_moe::swiglu_quantize_all_pool(
-                &mut gate_all, &up_all, &mut g_q8k_all, n_used, inter, g_q8k_stride);
-        } else {
-            gate_all.par_chunks_mut(inter)
-                .zip(up_all.par_chunks(inter))
-                .zip(g_q8k_all.par_chunks_mut(g_q8k_stride))
-                .for_each(|((g, u), q)| {
-                    crate::cpu_moe::fused_swiglu_quantize_q8_k(g, u, q);
-                });
-        }
+        HostQWeight3D::host_gate_up_q8k(&routed.gate, &routed.up, &experts, &x_q8k,
+                                        &mut g_q8k_all, g_q8k_stride)?;
         let tg3 = if prof {
             let t = std::time::Instant::now();
-            PROF_MOE_SWIG_NS.fetch_add(t.duration_since(tg2.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            PROF_MOE_GATE_NS.fetch_add(t.duration_since(tg0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
             Some(t)
         } else { None };
         routed.down.host_gemv_multi(&experts, &g_q8k_all, g_q8k_stride, &mut down_all)?;
