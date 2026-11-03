@@ -13118,6 +13118,31 @@ impl LlamaGpuModel {
                 return Ok(true);
             }
         }
+        // Direct-load kernel, one weight pass per 8 columns (INX_MQD_MAXN:
+        // widest batch it takes; above that gemv_dq8n's single pass).
+        static MQD_MAXN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // Measured (Qwen2.5-0.5B Q3_K down, RTX 4060): ahead through 8 columns
+        // (width 2/4/8 steps 2.73/3.15/4.36 ms vs 2.97/3.38/4.57), even at 12-16.
+        let mqd_maxn = *MQD_MAXN.get_or_init(|| std::env::var("INX_MQD_MAXN").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(8));
+        if ncols <= mqd_maxn && self.mqd_func(q, cols).is_some() {
+            let f = self.mqd_func(q, cols).unwrap();
+            let mut c0 = 0;
+            while c0 < ncols {
+                let n = (ncols - c0).min(8);
+                let xb = buf.slice(c0 * act_stride_bytes as usize..);
+                let mut ov = out_view.slice_mut(c0 * rows..);
+                unsafe {
+                    self.ctx.stream.launch_builder(&f)
+                        .arg(&mut ov).arg(&xb).arg(weight)
+                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                        .arg(&0i32).arg(&(n as i32)).arg(&(act_stride_bytes as i32)).arg(&(rows as i32))
+                        .launch(cfg)
+                }.map_err(|e| InfernixError::BackendError(format!("gemv_mqd x{n}: {e}")))?;
+                c0 += n;
+            }
+            return Ok(true);
+        }
         // All columns in one weight pass (gemv_dq8n, <= 16 columns).
         if ncols > 1 && ncols <= 16 {
             if let Ok(fnn) = module.load_function(&fname.replace("gemv_dq8_", "gemv_dq8n_")) {
@@ -13608,6 +13633,41 @@ impl LlamaGpuModel {
     /// `gemv_dq_f32`: `ncols` activation columns (`cols` floats apart; their
     /// outputs `rows` apart) against a weight in any GGML block format.
     #[allow(clippy::too_many_arguments)]
+    /// `gemv_mqd_<code>` for `q` at `cols` columns, if it applies: the format
+    /// has a word-native decode, `cols` fills whole blocks, the prefill module
+    /// is loaded, and `INX_NO_MQD` is unset.
+    fn mqd_func(&self, q: infernix_tensor::ggml_quant::QFmt, cols: usize)
+                -> Option<cudarc::driver::CudaFunction> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("INX_NO_MQD").is_some()) { return None; }
+        let code = q.code() as u32;
+        let kblock = matches!(code, 8 | 9 | 10 | 19);
+        if !infernix_tensor::cuda::MQD_CODES.contains(&code)
+            || cols % if kblock { 256 } else { 32 } != 0 { return None; }
+        self.ctx.get_module("prefill")?.load_function(&format!("gemv_mqd_{code}")).ok()
+    }
+
+    /// One-column [`infernix_tensor::cuda::MQD_CODES`] GEMV: weights decoded
+    /// straight from global memory (`gemv_mqd_<code>`, prefill module). False
+    /// when the format, shape or module rules it out (`INX_NO_MQD=1`: off).
+    fn gemv_mqd(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                rows: usize, cols: usize, q: infernix_tensor::ggml_quant::QFmt,
+                accumulate: bool) -> Result<bool> {
+        let Some(func) = self.mqd_func(q, cols) else { return Ok(false) };
+        let code = q.code();
+        self.gpu_quantize_q8_1(input, cols)?;
+        let xq = unsafe { &*self.q8_1_act_buf.get() };
+        let stride = ((cols / 32) * 36) as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(output).arg(xq).arg(data)
+                .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                .arg(&(accumulate as i32)).arg(&1i32).arg(&stride).arg(&(rows as i32))
+                .launch(LaunchConfig { grid_dim: (rows.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(|e| InfernixError::BackendError(format!("gemv_mqd_{code}: {e}")))?;
+        Ok(true)
+    }
+
     fn gpu_gemv_dq(&self, input: &CudaSlice<f32>, data: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                    rows: usize, cols: usize, q: infernix_tensor::ggml_quant::QFmt,
                    ncols: usize, _reserved: usize, accumulate: bool) -> Result<()> {
@@ -13631,6 +13691,7 @@ impl LlamaGpuModel {
                         .launch(LaunchConfig { grid_dim: (rows.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gemv_iq4nl_n: {e}")));
             }
+            if self.gemv_mqd(input, data, output, rows, cols, q, accumulate)? { return Ok(()); }
             if let Some((fname, _)) = infernix_tensor::cuda::gemv_dq8_launch(q, cols) {
                 self.gpu_quantize_q8_1(input, cols)?;
                 let func = module.load_function(&fname)
