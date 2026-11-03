@@ -2709,6 +2709,25 @@ pub const PREFILL_MAX_N: usize = 8;
 /// go past the N-column GEMV cap of `PREFILL_MAX_N`.
 pub const MAX_BATCH_SLOTS: usize = 64;
 
+/// Widest batch the N-column GEMV step carries (in chunks of
+/// `PREFILL_MAX_N` columns, one weight pass per chunk).
+pub const LEGACY_BATCH_MAX: usize = 32;
+
+/// Batch width up to which the N-column GEMV step is used before the
+/// tensor-core GEMM multi path (`INX_BATCH_GEMV_MAX`).
+fn batch_gemv_max() -> usize {
+    batch_gemv_max_or(PREFILL_MAX_N)
+}
+
+/// Same, with a per-stack default. Measured crossovers (RTX 4060): dense
+/// Qwen2.5-0.5B GEMV ahead through 8 columns; qwen35 0.8B through 6 (its
+/// GDN layers' per-column work makes the GEMM step win sooner).
+fn batch_gemv_max_or(default: usize) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("INX_BATCH_GEMV_MAX").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(default).clamp(1, LEGACY_BATCH_MAX)
+}
+
 
 /// Columns per batched-prefill chunk when the tensor-core GEMM path is live.
 /// The GEMM reuses each dequantized 64x64 weight tile across 64 tokens, so the
@@ -7439,7 +7458,7 @@ impl LlamaGpuModel {
         // the constant means raising PREFILL_MAX_N cannot silently outgrow the
         // allocation — previously both this and the stub constructor hardcoded 8
         // in two separate places.
-        let q8_1_bytes = q8_1_row_bytes * PREFILL_MAX_N.max(2);
+        let q8_1_bytes = q8_1_row_bytes * LEGACY_BATCH_MAX;
         let q8_1_act_buf = std::cell::UnsafeCell::new(
             ctx.alloc_u8(q8_1_bytes).map_err(|e| InfernixError::BackendError(e))?
         );
@@ -8152,7 +8171,7 @@ impl LlamaGpuModel {
         let gate_buf_n2   = ctx.alloc_f32(1).map_err(InfernixError::BackendError)?;
 
         let q8_1_cols = ((big + 31) / 32) * 32;
-        let q8_1_bytes = (q8_1_cols / 32) * 36 * PREFILL_MAX_N.max(2); // batched-prefill mmvq columns
+        let q8_1_bytes = (q8_1_cols / 32) * 36 * LEGACY_BATCH_MAX; // batched mmvq columns
         let q8_1_act_buf = std::cell::UnsafeCell::new(
             ctx.alloc_u8(q8_1_bytes).map_err(InfernixError::BackendError)?
         );
@@ -10169,7 +10188,10 @@ impl LlamaGpuModel {
                     // Projections for this sub-chunk: tensor-core GEMM when it
                     // is wider than the dp4a cap, else the N-column GEMVs over
                     // one shared Q8_1 encoding of the norm columns.
-                    let use_gemm = n > PREFILL_MAX_N && b.xq.is_some();
+                    // Multi-sequence decode: N-column GEMVs (chunks of 8) up
+                    // to batch_gemv_max columns, the GEMM past it.
+                    let gemv_max = if multi_pos.is_some() { batch_gemv_max_or(6) } else { PREFILL_MAX_N };
+                    let use_gemm = n > gemv_max && b.xq.is_some();
                     if !use_gemm {
                         self.gpu_quantize_q8_1(&(*(b_ptr as *const Qwen35Batch)).norm, n * n_embd)?;
                     }
@@ -11068,8 +11090,8 @@ impl LlamaGpuModel {
                     &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
-                if m > PREFILL_MAX_N {
-                    // Past the N-column GEMV cap: the int8 GEMM, rows of
+                if m > batch_gemv_max_or(6) {
+                    // Past the N-column GEMV range: the int8 GEMM, rows of
                     // logits_buf as its output columns.
                     let bq = (&mut *b_ptr).xq.as_mut().ok_or_else(|| InfernixError::BackendError(
                         "qwen35 decode batch: GEMM activations missing".into()))?;
@@ -12953,13 +12975,22 @@ impl LlamaGpuModel {
     fn gpu_gemv_mmvq_ncols(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                            rows: usize, cols: usize, fmt: FfnFormat,
                            ncols: usize, act_stride_bytes: u64) -> Result<bool> {
+        self.gpu_gemv_mmvq_ncols_at(weight, output, rows, cols, fmt, ncols, act_stride_bytes, 0)
+    }
+
+    /// `gpu_gemv_mmvq_ncols` for columns col0..col0+ncols of the shared Q8_1
+    /// activation buffer, into output rows col0.. .
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_gemv_mmvq_ncols_at(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
+                              rows: usize, cols: usize, fmt: FfnFormat,
+                              ncols: usize, act_stride_bytes: u64, col0: usize) -> Result<bool> {
         debug_assert!((1..=8).contains(&ncols), "ncols {ncols} out of 1..=8");
         let (fname, blocks_div, by) = match fmt {
             FfnFormat::Q4_K => ("gemv_q4k_mmvq_ncols_f32", 256, 2u32),
             FfnFormat::Q6_K => ("gemv_q6k_mmvq_ncols_f32", 256, 2u32),
             FfnFormat::Q5_0 => ("gemv_q5_0_mmvq_ncols_f32", 32, 4u32),
             FfnFormat::Q8_0 => ("gemv_q8_0_mmvq_ncols_f32", 32, 4u32),
-            FfnFormat::Gq(q) => return self.ncols_gemm_dq8(weight, output, rows, cols, q, ncols, act_stride_bytes),
+            FfnFormat::Gq(q) => return self.ncols_gemm_dq8(weight, output, rows, cols, q, ncols, act_stride_bytes, col0),
             _ => return Ok(false),
         };
         debug_assert!(cols % blocks_div == 0, "{fname}: cols {cols} not %{blocks_div}");
@@ -12974,9 +13005,11 @@ impl LlamaGpuModel {
             shared_mem_bytes: 0,
         };
         let buf = unsafe { &*self.q8_1_act_buf.get() };
+        let xv = buf.slice(col0 * act_stride_bytes as usize..);
+        let mut ov = output.slice_mut(col0 * rows..);
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(weight).arg(buf).arg(&act_stride_bytes).arg(output)
+                .arg(weight).arg(&xv).arg(&act_stride_bytes).arg(&mut ov)
                 .arg(&(rows as i32)).arg(&num_blocks).arg(&(ncols as i32))
                 .launch(cfg)
         }.map(|_| true).map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))
@@ -12988,22 +13021,26 @@ impl LlamaGpuModel {
     /// formats fell back to the token-at-a-time path (Qwen3.5-0.8B Q4_0: 280
     /// tok/s, which made long tool-call prompts ~25x slower than plain ones).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn ncols_gemm_dq8(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>, rows: usize, cols: usize,
-                      q: infernix_tensor::ggml_quant::QFmt, ncols: usize, act_stride_bytes: u64) -> Result<bool> {
+                      q: infernix_tensor::ggml_quant::QFmt, ncols: usize, act_stride_bytes: u64,
+                      col0: usize) -> Result<bool> {
         let Some((fname, _)) = infernix_tensor::cuda::gemv_dq8_launch(q, cols) else { return Ok(false) };
         ensure_gemv_dq(&self.ctx)?;
         let module = self.ctx.get_module("gemv_dq")
             .ok_or_else(|| InfernixError::BackendError("gemv_dq not loaded".into()))?;
         let func = module.load_function(&fname)
             .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
-        let buf = unsafe { &*self.q8_1_act_buf.get() };
+        let buf_all = unsafe { &*self.q8_1_act_buf.get() };
+        let buf = &buf_all.slice(col0 * act_stride_bytes as usize..);
+        let mut out_view = output.slice_mut(col0 * rows..);
         let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         // All columns in one weight pass (gemv_dq8n, <= 8 columns).
         if ncols > 1 && ncols <= 8 {
             if let Ok(fnn) = module.load_function(&fname.replace("gemv_dq8_", "gemv_dq8n_")) {
                 unsafe {
                     self.ctx.stream.launch_builder(&fnn)
-                        .arg(&mut *output).arg(buf).arg(weight)
+                        .arg(&mut out_view).arg(buf).arg(weight)
                         .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
                         .arg(&0i32).arg(&(ncols as i32)).arg(&(act_stride_bytes as i32)).arg(&(rows as i32))
                         .launch(cfg)
@@ -13014,7 +13051,7 @@ impl LlamaGpuModel {
         for c in 0..ncols {
             let off = c * act_stride_bytes as usize;
             let xq = buf.slice(off..);
-            let mut y = output.slice_mut(c * rows..(c + 1) * rows);
+            let mut y = out_view.slice_mut(c * rows..(c + 1) * rows);
             unsafe {
                 self.ctx.stream.launch_builder(&func)
                     .arg(&mut y).arg(&xq).arg(weight)
@@ -18834,7 +18871,7 @@ impl LlamaGpuModel {
         if self.qwen35moe.is_some() { return self.forward_qwen35_decode_batch(tokens, positions); }
         // Up to PREFILL_MAX_N columns the N-column GEMV step below is faster
         // (one weight pass, all SMs busy); past it, the GEMM multi path.
-        if n > PREFILL_MAX_N && self.active_slot.is_none() && n <= self.max_batch_slots()
+        if n > batch_gemv_max() && self.active_slot.is_none() && n <= self.max_batch_slots()
             && self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none() && self.paged_kv.is_some()
             && std::env::var("INX_BATCH_LEGACY").is_err() {
             return self.forward_multi_generic(tokens, positions);
@@ -18847,9 +18884,9 @@ impl LlamaGpuModel {
             return Err(InfernixError::BackendError(format!(
                 "forward_decode_batch: {n} tokens but {} positions", positions.len())));
         }
-        if n > PREFILL_MAX_N {
+        if n > LEGACY_BATCH_MAX {
             return Err(InfernixError::BackendError(format!(
-                "forward_decode_batch: batch {n} > PREFILL_MAX_N {PREFILL_MAX_N}")));
+                "forward_decode_batch: batch {n} > {LEGACY_BATCH_MAX} on the N-column GEMV step")));
         }
         if !self.kv_f16 {
             return Err(InfernixError::BackendError(
@@ -18885,7 +18922,7 @@ impl LlamaGpuModel {
         let per_head_qk_norm = self.arch_variant.qk_norm_per_head;
         let vocab = self.spec.vocab_size;
 
-        let mut pos_host = [0i32; PREFILL_MAX_N];
+        let mut pos_host = vec![0i32; self.prefill_batch.as_ref().map_or(PREFILL_MAX_N, |pb| pb.max_n)];
         for (i, &p) in positions.iter().enumerate() { pos_host[i] = p as i32; }
 
         let pb_ptr = self.prefill_batch.as_mut().unwrap() as *mut PrefillBatch;
@@ -19323,12 +19360,16 @@ impl LlamaGpuModel {
             // Up to 8 columns: the N-column Q5_0 GEMV streams the head once at
             // bandwidth; the tile GEMM spent ~3x that unpacking 64-token tiles
             // for 8 live columns.
-            if n <= PREFILL_MAX_N {
+            if n <= batch_gemv_max() {
                 self.gpu_quantize_q8_1(&*(np as *const CudaSlice<f32>), n * hidden)?;
-                if self.gpu_gemv_mmvq_ncols(head, &mut *lp, vocab, hidden, FfnFormat::Q5_0, n,
-                                            ((hidden / 32) * 36) as u64)? {
-                    return Ok(());
+                let stride = ((hidden / 32) * 36) as u64;
+                let mut c0 = 0;
+                while c0 < n {
+                    let k = (n - c0).min(PREFILL_MAX_N);
+                    if !self.gpu_gemv_mmvq_ncols_at(head, &mut *lp, vocab, hidden, FfnFormat::Q5_0, k, stride, c0)? { break; }
+                    c0 += k;
                 }
+                if c0 >= n { return Ok(()); }
             }
             self.prefill_quantize(&*(np as *const CudaSlice<f32>), &mut (*pb).xq, n, hidden)?;
             self.prefill_gemm_q8(head, vocab, hidden, FfnFormat::Q5_0, &(*pb).xq,
@@ -22922,7 +22963,15 @@ impl LlamaGpuModel {
     fn ncols_gemm(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                   rows: usize, cols: usize, fmt: FfnFormat, ncols: usize,
                   act_stride_bytes: u64, layer_idx: usize, what: &str) -> Result<()> {
-        if self.gpu_gemv_mmvq_ncols(weight, output, rows, cols, fmt, ncols, act_stride_bytes)? {
+        // Past PREFILL_MAX_N columns: chunks of it, one weight pass each.
+        let mut ok = true;
+        let mut c0 = 0;
+        while ok && c0 < ncols {
+            let k = (ncols - c0).min(PREFILL_MAX_N);
+            ok = self.gpu_gemv_mmvq_ncols_at(weight, output, rows, cols, fmt, k, act_stride_bytes, c0)?;
+            c0 += k;
+        }
+        if ok {
             Ok(())
         } else {
             Err(InfernixError::BackendError(format!(

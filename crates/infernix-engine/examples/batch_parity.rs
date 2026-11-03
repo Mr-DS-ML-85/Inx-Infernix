@@ -19,7 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut m = LlamaGpuModel::from_gguf(&gguf, 0)?;
     m.prepare_batching()?;
     let maxw = std::env::var("BP_MAXW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
-    let widths: Vec<usize> = [2usize, 8, 9, 16, 32].into_iter().filter(|&w| w <= m.max_batch_slots() && w <= maxw).collect();
+    let list: Vec<usize> = std::env::var("BP_WIDTHS").ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![2, 8, 9, 16, 32]);
+    let widths: Vec<usize> = list.into_iter().filter(|&w| w <= m.max_batch_slots() && w <= maxw).collect();
     let slots = widths.iter().copied().max().unwrap_or(1) + 1;
     m.paged_reserve_slots(slots)?;
     let prompt = tok.encode("The quick brown fox jumps over the lazy dog. In a short paragraph, explain \
