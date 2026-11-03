@@ -10147,7 +10147,7 @@ impl LlamaGpuModel {
                             if batched {
                                 let b = &mut *b_ptr;
                                 let vd = dims.value_dim;
-                                self.gpu_gdn_conv_l2_batch(&mut b.wide, conv_state, ssm_conv1d,
+                                self.gpu_gdn_conv_l2_batch(&mut b.wide, &mut b.gdn_out, conv_state, ssm_conv1d,
                                     dims.conv_dim, dims.d_conv, dims.key_dim, dims.head_k_dim,
                                     dims.n_k_heads, n, eps)?;
                                 self.gpu_gdn_scan(ssm_state, &mut b.gdn_out,
@@ -16830,7 +16830,8 @@ impl LlamaGpuModel {
     /// Chunk-wide DeltaNet front half: conv + SiLU in place over [n][conv_dim],
     /// then per-head L2 norm of q and k for every column.
     #[allow(clippy::too_many_arguments)]
-    fn gpu_gdn_conv_l2_batch(&self, x: &mut CudaSlice<f32>, conv_state: &mut CudaSlice<f32>,
+    fn gpu_gdn_conv_l2_batch(&self, x: &mut CudaSlice<f32>, halo: &mut CudaSlice<f32>,
+                             conv_state: &mut CudaSlice<f32>,
                              w: &CudaSlice<f32>, conv_dim: usize, d_conv: usize,
                              key_dim: usize, head_k_dim: usize, n_k_heads: usize,
                              n: usize, eps: f32) -> Result<()> {
@@ -16838,15 +16839,46 @@ impl LlamaGpuModel {
             InfernixError::BackendError(format!("{n}: {e}"));
         let m = self.ctx.get_module("gdn_conv_qwen35")
             .ok_or_else(|| InfernixError::BackendError("gdn_conv_qwen35 not loaded".into()))?;
-        let f = m.load_function("gdn_conv_silu_batch_f32")
-            .map_err(|e| InfernixError::BackendError(format!("gdn_conv_silu_batch_f32: {e}")))?;
-        unsafe {
-            self.ctx.stream.launch_builder(&f)
-                .arg(&mut *x).arg(conv_state).arg(w)
-                .arg(&(conv_dim as i32)).arg(&(d_conv as i32)).arg(&(n as i32))
-                .launch(LaunchConfig { grid_dim: (((conv_dim + 255) / 256) as u32, 1, 1),
-                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
-        }.map_err(be("gdn_conv_silu_batch"))?;
+        // Token tiles run in parallel off a halo of each tile's preceding
+        // inputs (staged in `halo`, which the scan only writes afterwards);
+        // one thread per channel walking all n tokens left most of the GPU
+        // idle. Smallest tile whose halo fits; else the serial kernel.
+        let dm1 = d_conv - 1;
+        let tt = [16usize, 32, 64, 128].into_iter()
+            .find(|&tt| n.div_ceil(tt) * dm1 * conv_dim <= halo.len());
+        match tt.filter(|&tt| tt < n && dm1 > 0) {
+            Some(tt) => {
+                let tiles = n.div_ceil(tt) as u32;
+                let grid = (conv_dim.div_ceil(128) as u32, tiles, 1);
+                let fh = m.load_function("gdn_conv_halo_f32")
+                    .map_err(|e| InfernixError::BackendError(format!("gdn_conv_halo_f32: {e}")))?;
+                let ft = m.load_function("gdn_conv_silu_tiled_f32")
+                    .map_err(|e| InfernixError::BackendError(format!("gdn_conv_silu_tiled_f32: {e}")))?;
+                unsafe {
+                    self.ctx.stream.launch_builder(&fh)
+                        .arg(&mut *halo).arg(&*x).arg(&*conv_state)
+                        .arg(&(conv_dim as i32)).arg(&(d_conv as i32)).arg(&(n as i32)).arg(&(tt as i32))
+                        .launch(LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                }.map_err(be("gdn_conv_halo"))?;
+                unsafe {
+                    self.ctx.stream.launch_builder(&ft)
+                        .arg(&mut *x).arg(conv_state).arg(w).arg(&*halo)
+                        .arg(&(conv_dim as i32)).arg(&(d_conv as i32)).arg(&(n as i32)).arg(&(tt as i32))
+                        .launch(LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                }.map_err(be("gdn_conv_silu_tiled"))?;
+            }
+            None => {
+                let f = m.load_function("gdn_conv_silu_batch_f32")
+                    .map_err(|e| InfernixError::BackendError(format!("gdn_conv_silu_batch_f32: {e}")))?;
+                unsafe {
+                    self.ctx.stream.launch_builder(&f)
+                        .arg(&mut *x).arg(conv_state).arg(w)
+                        .arg(&(conv_dim as i32)).arg(&(d_conv as i32)).arg(&(n as i32))
+                        .launch(LaunchConfig { grid_dim: (((conv_dim + 255) / 256) as u32, 1, 1),
+                                               block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                }.map_err(be("gdn_conv_silu_batch"))?;
+            }
+        }
         let m = self.ctx.get_module("l2_norm_per_head")
             .ok_or_else(|| InfernixError::BackendError("l2_norm_per_head not loaded".into()))?;
         let f = m.load_function("l2_norm_qk_batch_f32")
@@ -21384,8 +21416,8 @@ impl LlamaGpuModel {
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
                 .arg(&(accumulate as i32)).arg(&(prefill_d4(cols) as i32))
-                .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, ((n + 63) / 64) as u32, 1),
-                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, n.div_ceil(128) as u32, 1),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
     }
 
