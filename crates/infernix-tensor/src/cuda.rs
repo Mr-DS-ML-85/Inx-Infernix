@@ -1596,6 +1596,15 @@ __device__ __forceinline__ void mq_mma(int* c, const unsigned int* a, const unsi
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+// m16n8k16 int8 MMA: A = {row g, row g+8} x k 4t..4t+3, B = k 4t..4t+3 x col g.
+__device__ __forceinline__ void mq_mma16(int* c, unsigned int a0, unsigned int a1, unsigned int b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
 extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
     float* __restrict__ Y, const unsigned char* __restrict__ Xq,
     const unsigned char* __restrict__ W,
@@ -1611,6 +1620,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
     __shared__ int Wsi[64][MQ_SB], Wmi[64][MQ_SB], Xsi[64][MQ_SB];
     __shared__ float Wdd[64], Wdm[64];
     const bool q4d4 = (fmt == 3) && d4;
+    const bool q6d4 = (fmt == 4) && d4;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -1713,6 +1723,18 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
                        | ((unsigned int)(unsigned char)q[4 * j + 2] << 16)
                        | ((unsigned int)(unsigned char)q[4 * j + 3] << 24);
             Ws[r][sb][0] = sc[0]; Ws[r][sb][1] = sc[1]; Wm[r][sb] = mn;
+            if (q6d4) {
+                // Integer scales of the two 16-wide halves and the block d.
+                int s0 = 0, s1 = 0; float dq = 0.0f;
+                if (row < rows) {
+                    const unsigned char* b = W + (size_t)row * row_bytes + (size_t)((k0 + sb * 32) / 256) * 210;
+                    int e = (k0 + sb * 32) % 256, h = e / 128, qq = (e % 128) / 32;
+                    const signed char* scs = (const signed char*)(b + 192) + 8 * h;
+                    s0 = scs[2 * qq]; s1 = scs[1 + 2 * qq]; dq = pg_ld_h(b + 208);
+                }
+                Wsi[r][sb] = s0; Wmi[r][sb] = s1;
+                if (sb == 0) Wdd[r] = dq;
+            }
         }
         __syncthreads();
 
@@ -1782,6 +1804,67 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
                         int tok = wn + ni * 8 + 2 * t + (r & 1);
                         float dx = Xd[tok][0];
                         acc[mi][ni][r] += dx * (Wdd[row] * (float)ci[mi][ni][r] - Wdm[row] * (float)cm[mi][ni][r]);
+                    }
+        } else if (q6d4) {
+            // Q6_K: two k16 MMAs per sub-block (one per 16-wide scale group),
+            // scaled and summed in int32 across the k-step (D4 activations:
+            // one activation scale per k-step; the -32 offset is in the codes).
+            int ci[2][4][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) ci[mi][ni][r] = 0;
+            #pragma unroll
+            for (int sb = 0; sb < MQ_SB; sb++) {
+                const int kk = sb * 32;
+                unsigned int a[2][4], b[4][2];
+                int slo[2][2], shi[2][2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++)
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        int row = wm + mi * 16 + g + hh * 8;
+                        slo[mi][hh] = Wsi[row][sb]; shi[mi][hh] = Wmi[row][sb];
+                    }
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++) {
+                    int r0 = wm + mi * 16 + g;
+                    a[mi][0] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 4 * t];
+                    a[mi][1] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 4 * t];
+                    a[mi][2] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 16 + 4 * t];
+                    a[mi][3] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 16 + 4 * t];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) {
+                    int c0 = wn + ni * 8 + g;
+                    b[ni][0] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 4 * t];
+                    b[ni][1] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 16 + 4 * t];
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++)
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ni++) {
+                        int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
+                        mq_mma16(cl, a[mi][0], a[mi][1], b[ni][0]);
+                        mq_mma16(ch, a[mi][2], a[mi][3], b[ni][1]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1;
+                            ci[mi][ni][r] += slo[mi][hh] * cl[r] + shi[mi][hh] * ch[r];
+                        }
+                    }
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        int row = wm + mi * 16 + g + (r >> 1) * 8;
+                        int tok = wn + ni * 8 + 2 * t + (r & 1);
+                        acc[mi][ni][r] += Xd[tok][0] * Wdd[row] * (float)ci[mi][ni][r];
                     }
         } else
         #pragma unroll
