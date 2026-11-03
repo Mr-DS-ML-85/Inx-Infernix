@@ -58,6 +58,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("width {w:>2}: max|batch - single| = {worst:.4}, rows agreeing on top-1 {agree}/{w}, \
                   max spread across rows {spread:.4}");
     }
+    // Replay check: the same step three times on fresh state (live, capture,
+    // replay paths of a graphed batch) must give the same logits.
+    for &w in &widths {
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            for s in 0..w { fill(&mut m, s)?; }
+            m.forward_decode_batch(&vec![t; w], &vec![p - 1; w])?;
+            runs.push(m.batch_logits_rows(&(0..w).collect::<Vec<_>>())?);
+        }
+        let d = |a: &Vec<Vec<f32>>, b: &Vec<Vec<f32>>| a.iter().zip(b).flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
+            .fold(0f32, f32::max);
+        println!("width {w:>2}: repeat runs max diff {:.4} / {:.4}", d(&runs[0], &runs[1]), d(&runs[0], &runs[2]));
+    }
     // BP_TIME=N: N timed batch steps at each width (fresh slots, positions
     // advancing) for profiling; prints ms per step.
     if let Some(steps) = std::env::var("BP_TIME").ok().and_then(|v| v.parse::<usize>().ok()) {
