@@ -1318,7 +1318,25 @@ mod q35 {
             for t in 0..n { crate::cpu_moe::quantize_row_q8_k(&x[t * d..(t + 1) * d], &mut xq[t * xrow..(t + 1) * xrow]); }
             let active: Vec<usize> = (0..ne).filter(|&e| !by_expert[e].is_empty()).collect();
             use rayon::prelude::*;
-            let parts: Vec<(usize, Vec<f32>)> = active.par_iter().map(|&e| {
+            // One token (decode): flat (expert, row) passes over all selected
+            // experts — fused gate/up/SwiGLU/requant, then down — instead of
+            // one whole-expert chain per task, which left half the threads idle
+            // at top-8 on a 16-thread host.
+            let parts: Vec<(usize, Vec<f32>)> = if n == 1 && self.gate.rows % QK_K == 0
+                && crate::cpu_moe::gateup_fuse_enabled() {
+                let (inter, out_d) = (self.gate.rows, self.down.rows);
+                let irow = (inter / QK_K) * crate::cpu_moe::Q8_K_BYTES;
+                let mut aq = vec![0u8; active.len() * irow];
+                crate::cpu_moe::cpu_gate_up_swiglu_q8k(
+                    self.gate.fmt, &self.gate.data, self.gate.stride,
+                    self.up.fmt, &self.up.data, self.up.stride,
+                    &active, &xq, d, inter, &mut aq, irow);
+                let mut dall = vec![0f32; active.len() * out_d];
+                crate::cpu_moe::cpu_gemv_multi(self.down.fmt, &self.down.data, self.down.stride,
+                    &active, &aq, irow, inter, out_d, &mut dall);
+                active.iter().enumerate()
+                    .map(|(i, &e)| (e, dall[i * out_d..(i + 1) * out_d].to_vec())).collect()
+            } else { active.par_iter().map(|&e| {
                 let toks = &by_expert[e];
                 let m = toks.len();
                 let (inter, out_d) = (self.gate.rows, self.down.rows);
@@ -1343,7 +1361,7 @@ mod q35 {
                     crate::cpu_moe::cpu_gemm_rows(self.down.fmt, self.down.slab(e), &aq, m, inter, out_d, &mut down);
                 }
                 (e, down)
-            }).collect();
+            }).collect() };
             let mut out = vec![0f32; n * d];
             for (e, down) in parts {
                 for (i, &(t, w)) in by_expert[e].iter().enumerate() {

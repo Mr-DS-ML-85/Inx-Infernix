@@ -2357,6 +2357,86 @@ pub fn cpu_gemv_multi_pool(
     });
 }
 
+/// Whether host MoE paths use [`cpu_gate_up_swiglu_q8k`] (default on;
+/// `INX_NO_GATEUP_FUSE` restores the separate passes for A/B). Cached.
+pub fn gateup_fuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INX_NO_GATEUP_FUSE").is_none())
+}
+
+/// Gate, up, SwiGLU and the Q8_K requantization of several experts in ONE
+/// parallel pass — the decode-side front half of a routed MoE layer.
+///
+/// One task per (expert slot, 256-row block): it computes that block's gate
+/// and up rows, then `fused_swiglu_quantize_q8_k` on them, writing Q8_K block
+/// `b` of slot `kx` at `out[kx*out_stride + b*Q8_K_BYTES ..]`. Q8_K blocks are
+/// quantized independently, so the bytes equal the separate gate / up /
+/// swiglu passes; what changes is one fork-join instead of three and no f32
+/// gate/up round trip through memory.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gate_up_swiglu_q8k(
+    fmt_gate: CpuQuantFormat, gate: &[u8], gate_stride: usize,
+    fmt_up: CpuQuantFormat, up: &[u8], up_stride: usize,
+    experts: &[usize], act: &[u8], cols: usize, inter: usize,
+    out: &mut [u8], out_stride: usize,
+) {
+    debug_assert!(inter % QK_K == 0);
+    let rb = |f: CpuQuantFormat| (cols / QK_K) * f.bytes_per_qk();
+    let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
+    let nb = inter / QK_K;
+    debug_assert!(out.len() >= experts.len() * out_stride);
+    // Sub-block tasks of SUB rows keep every thread busy at decode sizes (8
+    // experts x 2 blocks would be one task per thread, so one slow core
+    // stalled the layer). The f32 rows land in a scratch strip; whichever task
+    // finishes a 256-row block last quantizes it.
+    const SUB: usize = 64;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    thread_local! { static SCR: std::cell::RefCell<(Vec<f32>, Vec<AtomicU32>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new())); }
+    SCR.with(|c| {
+        let mut c = c.borrow_mut();
+        let n = experts.len() * inter;
+        if c.0.len() < 2 * n { c.0.resize(2 * n, 0.0); }
+        if c.1.len() < experts.len() * nb {
+            c.1.resize_with(experts.len() * nb, || AtomicU32::new(0));
+        }
+        for x in &c.1[..experts.len() * nb] { x.store(0, Ordering::Relaxed); }
+        let c = &mut *c;
+        let (gu, cnt) = (&mut c.0, &c.1);
+        let gu_addr = gu.as_mut_ptr() as usize;
+        let o_addr = out.as_mut_ptr() as usize;
+        let per_blk = (QK_K / SUB) as u32;
+        let nsub = inter / SUB;
+        par_for(experts.len() * nsub, |t| {
+            let (kx, sb) = (t / nsub, t % nsub);
+            let e = experts[kx];
+            let g = gu_addr as *mut f32;
+            for i in 0..SUB {
+                let r = sb * SUB + i;
+                let gb = e * gate_stride + r * rbg;
+                let ub = e * up_stride + r * rbu;
+                // SAFETY: row (kx, r) is written by this task only.
+                unsafe {
+                    *g.add(kx * inter + r) = dot_product(fmt_gate, cols, &gate[gb..gb + rbg], act);
+                    *g.add(n + kx * inter + r) = dot_product(fmt_up, cols, &up[ub..ub + rbu], act);
+                }
+            }
+            let b = sb * SUB / QK_K;
+            if cnt[kx * nb + b].fetch_add(1, Ordering::AcqRel) + 1 == per_blk {
+                // SAFETY: the other sub-tasks of block b are done (AcqRel
+                // count), and only this task touches the block from here on.
+                unsafe {
+                    let gs = std::slice::from_raw_parts_mut(g.add(kx * inter + b * QK_K), QK_K);
+                    let us = std::slice::from_raw_parts(g.add(n + kx * inter + b * QK_K), QK_K);
+                    let blk = std::slice::from_raw_parts_mut(
+                        (o_addr as *mut u8).add(kx * out_stride + b * Q8_K_BYTES), Q8_K_BYTES);
+                    fused_swiglu_quantize_q8_k(gs, us, blk);
+                }
+            }
+        });
+    });
+}
+
 /// Spin-pool SwiGLU+quantize over all selected experts (one chunk per expert).
 pub fn swiglu_quantize_all_pool(
     gate_all: &mut [f32],
