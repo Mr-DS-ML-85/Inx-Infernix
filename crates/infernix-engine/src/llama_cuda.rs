@@ -11561,6 +11561,8 @@ impl LlamaGpuModel {
                         // INX_GPUEXPERT=1 promoted them into VRAM; else the
                         // original CPU-offload path — identical call either way.
                         let routed = &(&(*dptr).routed)[il];
+                        // Set when the host path already queued the shared expert.
+                        let mut shexp_done = false;
                         if let (Some(cp), Some(eo)) = (gpu_cache_ptr, moe_eout_ptr) {
                             // Name the next routed layer so its experts can be
                             // prefetched while this one computes.
@@ -11582,12 +11584,35 @@ impl LlamaGpuModel {
                                 &mut sc.s_ff_gate, &mut sc.s_ff_up,
                                 &mut *eo, &mut *moe_acc_ptr, &mut *hidden_ptr)?;
                         } else {
+                        // Shared expert queued on the GPU between the router
+                        // readback and the host experts, so the two overlap.
+                        let scp = sc as *mut Qwen35Scratch;
+                        let mut shexp = || -> Result<()> {
+                            let sc = &mut *scp;
+                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf, &mut sc.s_ff_gate,
+                                ffn_gate_shexp.rows, ffn_gate_shexp.cols,
+                                ffn_gate_shexp.blocks, ffn_gate_shexp.fmt)?;
+                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_up_shexp.buf, &mut sc.s_ff_up,
+                                ffn_up_shexp.rows, ffn_up_shexp.cols,
+                                ffn_up_shexp.blocks, ffn_up_shexp.fmt)?;
+                            self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+                            self.gpu_gemv(&sc.s_ff_gate, &ffn_down_shexp.buf, &mut sc.s_shexp,
+                                ffn_down_shexp.rows, ffn_down_shexp.cols,
+                                ffn_down_shexp.blocks, ffn_down_shexp.fmt)?;
+                            let gi_shexp_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
+                                as *const CudaSlice<f32> as *const CudaSlice<u8>);
+                            self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
+                            self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar,
+                                                           ffn_down_shexp.rows)?;
+                            Ok(())
+                        };
                         self.cpu_moe_qwen(
                             ffn_gate_inp, routed,
                             dims.n_expert, dims.n_expert_used,
-                            &sc.s_normed_ffn,
+                            &(*scp).s_normed_ffn,
                             &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
-                            &mut *moe_acc_ptr, &mut *hidden_ptr)?;
+                            &mut *moe_acc_ptr, &mut *hidden_ptr, Some(&mut shexp))?;
+                        shexp_done = true;
                         }
                         // The routed-expert result is accumulated straight into
                         // `hidden`, so there is no separate buffer to observe — the
@@ -11596,8 +11621,10 @@ impl LlamaGpuModel {
                         // `attn_residual` above, a dead router shows as two
                         // identical lines.
                         if mitm { self.qmitm(&format!("layer{}.moe_residual", il), &*hidden_ptr, n_embd, pos); }
+                        let sc = &mut *sc_ptr;
                         // Shared expert: shexp = down(silu(gate.x) * up.x); scaled by
                         // sigmoid(ffn_gate_inp_shexp.x); hidden += shexp
+                        if !shexp_done {
                         self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf, &mut sc.s_ff_gate,
                             ffn_gate_shexp.rows, ffn_gate_shexp.cols,
                             ffn_gate_shexp.blocks, ffn_gate_shexp.fmt)?;
@@ -11620,6 +11647,7 @@ impl LlamaGpuModel {
                         // model, which is what pinned prefill to decode speed.
                         self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar,
                                                        ffn_down_shexp.rows)?;
+                        }
                         self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
                     }
                 }
@@ -15564,6 +15592,7 @@ impl LlamaGpuModel {
         w: &mut CudaSlice<f32>,
         acc: &mut CudaSlice<f32>,
         hidden: &mut CudaSlice<f32>,
+        overlap: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<()> {
         let hidden_dim = routed.down.rows;   // n_embd
         let inter = routed.gate.rows;        // n_ff_exp
@@ -15598,6 +15627,9 @@ impl LlamaGpuModel {
         };
         let w_host = self.ctx.device_to_host(w)
             .map_err(|e| InfernixError::BackendError(format!("cpu-moe-qwen w d2h: {e}")))?;
+        // GPU work that does not depend on the routed result (the shared
+        // expert): queued now, it runs while the host computes the experts.
+        if let Some(f) = overlap { f()?; }
         let t1 = if prof {
             let t = std::time::Instant::now();
             PROF_MOE_SYNC_NS.fetch_add(t.duration_since(t0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
