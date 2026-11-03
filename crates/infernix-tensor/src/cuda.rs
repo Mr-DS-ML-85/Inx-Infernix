@@ -1141,7 +1141,7 @@ pub fn prefill_kernel_source() -> String {
 /// formats `gemv_mqd_<code>` is instantiated for.
 pub const MQD_CODES: [u32; 10] = [1, 2, 5, 6, 7, 8, 9, 10, 18, 19];
 
-/// Direct-load dp4a GEMV for 1..8 Q8_1 activation columns, any format in
+/// Direct-load dp4a GEMV for 1..16 Q8_1 activation columns, any format in
 /// [`MQD_CODES`]: weights decode straight from global memory into registers
 /// through the GEMM's `mq_unpack32w` (w = sc*q - mn per 16 or 32 values).
 /// The generic `gemv_dq8` stages every row chunk through shared memory and
@@ -1161,15 +1161,15 @@ __device__ __forceinline__ void gemv_mqd_body(
     const unsigned char* r = W + (size_t)row * row_bytes;
     const int nb = cols / 32;
     const bool s16 = mq_split16(FMT);
-    float acc[8];
+    float acc[16];
     #pragma unroll
-    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    for (int c = 0; c < 16; c++) acc[c] = 0.0f;
     for (int g = lane; g < nb; g += 32) {
         unsigned int qw[8]; float sc[2], mn[2];
         mq_unpack32w(FMT, r, g * 32, qw, sc, mn);
         const float m1 = s16 ? mn[1] : mn[0];
         #pragma unroll
-        for (int c = 0; c < 8; c++) {
+        for (int c = 0; c < 16; c++) {
             if (c < ncols) {
                 const unsigned char* xb = xq + (size_t)c * x_stride + (size_t)g * 36;
                 const int* xw = (const int*)xb;
@@ -1190,7 +1190,7 @@ __device__ __forceinline__ void gemv_mqd_body(
         }
     }
     #pragma unroll
-    for (int c = 0; c < 8; c++) {
+    for (int c = 0; c < 16; c++) {
         if (c < ncols) {
             float v = acc[c];
             #pragma unroll
