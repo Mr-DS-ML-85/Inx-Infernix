@@ -3193,13 +3193,16 @@ pub struct LlamaGpuModel {
     /// Set by `prefill_prompt` for every chunk but the last: nothing reads
     /// those logits, so the LM head (the largest tensor) is skipped.
     prefill_skip_head: bool,
-    /// qwen35 multi-sequence decode (`--parallel`): per-column positions of
-    /// the batch the chunk forward is running; column c is slot c.
-    q35_multi: Option<Vec<usize>>,
+    /// Multi-sequence decode (`--parallel`): per-column positions of the batch
+    /// a chunk forward (qwen35 or generic) is running; column c is slot c.
+    batch_multi: Option<Vec<usize>>,
     /// qwen35 recurrent state per batch slot: (conv, ssm) per layer. The
     /// active slot's set is swapped into `conv_state`/`ssm_state` while it
     /// prefills; batched decode steps each column against its own set.
     q35_slot_state: Vec<(Vec<CudaSlice<f32>>, Vec<CudaSlice<f32>>)>,
+    /// Split-K partial sums for `prefill_gemm_q8` (allocated on first use;
+    /// None when it could not be).
+    splitk_part: std::cell::OnceCell<Option<CudaSlice<f32>>>,
     /// Per layer: device arrays of the slots' (conv, ssm) state pointers,
     /// read by the multi-sequence GDN kernels.
     q35_state_ptrs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
@@ -7739,7 +7742,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, q35_multi: None, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8617,7 +8620,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, q35_multi: None, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8959,6 +8962,27 @@ impl LlamaGpuModel {
         r
     }
 
+    /// **Generic multi-sequence decode** (dense / MoE layer stack): the chunk
+    /// forward with per-column positions — every projection and FFN on the
+    /// tensor-core GEMM, one weight pass for all sequences; attention through
+    /// the paged batch kernels; logits for every column. Column c is slot c.
+    /// Used past PREFILL_MAX_N columns (`INX_BATCH_LEGACY=1` disables it).
+    fn forward_multi_generic(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
+        let n = tokens.len();
+        for (c, &p) in positions.iter().enumerate() {
+            if p + 1 > self.max_seq_len {
+                return Err(InfernixError::BackendError(format!(
+                    "context length exceeded: pos={p} >= max_seq_len={}", self.max_seq_len)));
+            }
+            self.paged_slot_ensure(c, p + 1)?;
+        }
+        if positions.len() != n { return Err(InfernixError::BackendError("multi decode: positions".into())); }
+        self.batch_multi = Some(positions.to_vec());
+        let r = self.forward_prefill_chunk(tokens, positions[0]);
+        self.batch_multi = None;
+        r
+    }
+
     /// **qwen35 multi-sequence decode** (`--parallel N`): one token for each
     /// of `tokens.len()` independent sequences, column c in slot c at
     /// `positions[c]`. Every projection and FFN reads its weights once for
@@ -8984,10 +9008,10 @@ impl LlamaGpuModel {
         }
         let mut data = self.qwen35moe.take().ok_or_else(|| InfernixError::BackendError(
             "qwen35 decode batch: data missing".into()))?;
-        self.q35_multi = Some(positions.to_vec());
+        self.batch_multi = Some(positions.to_vec());
         let r = self.qwen35_super_alloc(n, &mut data)
             .and_then(|_| self.qwen35_prefill_chunk_impl(tokens, positions[0], &mut data));
-        self.q35_multi = None;
+        self.batch_multi = None;
         self.qwen35moe = Some(data);
         r
     }
@@ -9957,7 +9981,7 @@ impl LlamaGpuModel {
 
         // Positions for the chunk, staged once. Every position-dependent kernel
         // below reads from device memory, never from a host-computed argument.
-        let multi_pos = self.q35_multi.clone();
+        let multi_pos = self.batch_multi.clone();
         let pos_all: Vec<i32> = match &multi_pos {
             Some(p) => p.iter().map(|&x| x as i32).collect(),
             None => (0..m).map(|i| (pos0 + i) as i32).collect(),
@@ -12969,6 +12993,19 @@ impl LlamaGpuModel {
             .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
         let buf = unsafe { &*self.q8_1_act_buf.get() };
         let cfg = LaunchConfig { grid_dim: (((rows + 7) / 8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // All columns in one weight pass (gemv_dq8n, <= 8 columns).
+        if ncols > 1 && ncols <= 8 {
+            if let Ok(fnn) = module.load_function(&fname.replace("gemv_dq8_", "gemv_dq8n_")) {
+                unsafe {
+                    self.ctx.stream.launch_builder(&fnn)
+                        .arg(&mut *output).arg(buf).arg(weight)
+                        .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(q.row_bytes(cols) as i32))
+                        .arg(&0i32).arg(&(ncols as i32)).arg(&(act_stride_bytes as i32)).arg(&(rows as i32))
+                        .launch(cfg)
+                }.map_err(|e| InfernixError::BackendError(format!("{fname} x{ncols}: {e}")))?;
+                return Ok(true);
+            }
+        }
         for c in 0..ncols {
             let off = c * act_stride_bytes as usize;
             let xq = buf.slice(off..);
@@ -18787,6 +18824,13 @@ impl LlamaGpuModel {
         let n = tokens.len();
         if n == 0 { return Ok(()); }
         if self.qwen35moe.is_some() { return self.forward_qwen35_decode_batch(tokens, positions); }
+        // Up to PREFILL_MAX_N columns the N-column GEMV step below is faster
+        // (one weight pass, all SMs busy); past it, the GEMM multi path.
+        if n > PREFILL_MAX_N && self.active_slot.is_none() && n <= self.max_batch_slots()
+            && self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none() && self.paged_kv.is_some()
+            && std::env::var("INX_BATCH_LEGACY").is_err() {
+            return self.forward_multi_generic(tokens, positions);
+        }
         if self.active_slot.is_some() {
             return Err(InfernixError::BackendError(
                 "forward_decode_batch: clear the active slot first (it needs every slot's table row)".into()));
@@ -19012,6 +19056,7 @@ impl LlamaGpuModel {
             .ok_or_else(|| InfernixError::BackendError(
                 "forward_decode_batch: logits staging buffer missing".into()))?
             as *mut CudaSlice<f32>;
+        if self.batch_head_gemm_ok() { return self.batch_lm_head(n); }
         unsafe {
             let pb = &*pb_ptr;
             for c in 0..n {
@@ -19213,6 +19258,39 @@ impl LlamaGpuModel {
 
     /// Whether `forward_decode_batch` can run on this model: generic layer
     /// stack, f16 paged KV, dense or VRAM-resident MoE FFNs.
+    /// Whether the generic batch's LM head can run as one int8 GEMM over the
+    /// Q5_0 head copy (instead of a vocab x hidden GEMV per column).
+    fn batch_head_gemm_ok(&self) -> bool {
+        self.lm_head_q50.is_some() && Self::prefill_q8_ok(FfnFormat::Q5_0, self.spec.hidden_size)
+            && self.prefill_batch.as_ref().is_some_and(|pb| pb.gemm)
+    }
+
+    /// Final norm + LM head for all `n` columns of the generic batch into
+    /// `logits_buf` rows: one weight pass over the head for every sequence.
+    fn batch_lm_head(&mut self, n: usize) -> Result<()> {
+        let (hidden, vocab) = (self.spec.hidden_size, self.spec.vocab_size);
+        let pb = self.prefill_batch.as_mut().ok_or_else(|| InfernixError::BackendError(
+            "batch LM head: prefill batch missing".into()))? as *mut PrefillBatch;
+        unsafe {
+            let np = &mut (*pb).norm as *mut CudaSlice<f32>;
+            self.gpu_rms_norm_rows_v(&(*pb).hidden.slice(0..n * hidden), &self.norm,
+                &mut (*np).slice_mut(0..n * hidden), n, hidden)?;
+            self.prefill_quantize(&*(np as *const CudaSlice<f32>), &mut (*pb).xq, n, hidden)?;
+            let head = self.lm_head_q50.as_ref().ok_or_else(|| InfernixError::BackendError(
+                "batch LM head: Q5_0 head missing".into()))?;
+            let lp = &mut self.logits_buf as *mut CudaSlice<f32>;
+            self.prefill_gemm_q8(head, vocab, hidden, FfnFormat::Q5_0, &(*pb).xq,
+                                 &mut *lp, n, vocab, false, "lm_head_batch")
+        }
+    }
+
+    /// Get the generic batch scratch ready before `max_batch_slots` is asked
+    /// (it is otherwise built lazily by the first prefill).
+    pub fn prepare_batching(&mut self) -> Result<()> {
+        if self.qwen35moe.is_none() && self.paged_kv.is_some() { self.ensure_prefill_batch()?; }
+        Ok(())
+    }
+
     /// Most sequences one batched decode step can carry on this model.
     pub fn max_batch_slots(&self) -> usize {
         match self.qwen35moe.as_ref() {
@@ -19223,7 +19301,13 @@ impl LlamaGpuModel {
                 let w = d.scratch.as_ref().and_then(|sc| sc.batch.as_ref()).map_or(PREFILL_MAX_N, |b| b.max_n);
                 w.min(MAX_BATCH_SLOTS)
             }
-            _ => PREFILL_MAX_N,
+            Some(_) => PREFILL_MAX_N,
+            // Generic stack: the chunk forward's GEMM path in multi-sequence
+            // mode (`forward_multi_generic`) when the batch is GEMM-built and
+            // the head is GEMM-able.
+            None if self.batch_head_gemm_ok() && self.cpu_front.is_none() =>
+                self.prefill_batch.as_ref().map_or(PREFILL_MAX_N, |pb| pb.max_n).min(MAX_BATCH_SLOTS),
+            None => PREFILL_MAX_N,
         }
     }
 
@@ -21708,6 +21792,14 @@ impl LlamaGpuModel {
 
     /// The int8 tensor-core GEMM handles this weight (needs a whole number of
     /// 128-wide K tiles).
+    /// Streaming multiprocessors on this device (cached).
+    fn sm_count(&self) -> usize {
+        static SMS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *SMS.get_or_init(|| self.ctx.ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map(|n| n.max(1) as usize).unwrap_or(16))
+    }
+
     /// D4 activations (one scale per 128) for this GEMM. Also in multi-
     /// sequence decode steps: the Q4_K/Q6_K fast unpack paths need D4, and
     /// without them a 16-wide step ran 1.4x slower. Precision is llama.cpp
@@ -21726,6 +21818,16 @@ impl LlamaGpuModel {
     /// legacy and K-quant ggml block format plus IQ4_NL / IQ4_XS
     /// (opt-in, `INX_Q8_ALLFMT=1`; otherwise those run on the f16 GEMM). The grouped MoE kernel keeps
     /// `prefill_q8_ok`'s set.
+    /// The formats beyond `prefill_q8_ok` that the dense int8 GEMM unpacks.
+    fn prefill_q8_ext_ok(fmt: FfnFormat, cols: usize) -> bool {
+        use infernix_tensor::ggml_quant::QFmt;
+        match fmt {
+            FfnFormat::Gq(QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_1 | QFmt::IQ4_NL) => cols % 128 == 0,
+            FfnFormat::Gq(QFmt::Q2_K | QFmt::Q3_K | QFmt::Q5_K | QFmt::IQ4_XS) => cols % 256 == 0,
+            _ => false,
+        }
+    }
+
     fn prefill_q8_dense_ok(fmt: FfnFormat, cols: usize) -> bool {
         use infernix_tensor::ggml_quant::QFmt;
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -21798,14 +21900,41 @@ impl LlamaGpuModel {
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 (2 * MQ_STAGE_BYTES) as i32);
         });
+        // Split-K when the row x token tiles cannot fill the SMs (decode
+        // batches, narrow models): blocks also split K, write partial sums,
+        // and a reduce adds them in a fixed order.
+        let tiles = rows.div_ceil(MQ_BM as usize) * n.div_ceil(MQ_BN as usize);
+        let ksteps = cols / 128;
+        let sms = self.sm_count();
+        // Capacity: up to 16 slices of 2*SMs full tiles.
+        let cap = 16 * 2 * sms * (MQ_BM * MQ_BN) as usize;
+        let mut ks = if tiles < 2 * sms && ksteps >= 2 && std::env::var_os("INX_NO_GEMM_SPLITK").is_none() {
+            (2 * sms).div_ceil(tiles).min(ksteps).min(16)
+        } else { 1 };
+        let kchunk = ksteps.div_ceil(ks) * 128;
+        ks = cols.div_ceil(kchunk);
+        let part = if ks > 1 && ks * rows * n <= cap {
+            self.splitk_part.get_or_init(|| self.ctx.alloc_f32(cap).ok()).as_ref()
+        } else { None };
+        let (ks, kchunk) = if part.is_some() { (ks, kchunk) } else { (1, cols) };
+        let part_ptr: u64 = part.map_or(0, |p| { use cudarc::driver::DevicePtr; p.device_ptr(&self.ctx.stream).0 as u64 });
         unsafe {
             self.ctx.stream.launch_builder(&func)
-                .arg(y).arg(xq).arg(w)
+                .arg(&mut *y).arg(xq).arg(w)
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
-                .arg(&(accumulate as i32)).arg(&(self.use_d4(cols) as i32))
-                .launch(LaunchConfig { grid_dim: (rows.div_ceil(MQ_BM as usize) as u32, n.div_ceil(MQ_BN as usize) as u32, 1),
+                .arg(&(accumulate as i32)).arg(&(self.use_d4(cols) as i32)).arg(&(kchunk as i32)).arg(&part_ptr)
+                .launch(LaunchConfig { grid_dim: (rows.div_ceil(MQ_BM as usize) as u32, n.div_ceil(MQ_BN as usize) as u32, ks as u32),
                                        block_dim: (MQ_NT, 1, 1), shared_mem_bytes: 2 * MQ_STAGE_BYTES })
+        }.map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))?;
+        if ks <= 1 { return Ok(()); }
+        let fr = module.load_function("mq_splitk_reduce")
+            .map_err(|e| InfernixError::BackendError(format!("mq_splitk_reduce: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&fr)
+                .arg(y).arg(part.unwrap())
+                .arg(&(rows as i32)).arg(&(n as i32)).arg(&(y_stride as i32)).arg(&(ks as i32)).arg(&(accumulate as i32))
+                .launch(LaunchConfig { grid_dim: ((rows * n).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
     }
 
@@ -21816,7 +21945,12 @@ impl LlamaGpuModel {
                     x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, xq_ready: &mut bool,
                     y: &mut CudaSlice<f32>, n: usize, y_stride: usize, accumulate: bool,
                     what: &str) -> Result<()> {
-        if Self::prefill_q8_dense_ok(fmt, cols) {
+        // Multi-sequence decode steps take every int8-capable format: with
+        // split-K the int8 GEMM beat the f16 dequant GEMM there (Qwen2.5-0.5B
+        // IQ4_NL, 8 sequences: 8.2 vs 11.4 ms per step), while for prefill the
+        // f16 GEMM stays ahead on those formats (13.5K vs 12.5K tok/s).
+        if Self::prefill_q8_dense_ok(fmt, cols)
+            || (self.batch_multi.is_some() && Self::prefill_q8_ext_ok(fmt, cols)) {
             if !*xq_ready {
                 self.prefill_quantize(x, xq, n, cols)?;
                 *xq_ready = true;
@@ -21848,6 +21982,33 @@ impl LlamaGpuModel {
     /// regardless of `n`. Stores precede the attention launch and column `c`
     /// reads only `0..=pos[c]`, so causality matches the per-token order.
     #[allow(clippy::too_many_arguments)]
+    /// RoPE on Q and K of all `n` columns at their own `pb.pos` positions,
+    /// one launch each (the prefill chain's kernel, without the K store).
+    fn prefill_rope_cols(&self, pb: &mut PrefillBatch, n: usize) -> Result<()> {
+        let module = self.ctx.get_module("prefill")
+            .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
+        let f = module.load_function("prefill_rope_n_f32")
+            .map_err(|e| InfernixError::BackendError(format!("prefill_rope_n_f32: {e}")))?;
+        let (ff, has_ff) = match self.rope_freq_factors.as_ref() {
+            Some(f) => (f, 1i32),
+            None => (&self.scratch, 0i32),
+        };
+        let (hd, freq_base) = (self.spec.head_dim, self.spec.rope_theta);
+        let pbp = pb as *mut PrefillBatch;
+        for (heads, stride, is_q) in [(self.spec.num_heads, self.spec.num_heads * hd, true),
+                                      (self.spec.num_kv_heads, self.kv_dim, false)] {
+            unsafe {
+                let buf = if is_q { &mut (*pbp).q } else { &mut (*pbp).k };
+                self.ctx.stream.launch_builder(&f)
+                    .arg(buf).arg(&(*pbp).pos).arg(ff).arg(&has_ff)
+                    .arg(&(heads as i32)).arg(&(hd as i32)).arg(&freq_base).arg(&(stride as i32))
+                    .launch(LaunchConfig { grid_dim: ((heads * hd / 2).div_ceil(256) as u32, n as u32, 1),
+                                           block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| InfernixError::BackendError(format!("rope cols: {e}")))?;
+        }
+        Ok(())
+    }
+
     fn prefill_attn_chain_f16(&self, pb: &mut PrefillBatch, layer_idx: usize, n: usize,
                               k_cache: &mut CudaSlice<half::f16>,
                               v_cache: &mut CudaSlice<half::f16>) -> Result<()> {
@@ -22077,7 +22238,8 @@ impl LlamaGpuModel {
         // positions must have blocks before any layer writes (the qwen35
         // chunker does the same). Without this every position of the chunk
         // mapped through unallocated (zero) entries onto block 0.
-        if self.paged_kv.is_some() {
+        // (A multi-sequence decode step has its slots' blocks ensured by its caller.)
+        if self.paged_kv.is_some() && self.batch_multi.is_none() {
             if pos0 == 0 { self.paged_reset(); }
             self.paged_ensure_capacity(pos0 + n)?;
         }
@@ -22112,8 +22274,9 @@ impl LlamaGpuModel {
         // PREFILL_MAX_N-wide copy so the htod length matches the allocation;
         // columns >= n are never read.
         let max_n = self.prefill_batch.as_ref().unwrap().max_n;
+        let multi = self.batch_multi.clone();
         let mut pos_host = vec![0i32; max_n];
-        for i in 0..n { pos_host[i] = (pos0 + i) as i32; }
+        for i in 0..n { pos_host[i] = multi.as_ref().map_or(pos0 + i, |p| p[i]) as i32; }
 
         // Same raw-pointer aliasing discipline the per-token `forward` uses:
         // `self.layers.iter()` holds a shared borrow of `self` for the whole
@@ -22154,7 +22317,8 @@ impl LlamaGpuModel {
             // ~1000 launches the layer stack issues.
             if let Some(f) = (*front_ptr).as_deref() { f.prepare(tokens, pos0); }
             for (c, &tok) in tokens.iter().enumerate() {
-                embed_tok(ctx, &*embed_tbl_ptr, (*front_ptr).as_deref(), tok, pos0 + c, &mut *embed_buf_ptr, hidden_dim)?;
+                let pc = multi.as_ref().map_or(pos0 + c, |p| p[c]);
+                embed_tok(ctx, &*embed_tbl_ptr, (*front_ptr).as_deref(), tok, pc, &mut *embed_buf_ptr, hidden_dim)?;
                 let mut dst = pb.hidden.slice_mut(c * hidden_dim..(c + 1) * hidden_dim);
                 ctx.stream.memcpy_dtod(&*(embed_buf_ptr as *const CudaSlice<f32>), &mut dst)
                     .map_err(|e| InfernixError::BackendError(format!("prefill embed dtod: {e}")))?;
@@ -22285,7 +22449,16 @@ impl LlamaGpuModel {
                 let v_cache = &mut *v_cache_ptr;
                 let k_cache_f16 = &mut *k_cache_f16_ptr;
                 let v_cache_f16 = &mut *v_cache_f16_ptr;
-                if gemm && kv_f16 {
+                if multi.is_some() {
+                    // Multi-sequence decode: each column is its own sequence at
+                    // its own position. RoPE per column, then the paged batch
+                    // store and decode attention (block-table row = column).
+                    self.prefill_rope_cols(pb, n)?;
+                    self.gpu_store_cache_paged_batch_f16(&mut k_cache_f16[layer_idx], &pb.k, kv_dim, &pb.pos, n)?;
+                    self.gpu_store_cache_paged_batch_f16(&mut v_cache_f16[layer_idx], &pb.v, kv_dim, &pb.pos, n)?;
+                    self.gpu_attn_decode_paged_batch_f16(&pb.q, &k_cache_f16[layer_idx], &v_cache_f16[layer_idx],
+                                                         &mut pb.attn, &pb.pos, n)?;
+                } else if gemm && kv_f16 {
                     self.prefill_attn_chain_f16(pb, layer_idx, n,
                         &mut k_cache_f16[layer_idx], &mut v_cache_f16[layer_idx])?;
                 } else {
@@ -22452,6 +22625,8 @@ impl LlamaGpuModel {
         }
 
         if let (Some(r), Some(c)) = (moe_ring.take(), self.gpu_expert_cache.as_mut()) { c.ring_end(r); }
+
+        if multi.is_some() { return self.batch_lm_head(n); }
 
         // Final norm + LM head for the LAST column only. Prefill discards
         // interior logits, so running the vocab-sized GEMV n times would be pure

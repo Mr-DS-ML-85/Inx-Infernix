@@ -89,6 +89,7 @@ impl Backend for TurboBackend {
 
         // `--parallel N`: reserve N KV slots and serve concurrent requests
         // through batched decode steps.
+        let _ = model.prepare_batching();
         let parallel = std::env::var("INFERNIX_PARALLEL").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)
             .min(model.max_batch_slots());

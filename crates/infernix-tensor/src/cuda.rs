@@ -1160,7 +1160,13 @@ pub fn gemv_dq_source() -> String {
          {{ const int e = ids[k_idx]; if (e < 0) return; \
             gemv_dq8_body<{c}>(y, xq, W + (size_t)e * stride, rows, cols, row_bytes, accumulate); }}\n",
         c = f.code())).collect();
-    let wrappers: String = wrappers8 + &wrappers8_id + &crate::ggml_quant::ALL.iter().map(|f| format!(
+    let wrappers8n: String = crate::ggml_quant::ALL.iter().filter(|f| **f != crate::ggml_quant::QFmt::F32).map(|f| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq8n_f32_{c}(\
+         float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
+         int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride) \
+         {{ gemv_dq8n_body<{c}>(y, xq, W, rows, cols, row_bytes, accumulate, ncols, x_stride, y_stride); }}\n",
+        c = f.code())).collect();
+    let wrappers: String = wrappers8 + &wrappers8n + &wrappers8_id + &crate::ggml_quant::ALL.iter().map(|f| format!(
         "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq_f32_{c}(\
          float* __restrict__ y, const float* __restrict__ x, const unsigned char* __restrict__ W, \
          int rows, int cols, int row_bytes, int ncols, int x_stride, int y_stride, int accumulate) \
@@ -1336,6 +1342,69 @@ __device__ __forceinline__ void gemv_dq8_body(
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffff, acc, o);
     if (lane == 0) y[row] = accumulate ? y[row] + acc : acc;
+}
+
+// Multi-column dp4a variant: each decoded weight group is applied to `ncols`
+// (<= 8) activation columns (column c at xq + c*x_stride, output row c at
+// y + c*y_stride), so the weights stream once for all of them instead of
+// once per column (MMVQ-style; batched decode and N-column prefill).
+template <int FMT>
+__device__ __forceinline__ void gemv_dq8n_body(
+    float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W,
+    int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride
+) {
+    __shared__ __align__(16) unsigned char wbuf[8][GQ_CHUNK_BYTES];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const int bw = gq_bw(FMT), bb = gq_bb(FMT);
+    const unsigned char* r = W + (size_t)row * row_bytes;
+    unsigned char* buf = wbuf[warp];
+    float acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    for (int c0 = 0; c0 < cols; c0 += GQ_CHUNK) {
+        const int nw = min(GQ_CHUNK, cols - c0);
+        const int nbytes = nw / bw * bb;
+        const unsigned char* src = r + (size_t)(c0 / bw) * bb;
+        if ((((size_t)src) & 3) == 0 && (nbytes & 3) == 0) {
+            for (int i = lane; i < nbytes / 4; i += 32) ((int*)buf)[i] = __ldg((const int*)src + i);
+        } else {
+            for (int i = lane; i < nbytes; i += 32) buf[i] = __ldg(src + i);
+        }
+        __syncwarp();
+        if (lane * 32 < nw) {
+            int q4[8]; float d[2], m[2];
+            gq_deq32_i8(FMT, buf, lane * 32, q4, d, m);
+            const int g = (c0 >> 5) + lane;
+            #pragma unroll
+            for (int c = 0; c < 8; c++) {
+                if (c < ncols) {
+                    const unsigned char* xb = xq + (size_t)c * x_stride + (size_t)g * 36;
+                    const int* xw = (const int*)xb;
+                    int s0 = 0, s1 = 0, x0 = 0, x1 = 0;
+                    #pragma unroll
+                    for (int w = 0; w < 4; w++) { const int v = __ldg(xw + w); s0 = __dp4a(q4[w], v, s0); x0 = __dp4a(v, 0x01010101, x0); }
+                    #pragma unroll
+                    for (int w = 4; w < 8; w++) { const int v = __ldg(xw + w); s1 = __dp4a(q4[w], v, s1); x1 = __dp4a(v, 0x01010101, x1); }
+                    acc[c] += gq_h(xb + 32) * (d[0] * (float)s0 + d[1] * (float)s1 + m[0] * (float)x0 + m[1] * (float)x1);
+                }
+            }
+        }
+        __syncwarp();
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        if (c < ncols) {
+            float v = acc[c];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+            if (lane == 0) {
+                float* dst = y + (size_t)c * y_stride + row;
+                *dst = accumulate ? *dst + v : v;
+            }
+        }
+    }
 }
 @WRAPPERS@
 "#;
@@ -1890,8 +1959,14 @@ extern "C" __global__ void __launch_bounds__(MQ_NT) prefill_gemm_q8mma(
     float* __restrict__ Y, const unsigned char* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate,
-    int d4
+    int d4, int kchunk, float* __restrict__ part
 ) {
+    // Split-K (gridDim.z > 1): this block covers k in [kbeg, kend) and writes
+    // its partial sums to part[z][tok][row]; mq_splitk_reduce adds the slices
+    // in a fixed order (deterministic, unlike atomics). Fills the GPU when the
+    // row x token tiles cannot.
+    const int kbeg = blockIdx.z * kchunk, kend = min(cols, kbeg + kchunk);
+    if (kbeg >= kend) return;
     // Two MqStage buffers in dynamic shared memory (2 x 39424 bytes): the
     // next k-step is unpacked into one while the MMAs read the other, with a
     // single barrier per k-step.
@@ -1978,8 +2053,8 @@ extern "C" __global__ void __launch_bounds__(MQ_NT) prefill_gemm_q8mma(
         if (fmt == 3) load_w4(kb);
         else if (q6d4) load_w6(kb);
     };
-    load_x(0);
-    load_w(0);
+    load_x(kbeg);
+    load_w(kbeg);
 
     auto store_stage = [&](MqStage& S, int k0) {
         // Activations: 64 tokens x MQ_SB Q8_1 blocks, from the registers.
@@ -2280,14 +2355,14 @@ extern "C" __global__ void __launch_bounds__(MQ_NT) prefill_gemm_q8mma(
             }
         }
     };
-    store_stage(st[0], 0);
-    if (MQ_BK < cols) { load_x(MQ_BK); load_w(MQ_BK); }
+    store_stage(st[0], kbeg);
+    if (kbeg + MQ_BK < kend) { load_x(kbeg + MQ_BK); load_w(kbeg + MQ_BK); }
     __syncthreads();
     int stg = 0;
-    for (int k0 = 0; k0 < cols; k0 += MQ_BK, stg ^= 1) {
-        if (k0 + MQ_BK < cols) {
+    for (int k0 = kbeg; k0 < kend; k0 += MQ_BK, stg ^= 1) {
+        if (k0 + MQ_BK < kend) {
             store_stage(st[stg ^ 1], k0 + MQ_BK);
-            if (k0 + 2 * MQ_BK < cols) { load_x(k0 + 2 * MQ_BK); load_w(k0 + 2 * MQ_BK); }
+            if (k0 + 2 * MQ_BK < kend) { load_x(k0 + 2 * MQ_BK); load_w(k0 + 2 * MQ_BK); }
         }
         compute_stage(st[stg]);
         __syncthreads();
@@ -2303,9 +2378,25 @@ extern "C" __global__ void __launch_bounds__(MQ_NT) prefill_gemm_q8mma(
                 int tok = n_blk + wn + ni * 8 + 2 * t + (r & 1);
                 if (row < rows && tok < n) {
                     float* o = Y + (size_t)tok * y_stride + row;
-                    *o = accumulate ? (*o + acc[mi][ni][r]) : acc[mi][ni][r];
+                    if (gridDim.z > 1) part[((size_t)blockIdx.z * n + tok) * rows + row] = acc[mi][ni][r];
+                    else *o = accumulate ? (*o + acc[mi][ni][r]) : acc[mi][ni][r];
                 }
             }
+}
+
+// Split-K reduction for prefill_gemm_q8mma: Y[tok][row] (+)= sum over the
+// ks slices of part[z][tok][row], always in slice order.
+extern "C" __global__ void mq_splitk_reduce(
+    float* __restrict__ Y, const float* __restrict__ part,
+    int rows, int n, int y_stride, int ks, int accumulate
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n) return;
+    const int tok = i / rows, row = i % rows;
+    float s = 0.0f;
+    for (int z = 0; z < ks; z++) s += part[(size_t)z * rows * n + i];
+    float* o = Y + (size_t)tok * y_stride + row;
+    *o = accumulate ? (*o + s) : s;
 }
 
 extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
