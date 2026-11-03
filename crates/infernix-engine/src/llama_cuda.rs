@@ -13118,7 +13118,7 @@ impl LlamaGpuModel {
                 return Ok(true);
             }
         }
-        // Direct-load kernel, one weight pass per 8 columns (INX_MQD_MAXN:
+        // Direct-load kernel, one weight pass per 16 columns (INX_MQD_MAXN:
         // widest batch it takes; above that gemv_dq8n's single pass).
         static MQD_MAXN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         // Measured (Qwen2.5-0.5B Q3_K down, RTX 4060): ahead through 8 columns
@@ -13129,7 +13129,7 @@ impl LlamaGpuModel {
             let f = self.mqd_func(q, cols).unwrap();
             let mut c0 = 0;
             while c0 < ncols {
-                let n = (ncols - c0).min(8);
+                let n = (ncols - c0).min(16);
                 let xb = buf.slice(c0 * act_stride_bytes as usize..);
                 let mut ov = out_view.slice_mut(c0 * rows..);
                 unsafe {
