@@ -17041,9 +17041,36 @@ impl LlamaGpuModel {
                 .launch(LaunchConfig { grid_dim: (((n + qt - 1) / qt) as u32, nh as u32, 1),
                                        block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }.map_err(be("attention"))?;
+        // OpusEdge heavy hitters: score this chunk's keys with its last
+        // queries (b.proj is free until the output projection).
+        unsafe {
+            let bp = b as *mut Qwen35Batch;
+            self.oe_prefill_obs(&(*bp).aq, hd_h, k_cache, v_cache, &(*bp).pos, n, &mut (*bp).proj)?;
+        }
         unsafe {
             let zp = &mut b.zbuf as *mut CudaSlice<f32>;
             self.gpu_fused_sigmoid_mul(&mut *zp, &*(zp as *const CudaSlice<f32>), &b.agate, n * hd_h)?;
+        }
+        Ok(())
+    }
+
+    /// OpusEdge heavy policy during prefill: run the chunk's last
+    /// `INX_OE_OBS` query columns through the mass-recording decode attention
+    /// (each at its own position), so evictions inside a long prompt rank
+    /// keys by attention mass rather than seeing zero mass everywhere (which
+    /// made the heavy policy keep-the-newest). No-op unless the heavy mass
+    /// accumulator is live. `scratch` takes one column of output.
+    #[allow(clippy::too_many_arguments)]
+    fn oe_prefill_obs(&self, q: &CudaSlice<f32>, q_stride: usize,
+                      k: &CudaSlice<half::f16>, v: &CudaSlice<half::f16>,
+                      pos: &CudaSlice<i32>, n: usize, scratch: &mut CudaSlice<f32>) -> Result<()> {
+        if n < 2 || self.oe_attn_args().1 == 0 || scratch.len() < q_stride { return Ok(()); }
+        let w = crate::cpu_oe::obs_window().min(n);
+        for c in n - w..n {
+            let qv = q.slice(c * q_stride..(c + 1) * q_stride);
+            let mut ov = scratch.slice_mut(0..q_stride);
+            let pv = pos.slice(c..c + 1);
+            self.gpu_attn_decode_graph_f16_v(&qv, k, v, &mut ov, &pv)?;
         }
         Ok(())
     }
@@ -22587,6 +22614,10 @@ impl LlamaGpuModel {
                 } else if gemm && kv_f16 {
                     self.prefill_attn_chain_f16(pb, layer_idx, n,
                         &mut k_cache_f16[layer_idx], &mut v_cache_f16[layer_idx])?;
+                    // OpusEdge heavy hitters (pb.o is free until o_proj).
+                    let pbp = pb as *mut PrefillBatch;
+                    self.oe_prefill_obs(&(*pbp).q, q_rows, &k_cache_f16[layer_idx], &v_cache_f16[layer_idx],
+                                        &(*pbp).pos, n, &mut (*pbp).o)?;
                 } else {
                 for c in 0..n {
                     let pos_v = pb.pos.slice(c..c + 1);
