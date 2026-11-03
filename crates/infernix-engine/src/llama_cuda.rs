@@ -21463,9 +21463,19 @@ impl LlamaGpuModel {
             .ok_or_else(|| InfernixError::BackendError("prefill module not loaded".into()))?;
         let func = module.load_function("prefill_gemm_q8mma")
             .map_err(|e| InfernixError::BackendError(format!("prefill_gemm_q8mma: {e}")))?;
-        // Two pipeline stages of `MqStage` (static_assert'ed in the kernel):
-        // over the 48 KB default, so the function opts in to the larger limit.
-        const MQ_STAGE_BYTES: u32 = 40704;
+        // Two pipeline stages of `MqStage` (sizes static_assert'ed in the
+        // kernel): over the 48 KB default, so the function opts in to the
+        // larger limit. MQ_BN must match the kernel's token tile.
+        const MQ_BM: u32 = 128;
+        const MQ_BN: u32 = 64;
+        const MQ_WNT: u32 = 32;
+        const MQ_NT: u32 = (MQ_BM / 32) * (MQ_BN / MQ_WNT) * 32;
+        const MQ_STAGE_BYTES: u32 = {
+            let (sb, ld) = (4u32, 144u32);
+            let g = MQ_BM * sb * 12 + MQ_BN * sb * 4;
+            let d = MQ_BM * sb * 9 + MQ_BN * sb * 2;
+            MQ_BM * ld + MQ_BN * ld + MQ_BN * sb * 4 + MQ_BM * 8 + if g > d { g } else { d }
+        };
         static OPTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         OPTED.get_or_init(|| {
             let _ = func.set_attribute(
@@ -21478,8 +21488,8 @@ impl LlamaGpuModel {
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
                 .arg(&(accumulate as i32)).arg(&(prefill_d4(cols) as i32))
-                .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, n.div_ceil(128) as u32, 1),
-                                       block_dim: (256, 1, 1), shared_mem_bytes: 2 * MQ_STAGE_BYTES })
+                .launch(LaunchConfig { grid_dim: (rows.div_ceil(MQ_BM as usize) as u32, n.div_ceil(MQ_BN as usize) as u32, 1),
+                                       block_dim: (MQ_NT, 1, 1), shared_mem_bytes: 2 * MQ_STAGE_BYTES })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
     }
 
