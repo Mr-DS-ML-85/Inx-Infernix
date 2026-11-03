@@ -1599,12 +1599,18 @@ __device__ __forceinline__ void mq_mma(int* c, const unsigned int* a, const unsi
 extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
     float* __restrict__ Y, const unsigned char* __restrict__ Xq,
     const unsigned char* __restrict__ W,
-    int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate
+    int rows, int cols, int n, int row_bytes, int fmt, int y_stride, int accumulate,
+    int d4
 ) {
     __shared__ __align__(16) signed char Wq[64 * MQ_LD];
     __shared__ __align__(16) signed char Xs[64 * MQ_LD];
     __shared__ float Ws[64][MQ_SB][2], Wm[64][MQ_SB];
     __shared__ float Xd[64][MQ_SB], Xsum[64][MQ_SB];
+    // D4 Q4_K path: integer 6-bit scales/mins, per-row d/dmin of the k-step,
+    // and each 32-block's integer activation sum.
+    __shared__ int Wsi[64][MQ_SB], Wmi[64][MQ_SB], Xsi[64][MQ_SB];
+    __shared__ float Wdd[64], Wdm[64];
+    const bool q4d4 = (fmt == 3) && d4;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -1629,14 +1635,16 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
             if (tok < n) {
                 const unsigned char* blk = Xq + (size_t)tok * xrow_bytes + (size_t)(k0 / 32 + sb) * 36;
                 const unsigned int* src = (const unsigned int*)blk;
+                int isum = 0;
                 #pragma unroll
-                for (int j = 0; j < 8; j++) dst[j] = src[j];
+                for (int j = 0; j < 8; j++) { dst[j] = src[j]; isum = __dp4a((int)src[j], 0x01010101, isum); }
                 Xd[r][sb] = pg_ld_h(blk + 32);
                 Xsum[r][sb] = pg_ld_h(blk + 34);
+                Xsi[r][sb] = isum;
             } else {
                 #pragma unroll
                 for (int j = 0; j < 8; j++) dst[j] = 0u;
-                Xd[r][sb] = 0.0f; Xsum[r][sb] = 0.0f;
+                Xd[r][sb] = 0.0f; Xsum[r][sb] = 0.0f; Xsi[r][sb] = 0;
             }
         }
         // Weights: 64 rows x MQ_SB sub-blocks, unpacked to int8 + scales.
@@ -1674,12 +1682,16 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
                     Ws[r][2 * pr + h][0] = d * (float)s;
                     Ws[r][2 * pr + h][1] = d * (float)s;
                     Wm[r][2 * pr + h] = dmin * (float)m;
+                    Wsi[r][2 * pr + h] = s; Wmi[r][2 * pr + h] = m;
                 }
+                if (pr == 0) { Wdd[r] = d; Wdm[r] = dmin; }
             } else {
                 #pragma unroll
                 for (int j = 0; j < 8; j++) { dlo[j] = 0u; dhi[j] = 0u; }
                 Ws[r][2 * pr][0] = Ws[r][2 * pr][1] = Ws[r][2 * pr + 1][0] = Ws[r][2 * pr + 1][1] = 0.0f;
                 Wm[r][2 * pr] = Wm[r][2 * pr + 1] = 0.0f;
+                Wsi[r][2 * pr] = Wsi[r][2 * pr + 1] = 0; Wmi[r][2 * pr] = Wmi[r][2 * pr + 1] = 0;
+                if (pr == 0) { Wdd[r] = 0.0f; Wdm[r] = 0.0f; }
             }
           }
         } else
@@ -1704,6 +1716,74 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma(
         }
         __syncthreads();
 
+        if (q4d4) {
+            // One activation scale per k-step (128 values): the four sub-block
+            // dots times their 6-bit scales, and the integer mins times the
+            // integer activation sums, accumulate in int32; one float epilogue
+            // per k-step instead of one per sub-block.
+            int ci[2][4][4], cm[2][4][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) { ci[mi][ni][r] = 0; cm[mi][ni][r] = 0; }
+            #pragma unroll
+            for (int sb = 0; sb < MQ_SB; sb++) {
+                const int kk = sb * 32;
+                unsigned int a[2][4], b[4][2];
+                int wsi[2][2], wmi[2][2], xsi[4][2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++)
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        int row = wm + mi * 16 + g + hh * 8;
+                        wsi[mi][hh] = Wsi[row][sb]; wmi[mi][hh] = Wmi[row][sb];
+                    }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    #pragma unroll
+                    for (int e = 0; e < 2; e++) xsi[ni][e] = Xsi[wn + ni * 8 + 2 * t + e][sb];
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++) {
+                    int r0 = wm + mi * 16 + g;
+                    a[mi][0] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 4 * t];
+                    a[mi][1] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 4 * t];
+                    a[mi][2] = *(const unsigned int*)&Wq[r0 * MQ_LD + kk + 16 + 4 * t];
+                    a[mi][3] = *(const unsigned int*)&Wq[(r0 + 8) * MQ_LD + kk + 16 + 4 * t];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) {
+                    int c0 = wn + ni * 8 + g;
+                    b[ni][0] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 4 * t];
+                    b[ni][1] = *(const unsigned int*)&Xs[c0 * MQ_LD + kk + 16 + 4 * t];
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; mi++)
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ni++) {
+                        int c[4] = {0, 0, 0, 0};
+                        mq_mma(c, a[mi], b[ni]);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            int hh = r >> 1, e = r & 1;
+                            ci[mi][ni][r] += wsi[mi][hh] * c[r];
+                            cm[mi][ni][r] += wmi[mi][hh] * xsi[ni][e];
+                        }
+                    }
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        int row = wm + mi * 16 + g + (r >> 1) * 8;
+                        int tok = wn + ni * 8 + 2 * t + (r & 1);
+                        float dx = Xd[tok][0];
+                        acc[mi][ni][r] += dx * (Wdd[row] * (float)ci[mi][ni][r] - Wdm[row] * (float)cm[mi][ni][r]);
+                    }
+        } else
         #pragma unroll
         for (int sb = 0; sb < MQ_SB; sb++) {
             const int kk = sb * 32;
@@ -8290,6 +8370,41 @@ extern "C" __global__ void quantize_q8_1_f32_blocks(
 
     // Lane 0 stores the (d, sum) half2 at the end of the block.
     if (iqs == 0) {
+        ds[0] = f32_to_f16_rn(d);
+        ds[1] = f32_to_f16_rn(sum);
+    }
+}
+
+// Prefill Q8_1 with ONE scale per 128 values (llama.cpp MMQ "D4" layout):
+// same 36-byte blocks as quantize_q8_1_f32_blocks (d at 32, float sum at 34),
+// but the four blocks of each 128-group share d = amax(128) / 127, so a GEMM
+// can accumulate the group's four sub-block dots in int32 and apply the
+// activation scale once. block_dim = 128, grid = total / 128.
+extern "C" __global__ void quantize_q8_1_d4_blocks(
+    const float* __restrict__ x, char* __restrict__ vy, int total
+) {
+    __shared__ float wmax[4];
+    const int g = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int idx = g * 128 + tid;
+    const float xi = idx < total ? x[idx] : 0.0f;
+    float amax = fabsf(xi), sum = xi;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        sum += __shfl_xor_sync(0xffffffff, sum, o);
+    }
+    if (lane == 0) wmax[warp] = amax;
+    __syncthreads();
+    amax = fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+    if (idx >= total) return;
+    const float d = amax / 127.0f;
+    const float id = (amax == 0.0f) ? 0.0f : (1.0f / d);
+    int q = __float2int_rn(xi * id);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    char* y = vy + (size_t)(g * 4 + warp) * 36;
+    ((signed char*)y)[lane] = (signed char)q;
+    if (lane == 0) {
+        unsigned short* ds = (unsigned short*)(y + 32);
         ds[0] = f32_to_f16_rn(d);
         ds[1] = f32_to_f16_rn(sum);
     }

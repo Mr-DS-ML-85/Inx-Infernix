@@ -1066,6 +1066,14 @@ pub const PREFILL_SUPER_M_GPU: usize = 2048;
 /// Routed-MoE prefill chunk on the GPU expert tier: `--prefill-chunk`
 /// (multiple of 256, 256..=16384), else `PREFILL_SUPER_M_GPU`.
 #[cfg(feature = "cuda")]
+/// Prefill activations quantized with one scale per 128 values (llama.cpp
+/// MMQ D4) when the width allows; the Q4_K GEMM then sums four sub-block
+/// dots in int32 per k-step. `INX_PREFILL_D4=0` keeps per-32 scales.
+pub fn prefill_d4(cols: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cols % 128 == 0 && *ON.get_or_init(|| std::env::var("INX_PREFILL_D4").map(|v| v != "0").unwrap_or(true))
+}
+
 /// `-ub` / `--ubatch-size` (`INX_UBATCH`): most prompt tokens per forward
 /// call (llama.cpp's physical batch). Unset = no extra cap.
 pub fn ubatch_cap() -> usize {
@@ -21333,9 +21341,20 @@ impl LlamaGpuModel {
     fn prefill_quantize(&self, x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, n: usize, dim: usize) -> Result<()> {
         let module = self.ctx.get_module("quantize_q8_1")
             .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
+        let total = n * dim;
+        if prefill_d4(dim) {
+            // One scale per 128 values (see quantize_q8_1_d4_blocks).
+            let f = module.load_function("quantize_q8_1_d4_blocks")
+                .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_d4_blocks: {e}")))?;
+            return unsafe {
+                self.ctx.stream.launch_builder(&f)
+                    .arg(x).arg(xq).arg(&(total as i32))
+                    .launch(LaunchConfig { grid_dim: ((total / 128) as u32, 1, 1),
+                                           block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill quantize d4: {e}")));
+        }
         let f = module.load_function("quantize_q8_1_f32_blocks")
             .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_f32_blocks: {e}")))?;
-        let total = n * dim;
         unsafe {
             self.ctx.stream.launch_builder(&f)
                 .arg(x).arg(xq).arg(&(total as i32)).arg(&0u64)
@@ -21361,7 +21380,7 @@ impl LlamaGpuModel {
                 .arg(y).arg(xq).arg(w)
                 .arg(&(rows as i32)).arg(&(cols as i32)).arg(&(n as i32))
                 .arg(&(row_bytes as i32)).arg(&code).arg(&(y_stride as i32))
-                .arg(&(accumulate as i32))
+                .arg(&(accumulate as i32)).arg(&(prefill_d4(cols) as i32))
                 .launch(LaunchConfig { grid_dim: (((rows + 63) / 64) as u32, ((n + 63) / 64) as u32, 1),
                                        block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("prefill q8 gemm {what}: {e}")))
