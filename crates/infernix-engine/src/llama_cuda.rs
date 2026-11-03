@@ -1289,6 +1289,14 @@ impl std::ops::Deref for HostBytes {
     fn deref(&self) -> &[u8] { self.as_slice() }
 }
 
+/// A borrowed closure handed to [`GpuExpertCache::overlap`] for the length of
+/// one call. Only ever `Some` inside that call, on the thread that set it.
+struct OverlapFn(*mut (dyn FnMut() -> Result<()> + 'static));
+// SAFETY: never held across a call boundary, so it never actually moves
+// between threads; the cache owning the field does.
+unsafe impl Send for OverlapFn {}
+unsafe impl Sync for OverlapFn {}
+
 pub(crate) struct HostQWeight3D {
     data: HostBytes,
     rows: usize, cols: usize, blocks: usize, fmt: FfnFormat,
@@ -1342,7 +1350,7 @@ impl HostQWeight3D {
             crate::cpu_moe::cpu_gate_up_swiglu_q8k(
                 host_fmt(gate.fmt)?, &gate.data, gate.expert_stride as usize,
                 host_fmt(up.fmt)?, &up.data, up.expert_stride as usize,
-                experts, act, cols, inter, out, out_stride);
+                experts, act, 0, &[], cols, inter, out, out_stride);
             return Ok(());
         }
         let n = experts.len();
@@ -1572,6 +1580,11 @@ pub struct GpuExpertCache {
     /// Off by default because the host path quantizes activations to Q8_K where
     /// the GPU path uses Q8_1, so results are close but not bit-identical.
     defer_misses: bool,
+    /// GPU work independent of this layer's routed experts (the shared
+    /// expert), set by the caller for one `gpu_moe_cached` call. The hybrid
+    /// path runs it while the host computes its missed experts and clears it;
+    /// if it is still set afterwards the caller runs that work itself.
+    overlap: Option<OverlapFn>,
     slot_epoch: Vec<u64>,
     epoch: u64,
     /// Per-(layer, expert) request counts, and the same count recorded for
@@ -2141,6 +2154,7 @@ impl GpuExpertCache {
             n_expert,
             graph_mode: false,
             defer_misses: false,
+            overlap: None,
         })
     }
 
@@ -2687,31 +2701,39 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
     let (cols, ffn, hd, nd) = (gate.cols, gate.rows, down.rows, exps.len());
     let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
     let gq_stride = (ffn / QK_K) * Q8_K_BYTES;
-    let mut g = vec![0f32; nd * ffn];
-    let mut u = vec![0f32; nd * ffn];
-    if gate.x8().is_some() || up.x8().is_some() {
-        // Repacked kernels index activations by entry, so give each entry its
-        // row (one shared row when every entry is the same column).
-        let one_col = acol.iter().all(|&c| c == acol[0]);
-        let expanded: Vec<u8>;
-        let (act, stride) = if one_col {
-            (&xq[acol[0] * xq_stride..(acol[0] + 1) * xq_stride], 0)
-        } else {
-            expanded = acol.iter().flat_map(|&c| xq[c * xq_stride..(c + 1) * xq_stride].iter().copied()).collect();
-            (&expanded[..], xq_stride)
-        };
-        gate.host_gemv_multi(exps, act, stride, &mut g)?;
-        up.host_gemv_multi(exps, act, stride, &mut u)?;
-    } else {
-        crate::cpu_moe::cpu_gate_up_multi(gf, &gate.data[..], gate.expert_stride as usize,
-                                          uf, &up.data[..], up.expert_stride as usize,
-                                          exps, xq, xq_stride, acol, cols, ffn, &mut g, &mut u);
-    }
     let mut gq = vec![0u8; nd * gq_stride];
-    for i in 0..nd {
-        crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut g[i * ffn..(i + 1) * ffn],
-                                                   &u[i * ffn..(i + 1) * ffn],
-                                                   &mut gq[i * gq_stride..(i + 1) * gq_stride]);
+    if crate::cpu_moe::gateup_fuse_enabled() && gate.x8().is_none() && up.x8().is_none()
+        && ffn % QK_K == 0 {
+        crate::cpu_moe::cpu_gate_up_swiglu_q8k(gf, &gate.data[..], gate.expert_stride as usize,
+                                               uf, &up.data[..], up.expert_stride as usize,
+                                               exps, xq, xq_stride, acol, cols, ffn,
+                                               &mut gq, gq_stride);
+    } else {
+        let mut g = vec![0f32; nd * ffn];
+        let mut u = vec![0f32; nd * ffn];
+        if gate.x8().is_some() || up.x8().is_some() {
+            // Repacked kernels index activations by entry, so give each entry its
+            // row (one shared row when every entry is the same column).
+            let one_col = acol.iter().all(|&c| c == acol[0]);
+            let expanded: Vec<u8>;
+            let (act, stride) = if one_col {
+                (&xq[acol[0] * xq_stride..(acol[0] + 1) * xq_stride], 0)
+            } else {
+                expanded = acol.iter().flat_map(|&c| xq[c * xq_stride..(c + 1) * xq_stride].iter().copied()).collect();
+                (&expanded[..], xq_stride)
+            };
+            gate.host_gemv_multi(exps, act, stride, &mut g)?;
+            up.host_gemv_multi(exps, act, stride, &mut u)?;
+        } else {
+            crate::cpu_moe::cpu_gate_up_multi(gf, &gate.data[..], gate.expert_stride as usize,
+                                              uf, &up.data[..], up.expert_stride as usize,
+                                              exps, xq, xq_stride, acol, cols, ffn, &mut g, &mut u);
+        }
+        for i in 0..nd {
+            crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut g[i * ffn..(i + 1) * ffn],
+                                                       &u[i * ffn..(i + 1) * ffn],
+                                                       &mut gq[i * gq_stride..(i + 1) * gq_stride]);
+        }
     }
     let mut dout = vec![0f32; nd * hd];
     let _ = df;
@@ -11605,36 +11627,36 @@ impl LlamaGpuModel {
                                 }
                                 _ => None,
                             };
-                            self.gpu_moe_cached(
+                            // Shared expert rides the hybrid path's host wait. One
+                            // in-order stream, so reusing s_ff_gate/s_ff_up after
+                            // the routed chain is safe.
+                            let scp = sc as *mut Qwen35Scratch;
+                            let mut shexp = || -> Result<()> {
+                                self.qwen35_shexp(&mut *scp, ffn_gate_inp_shexp, ffn_gate_shexp,
+                                                  ffn_up_shexp, ffn_down_shexp, n_embd)
+                            };
+                            let f: *mut (dyn FnMut() -> Result<()> + '_) = &mut shexp;
+                            static ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            let armed = *ARM.get_or_init(|| std::env::var_os("INX_NO_SHEXP_OVERLAP").is_none());
+                            if armed { (*cp).overlap = Some(OverlapFn(std::mem::transmute(f))); }
+                            let r = self.gpu_moe_cached(
                                 &mut *cp, il, ffn_gate_inp,
                                 &routed.gate, &routed.up, &routed.down,
                                 dims.n_expert, dims.n_expert_used,
-                                &sc.s_normed_ffn,
+                                &(*scp).s_normed_ffn,
                                 &mut *moe_logits_ptr, &mut *moe_ids_ptr, &mut *moe_w_ptr,
-                                &mut sc.s_ff_gate, &mut sc.s_ff_up,
-                                &mut *eo, &mut *moe_acc_ptr, &mut *hidden_ptr)?;
+                                &mut (*scp).s_ff_gate, &mut (*scp).s_ff_up,
+                                &mut *eo, &mut *moe_acc_ptr, &mut *hidden_ptr);
+                            // Done only if the hook was armed AND the hybrid path consumed it.
+                            shexp_done = armed && (*cp).overlap.take().is_none();
+                            r?;
                         } else {
                         // Shared expert queued on the GPU between the router
                         // readback and the host experts, so the two overlap.
                         let scp = sc as *mut Qwen35Scratch;
                         let mut shexp = || -> Result<()> {
-                            let sc = &mut *scp;
-                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf, &mut sc.s_ff_gate,
-                                ffn_gate_shexp.rows, ffn_gate_shexp.cols,
-                                ffn_gate_shexp.blocks, ffn_gate_shexp.fmt)?;
-                            self.gpu_gemv(&sc.s_normed_ffn, &ffn_up_shexp.buf, &mut sc.s_ff_up,
-                                ffn_up_shexp.rows, ffn_up_shexp.cols,
-                                ffn_up_shexp.blocks, ffn_up_shexp.fmt)?;
-                            self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
-                            self.gpu_gemv(&sc.s_ff_gate, &ffn_down_shexp.buf, &mut sc.s_shexp,
-                                ffn_down_shexp.rows, ffn_down_shexp.cols,
-                                ffn_down_shexp.blocks, ffn_down_shexp.fmt)?;
-                            let gi_shexp_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
-                                as *const CudaSlice<f32> as *const CudaSlice<u8>);
-                            self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
-                            self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar,
-                                                           ffn_down_shexp.rows)?;
-                            Ok(())
+                            self.qwen35_shexp(&mut *scp, ffn_gate_inp_shexp, ffn_gate_shexp,
+                                              ffn_up_shexp, ffn_down_shexp, n_embd)
                         };
                         self.cpu_moe_qwen(
                             ffn_gate_inp, routed,
@@ -11655,28 +11677,10 @@ impl LlamaGpuModel {
                         // Shared expert: shexp = down(silu(gate.x) * up.x); scaled by
                         // sigmoid(ffn_gate_inp_shexp.x); hidden += shexp
                         if !shexp_done {
-                        self.gpu_gemv(&sc.s_normed_ffn, &ffn_gate_shexp.buf, &mut sc.s_ff_gate,
-                            ffn_gate_shexp.rows, ffn_gate_shexp.cols,
-                            ffn_gate_shexp.blocks, ffn_gate_shexp.fmt)?;
-                        self.gpu_gemv(&sc.s_normed_ffn, &ffn_up_shexp.buf, &mut sc.s_ff_up,
-                            ffn_up_shexp.rows, ffn_up_shexp.cols,
-                            ffn_up_shexp.blocks, ffn_up_shexp.fmt)?;
-                        self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
-                        self.gpu_gemv(&sc.s_ff_gate, &ffn_down_shexp.buf, &mut sc.s_shexp,
-                            ffn_down_shexp.rows, ffn_down_shexp.cols,
-                            ffn_down_shexp.blocks, ffn_down_shexp.fmt)?;
-                        // scalar shared gate: sigmoid(ffn_gate_inp_shexp . x)
-                        let gi_shexp_u8: &CudaSlice<u8> = &*(ffn_gate_inp_shexp
-                            as *const CudaSlice<f32> as *const CudaSlice<u8>);
-                        self.gpu_gemv_f32(&sc.s_normed_ffn, gi_shexp_u8, &mut sc.s_scalar, 1, n_embd)?;
-                        if mitm { self.qmitm(&format!("layer{}.shexp", il), &sc.s_shexp,
-                            ffn_down_shexp.rows, pos); }
-                        // Sigmoid + scale on device. This used to sync the
-                        // stream and read one float back to the host per layer
-                        // per token — 40 full pipeline stalls per token on this
-                        // model, which is what pinned prefill to decode speed.
-                        self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar,
-                                                       ffn_down_shexp.rows)?;
+                            self.qwen35_shexp(sc, ffn_gate_inp_shexp, ffn_gate_shexp,
+                                              ffn_up_shexp, ffn_down_shexp, n_embd)?;
+                            if mitm { self.qmitm(&format!("layer{}.shexp", il), &sc.s_shexp,
+                                ffn_down_shexp.rows, pos); }
                         }
                         self.gpu_add_into(&mut *hidden_ptr, &sc.s_shexp)?;
                     }
@@ -14515,6 +14519,8 @@ impl LlamaGpuModel {
         }
         // Next layer's predicted experts go over PCIe while the host task runs.
         if let Some(h) = cache.next_hint.take() { unsafe { cache.prefetch(&self.ctx, h)?; } }
+        // So does the caller's expert-independent GPU work (shared expert).
+        if let Some(f) = cache.overlap.take() { unsafe { (*f.0)()?; } }
 
         let any_remote = remote.iter().skip(1).any(|r| !r.is_empty());
         if let Some(t) = task { t.join()?; }
@@ -15605,6 +15611,25 @@ impl LlamaGpuModel {
     /// softmax-topk on GPU, expert SwiGLU chains on the CPU via rayon, weighted
     /// accumulate, then `hidden += moe_out` on the GPU.
     #[allow(clippy::too_many_arguments)]
+    /// qwen35moe shared expert into `sc.s_shexp`:
+    /// `sigmoid(gate_inp_shexp . x) * down(silu(gate.x) * up.x)` for
+    /// `x = sc.s_normed_ffn`. Pure GPU work queued on the stream.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen35_shexp(&self, sc: &mut Qwen35Scratch, gate_inp: &CudaSlice<f32>,
+                    gate: &QWeight, up: &QWeight, down: &QWeight, n_embd: usize) -> Result<()> {
+        self.gpu_gemv(&sc.s_normed_ffn, &gate.buf, &mut sc.s_ff_gate,
+            gate.rows, gate.cols, gate.blocks, gate.fmt)?;
+        self.gpu_gemv(&sc.s_normed_ffn, &up.buf, &mut sc.s_ff_up,
+            up.rows, up.cols, up.blocks, up.fmt)?;
+        self.gpu_silu_mul(&mut sc.s_ff_gate, &sc.s_ff_up)?;
+        self.gpu_gemv(&sc.s_ff_gate, &down.buf, &mut sc.s_shexp,
+            down.rows, down.cols, down.blocks, down.fmt)?;
+        let gi: &CudaSlice<u8> = unsafe { &*(gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
+        self.gpu_gemv_f32(&sc.s_normed_ffn, gi, &mut sc.s_scalar, 1, n_embd)?;
+        // Sigmoid + scale on device: no per-layer readback of the gate.
+        self.gpu_sigmoid_scale_inplace(&mut sc.s_shexp, &sc.s_scalar, down.rows)
+    }
+
     fn cpu_moe_qwen(
         &self,
         gate_inp: &CudaSlice<f32>,

@@ -1330,7 +1330,7 @@ mod q35 {
                 crate::cpu_moe::cpu_gate_up_swiglu_q8k(
                     self.gate.fmt, &self.gate.data, self.gate.stride,
                     self.up.fmt, &self.up.data, self.up.stride,
-                    &active, &xq, d, inter, &mut aq, irow);
+                    &active, &xq, 0, &[], d, inter, &mut aq, irow);
                 let mut dall = vec![0f32; active.len() * out_d];
                 crate::cpu_moe::cpu_gemv_multi(self.down.fmt, &self.down.data, self.down.stride,
                     &active, &aq, irow, inter, out_d, &mut dall);
