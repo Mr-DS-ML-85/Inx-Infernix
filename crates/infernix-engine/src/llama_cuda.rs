@@ -1084,6 +1084,14 @@ pub fn ubatch_cap() -> usize {
         .filter(|&v: &usize| v >= 1).unwrap_or(usize::MAX))
 }
 
+/// Prefill flash attention accumulates P·V in f16 (llama.cpp's MMA kernel
+/// does the same): twice the MMA rate on GeForce parts. `INX_FA_ACC16=0`
+/// keeps f32 accumulation.
+pub fn fa_acc16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INX_FA_ACC16").map(|v| v != "0").unwrap_or(true))
+}
+
 pub fn prefill_chunk_gpu() -> usize {
     std::env::var("INFERNIX_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
@@ -19357,7 +19365,11 @@ impl LlamaGpuModel {
     fn prefill_fa2(&self, out: &mut CudaSlice<f32>, q: &CudaSlice<f32>, kp: u64, vp: u64,
                    pos: &CudaSlice<i32>, bt: &CudaView<'_, i32>, has_bt: i32, bs: i32, n: usize,
                    nh: usize, nkv: usize, hd: usize, scale: f32, cap: f32, win: i32) -> Result<bool> {
-        let name = match hd { 128 => "prefill_fa2_f16_d128", 256 => "prefill_fa2_f16_d256", _ => return Ok(false) };
+        let name = match (hd, fa_acc16()) {
+            (128, false) => "prefill_fa2_f16_d128", (256, false) => "prefill_fa2_f16_d256",
+            (128, true) => "prefill_fa2h_f16_d128", (256, true) => "prefill_fa2h_f16_d256",
+            _ => return Ok(false),
+        };
         if std::env::var_os("INFERNIX_DBG_FA3").is_some() { return Ok(false); }
         let Some(f) = self.ctx.get_module("prefill").and_then(|m| m.load_function(name).ok()) else { return Ok(false) };
         unsafe {
@@ -19395,7 +19407,11 @@ impl LlamaGpuModel {
         let scale = self.arch_variant.attention_scale_or_default(hd);
         let nh = self.spec.num_heads;
         // head_dim 128/256: the one-block-per-head kernel (scores computed once).
-        let fa2 = match hd { 128 => Some("prefill_fa2_q_d128"), 256 => Some("prefill_fa2_q_d256"), _ => None }
+        let fa2 = match (hd, fa_acc16()) {
+            (128, false) => Some("prefill_fa2_q_d128"), (256, false) => Some("prefill_fa2_q_d256"),
+            (128, true) => Some("prefill_fa2h_q_d128"), (256, true) => Some("prefill_fa2h_q_d256"),
+            _ => None,
+        }
             .filter(|_| std::env::var_os("INFERNIX_DBG_FA3").is_none())
             .and_then(|name| pm.load_function(name).ok());
         if let Some(f2) = fa2 {

@@ -3019,7 +3019,23 @@ __device__ __forceinline__ void fq_load_tile(
     }
 }
 
-template <int D>
+// H: accumulate O = P·V in f16 (mma ...f16.f16.f16.f16), as llama.cpp's
+// MMA flash attention does on Turing+. On GeForce parts f16-accumulate MMAs
+// issue at twice the f32-accumulate rate, and O takes D/4 registers instead
+// of D/2. The running max is offset by ln 8 (FA_MAX_OFF) so P, and with it
+// O and the row sum, sit 8x below the f16 range; O/l is unchanged.
+#define FA_MAX_OFF (3.0f * 0.6931f)
+__device__ __forceinline__ void pg_mma_h(unsigned int* c, const unsigned int* a, const unsigned int* b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ unsigned int pg_hmul2(unsigned int x, unsigned int s) {
+    unsigned int r; asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(x), "r"(s)); return r;
+}
+template <int D, bool H>
 __device__ __forceinline__ void fb_body(
     float* __restrict__ out, const float* __restrict__ q,
     const unsigned char* __restrict__ kb, const unsigned short* __restrict__ ks,
@@ -3062,8 +3078,14 @@ __device__ __forceinline__ void fb_body(
         qa[k][3] = pg_pack(b2 * scale, b3 * scale);
     }
     float o[D / 8][4];
-    #pragma unroll
-    for (int i = 0; i < D / 8; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    unsigned int oh[H ? D / 8 : 1][2];
+    if constexpr (H) {
+        #pragma unroll
+        for (int i = 0; i < D / 8; i++) { oh[i][0] = oh[i][1] = 0u; }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < D / 8; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    }
     float mA = -1e30f, mB = -1e30f, lA = 0.0f, lB = 0.0f;
 
     const int first_pos = pos[c0];
@@ -3119,6 +3141,7 @@ __device__ __forceinline__ void fb_body(
         tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 2));
         tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 1));
         tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 2));
+        if constexpr (H) { tmA += FA_MAX_OFF; tmB += FA_MAX_OFF; }
         const float mnA = fmaxf(mA, tmA), mnB = fmaxf(mB, tmB);
         const float alA = __expf(mA - mnA), alB = __expf(mB - mnB);
         float psA = 0.0f, psB = 0.0f;
@@ -3137,8 +3160,14 @@ __device__ __forceinline__ void fb_body(
         psB += __shfl_xor_sync(0xffffffff, psB, 2);
         lA = lA * alA + psA; lB = lB * alB + psB;
         mA = mnA; mB = mnB;
-        #pragma unroll
-        for (int i = 0; i < D / 8; i++) { o[i][0] *= alA; o[i][1] *= alA; o[i][2] *= alB; o[i][3] *= alB; }
+        if constexpr (H) {
+            const unsigned int sA = pg_pack(alA, alA), sB = pg_pack(alB, alB);
+            #pragma unroll
+            for (int i = 0; i < D / 8; i++) { oh[i][0] = pg_hmul2(oh[i][0], sA); oh[i][1] = pg_hmul2(oh[i][1], sB); }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < D / 8; i++) { o[i][0] *= alA; o[i][1] *= alA; o[i][2] *= alB; o[i][3] *= alB; }
+        }
 
         fb_wait_all();
         __syncthreads();                       // V_j landed; every warp is done with K_j
@@ -3158,12 +3187,24 @@ __device__ __forceinline__ void fb_body(
                 const unsigned s = (unsigned)__cvta_generic_to_shared(rowp + dp * 16);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(s));
-                pg_mma(o[2 * dp], pa, b);
-                pg_mma(o[2 * dp + 1], pa, b + 2);
+                if constexpr (H) {
+                    pg_mma_h(oh[2 * dp], pa, b);
+                    pg_mma_h(oh[2 * dp + 1], pa, b + 2);
+                } else {
+                    pg_mma(o[2 * dp], pa, b);
+                    pg_mma(o[2 * dp + 1], pa, b + 2);
+                }
             }
         }
     }
     const float iA = lA > 0.0f ? 1.0f / lA : 0.0f, iB = lB > 0.0f ? 1.0f / lB : 0.0f;
+    if constexpr (H) {
+        #pragma unroll
+        for (int i = 0; i < D / 8; i++) {
+            o[i][0] = pg_h2f((unsigned short)(oh[i][0] & 0xFFFFu)); o[i][1] = pg_h2f((unsigned short)(oh[i][0] >> 16));
+            o[i][2] = pg_h2f((unsigned short)(oh[i][1] & 0xFFFFu)); o[i][3] = pg_h2f((unsigned short)(oh[i][1] >> 16));
+        }
+    }
     #pragma unroll
     for (int dt = 0; dt < D / 8; dt++) {
         const int d = dt * 8 + 2 * t;
@@ -3184,7 +3225,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_fa2_f16_d256(
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
     int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
 ) {
-    fb_body<256>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+    fb_body<256, false>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
                  scale, softcap, window, 0, 0);
 }
 extern "C" __global__ void __launch_bounds__(128) prefill_fa2_f16_d128(
@@ -3193,7 +3234,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_fa2_f16_d128(
     const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
     int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
 ) {
-    fb_body<128>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+    fb_body<128, false>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
                  scale, softcap, window, 0, 0);
 }
 // Quantized caches (kvmode 1/2/3, same arguments as prefill_flash_attn_mma_q
@@ -3206,7 +3247,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d256(
     int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
     float softcap, int window
 ) {
-    fb_body<256>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+    fb_body<256, false>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
                  scale, softcap, window, kvmode, kivi_res_off);
 }
 extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d128(
@@ -3217,7 +3258,49 @@ extern "C" __global__ void __launch_bounds__(128) prefill_fa2_q_d128(
     int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
     float softcap, int window
 ) {
-    fb_body<128>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+    fb_body<128, false>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, kvmode, kivi_res_off);
+}
+
+// f16-accumulate variants (fb_body<D, true>), same arguments.
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2h_f16_d256(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned char* __restrict__ vp,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
+) {
+    fb_body<256, true>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, 0, 0);
+}
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2h_f16_d128(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned char* __restrict__ vp,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, float softcap, int window
+) {
+    fb_body<128, true>(out, q, kp, nullptr, vp, nullptr, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, 0, 0);
+}
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2h_q_d256(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
+    float softcap, int window
+) {
+    fb_body<256, true>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
+                 scale, softcap, window, kvmode, kivi_res_off);
+}
+extern "C" __global__ void __launch_bounds__(128) prefill_fa2h_q_d128(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned char* __restrict__ kp, const unsigned short* __restrict__ ks,
+    const unsigned char* __restrict__ vp, const unsigned short* __restrict__ vs,
+    const int* __restrict__ pos, const int* __restrict__ bt, int has_bt, int bs,
+    int n, int num_heads, int num_kv_heads, float scale, int kvmode, int kivi_res_off,
+    float softcap, int window
+) {
+    fb_body<128, true>(out, q, kp, ks, vp, vs, pos, bt, has_bt, bs, n, num_heads, num_kv_heads,
                  scale, softcap, window, kvmode, kivi_res_off);
 }
 
