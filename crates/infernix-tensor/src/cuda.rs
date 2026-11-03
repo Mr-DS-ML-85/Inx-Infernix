@@ -4167,6 +4167,282 @@ extern "C" __global__ void __launch_bounds__(NT) gdn_chunk_tf32_qwen35(
         sh[(long long)r * GD + c0 + c] = Ss[r * SLD + c];
     }
 }
+
+// ── WY split: everything that does not depend on the recurrent state ──
+// With T = (I+A)^-1, U = T·β⊙(V - e^γ⊙K S0) = Ũ - W S0 where
+//   Ũ = T·(β⊙V)   and   W = T·(βe^γ⊙K).
+// `gdn_wy_prep_qwen35` computes Ũ, W, the masked decayed P and γ for every
+// chunk and head in parallel (grid (H_v, ceil(n/GC))); the sequential
+// `gdn_chunk_wy_qwen35` is then left with W S0, Q S0, P U and the state
+// update. Scratch `wy` layout for an n-token call: Ũ [n][H_v][GD], W
+// [n][H_v][GD], P [n][H_v][GC] (row i of its chunk), γ [n][H_v].
+extern "C" __global__ void __launch_bounds__(NT) gdn_wy_prep_qwen35(
+    float* __restrict__ wy, const float* __restrict__ xc, int conv_dim, int key_dim,
+    const float* __restrict__ g, const float* __restrict__ beta, int H_v, int H_k, int n
+) {
+    __shared__ __align__(16) float Ks[GC * KLD];
+    __shared__ __align__(16) float Qs[GC * KLD];
+    __shared__ __align__(16) float Vs[GC * KLD];
+    __shared__ __align__(16) float Bk[GC * KLD];
+    __shared__ float Am[GC * TLD], Tm[GC * TLD];
+    __shared__ float gam[GC], bet[GC];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int h = blockIdx.x, hk = h % H_k, t0 = blockIdx.y * GC;
+    const int nt = min(GC, n - t0);
+    float* Ug = wy;
+    float* Wg = wy + (long long)n * H_v * GD;
+    float* Pg = wy + 2LL * n * H_v * GD;
+    float* Gg = Pg + (long long)n * H_v * GC;
+
+    for (int i = tid; i < GC * (GD / 4); i += NT) {
+        const int r = i / (GD / 4), c4 = (i % (GD / 4)) * 4;
+        float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), qv = kv, vv = kv;
+        if (r < nt) {
+            const float* row = xc + (long long)(t0 + r) * conv_dim;
+            qv = *reinterpret_cast<const float4*>(row + (long long)hk * GD + c4);
+            kv = *reinterpret_cast<const float4*>(row + key_dim + (long long)hk * GD + c4);
+            vv = *reinterpret_cast<const float4*>(row + 2LL * key_dim + (long long)h * GD + c4);
+        }
+        *reinterpret_cast<float4*>(&Ks[r * KLD + c4]) = kv;
+        *reinterpret_cast<float4*>(&Qs[r * KLD + c4]) = qv;
+        *reinterpret_cast<float4*>(&Vs[r * KLD + c4]) = vv;
+    }
+    if (warp == 0) {
+        float gv = lane < nt ? g[(long long)(t0 + lane) * H_v + h] : 0.f;
+        #pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const float y = __shfl_up_sync(0xffffffffu, gv, o);
+            if (lane >= o) gv += y;
+        }
+        if (lane < GC) {
+            gam[lane] = gv;
+            bet[lane] = lane < nt ? beta[(long long)(t0 + lane) * H_v + h] : 0.f;
+            if (lane < nt) Gg[(long long)(t0 + lane) * H_v + h] = gv;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < GC * GD; i += NT) {
+        const int r = i / GD, c = i % GD;
+        Vs[r * KLD + c] *= bet[r];
+        Bk[r * KLD + c] = Ks[r * KLD + c] * bet[r] * __expf(gam[r]);
+    }
+
+    // A = masked β e^Δγ KKᵀ (to shared) and P = masked e^Δγ QKᵀ (to global).
+    for (int job = warp; job < 4; job += GDN_NW) {
+        const float* L = job < 2 ? Ks : Qs;
+        const int n0 = (job & 1) * 8;
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll 4
+        for (int k0 = 0; k0 < GD; k0 += 8) {
+            float a[4], b[2];
+            frag_a(a, L + k0, KLD, 1, gq, tq);
+            frag_b(b, Ks + n0 * KLD + k0, 1, KLD, gq, tq);
+            mma_tf32(c, a, b);
+        }
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int i = gq + (e >> 1) * 8, j = n0 + 2 * tq + (e & 1);
+            if (job < 2) Am[i * TLD + j] = j < i ? bet[i] * __expf(gam[i] - gam[j]) * c[e] : 0.f;
+            else if (i < nt)
+                Pg[((long long)(t0 + i) * H_v + h) * GC + j] = j <= i ? __expf(gam[i] - gam[j]) * c[e] : 0.f;
+        }
+    }
+    __syncthreads();
+    if (tid < GC) {
+        const int j = tid;
+        float x[GC];
+        #pragma unroll
+        for (int i = 0; i < GC; i++) {
+            float s = i == j ? 1.f : 0.f;
+            #pragma unroll
+            for (int jj = 0; jj < i; jj++) s -= Am[i * TLD + jj] * x[jj];
+            x[i] = i < j ? 0.f : s;
+            Tm[i * TLD + j] = x[i];
+        }
+    }
+    __syncthreads();
+
+    // Ũ = T·(β⊙V), W = T·(βe^γ⊙K): warp w owns columns 32w..32w+31.
+    #pragma unroll
+    for (int nb = 0; nb < 4; nb++) {
+        const int n0 = warp * 32 + nb * 8;
+        float u[4] = {0.f, 0.f, 0.f, 0.f}, w[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int k0 = 0; k0 < GC; k0 += 8) {
+            float a[4], bu[2], bw[2];
+            frag_a(a, Tm + k0, TLD, 1, gq, tq);
+            frag_b(bu, Vs + k0 * KLD + n0, KLD, 1, gq, tq);
+            frag_b(bw, Bk + k0 * KLD + n0, KLD, 1, gq, tq);
+            mma_tf32(u, a, bu);
+            mma_tf32(w, a, bw);
+        }
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int i = gq + hh * 8;
+            if (i < nt) {
+                const long long o = ((long long)(t0 + i) * H_v + h) * GD + n0 + 2 * tq;
+                *reinterpret_cast<float2*>(&Ug[o]) = make_float2(u[2 * hh], u[2 * hh + 1]);
+                *reinterpret_cast<float2*>(&Wg[o]) = make_float2(w[2 * hh], w[2 * hh + 1]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(NT) gdn_chunk_wy_qwen35(
+    float* __restrict__ state, float* __restrict__ out,
+    const float* __restrict__ xc, int conv_dim, int key_dim,
+    const float* __restrict__ wy, float scale, int H_v, int H_k, int n
+) {
+    // Q, K and W are read as MMA fragments straight from global (L1-shared
+    // by the 4 warps). Staging them in shared memory took the block to ~41
+    // KB: two blocks per SM, so H_v x 4 blocks ran in two sequential waves.
+    __shared__ float Ss[GD * SLD];
+    __shared__ float Us[GC * SLD];
+    __shared__ float Pm[GC * TLD];
+    __shared__ float gam[GC];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int h = blockIdx.x, hk = h % H_k;
+    const int c0 = blockIdx.y * GVS, nc = warp * 8;
+    float* sh = state + (long long)h * GD * GD;
+    const float* Ug = wy;
+    const float* Wg = wy + (long long)n * H_v * GD;
+    const float* Pg = wy + 2LL * n * H_v * GD;
+    const float* Gg = Pg + (long long)n * H_v * GC;
+
+    for (int i = tid; i < GD * GVS; i += NT) {
+        const int r = i / GVS, c = i % GVS;
+        Ss[r * SLD + c] = sh[(long long)r * GD + c0 + c];
+    }
+
+    for (int t0 = 0; t0 < n; t0 += GC) {
+        const int nt = min(GC, n - t0);
+        __syncthreads();
+        for (int i = tid; i < GC * GVS; i += NT) {
+            const int r = i / GVS, c = i % GVS;
+            Us[r * SLD + c] = r < nt ? Ug[((long long)(t0 + r) * H_v + h) * GD + c0 + c] : 0.f;
+        }
+        for (int i = tid; i < GC * GC; i += NT) {
+            const int r = i / GC, c = i % GC;
+            Pm[r * TLD + c] = r < nt ? Pg[((long long)(t0 + r) * H_v + h) * GC + c] : 0.f;
+        }
+        // Padding rows carry the last valid γ (their log-decay is 0).
+        if (tid < GC) gam[tid] = Gg[(long long)(t0 + min(tid, nt - 1)) * H_v + h];
+        __syncthreads();
+
+        // W·S0 and Q·S0 on this warp's 8 state columns.
+        // Rows past the chunk end are clamped: they only feed output rows
+        // that are never written.
+        const float* q0 = xc + (long long)(t0 + min(gq, nt - 1)) * conv_dim + (long long)hk * GD;
+        const float* q1 = xc + (long long)(t0 + min(gq + 8, nt - 1)) * conv_dim + (long long)hk * GD;
+        // W rows past the chunk end must be 0 (their U, and so the state
+        // update, must vanish): predicate rather than clamp.
+        const float w0m = gq < nt ? 1.f : 0.f, w1m = gq + 8 < nt ? 1.f : 0.f;
+        const float* w0 = Wg + ((long long)(t0 + min(gq, nt - 1)) * H_v + h) * GD;
+        const float* w1 = Wg + ((long long)(t0 + min(gq + 8, nt - 1)) * H_v + h) * GD;
+        // Four independent accumulator sets per product: a single chain of
+        // 16 k-steps x 3 dependent MMAs left the tensor pipe idle on latency.
+        float wsp[4][4], qsp[4][4];
+        #pragma unroll
+        for (int p = 0; p < 4; p++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) { wsp[p][e] = 0.f; qsp[p][e] = 0.f; }
+        #pragma unroll
+        for (int k0 = 0; k0 < GD; k0 += 32) {
+            #pragma unroll
+            for (int p = 0; p < 4; p++) {
+                const int kk = k0 + 8 * p;
+                float aw[4], aq[4], b[2];
+                aw[0] = w0m * w0[kk + tq]; aw[1] = w1m * w1[kk + tq];
+                aw[2] = w0m * w0[kk + tq + 4]; aw[3] = w1m * w1[kk + tq + 4];
+                aq[0] = q0[kk + tq]; aq[1] = q1[kk + tq]; aq[2] = q0[kk + tq + 4]; aq[3] = q1[kk + tq + 4];
+                frag_b(b, Ss + kk * SLD + nc, SLD, 1, gq, tq);
+                mma_tf32(wsp[p], aw, b);
+                mma_tf32(qsp[p], aq, b);
+            }
+        }
+        float ws[4], qs[4];
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            ws[e] = (wsp[0][e] + wsp[1][e]) + (wsp[2][e] + wsp[3][e]);
+            qs[e] = (qsp[0][e] + qsp[1][e]) + (qsp[2][e] + qsp[3][e]);
+        }
+        float u[4];
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int i = gq + (e >> 1) * 8, col = nc + 2 * tq + (e & 1);
+            u[e] = Us[i * SLD + col] - ws[e];
+            Us[i * SLD + col] = u[e];
+            qs[e] *= __expf(gam[i]);
+        }
+        __syncwarp();
+
+        // O = e^γ QS + P U
+        #pragma unroll
+        for (int k0 = 0; k0 < GC; k0 += 8) {
+            float a[4], b[2];
+            frag_a(a, Pm + k0, TLD, 1, gq, tq);
+            frag_b(b, Us + k0 * SLD + nc, SLD, 1, gq, tq);
+            mma_tf32(qs, a, b);
+        }
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int i = gq + hh * 8;
+            if (i < nt) {
+                float2 o2 = make_float2(scale * qs[2 * hh], scale * qs[2 * hh + 1]);
+                *reinterpret_cast<float2*>(&out[(long long)(t0 + i) * H_v * GD + (long long)h * GD
+                                                + c0 + nc + 2 * tq]) = o2;
+            }
+        }
+
+        // S = e^γ_C S0 + Kᵀ (e^(γ_C-γ) ⊙ U)
+        const float gl = gam[GC - 1];
+        __syncwarp();
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int i = gq + (e >> 1) * 8;
+            Us[i * SLD + nc + 2 * tq + (e & 1)] = u[e] * __expf(gl - gam[i]);
+        }
+        __syncwarp();
+        const float egl = __expf(gl);
+        // K as the A operand of Kᵀ U: element (m, token) — tokens tq, tq+4
+        // (and +8), zero past the chunk end.
+        const float* kb = xc + (long long)t0 * conv_dim + key_dim + (long long)hk * GD;
+        float kmask[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) kmask[j] = tq + 4 * j < nt ? 1.f : 0.f;
+        const float* kr[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) kr[j] = kb + (long long)min(tq + 4 * j, nt - 1) * conv_dim;
+        #pragma unroll
+        for (int m0 = 0; m0 < GD; m0 += 16) {
+            float c[4];
+            #pragma unroll
+            for (int e = 0; e < 4; e++)
+                c[e] = egl * Ss[(m0 + gq + (e >> 1) * 8) * SLD + nc + 2 * tq + (e & 1)];
+            #pragma unroll
+            for (int k0 = 0; k0 < GC; k0 += 8) {
+                float a[4], b[2];
+                const int j0 = k0 / 4;
+                a[0] = kmask[j0] * kr[j0][m0 + gq];         a[1] = kmask[j0] * kr[j0][m0 + gq + 8];
+                a[2] = kmask[j0 + 1] * kr[j0 + 1][m0 + gq]; a[3] = kmask[j0 + 1] * kr[j0 + 1][m0 + gq + 8];
+                frag_b(b, Us + k0 * SLD + nc, SLD, 1, gq, tq);
+                mma_tf32(c, a, b);
+            }
+            #pragma unroll
+            for (int e = 0; e < 4; e++)
+                Ss[(m0 + gq + (e >> 1) * 8) * SLD + nc + 2 * tq + (e & 1)] = c[e];
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < GD * GVS; i += NT) {
+        const int r = i / GVS, c = i % GVS;
+        sh[(long long)r * GD + c0 + c] = Ss[r * SLD + c];
+    }
+}
 "#;
 
 /// **Per-head L2 normalization** — used by Gated DeltaNet to replace softmax.

@@ -1030,6 +1030,8 @@ pub struct Qwen35Batch {
     pub xq: Option<CudaSlice<u8>>,
     /// DeltaNet recurrence output for every column, [n × value_dim].
     pub gdn_out: CudaSlice<f32>,
+    /// `gdn_wy_prep_qwen35` output (see the kernel for the layout).
+    pub gdn_wy: CudaSlice<f32>,
     /// Full-attention layers, batched: split Q and gate [n × n_head*head_dim]
     /// and the four mRoPE position streams per column [n × 4].
     pub aq: CudaSlice<f32>,
@@ -8543,6 +8545,8 @@ impl LlamaGpuModel {
                 ff_gate: af(dims.n_ff.max(dims.n_ff_shexp))?,
                 ff_up:   af(dims.n_ff.max(dims.n_ff_shexp))?,
                 gdn_out: af(dims.value_dim.max(1))?,
+                // GDN WY scratch: Ũ, W [value_dim], P [16·H_v], γ [H_v] per column.
+                gdn_wy: af(2 * dims.value_dim + 17 * dims.n_v_heads)?,
                 aq:      af((dims.head_dim * dims.n_head).max(1))?,
                 agate:   af((dims.head_dim * dims.n_head).max(1))?,
                 pos4:    ctx.alloc_i32(n * 4).map_err(InfernixError::BackendError)?,
@@ -10150,7 +10154,7 @@ impl LlamaGpuModel {
                                 self.gpu_gdn_conv_l2_batch(&mut b.wide, &mut b.gdn_out, conv_state, ssm_conv1d,
                                     dims.conv_dim, dims.d_conv, dims.key_dim, dims.head_k_dim,
                                     dims.n_k_heads, n, eps)?;
-                                self.gpu_gdn_scan(ssm_state, &mut b.gdn_out,
+                                self.gpu_gdn_scan(ssm_state, &mut b.gdn_out, &mut b.gdn_wy,
                                     &*(&b.wide as *const CudaSlice<f32>), dims.conv_dim, dims.key_dim,
                                     &*(&b.gbuf as *const CudaSlice<f32>),
                                     &*(&b.beta as *const CudaSlice<f32>),
@@ -16897,6 +16901,7 @@ impl LlamaGpuModel {
     /// DeltaNet recurrence over every column of a chunk (see `gdn_scan_qwen35_v2`).
     #[allow(clippy::too_many_arguments)]
     fn gpu_gdn_scan(&self, state: &mut CudaSlice<f32>, out: &mut CudaSlice<f32>,
+                    wy: &mut CudaSlice<f32>,
                     xc: &CudaSlice<f32>, conv_dim: usize, key_dim: usize,
                     g: &CudaSlice<f32>, beta: &CudaSlice<f32>,
                     s_v: usize, h_v: usize, h_k: usize, n: usize) -> Result<()> {
@@ -16905,9 +16910,35 @@ impl LlamaGpuModel {
         // INFERNIX_DBG_GDN_SCAN=1 forces the per-token scan for A/B checks.
         if s_v == 128 && conv_dim % 4 == 0 && key_dim % 4 == 0
             && std::env::var_os("INFERNIX_DBG_GDN_SCAN").is_none() {
-            if let Some(f) = self.ctx.get_module("gdn_chunk")
-                .and_then(|m| m.load_function("gdn_chunk_tf32_qwen35").ok()) {
-                const GVS: u32 = 32;
+            const GVS: u32 = 32;
+            // WY split (`INX_GDN_WY=0` keeps the single-kernel chunk scan):
+            // the state-independent half runs over all chunks at once.
+            let wy_on = std::env::var("INX_GDN_WY").map(|v| v != "0").unwrap_or(true)
+                && wy.len() >= n * (2 * h_v * 128 + 17 * h_v);
+            let m = self.ctx.get_module("gdn_chunk");
+            if let (true, Some(fp), Some(fs)) = (wy_on,
+                m.as_ref().and_then(|m| m.load_function("gdn_wy_prep_qwen35").ok()),
+                m.as_ref().and_then(|m| m.load_function("gdn_chunk_wy_qwen35").ok())) {
+                unsafe {
+                    self.ctx.stream.launch_builder(&fp)
+                        .arg(&mut *wy).arg(xc)
+                        .arg(&(conv_dim as i32)).arg(&(key_dim as i32))
+                        .arg(g).arg(beta)
+                        .arg(&(h_v as i32)).arg(&(h_k as i32)).arg(&(n as i32))
+                        .launch(LaunchConfig { grid_dim: (h_v as u32, n.div_ceil(16) as u32, 1),
+                                               block_dim: (GVS * 4, 1, 1), shared_mem_bytes: 0 })
+                }.map_err(|e| InfernixError::BackendError(format!("gdn_wy_prep: {e}")))?;
+                return unsafe {
+                    self.ctx.stream.launch_builder(&fs)
+                        .arg(state).arg(out).arg(xc)
+                        .arg(&(conv_dim as i32)).arg(&(key_dim as i32))
+                        .arg(&*wy).arg(&scale)
+                        .arg(&(h_v as i32)).arg(&(h_k as i32)).arg(&(n as i32))
+                        .launch(LaunchConfig { grid_dim: (h_v as u32, 128 / GVS, 1),
+                                               block_dim: (GVS * 4, 1, 1), shared_mem_bytes: 0 })
+                }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("gdn_chunk_wy: {e}")));
+            }
+            if let Some(f) = m.and_then(|m| m.load_function("gdn_chunk_tf32_qwen35").ok()) {
                 return unsafe {
                     self.ctx.stream.launch_builder(&f)
                         .arg(state).arg(out).arg(xc)
