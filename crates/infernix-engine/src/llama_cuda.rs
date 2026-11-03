@@ -2697,10 +2697,10 @@ pub const PREFILL_MAX_N: usize = 8;
 
 /// Columns per batched-prefill chunk when the tensor-core GEMM path is live.
 /// The GEMM reuses each dequantized 64x64 weight tile across 64 tokens, so the
-/// weight stream per prompt drops by the chunk width; 256 keeps the scratch
+/// weight stream per prompt drops by the chunk width; 512 (llama.cpp ubatch) keeps the scratch
 /// small (tens of MB on a 7B) while leaving tile reuse, not weight reads, as
 /// the cost.
-pub const PREFILL_GEMM_N: usize = 256;
+pub const PREFILL_GEMM_N: usize = 512;
 
 /// `prefill_gemm_f16mma` format code, or `None` when the format has no GEMM
 /// dequantizer (those layers keep the dp4a N-column path).
@@ -3175,6 +3175,9 @@ pub struct LlamaGpuModel {
     vg_mode: bool,
     vg_off: bool,
     verify_all_logits: bool,
+    /// Set by `prefill_prompt` for every chunk but the last: nothing reads
+    /// those logits, so the LM head (the largest tensor) is skipped.
+    prefill_skip_head: bool,
     /// `[m x vocab]` staging for the per-column LM head during verify.
     verify_logits: Option<CudaSlice<f32>>,
 
@@ -7710,7 +7713,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8586,7 +8589,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, verify_logits: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -10931,7 +10934,7 @@ impl LlamaGpuModel {
                     &(*(vbuf as *const CudaSlice<f32>)).slice((m - 1) * head.rows..m * head.rows),
                     &mut (*logits_ptr).slice_mut(0..head.rows))
                     .map_err(|e| InfernixError::BackendError(format!("verify logits tail: {e}")))?;
-            } else {
+            } else if !self.prefill_skip_head {
                 let last = (*(sup_ptr as *const Qwen35Super)).hidden
                     .slice((m - 1) * n_embd..m * n_embd);
                 self.gpu_rms_norm_rows_v(&last, &(*dptr).output_norm,
@@ -22122,7 +22125,10 @@ impl LlamaGpuModel {
                 let mut i = 0usize;
                 while i < tokens.len() {
                     let end = (i + step).min(tokens.len());
-                    self.forward_qwen35_prefill_chunk(&tokens[i..end], pos0 + i)?;
+                    self.prefill_skip_head = end < tokens.len();
+                    let r = self.forward_qwen35_prefill_chunk(&tokens[i..end], pos0 + i);
+                    self.prefill_skip_head = false;
+                    r?;
                     i = end;
                 }
                 if let Some(r) = reference {
