@@ -19740,7 +19740,10 @@ impl LlamaGpuModel {
     /// the context (a slice is >= 256 positions).
     fn attn_splits(&self, rows: usize) -> (u32, u64) {
         let Some(a) = self.attn_split.as_ref() else { return (1, 0) };
-        let want = (4 * a.sms).div_ceil(rows.max(1));
+        static MUL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let mul = *MUL.get_or_init(|| std::env::var("INX_ATTN_SPLIT_MUL").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(4));
+        let want = (mul * a.sms).div_ceil(rows.max(1));
         let fit = a.cap / (rows.max(1) * (self.spec.head_dim + 2));
         let by_len = self.max_seq_len.div_ceil(256);
         let n = want.min(fit).min(by_len).clamp(1, 32);
@@ -19770,10 +19773,39 @@ impl LlamaGpuModel {
             }
             _ => (0, 0, 0),
         };
+        let scale = self.arch_variant.attention_scale_or_default(hd);
+        // GQA-grouped kernel: one block per (sequence, KV head) serves all of
+        // its query heads from a single K/V pass (INX_NO_GQA_DECODE=1: off).
+        let (nh, nkv) = (self.spec.num_heads, self.spec.num_kv_heads);
+        let g = nh / nkv.max(1);
+        if matches!(hd, 64 | 128) && (2..=8).contains(&g) && nh % nkv == 0 && rows % nh == 0
+            && self.arch_variant.attn_softcap == 0.0 && self.attn_win.get() == 0
+            && std::env::var_os("INX_NO_GQA_DECODE").is_none() {
+            if let Ok(fg) = m.load_function(if hd == 64 { "attn_decode_gqa_f16_d64" } else { "attn_decode_gqa_f16_d128" }) {
+                let blocks = (rows / nh) * nkv;
+                let (mut ns, mut part) = (1u32, 0u64);
+                if let Some(a) = self.attn_split.as_ref() {
+                    let want = (2 * a.sms).div_ceil(blocks).clamp(1, 16);
+                    let fit = a.cap / (rows * (hd + 2));
+                    let n = want.min(fit).min(self.max_seq_len.div_ceil(32));
+                    if n > 1 {
+                        use cudarc::driver::DevicePtr;
+                        ns = n as u32; part = a.part.device_ptr(&self.ctx.stream).0 as u64;
+                    }
+                }
+                unsafe {
+                    self.ctx.stream.launch_builder(&fg)
+                        .arg(&out).arg(&q).arg(&k).arg(&v).arg(&pos).arg(&tbl).arg(&bs).arg(&mb)
+                        .arg(&(nh as i32)).arg(&(nkv as i32)).arg(&scale).arg(&part)
+                        .launch(LaunchConfig { grid_dim: (blocks as u32, ns, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                }.map_err(|e| InfernixError::BackendError(format!("attn_decode_gqa: {e}")))?;
+                if ns > 1 { self.attn_split_combine("kv_q8", out, part, rows, ns, false)?; }
+                return Ok(true);
+            }
+        }
         let (ns, part) = self.attn_splits(rows);
         let smem = ((hd + 2 * 8 + 8 * hd) * 4) as u32;
         let cfg = LaunchConfig { grid_dim: (rows as u32, ns, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
-        let scale = self.arch_variant.attention_scale_or_default(hd);
         unsafe {
             self.ctx.stream.launch_builder(&func)
                 .arg(&out).arg(&q).arg(&k).arg(&v).arg(&pos).arg(&tbl).arg(&bs).arg(&mb)

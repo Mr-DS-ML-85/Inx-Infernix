@@ -7926,6 +7926,159 @@ __device__ __forceinline__ void prefill_qkv_body(
 // block_table is null, paged otherwise. Same grid/smem/split-K contract as
 // flash_attn_decode_q4kv. OpusEdge ghost/mass decode stays on the
 // graph_attn_f16 kernels.
+// GQA-grouped f16 decode attention (paged or contiguous KV), one block per
+// (sequence, KV head, slice): all G query heads sharing the KV head are
+// served from ONE pass over its K/V (the per-head kernels re-streamed it G
+// times with 4-byte lane loads). QK: lane = key, each lane dots its K row
+// (16-byte loads) against the G queries in shared memory -- no per-key warp
+// reductions. PV: lane = head dim, probabilities broadcast by shuffle.
+// Output: final rows (gridDim.y == 1) or split partials in the
+// attn_split_combine_q layout [row][slice][m, l, o[HD]].
+// Grid (n_seq * num_kv_heads, n_split), block 128. G <= 8, HD 64 or 128.
+template <int HD>
+__device__ __forceinline__ void attn_gqa_body(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ kc, const unsigned short* __restrict__ vc,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    int block_size, int max_blocks_per_seq, int num_heads, int num_kv_heads,
+    float scale, float* __restrict__ part
+) {
+    constexpr int EPL = HD / 32, NW = 4;
+    const int G = num_heads / num_kv_heads;
+    const int seq = blockIdx.x / num_kv_heads, kvh = blockIdx.x % num_kv_heads;
+    const int nsplit = gridDim.y, split = blockIdx.y;
+    const int kv_len = pos_buf[seq] + 1;
+    const int per = (((kv_len + nsplit - 1) / nsplit) + 31) & ~31;
+    const int jb = split * per, je = min(kv_len, jb + per);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kv_dim = num_kv_heads * HD;
+    const int* bt = block_table == nullptr ? nullptr : block_table + (size_t)seq * max_blocks_per_seq;
+
+    __shared__ __align__(16) float qs[8][HD];
+    __shared__ float wm[NW][8], wl[NW][8];
+    __shared__ float wo[NW][8][HD];
+    for (int i = tid; i < G * HD; i += NW * 32) {
+        const int h = i / HD, d = i % HD;
+        qs[h][d] = q[((size_t)seq * num_heads + kvh * G + h) * HD + d] * scale;
+    }
+    __syncthreads();
+
+    float m[8], l[8], o[8][EPL];
+    #pragma unroll
+    for (int h = 0; h < 8; h++) {
+        m[h] = -1e30f; l[h] = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < EPL; e++) o[h][e] = 0.0f;
+    }
+    for (int g0 = jb + warp * 32; g0 < je; g0 += NW * 32) {
+        const int j = g0 + lane;
+        int slot = -1;
+        if (j < je) slot = bt == nullptr ? j : oe_slot_q(bt, block_size, j);
+        float sc[8];
+        #pragma unroll
+        for (int h = 0; h < 8; h++) sc[h] = 0.0f;
+        if (slot >= 0) {
+            const uint4* kr = (const uint4*)(kc + (size_t)slot * kv_dim + (size_t)kvh * HD);
+            #pragma unroll
+            for (int c = 0; c < HD / 8; c++) {
+                const uint4 w = __ldg(kr + c);
+                const unsigned int ww[4] = {w.x, w.y, w.z, w.w};
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const float k0 = f16_to_f32_q8((unsigned short)(ww[t] & 0xFFFFu));
+                    const float k1 = f16_to_f32_q8((unsigned short)(ww[t] >> 16));
+                    const int d = c * 8 + 2 * t;
+                    #pragma unroll
+                    for (int h = 0; h < 8; h++)
+                        if (h < G) sc[h] += qs[h][d] * k0 + qs[h][d + 1] * k1;
+                }
+            }
+        }
+        float p[8];
+        #pragma unroll
+        for (int h = 0; h < 8; h++) {
+            if (h >= G) { p[h] = 0.0f; continue; }
+            float s = slot >= 0 ? sc[h] : -1e30f, mx = s;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            const float mn = fmaxf(m[h], mx), al = __expf(m[h] - mn);
+            float pv = slot >= 0 ? __expf(s - mn) : 0.0f, ps = pv;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
+            l[h] = l[h] * al + ps; m[h] = mn; p[h] = pv;
+            #pragma unroll
+            for (int e = 0; e < EPL; e++) o[h][e] *= al;
+        }
+        const int gend = min(32, je - g0);
+        #pragma unroll 4
+        for (int k = 0; k < gend; k++) {
+            const int jj = g0 + k;
+            const int vs = bt == nullptr ? jj : oe_slot_q(bt, block_size, jj);
+            float v[EPL];
+            const unsigned short* vr = vc + (size_t)vs * kv_dim + (size_t)kvh * HD + lane * EPL;
+            if (EPL == 2) {
+                const unsigned int w = __ldg((const unsigned int*)vr);
+                v[0] = f16_to_f32_q8((unsigned short)(w & 0xFFFFu)); v[EPL - 1] = f16_to_f32_q8((unsigned short)(w >> 16));
+            } else {
+                const uint2 w = __ldg((const uint2*)vr);
+                v[0] = f16_to_f32_q8((unsigned short)(w.x & 0xFFFFu)); v[1] = f16_to_f32_q8((unsigned short)(w.x >> 16));
+                v[2 % EPL] = f16_to_f32_q8((unsigned short)(w.y & 0xFFFFu)); v[3 % EPL] = f16_to_f32_q8((unsigned short)(w.y >> 16));
+            }
+            #pragma unroll
+            for (int h = 0; h < 8; h++) {
+                if (h < G) {
+                    const float pk = __shfl_sync(0xffffffffu, p[h], k);
+                    #pragma unroll
+                    for (int e = 0; e < EPL; e++) o[h][e] += pk * v[e];
+                }
+            }
+        }
+    }
+    // Merge the warps' online-softmax states per head.
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 8; h++) { wm[warp][h] = m[h]; wl[warp][h] = l[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 8; h++)
+        #pragma unroll
+        for (int e = 0; e < EPL; e++) wo[warp][h][lane * EPL + e] = o[h][e];
+    __syncthreads();
+    for (int i = tid; i < G * HD; i += NW * 32) {
+        const int h = i / HD, d = i % HD;
+        float M = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < NW; w++) M = fmaxf(M, wm[w][h]);
+        float L = 0.0f, Ov = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NW; w++) {
+            const float f = __expf(wm[w][h] - M);
+            L += f * wl[w][h]; Ov += f * wo[w][h][d];
+        }
+        const size_t row = (size_t)seq * num_heads + kvh * G + h;
+        if (nsplit == 1) {
+            out[row * HD + d] = L > 0.0f ? Ov / L : 0.0f;
+        } else {
+            float* pp = part + (row * nsplit + split) * (HD + 2);
+            if (d == 0) { pp[0] = M; pp[1] = L; }
+            pp[2 + d] = Ov;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) attn_decode_gqa_f16_d64(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ kc, const unsigned short* __restrict__ vc,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    int block_size, int max_blocks_per_seq, int num_heads, int num_kv_heads, float scale, float* __restrict__ part
+) { attn_gqa_body<64>(out, q, kc, vc, pos_buf, block_table, block_size, max_blocks_per_seq, num_heads, num_kv_heads, scale, part); }
+extern "C" __global__ void __launch_bounds__(128) attn_decode_gqa_f16_d128(
+    float* __restrict__ out, const float* __restrict__ q,
+    const unsigned short* __restrict__ kc, const unsigned short* __restrict__ vc,
+    const int* __restrict__ pos_buf, const int* __restrict__ block_table,
+    int block_size, int max_blocks_per_seq, int num_heads, int num_kv_heads, float scale, float* __restrict__ part
+) { attn_gqa_body<128>(out, q, kc, vc, pos_buf, block_table, block_size, max_blocks_per_seq, num_heads, num_kv_heads, scale, part); }
+
 extern "C" __global__ void flash_attn_decode_f16kv_v3(
     float* __restrict__ out, const float* __restrict__ q,
     const unsigned short* __restrict__ k, const unsigned short* __restrict__ v,
