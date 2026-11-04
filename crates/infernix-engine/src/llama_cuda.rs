@@ -1096,7 +1096,11 @@ pub fn prefill_chunk_gpu() -> usize {
     std::env::var("INFERNIX_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
         .map(|v| (v.clamp(256, 16384) / 256) * 256)
-        .unwrap_or(PREFILL_SUPER_M_GPU)
+        // 4096 by default: Ornith-35B (host experts, RTX 4060) prefills a
+        // 6.9k-token prompt in 3.2 s at 4096 vs 6.2 s at 2048, with decode
+        // unchanged (realbench 56.8 vs 57.0 tok/s); 8192 (2.7 s) starts to
+        // cost decode (55.7) through the expert-pool VRAM it reserves.
+        .unwrap_or(2 * PREFILL_SUPER_M_GPU)
 }
 
 /// Prefill CPU share (`--prefill-cpu-share`, Strata's STRATA_PREFILL_CPU_SHARE):
