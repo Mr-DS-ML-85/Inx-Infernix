@@ -52,7 +52,24 @@ struct Active<'t> {
     stop: Vec<String>,
     text: String,
     dec: infernix_model::tokenizer::StreamDecoder<'t>,
+    /// Recurrent models: where the conversation part of the prompt ends
+    /// (prompt-cache checkpoint), and the checkpoints taken.
+    boundary: Option<usize>,
+    ckpts: Vec<(usize, Vec<(Vec<f32>, Vec<f32>)>)>,
+    /// `--grammar` / json_schema / regex constraint, per request.
+    grammar: Option<Box<dyn crate::grammar::GrammarBackend + Send + 't>>,
     tx: TokenTx,
+}
+
+impl Active<'_> {
+    /// Draw the next token from `logits` under this request's sampler and
+    /// grammar, and advance the grammar past it.
+    fn draw(&mut self, logits: &mut [f32]) -> u32 {
+        let g = self.grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend);
+        let t = self.sampler.sample_constrained(logits, &self.seen, g) as u32;
+        if let Some(g) = self.grammar.as_deref_mut() { g.accept_token_id(t); }
+        t
+    }
 }
 
 use crate::cpu_session::prefill_chunk;
@@ -103,7 +120,7 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
             let budget = if decoding && ppc > 0 { ppc } else { usize::MAX };
             match prefill_step(&session, &mut active[i], budget) {
                 Ok(true) => {}
-                Ok(false) => { active.remove(i); }
+                Ok(false) => { retire(&session, active.remove(i)); }
                 Err(e) => { let a = active.remove(i); let _ = a.tx.blocking_send(Err(e)); }
             }
         }
@@ -138,10 +155,20 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
             let i = dec[j];
             let a = &mut active[i];
             a.pos += 1;
-            let t = a.sampler.sample(&mut row, &a.seen) as u32;
+            let t = a.draw(&mut row);
             if !emit(a, t) { done.push(i); }
         }
-        for i in done.into_iter().rev() { active.remove(i); }
+        for i in done.into_iter().rev() { retire(&session, active.remove(i)); }
+    }
+}
+
+/// A request is done: park its sequence in the prompt cache.
+fn retire(session: &Mutex<Option<CpuSession>>, a: Active) {
+    if let Ok(mut g) = session.lock() {
+        if let Some(s) = g.as_mut() {
+            let n = a.kv.len();
+            if n <= a.seen.len() { s.park(a.kv, a.seen[..n].to_vec(), a.ckpts); }
+        }
     }
 }
 
@@ -167,16 +194,29 @@ fn admit<'t>(session: &Mutex<Option<CpuSession>>, tok: &'t TokenizerWrapper, job
                  else { infernix_model::chat_template::render_generic(&req.messages) };
     let ids = tok.encode(&prompt, true)?;
     if ids.is_empty() { return Err(InfernixError::InvalidRequest("empty prompt".into())); }
-    let kv = {
-        let g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
-        g.as_ref().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?.model.new_seq_kv()?
+    let grammar = match req.grammar.as_ref() {
+        Some(spec) => Some(crate::grammar::compile(spec, tok.vocab_map()).map_err(InfernixError::InvalidRequest)?),
+        None => None,
     };
+    // Start from the cached sequence sharing the longest prefix (--cache-ram).
+    let (kv, filled) = {
+        let mut g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
+        let s = g.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
+        match s.cached_prefix(&ids) { Some(c) => c, None => (s.model.new_seq_kv()?, 0) }
+    };
+    crate::LAST_PROMPT_CACHED.store(filled, std::sync::atomic::Ordering::Relaxed);
+    let boundary = req.prompt_stable_len
+        .filter(|&n| prompt.is_char_boundary(n))
+        .and_then(|n| tok.encode(&prompt[..n], true).ok())
+        .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p))
+        .map(|p| p.len());
     Ok(Active {
-        kv, last: 0, pos: ids.len(), seen: ids.clone(), prompt: ids, filled: 0, generated: 0,
+        kv, last: 0, pos: ids.len(), seen: ids.clone(), prompt: ids, filled, generated: 0,
         max_new: req.max_tokens.max(1),
         eos: if req.ignore_eos { Vec::new() } else { tok.eos_token_ids() },
         stop: req.stop.clone().unwrap_or_default(), text: String::new(), dec: tok.stream_decoder(),
-        sampler: Sampler::from_params(SamplingParams::from_request(&req)), tx,
+        sampler: Sampler::from_params(SamplingParams::from_request(&req)), grammar, tx,
+        boundary, ckpts: Vec::new(),
     })
 }
 
@@ -190,16 +230,23 @@ fn prefill_step(session: &Mutex<Option<CpuSession>>, a: &mut Active, budget: usi
     let stop = a.filled.saturating_add(budget).min(a.prompt.len());
     m.swap_seq_kv(&mut a.kv);
     let mut logits = Vec::new();
+    let recurrent = m.is_recurrent();
     while a.filled < stop {
-        let end = (a.filled + prefill_chunk()).min(stop);
+        let mut end = (a.filled + prefill_chunk()).min(stop);
+        // Recurrent state cannot rewind: stop at the conversation boundary to
+        // checkpoint it there for the prompt cache.
+        if let Some(b) = a.boundary.filter(|&b| recurrent && a.filled < b) { end = end.min(b); }
         let (p, chunk) = (a.filled, &a.prompt[a.filled..end]);
         let h = crate::cpu_moe::in_pool(|| { let e = m.embed(chunk); m.run_layers(e, p, chunk.len()) });
         if end == a.prompt.len() { logits = m.head_logits(&h, chunk.len()); }
         a.filled = end;
+        if recurrent && (Some(end) == a.boundary || end == a.prompt.len()) {
+            a.ckpts.push((end, m.state_snapshot()));
+        }
     }
     m.swap_seq_kv(&mut a.kv);
     drop(g);
     if a.filled < a.prompt.len() { return Ok(true); }
-    let first = a.sampler.sample(&mut logits, &a.seen) as u32;
+    let first = a.draw(&mut logits);
     Ok(emit(a, first))
 }

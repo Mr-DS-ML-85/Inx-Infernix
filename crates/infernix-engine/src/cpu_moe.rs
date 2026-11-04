@@ -1347,7 +1347,7 @@ pub fn cpu_gemv_multi(
     let total = experts.len() * rows;
     let nthreads = rayon::current_num_threads().max(1);
     let chunk = ((total + nthreads * 2 - 1) / (nthreads * 2)).max(1);
-    let diag = std::env::var("INX_RAYON_DIAG").is_ok();
+    let diag = infernix_core::env_on("INX_RAYON_DIAG");
     static DIAG_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     y.par_chunks_mut(chunk).enumerate().for_each(|(ci, y_chunk)| {
@@ -3321,7 +3321,7 @@ mod tests {
     ///   INX_BENCH=1 cargo test -p infernix-engine --features cuda q4k_8x8_bench -- --nocapture
     #[test]
     fn q4k_8x8_bench() {
-        if std::env::var("INX_BENCH").is_err() { return; }
+        if !infernix_core::env_on("INX_BENCH") { return; }
         use std::time::Instant;
         let mut st: u64 = 0xdead_beef_cafe_1234;
         let mut rb = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1); (st >> 33) as u8 };

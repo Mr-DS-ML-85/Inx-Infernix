@@ -81,9 +81,14 @@ impl RopeScaling {
                meta_ext: Option<f32>, meta_beta_fast: Option<f32>, meta_beta_slow: Option<f32>,
                yarn_log_mul: f32, rope_attn_factor: f32, deepseek2: bool) -> Self {
         let cli_type = std::env::var("INX_ROPE_SCALING").ok().map(|s| s.to_ascii_lowercase());
+        // With no scaling type anywhere, a --rope-scale / --rope-freq-scale on
+        // the command line means linear (llama.cpp's default type); a factor
+        // in the metadata alone does not.
+        let cli_scale = env_f32("INX_ROPE_FREQ_SCALE").or(env_f32("INX_ROPE_SCALE")).is_some_and(|s| s > 0.0);
         let kind = match cli_type.as_deref().or(meta_type) {
             Some("yarn") => Kind::Yarn,
             Some("linear") => Kind::Linear,
+            None if cli_scale => Kind::Linear,
             _ => Kind::None,
         };
         // --rope-freq-scale wins over --rope-scale (llama.cpp: scale = 1/N).

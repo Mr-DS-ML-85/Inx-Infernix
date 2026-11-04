@@ -7,3 +7,10 @@ pub mod error;
 pub use types::*;
 pub use config::InfernixConfig;
 pub use error::{InfernixError, Result};
+
+/// Whether a boolean switch in the environment is on: set to anything but
+/// `0`, `false`, `off`, `no` or the empty string. CLI bool flags export
+/// `true` / `false`, so a bare presence check would read `--flag=false` as on.
+pub fn env_on(key: &str) -> bool {
+    std::env::var(key).map_or(false, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
+}

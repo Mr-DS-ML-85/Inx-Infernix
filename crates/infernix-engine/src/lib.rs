@@ -54,6 +54,8 @@ pub mod ngram_spec;
 //   spec_decode -> SGLang §5  EAGLE tree-verification speculative decoding
 pub mod json_pda;
 pub mod grammar;
+pub mod gbnf;
+pub mod json_schema;
 pub mod radix_cache;
 pub mod spec_decode;
 pub mod engine;

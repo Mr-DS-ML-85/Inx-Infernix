@@ -19,6 +19,14 @@ impl RopeType {
     /// reference engine's per-arch rope-type table (metadata, not code).
     /// Unknown arches return `None` so callers can refuse rather than guess.
     pub fn for_arch(arch: &str) -> Option<Self> {
+        // --rope-interleaved: adjacent-pair rotation whatever the table says,
+        // for GGUFs converted with the other layout.
+        let t = Self::table(arch)?;
+        let forced = infernix_core::env_on("INFERNIX_ROPE_INTERLEAVED");
+        Some(if forced && t == RopeType::Neox { RopeType::Norm } else { t })
+    }
+
+    fn table(arch: &str) -> Option<Self> {
         // Strings are the GGUF `general.architecture` values exactly as the
         // reference converter writes them (e.g. `seed_oss`, `granitemoe`,
         // `ernie4_5`) — a near-miss spelling silently never matches.

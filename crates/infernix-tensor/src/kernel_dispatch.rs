@@ -225,7 +225,7 @@ impl KernelDispatch {
     /// Scans the registry and loads only the PTX/NVRTC modules that are
     /// actually referenced by the model's tensor formats.
     pub fn load_for_formats(&self, formats: &HashSet<QuantFormat>) -> Result<(), String> {
-        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
+        let quiet = infernix_core::env_on("INFERNIX_KERNEL_QUIET");
 
         // ── Always-load kernels (model-agnostic) ──
         // The inline source travels with each entry. `load_kernel` is the one

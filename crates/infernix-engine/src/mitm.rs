@@ -34,7 +34,7 @@ fn store() -> &'static Mutex<HashMap<String, Vec<f32>>> {
 
 /// True when correctness MITM is on (`INFERNIX_MITM=1`). Cached after first read.
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| std::env::var("INFERNIX_MITM").is_ok())
+    *ENABLED.get_or_init(|| infernix_core::env_on("INFERNIX_MITM"))
 }
 
 /// Position selected by `INFERNIX_DUMP_ACT`, if the activation dump is armed.

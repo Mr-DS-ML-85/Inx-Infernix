@@ -63,6 +63,7 @@ fn h(b: &[u8], o: usize) -> f32 { f16::from_bits(u16::from_le_bytes([b[o], b[o +
 fn put_h(b: &mut [u8], o: usize, v: f32) { b[o..o + 2].copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes()); }
 
 /// One layer's K or V rows.
+#[derive(Clone)]
 pub struct KvStore {
     fmt: KvFmt,
     /// Values per token row (`nkv * head_dim`).

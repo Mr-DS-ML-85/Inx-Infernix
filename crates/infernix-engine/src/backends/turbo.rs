@@ -247,7 +247,7 @@ mut on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
         .and_then(|n| tokenizer.encode(&request.prompt[..n], true).ok())
         .filter(|p| !p.is_empty() && p.len() < prompt_ids.len() && prompt_ids.starts_with(p))
         .map(|p| p.len());
-    if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() {
+    if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") {
         eprintln!("  [PREFIX] stable_len {:?} of {} bytes -> boundary {:?} of {} tokens",
                   request.prompt_stable_len, request.prompt.len(), boundary, prompt_ids.len());
     }

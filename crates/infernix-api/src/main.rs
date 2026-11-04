@@ -202,8 +202,10 @@ struct ModelLoadArgs {
     #[arg(long = "checkpoint-min-step", visible_aliases = ["cms"], default_value_t = 8192)]
     checkpoint_min_step: usize,
 
-    /// Host-RAM prompt cache across requests, MiB. inx has none yet, so
-    /// only 0 (disabled, as inx behaves) is accepted. [llama.cpp -cram/--cache-ram]
+    /// Host-RAM prompt cache across requests, MiB (default 8192, -1 = no
+    /// limit, 0 = off). CPU backend: earlier sequences (KV and recurrent
+    /// state) stay in RAM and the one sharing the longest prefix with a new
+    /// prompt is swapped in. GPU prompt reuse is --radix-cache. [llama.cpp -cram/--cache-ram]
     #[arg(long = "cache-ram", visible_aliases = ["cram"], allow_hyphen_values = true)]
     cache_ram: Option<i64>,
 
@@ -793,10 +795,8 @@ impl ModelLoadArgs {
         }
         let refuse = |msg: String| -> ! { eprintln!("error: {msg}"); std::process::exit(2) };
         if let Some(n) = self.cache_ram {
-            if n != 0 {
-                refuse(format!("--cache-ram {n}: inx has no host-RAM prompt cache across requests yet; \
-                                only --cache-ram 0 (disabled) is supported"));
-            }
+            if n < -1 { refuse(format!("--cache-ram {n}: use MiB, -1 (no limit) or 0 (off)")); }
+            std::env::set_var("INX_CACHE_RAM_MB", n.to_string());
         }
         if self.context_shift {
             refuse("--context-shift is not implemented; inx stops at the context limit (llama.cpp's default)".into());
@@ -908,7 +908,9 @@ impl ModelLoadArgs {
         // CPU forward (CPU backend, the --pof host layers, ARM): K and V
         // types separately, llama.cpp names (`kv_store::KvFmt`). --kv-type
         // maps onto them.
-        let (ck, cv) = match self.kv_type.as_deref() {
+        let shorthand = if self.kv_q4 { Some("int4") } else if self.kv_q8 { Some("int8") }
+                        else if self.kv_f16 { Some("f16") } else { None };
+        let (ck, cv) = match self.kv_type.as_deref().or(shorthand) {
             Some("int8") => ("q8_0".to_string(), "q8_0".to_string()),
             Some("int4") => ("q4_0".to_string(), "q4_0".to_string()),
             Some("k8v4") => ("q8_0".to_string(), "q4_0".to_string()),
@@ -1826,7 +1828,9 @@ async fn main() -> Result<()> {
                 let gguf = infernix_model::GgufReader::open(&path)?;
                 let tokenizer = infernix_model::TokenizerWrapper::load_auto(&gguf, None)?;
                 let chat_tmpl = resolve_chat_template(&gguf, &template);
-                return run_cpu(&gguf, &tokenizer, chat_tmpl.as_ref(), &interactive, system.as_deref(), &sampling);
+                let gspec = cli_grammar_spec(&runtime, &sampling);
+                return run_cpu(&gguf, &tokenizer, chat_tmpl.as_ref(), template.template.as_deref(), &interactive,
+                               system.as_deref(), &sampling, gspec.as_ref());
             }
             if dist.active() {
                 export_sampling_env(&sampling);
@@ -1925,35 +1929,7 @@ async fn main() -> Result<()> {
                 let sampler = infernix_engine::Sampler::from_params(sparams);
                 let max_tokens = sampling.max_tokens();
 
-                // Constrained decoding: resolve one GrammarSpec from the CLI
-                // (precedence matches server.grammar_spec / vLLM):
-                //   guided_grammar > grammar-file > guided-json / -j > regex
-                // GBNF and Regex currently compile to Err — fail loudly rather
-                // than silently generating unconstrained text.
-                let grammar_spec: Option<infernix_core::GrammarSpec> = {
-                    use infernix_core::GrammarSpec as GS;
-                    if let Some(g) = &runtime.grammar {
-                        Some(GS::Gbnf(g.clone()))
-                    } else if let Some(gf) = &runtime.grammar_file {
-                        match std::fs::read_to_string(gf) {
-                            Ok(s) => Some(GS::Gbnf(s)),
-                            Err(e) => {
-                                eprintln!("Error: cannot read --grammar-file {gf}: {e}");
-                                std::process::exit(2);
-                            }
-                        }
-                    } else if let Some(j) = runtime
-                        .guided_json
-                        .as_ref()
-                        .or(sampling.json_schema.as_ref())
-                    {
-                        Some(GS::JsonSchema(j.clone()))
-                    } else if let Some(re) = &runtime.guided_regex {
-                        Some(GS::Regex(re.clone()))
-                    } else {
-                        None
-                    }
-                };
+                let grammar_spec = cli_grammar_spec(&runtime, &sampling);
                 let mut grammar_backend: Option<
                     Box<dyn infernix_engine::grammar::GrammarBackend + Send>,
                 > = if let Some(spec) = &grammar_spec {
@@ -3892,16 +3868,46 @@ fn argmax(v: &[f32]) -> u32 {
 /// `inx run` on the CPU backend: one-shot with -p/-f, else a chat REPL. The
 /// session keeps its KV cache between turns, so each turn only prefills what
 /// the template added since the last one.
+/// The constrained-decoding request from the CLI, with server.grammar_spec's
+/// (vLLM's) precedence: grammar > grammar-file > guided-json / -j > regex.
+fn cli_grammar_spec(runtime: &RuntimeArgs, sampling: &SamplingArgs) -> Option<infernix_core::GrammarSpec> {
+    use infernix_core::GrammarSpec as GS;
+    if let Some(g) = &runtime.grammar {
+        Some(GS::Gbnf(g.clone()))
+    } else if let Some(gf) = &runtime.grammar_file {
+        match std::fs::read_to_string(gf) {
+            Ok(s) => Some(GS::Gbnf(s)),
+            Err(e) => {
+                eprintln!("Error: cannot read --grammar-file {gf}: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else if let Some(j) = runtime.guided_json.as_ref().or(sampling.json_schema.as_ref()) {
+        Some(GS::JsonSchema(j.clone()))
+    } else {
+        runtime.guided_regex.as_ref().map(|re| GS::Regex(re.clone()))
+    }
+}
+
 fn run_cpu(
     gguf: &infernix_model::GgufReader,
     tokenizer: &infernix_model::TokenizerWrapper,
     chat_tmpl: Option<&infernix_model::chat_template::ChatTemplate>,
+    legacy: Option<&str>,
     interactive: &InteractiveArgs,
     system: Option<&str>,
     sampling: &SamplingArgs,
+    gspec: Option<&infernix_core::GrammarSpec>,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
     let t0 = std::time::Instant::now();
+    let mut grammar = match gspec {
+        Some(spec) => match infernix_engine::grammar::compile(spec, tokenizer.vocab_map()) {
+            Ok(g) => { eprintln!("  Grammar: constrained decoding active"); Some(g) }
+            Err(e) => { eprintln!("Error: grammar not available: {e}"); std::process::exit(2); }
+        },
+        None => None,
+    };
     let mut sess = infernix_engine::cpu_session::CpuSession::load(gguf)?;
     eprintln!("[cpu] {:.2} GB of weights, {} kernels, loaded in {:.1}s",
               sess.model.weight_bytes() as f64 / 1e9, infernix_engine::cpu_moe::cpu_kernels_label(), t0.elapsed().as_secs_f64());
@@ -3921,14 +3927,24 @@ fn run_cpu(
     let repl = interactive.interactive || one_shot.is_none();
     let mut turn = |sess: &mut infernix_engine::cpu_session::CpuSession,
                     msgs: &mut Vec<infernix_core::ChatMessage>, user: String| -> anyhow::Result<()> {
+        // --in-prefix / --in-suffix wrap each user turn (llama-cli).
+        let user = format!("{}{user}{}", interactive.in_prefix, interactive.in_suffix);
         msgs.push(msg("user", user.clone()));
-        let text = if chat_tmpl.is_some() {
-            infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], true)
-        } else { user };
+        // --template: raw = verbatim, or a named built-in format (as on the GPU path).
+        use infernix_model::chat_template as ct;
+        let text = match legacy {
+            Some("raw") => user,
+            Some("chatml") => ct::render_chatml(msgs),
+            Some("llama3") => ct::render_llama3_instruct(msgs),
+            Some("gemma") => ct::render_gemma(msgs),
+            Some("mistral") => ct::render_mistral(msgs),
+            _ if chat_tmpl.is_some() => ct::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], true),
+            _ => user,
+        };
         let ids = tokenizer.encode(&text, true)?;
         // Conversation part without the generation tail: where a recurrent
         // model snapshots its state for the next turn.
-        if chat_tmpl.is_some() {
+        if chat_tmpl.is_some() && legacy.is_none() {
             let stable = infernix_model::chat_template::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], false);
             let b = tokenizer.encode(&stable, true).ok()
                 .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p)).map(|p| p.len());
@@ -3937,7 +3953,9 @@ fn run_cpu(
         let mut dec = tokenizer.stream_decoder();
         let mut out = String::new();
         let stops = &interactive.reverse_prompt;
-        let st = sess.generate(&ids, &sampler, max_new, &eos, |t| {
+        if let Some(g) = grammar.as_mut() { g.reset(); }
+        let st = sess.generate_g(&ids, &sampler, max_new, &eos,
+                                 grammar.as_deref_mut().map(|g| g as &mut dyn infernix_engine::grammar::GrammarBackend), |t| {
             let piece = dec.push(t);
             print!("{piece}");
             let _ = std::io::stdout().flush();

@@ -86,7 +86,7 @@ fn trace_cell() -> &'static std::sync::Mutex<LaunchTrace> {
 pub fn mitm_init_from_env() {
     use std::sync::atomic::Ordering;
     match std::env::var("INFERNIX_TRACE_LAUNCH") {
-        Ok(v) if !v.is_empty() && v != "0" => {
+        Ok(v) if !v.is_empty() && v != "0" && v != "false" => {
             TRACE_LAUNCH.store(true, Ordering::Relaxed);
             if v == "order" {
                 TRACE_ORDER.store(true, Ordering::Relaxed);
@@ -683,11 +683,11 @@ impl CudaContextWrapper {
     /// `has_module(name)` queries.
     pub fn try_load_kernel(&self, kernel_name: &str,
                             chain: &[(&str, &str)]) -> Result<String, String> {
-        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
+        let quiet = infernix_core::env_on("INFERNIX_KERNEL_QUIET");
         // Debug knob: skip the standalone shard(s), force the giant fallback.
         // Useful for verifying that the fallback safety net works even when
         // every standalone would compile successfully.
-        let force_giant = std::env::var("INFERNIX_FORCE_GIANT_KERNELS").is_ok();
+        let force_giant = infernix_core::env_on("INFERNIX_FORCE_GIANT_KERNELS");
         let effective_chain: &[(&str, &str)] = if force_giant && chain.len() > 1 {
             if !quiet {
                 eprintln!("[kernel] FORCE_GIANT for '{}' — skipping {} standalone candidates",
@@ -12342,7 +12342,7 @@ pub fn load_standard_kernels_for_formats(
     // Escape hatch: load the full legacy kernel set regardless of need. Useful for
     // A/B benchmarking the load-time savings and as a fallback if a format's dispatch
     // ever needs a kernel the need-based gating skipped. Mirrors INFERNIX_NO_FUSED_FFN.
-    let load_all = std::env::var("INFERNIX_LOAD_ALL_KERNELS").is_ok();
+    let load_all = infernix_core::env_on("INFERNIX_LOAD_ALL_KERNELS");
     // KV-dtype gate. The f32 and f16 KV paths are mutually exclusive: the model
     // populates exactly one of `k_cache` / `k_cache_f16`, and every dispatch site
     // is a hard `if kv_f16 {..} else {..}` branch whose f32 arm takes a
@@ -12551,7 +12551,7 @@ pub fn load_standard_kernels_for_formats(
     let n_loaded = loaded.len();
     tracing::debug!("Kernel loading complete in {:.1} ms — {} modules: {:?}",
         load_ms, n_loaded, loaded);
-    if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+    if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
         let mut fmt_str: Vec<String> = formats.iter().map(|f| format!("{:?}", f)).collect();
         fmt_str.sort();
         // Catalog of disable-able modules so the user sees the auto-detect choices.
