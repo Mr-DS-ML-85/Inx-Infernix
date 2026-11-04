@@ -32,7 +32,22 @@ pub const MR: usize = 8;
 pub fn supported_k(q: QFmt) -> bool { matches!(q, QFmt::Q2_K | QFmt::Q3_K | QFmt::Q5_K) }
 
 /// Whether `q` has a native 32-weight-block kernel here.
-pub fn supported_32(q: QFmt) -> bool { matches!(q, QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_0 | QFmt::Q5_1) }
+pub fn supported_32(q: QFmt) -> bool {
+    matches!(q, QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_0 | QFmt::Q5_1) || (q == QFmt::IQ4_NL && iq4nl_native())
+}
+
+/// IQ4_NL's 16 non-linear values (ggml `kvalues_iq4nl`).
+const KV_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// IQ4_NL runs natively where the AVX2 kernel exists. Elsewhere it would be
+/// the scalar path, slower than requantizing to Q8_0 (whose kernels have
+/// SIMD on every target) despite reading 18 instead of 34 bytes a block.
+fn iq4nl_native() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
+}
 
 #[inline]
 fn h(b: &[u8], o: usize) -> f32 { half::f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32() }
@@ -96,6 +111,23 @@ fn unpack_k(q: QFmt, b: &[u8], k: &mut KBlock) {
             let d = h(b, 108);
             k.d = d;
             let (hm, q0, s) = (&b[0..32], &b[32..96], &b[96..108]);
+            #[cfg(target_arch = "x86_64")]
+            if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
+                for sub in 0..8 {
+                    let (n, j) = (sub / 4, sub % 4);
+                    for half in 0..2 {
+                        let is = 8 * n + 2 * j + half;
+                        let lo = (s[is % 8] >> (4 * (is / 8))) & 0xF;
+                        let hi = (s[8 + is % 4] >> (2 * (is / 4))) & 3;
+                        let sc = (lo | (hi << 4)) as i32 - 32;
+                        k.s[2 * sub + half] = sc;
+                        k.bias[2 * sub + half] = d * sc as f32 * 4.0;
+                    }
+                }
+                // SAFETY: AVX2 checked; the block is 110 bytes.
+                unsafe { unpack_q3k_codes_avx2(hm, q0, &mut k.u) };
+                return;
+            }
             for sub in 0..8 {
                 let (n, j) = (sub / 4, sub % 4);
                 let qc = &q0[32 * n..32 * n + 32];
@@ -116,6 +148,29 @@ fn unpack_k(q: QFmt, b: &[u8], k: &mut KBlock) {
             }
         }
         _ => unreachable!("unpack_k: {q:?}"),
+    }
+}
+
+/// Q3_K codes of one block (`u = 2-bit code + 4 * high bit`), 32 values per
+/// step: the scalar loop took ~a quarter of a dense CPU decode step on a
+/// Q3_K ffn_down (14 GB/s against 53 for the Q8_0 head).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn unpack_q3k_codes_avx2(hm: &[u8], q0: &[u8], u: &mut [u8; QK_K]) {
+    use std::arch::x86_64::*;
+    let m3 = _mm256_set1_epi8(3);
+    let m1 = _mm256_set1_epi8(1);
+    let hv = _mm256_loadu_si256(hm.as_ptr() as *const __m256i);
+    for n in 0..2 {
+        let qv = _mm256_loadu_si256(q0.as_ptr().add(32 * n) as *const __m256i);
+        for j in 0..4 {
+            let sh = 2 * j as i32;
+            let lo = _mm256_and_si256(_mm256_srl_epi16(qv, _mm_cvtsi32_si128(sh)), m3);
+            let hb = _mm256_and_si256(_mm256_srl_epi16(hv, _mm_cvtsi32_si128((4 * n + j) as i32)), m1);
+            let v = _mm256_add_epi8(lo, _mm256_slli_epi16::<2>(hb));
+            _mm256_storeu_si256(u.as_mut_ptr().add(32 * (4 * n + j)) as *mut __m256i, v);
+        }
     }
 }
 
@@ -272,6 +327,25 @@ pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     let m = ys.len();
     let bb = q.block_bytes();
     let mut acc = [0f32; MR];
+    if q == QFmt::IQ4_NL {
+        // Signed table values, no offset: d * sum(kv[code] * a).
+        for i in 0..nb {
+            let b = &w[i * bb..(i + 1) * bb];
+            let d = h(b, 0);
+            for r in 0..m {
+                let ab = &ys[r][i * A_BLOCK..(i + 1) * A_BLOCK];
+                let da = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
+                let mut s = 0i32;
+                for j in 0..16 {
+                    s += KV_IQ4NL[(b[2 + j] & 0xF) as usize] as i32 * (ab[4 + j] as i8 as i32)
+                       + KV_IQ4NL[(b[2 + j] >> 4) as usize] as i32 * (ab[20 + j] as i8 as i32);
+                }
+                acc[r] += da * d * s as f32;
+            }
+        }
+        out[..m].copy_from_slice(&acc[..m]);
+        return;
+    }
     let mut u = [0u8; 32];
     for i in 0..nb {
         let (d, mo) = unpack_32(q, &w[i * bb..(i + 1) * bb], &mut u);
@@ -302,8 +376,12 @@ unsafe fn dot_32_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [
         QFmt::Q4_1 => (4, true, false),
         QFmt::Q5_0 => (6, false, true),
         QFmt::Q5_1 => (8, true, true),
+        QFmt::IQ4_NL => (2, false, false),
         _ => unreachable!(),
     };
+    let iq4 = q == QFmt::IQ4_NL;
+    let tbl = _mm256_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                               -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
     let m4 = _mm_set1_epi8(0x0F);
     let ones = _mm256_set1_epi16(1);
     // Bit k of the 32-bit mask -> byte k (0x10 when set).
@@ -324,6 +402,20 @@ unsafe fn dot_32_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [
             let x = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), shuf);
             let set = _mm256_cmpeq_epi8(_mm256_or_si256(x, bitm), _mm256_set1_epi64x(-1));
             uv = _mm256_or_si256(uv, _mm256_and_si256(set, _mm256_set1_epi8(0x10)));
+        }
+        if iq4 {
+            // Codes -> signed table values; maddubs needs an unsigned left
+            // operand: |w| * (a with w's sign), exact for |w| <= 127.
+            let wv = _mm256_shuffle_epi8(tbl, uv);
+            let aw = _mm256_sign_epi8(wv, wv);
+            for r in 0..m {
+                let ab = ys[r].as_ptr().add(i * A_BLOCK);
+                let da = f32::from_le_bytes([*ab, *ab.add(1), *ab.add(2), *ab.add(3)]);
+                let av = _mm256_loadu_si256(ab.add(4) as *const __m256i);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(av, wv)), ones);
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d * da), _mm256_cvtepi32_ps(p), acc[r]);
+            }
+            continue;
         }
         // weight = d*u + mo  (Q4_0: mo = -8d, Q5_0: -16d, Q4_1/Q5_1: the stored min)
         let mo = if has_min { half::f16::from_bits(u16::from_le_bytes([*b.add(2), *b.add(3)])).to_f32() }
@@ -359,7 +451,7 @@ mod tests {
     #[test]
     fn native_kernels_match_reference_decode() {
         let mut seed = 0x1357_9bdfu32;
-        for q in [QFmt::Q2_K, QFmt::Q3_K, QFmt::Q5_K, QFmt::Q4_0, QFmt::Q4_1, QFmt::Q5_0, QFmt::Q5_1] {
+        for q in [QFmt::Q2_K, QFmt::Q3_K, QFmt::Q5_K, QFmt::Q4_0, QFmt::Q4_1, QFmt::Q5_0, QFmt::Q5_1, QFmt::IQ4_NL] {
             let cols = 512usize;
             let bb = q.block_bytes();
             let nblk = cols / q.block_weights();
