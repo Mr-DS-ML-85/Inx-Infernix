@@ -206,10 +206,28 @@ fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
 }
 
 fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows];
-    for r in 0..rows {
+    // Eight independent accumulators (a single running f32 sum cannot be
+    // vectorized: reassociation changes the result), rows across threads once
+    // the matrix is big enough to pay for the fork. The drafter's dense
+    // matrices are f32, so this is most of a host draft step.
+    let x = &x[..cols];
+    let split = cols - cols % 8;
+    let dot = |r: usize| -> f32 {
         let row = &w[r * cols..(r + 1) * cols];
-        out[r] = row.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+        let mut acc = [0f32; 8];
+        for (a, b) in row[..split].chunks_exact(8).zip(x[..split].chunks_exact(8)) {
+            for i in 0..8 { acc[i] += a[i] * b[i]; }
+        }
+        let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        for (a, b) in row[split..].iter().zip(&x[split..]) { s += a * b; }
+        s
+    };
+    let mut out = vec![0.0f32; rows];
+    if rows * cols >= 1 << 16 {
+        use rayon::prelude::*;
+        out.par_iter_mut().enumerate().for_each(|(r, o)| *o = dot(r));
+    } else {
+        for (r, o) in out.iter_mut().enumerate() { *o = dot(r); }
     }
     out
 }

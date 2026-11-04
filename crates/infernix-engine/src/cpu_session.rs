@@ -38,6 +38,40 @@ pub struct CpuSession {
     /// Token count of the next prompt's conversation part (without the
     /// generation tail); the snapshot is taken there when set.
     boundary: Option<usize>,
+    /// NextN drafter for MTP speculative decoding (`--spec-type draft-mtp`).
+    mtp: Option<crate::mtp::MtpProposer>,
+    /// Prompt-lookup drafts (`--spec-type ngram-simple`).
+    lookup: bool,
+    /// Normed trunk rows of the last `capture_rows` prompt positions, filled
+    /// by `prefill` (the drafter's warm-up and its first hidden).
+    capture_rows: usize,
+    captured: Vec<f32>,
+    /// Speculation counters: (drafted, accepted, rounds).
+    pub spec_stats: (u64, u64, u64),
+}
+
+/// Vocabulary rows a host draft scores (`INX_MTP_DRAFT_VOCAB`, default 65536):
+/// the full 248k-row head is ~200 MB of weights per draft on Qwen3.5.
+fn draft_vocab() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("INX_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
+}
+
+/// Prompt positions the drafter is warmed over before the first draft.
+const MTP_WARM: usize = 256;
+
+/// Token following the most recent earlier occurrence of `seen`'s last
+/// `n` tokens (n = 3, then 2): llama.cpp's ngram-simple / prompt lookup.
+fn lookup_draft(seen: &[u32]) -> Option<u32> {
+    for n in [3usize, 2] {
+        if seen.len() <= n { continue; }
+        let key = &seen[seen.len() - n..];
+        // Latest i < len - n with seen[i..i+n] == key: seen[i+n] follows it.
+        if let Some(i) = (0..seen.len() - n).rev().find(|&i| &seen[i..i + n] == key) {
+            return Some(seen[i + n]);
+        }
+    }
+    None
 }
 
 /// What one `generate` call did.
@@ -60,8 +94,16 @@ impl CpuSession {
         tracing::info!("CPU backend: {} layers, {:.2} GB of weights in RAM, kernels {}",
                        n, model.weight_bytes() as f64 / 1e9, crate::cpu_moe::cpu_kernels_label());
         let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mtp = if crate::mtp::mtp_requested() {
+            match crate::mtp::proposer_from_gguf(gguf) {
+                Ok(p) => Some(p),
+                Err(e) => { tracing::warn!("MTP drafter unavailable on the CPU backend: {e}"); None }
+            }
+        } else { None };
         Ok(CpuSession { model, history: Vec::new(), ckpts: Vec::new(), boundary: None,
-                        ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192) })
+                        ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
+                        mtp, lookup: crate::mtp::lookup_requested(), capture_rows: 0,
+                        captured: Vec::new(), spec_stats: (0, 0, 0) })
     }
 
     pub fn hidden_size(&self) -> usize { self.model.spec.hidden_size }
@@ -110,6 +152,16 @@ impl CpuSession {
             let m = &mut self.model;
             let p0 = pos;
             let h = crate::cpu_moe::in_pool(|| { let h = m.embed(chunk); m.run_layers(h, p0, chunk.len()) });
+            // Normed rows of the prompt's tail, for a drafter.
+            if self.capture_rows > 0 {
+                let from = ids.len().saturating_sub(self.capture_rows).max(p0);
+                if from < end {
+                    let hs = self.model.spec.hidden_size;
+                    let rows = &h[(from - p0) * hs..(end - p0) * hs];
+                    let normed = self.model.norm_rows(rows);
+                    self.captured.extend_from_slice(&normed);
+                }
+            }
             pos = end;
             self.history.extend_from_slice(chunk);
             let due = Some(pos) == boundary
@@ -142,6 +194,9 @@ impl CpuSession {
     /// token as it is drawn (EOS excluded) and returns `false` to stop.
     pub fn generate(&mut self, ids: &[u32], sampler: &Sampler, max_new: usize, eos: &[u32],
                     mut on_token: impl FnMut(u32) -> bool) -> GenStats {
+        if self.mtp.is_some() || self.lookup {
+            return self.generate_spec(ids, sampler, max_new, eos, on_token);
+        }
         let t0 = std::time::Instant::now();
         let (mut logits, cached) = self.prefill(ids);
         let prefill_secs = t0.elapsed().as_secs_f64();
@@ -157,6 +212,140 @@ impl CpuSession {
             if !on_token(t) { finish = "stop"; break; }
             if i + 1 == max_new { break; }
             logits = self.step(t);
+        }
+        GenStats { prompt_tokens: ids.len(), cached_tokens: cached, generated: out,
+                   prefill_secs, decode_secs: t1.elapsed().as_secs_f64(), finish_reason: finish }
+    }
+
+    /// `generate` with speculative decoding: each step drafts one token (the
+    /// NextN drafter, else a prompt-lookup match) and verifies it together
+    /// with the pending token in ONE two-row forward, which reads the weights
+    /// once for both. Accepted: two tokens for one forward. Rejected: the
+    /// verify still yields the pending token's successor, and the recurrent
+    /// state and KV settle to it (`commit_verify`). Lossless: every emitted
+    /// token is drawn from the trunk's own logits by `sampler`.
+    fn generate_spec(&mut self, ids: &[u32], sampler: &Sampler, max_new: usize, eos: &[u32],
+                     mut on_token: impl FnMut(u32) -> bool) -> GenStats {
+        let hs = self.model.spec.hidden_size;
+        let vocab = self.model.spec.vocab_size;
+        let t0 = std::time::Instant::now();
+        self.capture_rows = if self.mtp.is_some() { MTP_WARM } else { 0 };
+        self.captured.clear();
+        let (mut logits, cached) = self.prefill(ids);
+        self.capture_rows = 0;
+        let cap = std::mem::take(&mut self.captured);
+        let k = cap.len() / hs.max(1);
+        let n_prompt = ids.len();
+        // Drafter warm-up: slot p pairs h_{p-1} with the token at p, so the
+        // captured rows for positions n-k .. n-1 fill slots n-k+1 .. n-1.
+        let mut h_prev: Vec<f32> = if k > 0 { cap[(k - 1) * hs..k * hs].to_vec() } else { Vec::new() };
+        let mut base = n_prompt; // position of the drafter cache's first slot
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset_cache();
+            if k > 0 {
+                base = n_prompt - k + 1;
+                let model = &self.model;
+                crate::cpu_moe::in_pool(|| {
+                    for j in 1..k {
+                        let p = n_prompt - k + j;
+                        m.push_slot(&cap[(j - 1) * hs..j * hs], &model.embed(&[ids[p]]), p);
+                    }
+                });
+            }
+        }
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
+        let mut seen: Vec<u32> = ids.to_vec();
+        let mut out = Vec::new();
+        let mut finish = "length";
+        let mut pos = n_prompt;
+        let mut t = sampler.sample(&mut logits, &seen) as u32;
+        // Emit `tok`; false when generation ends.
+        macro_rules! emit {
+            ($tok:expr) => {{
+                let tok: u32 = $tok;
+                if eos.contains(&tok) { finish = "stop"; false }
+                else {
+                    out.push(tok);
+                    seen.push(tok);
+                    if !on_token(tok) { finish = "stop"; false }
+                    else { out.len() < max_new }
+                }
+            }};
+        }
+        let prof = std::env::var_os("INX_SPEC_PROF").is_some();
+        let (mut t_draft, mut t_verify, mut t_plain) = (0f64, 0f64, 0f64);
+        loop {
+            if !emit!(t) { break; }
+            let tp = std::time::Instant::now();
+            // Draft the token after `t` (position pos + 1).
+            let draft = if let Some(m) = self.mtp.as_mut() {
+                if h_prev.len() == hs && pos >= base && m.cache_len() == pos - base {
+                    let model = &self.model;
+                    let hp = crate::cpu_moe::in_pool(|| m.module_forward_pub(&h_prev, &model.embed(&[t]), pos));
+                    let hn = m.output_norm(&hp);
+                    Some(crate::cpu_moe::in_pool(|| model.head_argmax_prefix(&hn, draft_vocab())))
+                } else { None }
+            } else { None };
+            let draft = draft.or_else(|| if self.lookup { lookup_draft(&seen) } else { None });
+            t_draft += tp.elapsed().as_secs_f64();
+            let tp = std::time::Instant::now();
+            let Some(d) = draft else {
+                // Plain step (no draft): the drafter, if any, still needs slot pos.
+                let m = &mut self.model;
+                let h = crate::cpu_moe::in_pool(|| { let e = m.embed(&[t]); m.run_layers(e, pos, 1) });
+                self.history.push(t);
+                let nr = self.model.norm_rows(&h);
+                logits = self.model.lm_head_rows(&nr, 1);
+                if let Some(mm) = self.mtp.as_mut() {
+                    if h_prev.len() == hs && mm.cache_len() == pos - base {
+                        mm.push_slot(&h_prev, &self.model.embed(&[t]), pos);
+                    }
+                }
+                h_prev = nr;
+                pos += 1;
+                t = sampler.sample(&mut logits, &seen) as u32;
+                t_plain += tp.elapsed().as_secs_f64();
+                continue;
+            };
+            // Verify [t, d] at pos, pos+1 in one forward.
+            self.spec_stats.0 += 1;
+            self.spec_stats.2 += 1;
+            self.model.begin_verify();
+            let m = &mut self.model;
+            let h2 = crate::cpu_moe::in_pool(|| { let e = m.embed(&[t, d]); m.run_layers(e, pos, 2) });
+            let nr = self.model.norm_rows(&h2);
+            let lg = crate::cpu_moe::in_pool(|| self.model.lm_head_rows(&nr, 2));
+            let mut row0 = lg[..vocab].to_vec();
+            let a = sampler.sample(&mut row0, &seen) as u32;
+            t_verify += tp.elapsed().as_secs_f64();
+            if a == d {
+                self.spec_stats.1 += 1;
+                self.model.commit_verify(2, pos);
+                self.history.extend_from_slice(&[t, d]);
+                if let Some(mm) = self.mtp.as_mut() {
+                    if mm.cache_len() == pos + 1 - base {
+                        mm.push_slot(&nr[..hs], &self.model.embed(&[d]), pos + 1);
+                    }
+                }
+                if !emit!(d) { break; }
+                let mut row1 = lg[vocab..2 * vocab].to_vec();
+                t = sampler.sample(&mut row1, &seen) as u32;
+                h_prev = nr[hs..2 * hs].to_vec();
+                pos += 2;
+            } else {
+                self.model.commit_verify(1, pos);
+                self.history.push(t);
+                // Slot pos (drafted from the true h_{pos-1}) stays.
+                if let Some(mm) = self.mtp.as_mut() { mm.truncate_cache(pos + 1 - base); }
+                h_prev = nr[..hs].to_vec();
+                t = a;
+                pos += 1;
+            }
+        }
+        if prof {
+            eprintln!("[spec-prof] draft {:.1} ms, verify {:.1} ms, plain {:.1} ms over {} rounds",
+                      t_draft * 1e3, t_verify * 1e3, t_plain * 1e3, self.spec_stats.2);
         }
         GenStats { prompt_tokens: ids.len(), cached_tokens: cached, generated: out,
                    prefill_secs, decode_secs: t1.elapsed().as_secs_f64(), finish_reason: finish }
