@@ -35,9 +35,12 @@ impl BatchHandle {
     }
 }
 
-/// One decoding request.
+/// One admitted request: prefilling while `filled < prompt.len()`, then
+/// decoding.
 struct Active<'t> {
     kv: SeqKv,
+    prompt: Vec<u32>,
+    filled: usize,
     /// The token the next step forwards and its position.
     last: u32,
     pos: usize,
@@ -52,9 +55,12 @@ struct Active<'t> {
     tx: TokenTx,
 }
 
-/// Prompt tokens per prefill forward (`-ub`, default 512 as llama.cpp).
-fn prefill_chunk() -> usize {
-    std::env::var("INX_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v >= 1).unwrap_or(512)
+use crate::cpu_session::prefill_chunk;
+
+/// `--parallel-prefill-chunk`: prompt tokens a new request prefills per
+/// scheduler step while others decode (default 256; 0 = the whole prompt).
+fn parallel_prefill_chunk() -> usize {
+    std::env::var("INFERNIX_PARALLEL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
 }
 
 pub(crate) fn spawn(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, slots: usize) -> BatchHandle {
@@ -82,21 +88,37 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
         for job in jobs {
             let tx = job.tx.clone();
             match admit(&session, tok, job) {
-                Ok(Some(a)) => active.push(a),
-                Ok(None) => {}
+                Ok(a) => active.push(a),
                 Err(e) => { let _ = tx.blocking_send(Err(e)); }
             }
         }
         if active.is_empty() { continue; }
 
-        // One decode step for every active request.
+        // Prefill one chunk of the oldest prompt still prefilling: the whole
+        // remainder when nothing is decoding (best time to first token), else
+        // at most --parallel-prefill-chunk tokens so streams keep moving.
+        let decoding = active.iter().any(|a| a.filled == a.prompt.len());
+        if let Some(i) = active.iter().position(|a| a.filled < a.prompt.len()) {
+            let ppc = parallel_prefill_chunk();
+            let budget = if decoding && ppc > 0 { ppc } else { usize::MAX };
+            match prefill_step(&session, &mut active[i], budget) {
+                Ok(true) => {}
+                Ok(false) => { active.remove(i); }
+                Err(e) => { let a = active.remove(i); let _ = a.tx.blocking_send(Err(e)); }
+            }
+        }
+        let dec: Vec<usize> = (0..active.len()).filter(|&i| active[i].filled == active[i].prompt.len()).collect();
+        if dec.is_empty() { continue; }
+
+        // One decode step for every decoding request.
         let step: Result<Vec<Vec<f32>>> = (|| {
             let mut g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
             let s = g.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
             let m = &mut s.model;
-            let toks: Vec<u32> = active.iter().map(|a| a.last).collect();
-            let pos: Vec<usize> = active.iter().map(|a| a.pos).collect();
-            let mut seqs: Vec<&mut SeqKv> = active.iter_mut().map(|a| &mut a.kv).collect();
+            let toks: Vec<u32> = dec.iter().map(|&i| active[i].last).collect();
+            let pos: Vec<usize> = dec.iter().map(|&i| active[i].pos).collect();
+            let mut seqs: Vec<&mut SeqKv> = active.iter_mut().filter(|a| a.filled == a.prompt.len())
+                .map(|a| &mut a.kv).collect();
             let h = crate::cpu_moe::in_pool(|| { let e = m.embed(&toks); m.run_layers_multi(e, &pos, &mut seqs) });
             let nr = m.norm_rows(&h);
             let lg = crate::cpu_moe::in_pool(|| m.lm_head_rows(&nr, toks.len()));
@@ -112,7 +134,8 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
             }
         };
         let mut done = Vec::new();
-        for (i, mut row) in rows.into_iter().enumerate() {
+        for (j, mut row) in rows.into_iter().enumerate() {
+            let i = dec[j];
             let a = &mut active[i];
             a.pos += 1;
             let t = a.sampler.sample(&mut row, &a.seen) as u32;
@@ -136,37 +159,47 @@ fn emit(a: &mut Active, t: u32) -> bool {
     !(stop_hit || a.generated >= a.max_new)
 }
 
-/// Tokenize and prefill `job` into a fresh KV cache, then sample and emit its
-/// first token. `None` when the request already finished.
-fn admit<'t>(session: &Mutex<Option<CpuSession>>, tok: &'t TokenizerWrapper, job: Job) -> Result<Option<Active<'t>>> {
+/// Tokenize `job` into a request with a fresh KV cache; `prefill_step`
+/// fills it over the next scheduler steps.
+fn admit<'t>(session: &Mutex<Option<CpuSession>>, tok: &'t TokenizerWrapper, job: Job) -> Result<Active<'t>> {
     let Job { req, tx } = job;
     let prompt = if !req.prompt.is_empty() { req.prompt.clone() }
                  else { infernix_model::chat_template::render_generic(&req.messages) };
     let ids = tok.encode(&prompt, true)?;
     if ids.is_empty() { return Err(InfernixError::InvalidRequest("empty prompt".into())); }
+    let kv = {
+        let g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
+        g.as_ref().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?.model.new_seq_kv()?
+    };
+    Ok(Active {
+        kv, last: 0, pos: ids.len(), seen: ids.clone(), prompt: ids, filled: 0, generated: 0,
+        max_new: req.max_tokens.max(1),
+        eos: if req.ignore_eos { Vec::new() } else { tok.eos_token_ids() },
+        stop: req.stop.clone().unwrap_or_default(), text: String::new(), dec: tok.stream_decoder(),
+        sampler: Sampler::from_params(SamplingParams::from_request(&req)), tx,
+    })
+}
+
+/// Prefill up to `budget` more prompt tokens of `a` (in -ub chunks, its KV
+/// swapped into the model); once the prompt is complete, sample and emit the
+/// first token. False when the request is already finished.
+fn prefill_step(session: &Mutex<Option<CpuSession>>, a: &mut Active, budget: usize) -> Result<bool> {
     let mut g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
     let s = g.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
     let m = &mut s.model;
-    let mut kv = m.new_seq_kv()?;
-    m.swap_seq_kv(&mut kv);
+    let stop = a.filled.saturating_add(budget).min(a.prompt.len());
+    m.swap_seq_kv(&mut a.kv);
     let mut logits = Vec::new();
-    let mut p = 0;
-    while p < ids.len() {
-        let end = (p + prefill_chunk()).min(ids.len());
-        let chunk = &ids[p..end];
+    while a.filled < stop {
+        let end = (a.filled + prefill_chunk()).min(stop);
+        let (p, chunk) = (a.filled, &a.prompt[a.filled..end]);
         let h = crate::cpu_moe::in_pool(|| { let e = m.embed(chunk); m.run_layers(e, p, chunk.len()) });
-        if end == ids.len() { logits = m.head_logits(&h, chunk.len()); }
-        p = end;
+        if end == a.prompt.len() { logits = m.head_logits(&h, chunk.len()); }
+        a.filled = end;
     }
-    m.swap_seq_kv(&mut kv);
+    m.swap_seq_kv(&mut a.kv);
     drop(g);
-    let sampler = Sampler::from_params(SamplingParams::from_request(&req));
-    let mut a = Active {
-        kv, last: 0, pos: ids.len(), seen: ids.clone(), generated: 0, max_new: req.max_tokens.max(1),
-        eos: if req.ignore_eos { Vec::new() } else { tok.eos_token_ids() },
-        stop: req.stop.clone().unwrap_or_default(), text: String::new(), dec: tok.stream_decoder(),
-        sampler, tx,
-    };
+    if a.filled < a.prompt.len() { return Ok(true); }
     let first = a.sampler.sample(&mut logits, &a.seen) as u32;
-    Ok(if emit(&mut a, first) { Some(a) } else { None })
+    Ok(emit(a, first))
 }
