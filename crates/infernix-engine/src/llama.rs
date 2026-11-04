@@ -480,6 +480,8 @@ pub struct LlamaModel {
 pub struct SeqKv {
     kv: Vec<KvLayerCache>,
     len: usize,
+    /// Recurrent (DeltaNet) layers: this sequence's (conv, ssm) state each.
+    rec: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 /// Rotate one row of heads in place: NEOX (split halves) or NORM (adjacent
@@ -1053,7 +1055,9 @@ impl LlamaModel {
         };
         let kv = (0..self.kv_cache.len()).map(|_| KvLayerCache::new(nkv, hd))
             .collect::<Result<Vec<_>>>()?;
-        Ok(SeqKv { kv, len: 0 })
+        let rec = self.q35.as_ref().map(|q| q.snapshot().into_iter()
+            .map(|(c, s)| (vec![0.0; c.len()], vec![0.0; s.len()])).collect()).unwrap_or_default();
+        Ok(SeqKv { kv, len: 0, rec })
     }
 
     /// Exchange the model's KV cache with `s` (the model then forwards that
@@ -1061,11 +1065,12 @@ impl LlamaModel {
     pub fn swap_seq_kv(&mut self, s: &mut SeqKv) {
         std::mem::swap(&mut self.kv_cache, &mut s.kv);
         std::mem::swap(&mut self.kv_seq_len, &mut s.len);
+        if let Some(q) = self.q35.as_mut() { q.swap_state(&mut s.rec); }
     }
 
-    /// Whether `run_layers_multi` serves this model: attention-only stacks
-    /// without KV eviction (recurrent layers keep one state per model).
-    pub fn supports_multi(&self) -> bool { self.q35.is_none() && self.oe.is_none() }
+    /// Whether `run_layers_multi` serves this model (any stack without KV
+    /// eviction: OpusEdge keeps one retained-row map per model).
+    pub fn supports_multi(&self) -> bool { self.oe.is_none() }
 
     /// One decode step for several sequences: row `i` of `h` is sequence i's
     /// next token at position `pos[i]`, attending over `seqs[i]`. Every
@@ -1074,6 +1079,11 @@ impl LlamaModel {
     /// RoPE, the KV append and attention are per row.
     pub fn run_layers_multi(&mut self, mut h: Vec<f32>, pos: &[usize], seqs: &mut [&mut SeqKv]) -> Vec<f32> {
         debug_assert!(self.supports_multi() && pos.len() == seqs.len());
+        if let Some(q) = self.q35.as_mut() {
+            let out = q.run_multi(h, pos, seqs, self.spec.rms_norm_eps);
+            for (s, &p) in seqs.iter_mut().zip(pos) { s.len = p + 1; }
+            return out;
+        }
         let n = pos.len();
         let hidden = self.spec.hidden_size;
         let num_heads = self.spec.num_heads;
@@ -1842,6 +1852,180 @@ mod q35 {
                           ns as f64 / 1e6, by as f64 / ns.max(1) as f64, t_attn * 1e3, t_rec * 1e3, t_conv * 1e3);
             }
             if self.verify { self.verify = false; self.verify_cols = n; }
+            h
+        }
+
+        /// Exchange every recurrent layer's state with `rec` (O(1) per layer).
+        pub fn swap_state(&mut self, rec: &mut [(Vec<f32>, Vec<f32>)]) {
+            let mut it = rec.iter_mut();
+            for l in self.layers.iter_mut() {
+                if let Mixer::Gdn { conv_state, ssm_state, .. } = &mut l.mixer {
+                    if let Some((c, s)) = it.next() {
+                        std::mem::swap(conv_state, c);
+                        std::mem::swap(ssm_state, s);
+                    }
+                }
+            }
+        }
+
+        /// One decode step for several sequences: row `t` is sequence t's
+        /// token at position `pos[t]`. Projections and FFN run over all rows
+        /// (one read of the weights); attention reads `seqs[t]`'s KV, the
+        /// DeltaNet conv and recurrence `seqs[t]`'s state.
+        pub fn run_multi(&mut self, mut h: Vec<f32>, pos: &[usize], seqs: &mut [&mut super::SeqKv],
+                         eps: f32) -> Vec<f32> {
+            let n = pos.len();
+            let d = self.hidden;
+            let mut x = vec![0f32; n * d];
+            let mut gi = 0usize;
+            for (li, layer) in self.layers.iter_mut().enumerate() {
+                rms(&h, &layer.attn_norm, eps, &mut x);
+                let out = match &mut layer.mixer {
+                    Mixer::Attn { wqg, wk, wv, wo, q_norm, k_norm } => {
+                        let (nh, nkv, hd) = (self.n_head, self.n_kv, self.head_dim);
+                        let qg = wqg.mm(&x, n, d, nh * hd * 2).as_slice().to_vec();
+                        let mut k = wk.mm(&x, n, d, nkv * hd).as_slice().to_vec();
+                        let v = wv.mm(&x, n, d, nkv * hd).as_slice().to_vec();
+                        let mut q = vec![0f32; n * nh * hd];
+                        let mut gate = vec![0f32; n * nh * hd];
+                        for t in 0..n {
+                            for hh in 0..nh {
+                                let src = &qg[(t * nh + hh) * 2 * hd..];
+                                q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd].copy_from_slice(&src[..hd]);
+                                gate[(t * nh + hh) * hd..(t * nh + hh + 1) * hd].copy_from_slice(&src[hd..2 * hd]);
+                            }
+                        }
+                        let qn = q.clone(); rms(&qn, q_norm, eps, &mut q);
+                        let kn = k.clone(); rms(&kn, k_norm, eps, &mut k);
+                        let half = self.n_rot / 2;
+                        for t in 0..n {
+                            let p = pos[t] as f32;
+                            for i in 0..half {
+                                let fr = self.theta.powf(-2.0 * i as f32 / self.n_rot as f32) * self.rope_mul[i];
+                                let (sn, cs) = (p * fr).sin_cos();
+                                for (buf, heads) in [(&mut q, nh), (&mut k, nkv)] {
+                                    for hh in 0..heads {
+                                        let b = (t * heads + hh) * hd;
+                                        let (a0, a1) = (buf[b + i], buf[b + i + half]);
+                                        buf[b + i] = a0 * cs - a1 * sn;
+                                        buf[b + i + half] = a0 * sn + a1 * cs;
+                                    }
+                                }
+                            }
+                        }
+                        if self.q_scale != 1.0 { for x in q.iter_mut() { *x *= self.q_scale; } }
+                        let kvd = nkv * hd;
+                        let qd = nh * hd;
+                        let mut att = vec![0f32; n * qd];
+                        {
+                            use rayon::prelude::*;
+                            let (qr, kr, vr) = (&q, &k, &v);
+                            att.par_chunks_mut(qd).zip(seqs.par_iter_mut()).enumerate().for_each(|(t, (o, sq))| {
+                                let c = &mut sq.kv[li];
+                                c.k.truncate(pos[t]); c.v.truncate(pos[t]);
+                                c.k.push(&kr[t * kvd..(t + 1) * kvd]); c.v.push(&vr[t * kvd..(t + 1) * kvd]);
+                                let a = super::attend(&qr[t * qd..(t + 1) * qd], &c.k, &c.v, 1, nh, nkv, hd, pos[t]);
+                                o.copy_from_slice(&a[..qd]);
+                            });
+                        }
+                        for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
+                        wo.mm(&att, n, nh * hd, d).as_slice().to_vec()
+                    }
+                    Mixer::Gdn { wqkv, wz, wbeta, walpha, wout, conv_w, dt_bias, ssm_a, ssm_norm, .. } => {
+                        let (sk, hk, hv, dc) = (self.s_k, self.h_k, self.h_v, self.d_conv);
+                        let key_dim = hk * sk;
+                        let vdim = hv * sk;
+                        let conv_dim = 2 * key_dim + vdim;
+                        let qkv = wqkv.mm(&x, n, d, conv_dim).as_slice().to_vec();
+                        let z = wz.mm(&x, n, d, vdim).as_slice().to_vec();
+                        let beta = wbeta.mm(&x, n, d, hv).as_slice().to_vec();
+                        let alpha = walpha.mm(&x, n, d, hv).as_slice().to_vec();
+                        let qscale = 1.0 / (sk as f32).sqrt();
+                        // This layer's state of every sequence (distinct buffers).
+                        let cps: Vec<usize> = seqs.iter_mut().map(|s| s.rec[gi].0.as_mut_ptr() as usize).collect();
+                        let sps: Vec<usize> = seqs.iter_mut().map(|s| s.rec[gi].1.as_mut_ptr() as usize).collect();
+                        // Conv (one time step per sequence) + SiLU.
+                        let mut xc_all = vec![0f32; n * conv_dim];
+                        {
+                            const CB: usize = 64;
+                            let nb = conv_dim.div_ceil(CB);
+                            let xp = xc_all.as_mut_ptr() as usize;
+                            let (qkv, cps) = (&qkv[..], &cps[..]);
+                            crate::cpu_moe::par_for(n * nb, |task| {
+                                let (t, cb) = (task / nb, task % nb);
+                                for c in cb * CB..((cb + 1) * CB).min(conv_dim) {
+                                    // SAFETY: (sequence t, channel c) state and output are this task's only.
+                                    let st = unsafe { std::slice::from_raw_parts_mut((cps[t] as *mut f32).add(c * (dc - 1)), dc - 1) };
+                                    let w = &conv_w[c * dc..(c + 1) * dc];
+                                    let xv = qkv[t * conv_dim + c];
+                                    let mut acc = xv * w[dc - 1];
+                                    for i in 0..dc - 1 { acc += st[i] * w[i]; }
+                                    for i in 0..dc.saturating_sub(2) { st[i] = st[i + 1]; }
+                                    if dc >= 2 { st[dc - 2] = xv; }
+                                    unsafe { *(xp as *mut f32).add(t * conv_dim + c) = silu(acc); }
+                                }
+                            });
+                        }
+                        let mut bg_all = vec![0f32; n * hv * 2];
+                        {
+                            let (xp, bp) = (xc_all.as_mut_ptr() as usize, bg_all.as_mut_ptr() as usize);
+                            let (beta, alpha) = (&beta[..], &alpha[..]);
+                            crate::cpu_moe::par_for(n, |t| {
+                                // SAFETY: token t's rows belong to this task.
+                                let xc = unsafe { std::slice::from_raw_parts_mut((xp as *mut f32).add(t * conv_dim), conv_dim) };
+                                let bg = unsafe { std::slice::from_raw_parts_mut((bp as *mut f32).add(t * hv * 2), hv * 2) };
+                                for hh in 0..2 * hk {
+                                    let v = &mut xc[hh * sk..(hh + 1) * sk];
+                                    let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + eps).sqrt();
+                                    v.iter_mut().for_each(|a| *a *= r);
+                                }
+                                for h in 0..hv {
+                                    bg[h * 2] = sigmoid(beta[t * hv + h]);
+                                    bg[h * 2 + 1] = (softplus(alpha[t * hv + h] + dt_bias[h]) * ssm_a[h]).exp();
+                                }
+                            });
+                        }
+                        // Recurrence: one task per (sequence, value head).
+                        let mut o_all = vec![0f32; n * vdim];
+                        {
+                            let op = o_all.as_mut_ptr() as usize;
+                            let (xc_all, bg_all, sps) = (&xc_all[..], &bg_all[..], &sps[..]);
+                            crate::cpu_moe::par_for(n * hv, |task| {
+                                let (t, h) = (task / hv, task % hv);
+                                // SAFETY: (sequence t, head h) state block and output are this task's only.
+                                let s = unsafe { std::slice::from_raw_parts_mut((sps[t] as *mut f32).add(h * sk * sk), sk * sk) };
+                                let o = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(t * vdim + h * sk), sk) };
+                                let kh = h % hk;
+                                let xc = &xc_all[t * conv_dim..(t + 1) * conv_dim];
+                                gdn_head(s, &xc[kh * sk..(kh + 1) * sk],
+                                         &xc[key_dim + kh * sk..key_dim + (kh + 1) * sk],
+                                         &xc[2 * key_dim + h * sk..2 * key_dim + (h + 1) * sk],
+                                         bg_all[(t * hv + h) * 2], bg_all[(t * hv + h) * 2 + 1], qscale, Some(o), sk);
+                            });
+                        }
+                        gi += 1;
+                        let mut normed = vec![0f32; n * vdim];
+                        rms(&o_all, ssm_norm, eps, &mut normed);
+                        par_zip(&mut normed, &z, |y, zz| *y *= silu(zz));
+                        wout.mm(&normed, n, vdim, d).as_slice().to_vec()
+                    }
+                };
+                for (a, b) in h.iter_mut().zip(&out) { *a += b; }
+                rms(&h, &layer.post_norm, eps, &mut x);
+                match &layer.ffn {
+                    Ffn::Dense { gate, up, down } => {
+                        let mut act = gate.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                        let up = up.mm(&x, n, d, self.ffn).as_slice().to_vec();
+                        par_zip(&mut act, &up, |g, u| *g = silu(*g) * u);
+                        let down = down.mm(&act, n, self.ffn, d);
+                        for (a, b) in h.iter_mut().zip(down.as_slice()) { *a += b; }
+                    }
+                    Ffn::Moe(moe) => {
+                        let out = moe.forward(&x, n, d);
+                        for (a, b) in h.iter_mut().zip(&out) { *a += b; }
+                    }
+                }
+            }
             h
         }
 
