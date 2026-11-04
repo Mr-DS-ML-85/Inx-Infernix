@@ -1114,7 +1114,11 @@ pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
         // Row-interleaved tiles (cpu_tile, llama.cpp repack): a prompt's
         // tokens all run against each unpacked tile of tile_rows() rows.
         let tw = crate::cpu_tile::tile_rows();
-        if tw > 0 && m >= 4 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) && tiled_on() {
+        // Prompt chunks only (16+ rows): a verify or multi-sequence decode
+        // step (2-8 rows) must match the one-row GEMV, and the tile kernel's
+        // results sit further from it (q35 verify test: 0.083 vs <0.0035 on a
+        // 4-row batch), which flipped near-tie greedy tokens at depth 3.
+        if tw > 0 && m >= 16 && matches!(fmt, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K) && tiled_on() {
             thread_local! { static TILE: std::cell::RefCell<crate::cpu_tile::Tile> = std::cell::RefCell::new(crate::cpu_tile::Tile::new()); }
             // SAFETY: (t, r) pairs are disjoint across chunks (r ranges split).
             let yall = unsafe { std::slice::from_raw_parts_mut(yp as *mut f32, m * rows) };

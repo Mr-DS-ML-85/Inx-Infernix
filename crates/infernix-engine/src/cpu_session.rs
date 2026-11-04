@@ -57,6 +57,14 @@ fn draft_vocab() -> usize {
     *N.get_or_init(|| std::env::var("INX_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
 }
 
+/// Most prompt-lookup drafts chained into one verify
+/// (`--spec-draft-n-max`, default 4).
+fn spec_draft_n_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("INFERNIX_SPEC_DRAFT_N_MAX").ok().and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n >= 1).unwrap_or(4).min(16))
+}
+
 /// Prompt positions the drafter is warmed over before the first draft.
 const MTP_WARM: usize = 256;
 
@@ -278,19 +286,36 @@ impl CpuSession {
         loop {
             if !emit!(t) { break; }
             let tp = std::time::Instant::now();
-            // Draft the token after `t` (position pos + 1).
-            let draft = if let Some(m) = self.mtp.as_mut() {
+            // Drafts for positions pos+1 .. pos+k: the NextN drafter chained on
+            // its own post-norm output (`--mtp-depth`), else prompt-lookup
+            // matches chained up to `--spec-draft-n-max`.
+            let mut drafts: Vec<u32> = Vec::new();
+            if let Some(m) = self.mtp.as_mut() {
                 if h_prev.len() == hs && pos >= base && m.cache_len() == pos - base {
                     let model = &self.model;
-                    let hp = crate::cpu_moe::in_pool(|| m.module_forward_pub(&h_prev, &model.embed(&[t]), pos));
-                    let hn = m.output_norm(&hp);
-                    Some(crate::cpu_moe::in_pool(|| model.head_argmax_prefix(&hn, draft_vocab())))
-                } else { None }
-            } else { None };
-            let draft = draft.or_else(|| if self.lookup { lookup_draft(&seen) } else { None });
+                    let depth = m.depth.max(1);
+                    crate::cpu_moe::in_pool(|| {
+                        let (mut h, mut tok) = (h_prev.clone(), t);
+                        for j in 0..depth {
+                            let hp = m.module_forward_pub(&h, &model.embed(&[tok]), pos + j);
+                            let hn = m.output_norm(&hp);
+                            let d = model.head_argmax_prefix(&hn, draft_vocab());
+                            drafts.push(d);
+                            h = hn;
+                            tok = d;
+                        }
+                    });
+                }
+            }
+            if drafts.is_empty() && self.lookup {
+                let mut tmp = seen.clone();
+                for _ in 0..spec_draft_n_max() {
+                    match lookup_draft(&tmp) { Some(d) => { drafts.push(d); tmp.push(d); } None => break }
+                }
+            }
             t_draft += tp.elapsed().as_secs_f64();
             let tp = std::time::Instant::now();
-            let Some(d) = draft else {
+            if drafts.is_empty() {
                 // Plain step (no draft): the drafter, if any, still needs slot pos.
                 let m = &mut self.model;
                 let h = crate::cpu_moe::in_pool(|| { let e = m.embed(&[t]); m.run_layers(e, pos, 1) });
@@ -307,41 +332,56 @@ impl CpuSession {
                 t = sampler.sample(&mut logits, &seen) as u32;
                 t_plain += tp.elapsed().as_secs_f64();
                 continue;
-            };
-            // Verify [t, d] at pos, pos+1 in one forward.
-            self.spec_stats.0 += 1;
+            }
+            // Verify [t, d1..dk] at pos..pos+k in one forward.
+            let k = drafts.len();
+            self.spec_stats.0 += k as u64;
             self.spec_stats.2 += 1;
+            let mut toks = Vec::with_capacity(k + 1);
+            toks.push(t);
+            toks.extend_from_slice(&drafts);
             self.model.begin_verify();
             let m = &mut self.model;
-            let h2 = crate::cpu_moe::in_pool(|| { let e = m.embed(&[t, d]); m.run_layers(e, pos, 2) });
-            let nr = self.model.norm_rows(&h2);
-            let lg = crate::cpu_moe::in_pool(|| self.model.lm_head_rows(&nr, 2));
-            let mut row0 = lg[..vocab].to_vec();
-            let a = sampler.sample(&mut row0, &seen) as u32;
+            let hv = crate::cpu_moe::in_pool(|| { let e = m.embed(&toks); m.run_layers(e, pos, k + 1) });
+            let nr = self.model.norm_rows(&hv);
+            let lg = crate::cpu_moe::in_pool(|| self.model.lm_head_rows(&nr, k + 1));
+            // Accept while the trunk's own draw equals the draft; the first
+            // mismatch (or the row after the last draft) gives the next token.
+            let mut n_acc = 0usize;
+            let next = loop {
+                let mut row = lg[n_acc * vocab..(n_acc + 1) * vocab].to_vec();
+                let a = sampler.sample(&mut row, &seen) as u32;
+                if n_acc < k && a == drafts[n_acc] && !eos.contains(&a) {
+                    seen.push(a); // the next column's sampler sees it
+                    n_acc += 1;
+                } else {
+                    break a;
+                }
+            };
+            seen.truncate(seen.len() - n_acc);
             t_verify += tp.elapsed().as_secs_f64();
-            if a == d {
-                self.spec_stats.1 += 1;
-                self.model.commit_verify(2, pos);
-                self.history.extend_from_slice(&[t, d]);
-                if let Some(mm) = self.mtp.as_mut() {
-                    if mm.cache_len() == pos + 1 - base {
-                        mm.push_slot(&nr[..hs], &self.model.embed(&[d]), pos + 1);
+            self.spec_stats.1 += n_acc as u64;
+            self.model.commit_verify(n_acc + 1, pos);
+            self.history.extend_from_slice(&toks[..n_acc + 1]);
+            // Drafter: keep the anchor's slot (built from the true h_{pos-1}),
+            // rebuild the accepted positions from the trunk's own rows.
+            if let Some(mm) = self.mtp.as_mut() {
+                if mm.cache_len() >= pos + 1 - base {
+                    mm.truncate_cache(pos + 1 - base);
+                    let model = &self.model;
+                    for j in 1..=n_acc {
+                        mm.push_slot(&nr[(j - 1) * hs..j * hs], &model.embed(&[drafts[j - 1]]), pos + j);
                     }
                 }
-                if !emit!(d) { break; }
-                let mut row1 = lg[vocab..2 * vocab].to_vec();
-                t = sampler.sample(&mut row1, &seen) as u32;
-                h_prev = nr[hs..2 * hs].to_vec();
-                pos += 2;
-            } else {
-                self.model.commit_verify(1, pos);
-                self.history.push(t);
-                // Slot pos (drafted from the true h_{pos-1}) stays.
-                if let Some(mm) = self.mtp.as_mut() { mm.truncate_cache(pos + 1 - base); }
-                h_prev = nr[..hs].to_vec();
-                t = a;
-                pos += 1;
             }
+            let mut stopped = false;
+            for &d in &drafts[..n_acc] {
+                if !emit!(d) { stopped = true; break; }
+            }
+            if stopped { break; }
+            h_prev = nr[n_acc * hs..(n_acc + 1) * hs].to_vec();
+            pos += n_acc + 1;
+            t = next;
         }
         if prof {
             eprintln!("[spec-prof] draft {:.1} ms, verify {:.1} ms, plain {:.1} ms over {} rounds",
