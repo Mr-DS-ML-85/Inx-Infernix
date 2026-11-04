@@ -184,10 +184,13 @@ struct ModelLoadArgs {
     threads: usize,
 
     // ── Batching, checkpoints, loading (llama.cpp names) ───────────────
-    /// Physical batch: most prompt tokens per forward call (CPU prompt
-    /// chunk; caps the GPU prefill chunk). [llama.cpp -ub/--ubatch-size]
-    #[arg(long = "ubatch-size", default_value_t = 512)]
-    ubatch_size: usize,
+    /// Physical batch: most prompt tokens per forward call. CPU prompt chunk
+    /// (default 512, as llama.cpp); on the GPU it caps the prefill chunk only
+    /// when given (a 512 cap made routed-MoE prompts with host experts stream
+    /// every expert once per 512 tokens: Ornith-35B 6.9k tokens 17.4 s vs
+    /// 2.7 s at its own 8192 chunk). [llama.cpp -ub/--ubatch-size]
+    #[arg(long = "ubatch-size")]
+    ubatch_size: Option<usize>,
 
     /// Recurrent-state checkpoints kept for prefix reuse on hybrid models
     /// (CPU session; GPU radix cache pool). [llama.cpp -ctxcp/--ctx-checkpoints]
@@ -608,7 +611,7 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
     "parallel" => parallel = "INFERNIX_PARALLEL" : usize => "serve: concurrent requests (llama-server -np), 2..8, or up to 64 on models whose batch step runs on the tensor-core GEMM (qwen35 family). Each gets its own paged KV slot and all active ones advance together through one batched decode step per token. Needs f16 paged KV (--paged-kv) and the generic layer stack; otherwise serve stays one request at a time.";
     "parallel-prefill-chunk" => parallel_prefill_chunk = "INFERNIX_PARALLEL_PREFILL_CHUNK" : usize => "serve --parallel: prompt tokens a new request prefills per scheduler step (chunked prefill), so streams already decoding keep producing tokens while a long prompt is admitted; default 256. With nothing decoding the whole prompt runs at once. 0 = no chunking.";
-    "prefill-chunk" => prefill_chunk = "INFERNIX_PREFILL_CHUNK" : usize => "Prompt chunk (tokens) for routed-MoE prefill with --gpu-expert; default 2048. Each chunk streams every expert layer once, so wider chunks move fewer bytes per prompt, but each extra token of width reserves ~130 KB of VRAM from the expert pool.";
+    "prefill-chunk" => prefill_chunk = "INFERNIX_PREFILL_CHUNK" : usize => "Prompt chunk (tokens) for routed-MoE prefill with --gpu-expert; default 4096. Each chunk streams every expert layer once, so wider chunks move fewer bytes per prompt, but each extra token of width reserves ~130 KB of VRAM from the expert pool.";
     "moe-threads" => moe_threads = "INX_MOE_THREADS" : usize => "Rayon threads for the host MoE GEMV; 0 = all cores.";
     "cpu-isa" => cpu_isa = "INX_CPU_ISA" : String => "Instruction set for the host MoE kernels: auto (default, best this CPU has) | scalar | avx2 | avx512 (AVX-512BW, no VNNI) | avx512-vnni; on ARM: neon (no sdot) | dotprod (no i8mm). A tier the CPU lacks falls back to the best one below it.";
     "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
@@ -782,7 +785,7 @@ impl Tunables {
 impl ModelLoadArgs {
     fn apply_env(&self) {
         // Batching / checkpoints / loading (llama.cpp semantics, see the flags).
-        std::env::set_var("INX_UBATCH", self.ubatch_size.max(1).to_string());
+        if let Some(ub) = self.ubatch_size { std::env::set_var("INX_UBATCH", ub.max(1).to_string()); }
         std::env::set_var("INX_CTX_CKPTS", self.ctx_checkpoints.to_string());
         std::env::set_var("INX_CKPT_MIN_STEP", self.checkpoint_min_step.to_string());
         if std::env::var("INX_RADIX_CKPTS").is_err() {
@@ -3173,7 +3176,8 @@ async fn main() -> Result<()> {
                 println!("  -p / n_prompt: {n_prompt}   (prompt-processing tokens)");
                 println!("  -n / n_gen:    {seq_len}   (generation tokens)");
                 println!("  -b / n_batch:  {n_batch}   (logical batch — placeholder)");
-                println!("  -ub:           {}  (prompt tokens per forward call)", load.ubatch_size);
+                println!("  -ub:           {}  (prompt tokens per forward call)",
+                    load.ubatch_size.map_or("default".to_string(), |v| v.to_string()));
                 println!("  -c / ctx_size: {ctx_size}");
                 println!("  Flags: {flags_desc}");
                 println!();
