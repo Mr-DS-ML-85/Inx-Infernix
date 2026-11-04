@@ -1,6 +1,7 @@
 //! Backend implementations — Lite (CPU), Turbo (GPU), Hybrid, OpenVINO, Distributed, MLX.
 
 pub mod lite;
+pub(crate) mod lite_batch;
 pub mod turbo;
 #[cfg(feature = "cuda")]
 pub(crate) mod turbo_batch;

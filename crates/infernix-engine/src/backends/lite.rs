@@ -23,11 +23,15 @@ pub struct LiteBackend {
     _config: InfernixConfig,
     loaded: bool,
     weight_mb: usize,
+    /// `--parallel N` (N > 1) on a model the multi-sequence step serves:
+    /// requests go through the batch worker instead of the shared session.
+    batch: Option<super::lite_batch::BatchHandle>,
 }
 
 impl LiteBackend {
     pub fn new(config: InfernixConfig) -> Self {
-        Self { session: Arc::new(Mutex::new(None)), tokenizer: None, _config: config, loaded: false, weight_mb: 0 }
+        Self { session: Arc::new(Mutex::new(None)), tokenizer: None, _config: config, loaded: false,
+               weight_mb: 0, batch: None }
     }
 }
 
@@ -81,8 +85,22 @@ impl Backend for LiteBackend {
         let sess = CpuSession::load(&gguf)?;
         self.weight_mb = sess.model.weight_bytes() / (1 << 20);
         let tokenizer = TokenizerWrapper::load_auto(&gguf, Some(&spec.tokenizer_path))?;
+        let multi = sess.model.supports_multi();
         *self.session.lock().unwrap() = Some(sess);
-        self.tokenizer = Some(Arc::new(tokenizer));
+        let tokenizer = Arc::new(tokenizer);
+        self.tokenizer = Some(tokenizer.clone());
+        let parallel = std::env::var("INFERNIX_PARALLEL").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        self.batch = if parallel > 1 && multi {
+            tracing::info!("CPU backend: --parallel {parallel}, one decode pass for all active requests");
+            Some(super::lite_batch::spawn(self.session.clone(), tokenizer, parallel))
+        } else {
+            if parallel > 1 {
+                tracing::warn!("CPU backend: --parallel {parallel} needs an attention-only model without \
+                                KV eviction; serving requests one at a time");
+            }
+            None
+        };
         self.loaded = true;
         Ok(())
     }
@@ -97,6 +115,30 @@ impl Backend for LiteBackend {
     fn is_loaded(&self) -> bool { self.loaded }
 
     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
+        if let Some(b) = self.batch.as_ref() {
+            let start = std::time::Instant::now();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            b.submit(super::lite_batch::Job { req: request.clone(), tx })?;
+            let mut tokens = Vec::new();
+            let mut ttft_ms = 0.0;
+            while let Some(t) = rx.recv().await {
+                if tokens.is_empty() { ttft_ms = start.elapsed().as_secs_f64() * 1000.0; }
+                tokens.push(t?);
+            }
+            let prompt_tokens = self.tokenizer.as_ref()
+                .and_then(|t| t.encode(&request.prompt, true).ok()).map_or(0, |v| v.len());
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let n = tokens.len();
+            return Ok(GenerationResult {
+                request_id: request.request_id.clone(),
+                model_id: request.model_id.clone(),
+                tokens, prompt_tokens, completion_tokens: n, total_tokens: prompt_tokens + n,
+                time_to_first_token_ms: ttft_ms, total_time_ms: ms,
+                tokens_per_second: if ms > ttft_ms { n.saturating_sub(1) as f64 / ((ms - ttft_ms) / 1000.0) } else { 0.0 },
+                backend_used: "cpu".into(), quant_used: "gguf".into(),
+                finish_reason: if n >= request.max_tokens { "length" } else { "stop" }.into(),
+            });
+        }
         let tokenizer = self.tokenizer.clone()
             .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
         let session = self.session.clone();
@@ -126,6 +168,11 @@ impl Backend for LiteBackend {
     }
 
     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
+        if let Some(b) = self.batch.as_ref() {
+            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            b.submit(super::lite_batch::Job { req: request.clone(), tx })?;
+            return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+        }
         let tokenizer = self.tokenizer.clone()
             .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
         let session = self.session.clone();

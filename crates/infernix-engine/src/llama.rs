@@ -473,6 +473,15 @@ pub struct LlamaModel {
     q35: Option<q35::Q35>,
 }
 
+/// One sequence's KV cache held outside the model, for serving several
+/// sequences from one `LlamaModel` (CPU `--parallel`). `swap_seq_kv` makes it
+/// the model's cache for a single-sequence forward (prefill); a multi-sequence
+/// decode step reads each sequence's cache directly.
+pub struct SeqKv {
+    kv: Vec<KvLayerCache>,
+    len: usize,
+}
+
 /// Rotate one row of heads in place: NEOX (split halves) or NORM (adjacent
 /// pairs), with optional per-pair frequency factors.
 fn rope_row(x: &mut [f32], head_dim: usize, pos: usize, theta: f32, adjacent: bool, ff: Option<&[f32]>) {
@@ -1033,6 +1042,98 @@ impl LlamaModel {
 
         // Update sequence length
         self.kv_seq_len = start_pos + seq_len;
+        h
+    }
+
+    /// An empty per-sequence KV cache shaped like this model's.
+    pub fn new_seq_kv(&self) -> Result<SeqKv> {
+        let (nkv, hd) = match self.q35.as_ref() {
+            Some(q) => q.kv_shape(),
+            None => (self.spec.num_kv_heads, self.spec.head_dim),
+        };
+        let kv = (0..self.kv_cache.len()).map(|_| KvLayerCache::new(nkv, hd))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SeqKv { kv, len: 0 })
+    }
+
+    /// Exchange the model's KV cache with `s` (the model then forwards that
+    /// sequence; swap again to put it back).
+    pub fn swap_seq_kv(&mut self, s: &mut SeqKv) {
+        std::mem::swap(&mut self.kv_cache, &mut s.kv);
+        std::mem::swap(&mut self.kv_seq_len, &mut s.len);
+    }
+
+    /// Whether `run_layers_multi` serves this model: attention-only stacks
+    /// without KV eviction (recurrent layers keep one state per model).
+    pub fn supports_multi(&self) -> bool { self.q35.is_none() && self.oe.is_none() }
+
+    /// One decode step for several sequences: row `i` of `h` is sequence i's
+    /// next token at position `pos[i]`, attending over `seqs[i]`. Every
+    /// projection runs over all rows at once (one read of the weights for the
+    /// whole batch, which is what a memory-bound CPU decode is limited by);
+    /// RoPE, the KV append and attention are per row.
+    pub fn run_layers_multi(&mut self, mut h: Vec<f32>, pos: &[usize], seqs: &mut [&mut SeqKv]) -> Vec<f32> {
+        debug_assert!(self.supports_multi() && pos.len() == seqs.len());
+        let n = pos.len();
+        let hidden = self.spec.hidden_size;
+        let num_heads = self.spec.num_heads;
+        let num_kv_heads = self.spec.num_kv_heads;
+        let head_dim = self.spec.head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let q_dim = num_heads * head_dim;
+        let eps = self.spec.rms_norm_eps;
+        let add_bias = |buf: &mut [f32], bias: &Option<Vec<f32>>, width: usize| {
+            if let Some(bv) = bias {
+                for row in buf.chunks_mut(width) {
+                    for (x, b) in row.iter_mut().zip(bv.iter()) { *x += *b; }
+                }
+            }
+        };
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let normed = ops::rms_norm(&h, &layer.attn_norm, eps);
+            let normed = normed.as_slice();
+            let mut q_data = layer.q_proj.mm(normed, n, hidden, q_dim).as_slice().to_vec();
+            let mut k_data = layer.k_proj.mm(normed, n, hidden, kv_dim).as_slice().to_vec();
+            let mut v_data = layer.v_proj.mm(normed, n, hidden, kv_dim).as_slice().to_vec();
+            add_bias(&mut q_data, &layer.q_bias, q_dim);
+            add_bias(&mut k_data, &layer.k_bias, kv_dim);
+            add_bias(&mut v_data, &layer.v_bias, kv_dim);
+            if let Some(w) = &layer.q_norm { rms_heads(&mut q_data, w, eps); }
+            if let Some(w) = &layer.k_norm { rms_heads(&mut k_data, w, eps); }
+            let ff = self.rope_freqs.as_deref();
+            for i in 0..n {
+                rope_row(&mut q_data[i * q_dim..(i + 1) * q_dim], head_dim, pos[i], self.spec.rope_theta, self.rope_adjacent, ff);
+                rope_row(&mut k_data[i * kv_dim..(i + 1) * kv_dim], head_dim, pos[i], self.spec.rope_theta, self.rope_adjacent, ff);
+            }
+            if self.rope_q_scale != 1.0 { for x in q_data.iter_mut() { *x *= self.rope_q_scale; } }
+            // Each sequence: append its K/V row, attend over its own cache.
+            let mut attn_out = vec![0f32; n * q_dim];
+            {
+                use rayon::prelude::*;
+                let (qd, kd, vd) = (&q_data, &k_data, &v_data);
+                attn_out.par_chunks_mut(q_dim).zip(seqs.par_iter_mut()).enumerate().for_each(|(i, (o, s))| {
+                    let c = &mut s.kv[layer_idx];
+                    c.k.truncate(pos[i]);
+                    c.v.truncate(pos[i]);
+                    c.k.push(&kd[i * kv_dim..(i + 1) * kv_dim]);
+                    c.v.push(&vd[i * kv_dim..(i + 1) * kv_dim]);
+                    let a = attend(&qd[i * q_dim..(i + 1) * q_dim], &c.k, &c.v, 1,
+                                   num_heads, num_kv_heads, head_dim, pos[i]);
+                    o.copy_from_slice(&a[..q_dim]);
+                });
+            }
+            let attn_proj = layer.o_proj.mm(&attn_out, n, q_dim, hidden);
+            let h_attn_vec = ops::add(&h, attn_proj.as_slice()).as_slice().to_vec();
+            let normed2 = ops::rms_norm(&h_attn_vec, &layer.ffn_norm, eps);
+            let normed2 = normed2.as_slice();
+            let gate = layer.gate_proj.mm(normed2, n, hidden, self.spec.intermediate_size);
+            let up = layer.up_proj.mm(normed2, n, hidden, self.spec.intermediate_size);
+            let silu_gate = ops::silu(gate.as_slice());
+            let gated = ops::mul(silu_gate.as_slice(), up.as_slice());
+            let ffn_out = layer.down_proj.mm(gated.as_slice(), n, self.spec.intermediate_size, hidden);
+            h = ops::add(&h_attn_vec, ffn_out.as_slice()).as_slice().to_vec();
+        }
+        for (s, &p) in seqs.iter_mut().zip(pos) { s.len = p + 1; }
         h
     }
 
