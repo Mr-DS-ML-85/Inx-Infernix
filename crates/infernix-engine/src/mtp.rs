@@ -349,6 +349,243 @@ fn routed_moe_out(w: &MtpWeights, x: &[f32]) -> Option<Vec<f32>> {
 }
 
 /// MTP speculative decoding engine.
+/// The NextN drafter of a GGUF carrying `blk.{i}.nextn.*` tensors, built the
+/// same way for every backend (the GPU engine also derives its device drafter
+/// from these weights). Dims come from the tensors themselves: the NextN block
+/// can be a different width than the trunk.
+pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpProposer> {
+    let idx = (0..gguf.tensors.len())
+        .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
+        .ok_or_else(|| InfernixError::BackendError(
+            "MTP: no blk.*.nextn.eh_proj.weight in GGUF".to_string()))?;
+    let p = format!("blk.{idx}.nextn");
+
+    let info = |name: &str| -> Result<infernix_model::gguf::TensorInfo> {
+        gguf.tensors.get(name).cloned().ok_or_else(|| {
+            InfernixError::BackendError(format!("MTP: missing tensor {name}"))
+        })
+    };
+    // MTP module width = trunk hidden (enorm length) — the module output
+    // feeds the shared lm_head, so it MUST match the trunk. This converter's
+    // blk.40.attn_q is head-packed (rows = n_heads*head_dim > d), so
+    // deriving d from eh_proj shape would give 4096 vs the trunk's 2048.
+    let d = info(&format!("{p}.enorm.weight"))?.n_elements;
+    let eh = info(&format!("{p}.eh_proj.weight"))?;
+    if eh.n_elements != 2 * d * d {
+        return Err(InfernixError::BackendError(format!(
+            "MTP: eh_proj has {} elements, expected {} (2*{}*{}) — \
+             converter layout unsupported", eh.n_elements, 2*d*d, d, d)));
+    }
+    let eh_elems = eh.n_elements;
+
+    let load = |name: &str, expect: usize| -> Result<Vec<f32>> {
+        let i = info(name)?;
+        if i.n_elements != expect {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: {name} has {} elements, expected {expect}", i.n_elements)));
+        }
+        gguf.load_tensor_f32(name)
+    };
+    // attn/ffn tensors: prefer nextn.* (correct for models whose nextn
+    // block differs from the trunk); fall back to blk.{idx}.* (converters
+    // that inline the nextn block).
+    let tl = |names: &[String], expect: usize| -> Result<Vec<f32>> {
+        for n in names {
+            if gguf.tensor_exists(n) { return load(n, expect); }
+        }
+        Err(InfernixError::BackendError(format!(
+            "MTP: none of {:?} present", names)))
+    };
+    let nx = |s: &str| format!("{p}.{s}");
+    let blk = |s: &str| format!("blk.{idx}.{s}");
+
+    // Attention dims from the block's own tensors (this converter keeps
+    // attn/ffn under blk.{idx}.* and only enorm/hnorm/eh_proj under
+    // nextn.*). FFN: the block ships BOTH the shared expert (dense
+    // ffn_*_shexp, loaded as w_gate/w_up/w_down below) and the routed
+    // experts (quantized ffn_*_exps, loaded as `routed` below) — graph_mtp
+    // runs the two halves together.
+    // NOTE: TensorInfo.shape mirrors GGUF ne = [cols, rows] (column-major
+    // convention), so shape[0] is the INPUT width here — derive the output
+    // rows from n_elements / d instead.
+    // True attention width from attn_output's input side (o: [d, attn_w]);
+    // attn_q packs 2x that (q + gate).
+    let n_attn = gguf.tensors.get(&nx("attn_output.weight"))
+        .or_else(|| gguf.tensors.get(&blk("attn_output.weight")))
+        .map(|t| t.n_elements / d).unwrap_or(d);
+    let n_kv_dim = gguf.tensors.get(&nx("attn_k.weight"))
+        .or_else(|| gguf.tensors.get(&blk("attn_k.weight")))
+        .map(|t| t.n_elements / d).unwrap_or(d);
+    let d_ffn = gguf.tensors.get(&nx("ffn_down.weight"))
+        .or_else(|| gguf.tensors.get(&blk("ffn_down.weight")))
+        .or_else(|| gguf.tensors.get(&blk("ffn_down_shexp.weight")))
+        .map(|t| t.n_elements / d).unwrap_or(4 * d);
+
+    let arch = gguf.architecture().to_string();
+    let num_heads = gguf.get_usize(&format!("{arch}.attention.head_count"))
+        .unwrap_or((n_attn / 64).max(1)).max(1);
+    let head_dim = n_attn / num_heads;
+    let rope_dim = gguf.get_usize(&format!("{arch}.rope.dimension_count"))
+        .unwrap_or(head_dim).min(head_dim);
+    let rope_freq_base = crate::rope_scaling::RopeScaling::from_gguf(gguf)
+        .base(gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0));
+    // shared_head_norm: the final RMSNorm applied to h' BEFORE the shared
+    // lm_head. Without it the LM head sees the module's raw residual and
+    // argmax degenerates (measured: token 0 wins every draft).
+    let shared_head_norm = tl(&[nx("shared_head_norm.weight"),
+                                 blk("output_norm.weight")], d)?;
+
+    // ── Routed experts (optional) ──
+    // graph_mtp (qwen35moe.cpp:677+) runs build_moe_ffn over the block's
+    // ffn_{gate,up,down}_exps (SOFTMAX, norm_w=true,
+    // w_scale=expert_weights_scale) IN ADDITION TO the gated shared
+    // expert. This converter ships both under blk.{idx}. Missing the
+    // routed half made the drafter a shared-expert-only network — a
+    // different function than the trunk's NextN block — and drafts were
+    // never accepted (measured 0/16 before this loader change).
+    // Converters without routed MTP tensors keep routed = None (the old
+    // shared-only fallback).
+    let routed = if gguf.tensor_exists(&blk("ffn_gate_inp.weight")) {
+        let n_expert = gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0);
+        let n_used = gguf.get_usize(&format!("{arch}.expert_used_count"))
+            .unwrap_or(if n_expert > 0 { 8 } else { 0 });
+        let weights_scale = gguf.get_f32(&format!("{arch}.expert_weights_scale"))
+            .unwrap_or(1.0);
+        if n_expert == 0 || n_used == 0 {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: {p}.ffn_gate_inp present but expert_count={n_expert} \
+                 expert_used_count={n_used}")));
+        }
+        let gate_inp = load(&blk("ffn_gate_inp.weight"), n_expert * d)?;
+        // Raw quantized slab, [cols, rows, n_expert] GGUF shape order —
+        // same math as load_quant_3d_host (expert e at e * stride).
+        let slab = |name: &str|
+            -> Result<(crate::cpu_moe::CpuQuantFormat, usize, Vec<u8>)> {
+            let shape = gguf.tensors.get(name)
+                .map(|t| t.shape.clone()).unwrap_or_default();
+            if shape.len() != 3 || shape[2] != n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {name}: expected 3D expert tensor with {n_expert} \
+                     experts, got shape {shape:?}")));
+            }
+            let (cols, rows) = (shape[0], shape[1]);
+            if cols % 256 != 0 {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {name}: cols {cols} not a multiple of 256")));
+            }
+            use crate::cpu_moe::CpuQuantFormat;
+            let fmt = gguf.tensors.get(name).and_then(|t| crate::dist::experts::cpu_fmt(t.dtype))
+                .filter(|f| matches!(f, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K))
+                .ok_or_else(|| InfernixError::BackendError(format!(
+                    "MTP: {name}: expert format not supported (need Q4_K/Q6_K)")))?;
+            let block_bytes = fmt.bytes_per_qk();
+            let stride = rows * (cols / 256) * block_bytes;
+            let bytes = gguf.tensor_bytes(name)?.to_vec();
+            if bytes.len() != stride * n_expert {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {name}: size {} != stride {stride} x {n_expert} experts",
+                    bytes.len())));
+            }
+            Ok((fmt, stride, bytes))
+        };
+        let (fmt_gate, gate_stride, gate) = slab(&blk("ffn_gate_exps.weight"))?;
+        let (fmt_up, up_stride, up) = slab(&blk("ffn_up_exps.weight"))?;
+        let (fmt_down, down_stride, down) = slab(&blk("ffn_down_exps.weight"))?;
+        let ffn = info(&blk("ffn_up_exps.weight"))?.n_elements / (n_expert * d);
+        if ffn == 0 {
+            return Err(InfernixError::BackendError(format!(
+                "MTP: {p}.ffn_up_exps has zero per-expert FFN width")));
+        }
+        tracing::info!(
+            "MTP routed experts: blk.{idx} n_expert={n_expert} used={n_used} \
+             ffn={ffn} scale={weights_scale} gate={}B up={}B down={}B",
+            gate.len(), up.len(), down.len());
+        Some(crate::mtp::RoutedExperts {
+            gate_inp, gate, up, down,
+            gate_stride, up_stride, down_stride,
+            fmt_gate, fmt_up, fmt_down,
+            n_expert, n_expert_used: n_used, ffn, weights_scale,
+        })
+    } else {
+        None
+    };
+    let routed_info = if routed.is_some() { "yes" } else { "no" };
+
+    let weights = crate::mtp::MtpWeights {
+        enorm: load(&nx("enorm.weight"), d)?,
+        hnorm: load(&nx("hnorm.weight"), d)?,
+        eh_proj: load(&nx("eh_proj.weight"), eh_elems)?,
+        // qwen3.5 standard-attn packs q+gate into attn_q (rows = 2*n_attn,
+        // second half = sigmoid gate). The MTP drafter uses only the q half;
+        // drafts are verified losslessly by the trunk anyway.
+        w_q: load_q_half(gguf, &[nx("attn_q.weight"), blk("attn_q.weight")], n_attn, d)?,
+        w_k: tl(&[nx("attn_k.weight"), blk("attn_k.weight")], n_kv_dim * d)?,
+        w_v: tl(&[nx("attn_v.weight"), blk("attn_v.weight")], n_kv_dim * d)?,
+        w_o: tl(&[nx("attn_o.weight"), nx("attn_output.weight"),
+                  blk("attn_o.weight"), blk("attn_output.weight")], d * n_attn)?,
+        w_gate: tl(&[nx("ffn_gate.weight"), blk("ffn_gate.weight"),
+                     blk("ffn_gate_shexp.weight")], d_ffn * d)?,
+        w_up: tl(&[nx("ffn_up.weight"), blk("ffn_up.weight"),
+                   blk("ffn_up_shexp.weight")], d_ffn * d)?,
+        w_down: tl(&[nx("ffn_down.weight"), blk("ffn_down.weight"),
+                     blk("ffn_down_shexp.weight")], d * d_ffn)?,
+        // qwen3.5 packs q+gate interleaved in attn_q rows; keep BOTH halves
+        // (the gate multiplies the attention output after w_o).
+        w_q_gate: tl(&[nx("attn_q.weight"), blk("attn_q.weight")], 2 * n_attn * d)?,
+        q_norm: tl(&[nx("attn_q_norm.weight"), blk("attn_q_norm.weight")], head_dim)?,
+        k_norm: tl(&[nx("attn_k_norm.weight"), blk("attn_k_norm.weight")], head_dim)?,
+        // Shared-expert scalar gate (sigmoid) — ffn_gate_inp_shexp is a
+        // single-row projection producing the gate logit.
+        // Absent on a dense NextN head (plain ffn_gate/up/down, no gate).
+        shexp_gate: if gguf.tensor_exists(&nx("ffn_gate_inp_shexp.weight"))
+            || gguf.tensor_exists(&blk("ffn_gate_inp_shexp.weight")) {
+            tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?
+        } else { Vec::new() },
+        shared_head_norm,
+        input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
+        post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
+                                  blk("post_attention_norm.weight")], d)?,
+        head_dim,
+        rope_dim,
+        rope_freq_base,
+        d_model: d,
+        num_heads,
+        n_kv_dim,
+        n_q_dim: n_attn,
+        d_ffn,
+        routed,
+    };
+
+    let eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+        .unwrap_or(1e-6);
+    let depth = std::env::var("INFERNIX_MTP_DEPTH")
+        .ok().and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1).clamp(1, 4);
+
+    let mut proposer = MtpProposer::new(weights, eps, depth)?;
+    proposer.set_rope_scaling(&crate::rope_scaling::RopeScaling::from_gguf(gguf));
+    tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth} routed={routed_info}");
+    Ok(proposer)
+}
+
+/// First `rows` rows of a [rows_total, d] tensor (qwen3.5 packs q + gate into
+/// attn_q; the host drafter uses the q half).
+fn load_q_half(gguf: &infernix_model::GgufReader, names: &[String], rows: usize, d: usize) -> Result<Vec<f32>> {
+    for n in names {
+        if gguf.tensor_exists(n) {
+            let mut v = gguf.load_tensor_f32(n)?;
+            let total_rows = v.len() / d;
+            if total_rows < rows {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {n} has {total_rows} rows, expected >= {rows}")));
+            }
+            v.truncate(rows * d);
+            return Ok(v);
+        }
+    }
+    Err(InfernixError::BackendError(format!("MTP: none of {names:?} present")))
+}
+
 pub struct MtpProposer {
     pub weights: MtpWeights,
     /// RMSNorm epsilon (GGUF `{arch}.attention.layer_norm_rms_epsilon`).

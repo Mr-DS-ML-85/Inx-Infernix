@@ -3415,6 +3415,10 @@ pub struct LlamaGpuModel {
     /// Time the last plain step spent filling the drafter's KV slot — an MTP
     /// cost, not the plain decode the gate compares rounds against.
     pub mtp_fill_ms: f64,
+    /// Position of the last plain-step drafter fill, i.e. the position the
+    /// trunk's `hidden_buf` holds the state AFTER once that step ran. Cleared
+    /// by anything else that moves the trunk (verify commit, prompt warm).
+    mtp_plain_pos: Option<usize>,
     /// Plain steps timed so far. The MTP head stays off for the first
     /// `SPEC_CALIB_STEPS`, so the gate's baseline is plain decode with
     /// speculation OFF — a plain step between rounds carries the drafter's
@@ -7864,7 +7868,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8745,7 +8749,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -9508,6 +9512,7 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     pub fn verify_commit(&mut self, pos0: usize, n_cols: usize, n_accepted: usize) -> Result<()> {
         debug_assert!(n_accepted < n_cols, "n_accepted counts DRAFTS, so < n_cols");
+        self.mtp_plain_pos = None;
         if n_accepted + 1 < n_cols {
             // Slot k holds the state after column k, which is the state after
             // consuming the last ACCEPTED token.
@@ -20529,7 +20534,7 @@ impl LlamaGpuModel {
                 .map_err(|e| InfernixError::BackendError(format!("oracle norm: {e}")))?;
         }
         let hb: *const CudaSlice<f32> = &self.scratch;
-        self.mtp_gpu_step(unsafe { &*hb }, next_tok, pos + 1).map(|_| ())
+        self.mtp_gpu_fill(unsafe { &*hb }, next_tok, pos + 1)
     }
 
     /// Raw pointers of the running layer's ghost tier (all 0 = none).
@@ -25216,7 +25221,7 @@ impl LlamaGpuModel {
         self.ctx.memcpy_htod_f32(&row[..d], unsafe { &mut *hbuf })
             .map_err(|e| InfernixError::BackendError(format!("MTP warm row: {e}")))?;
         let hb: *const CudaSlice<f32> = unsafe { &*hbuf };
-        self.mtp_gpu_step(unsafe { &*hb }, tok, pos)
+        self.mtp_gpu_fill(unsafe { &*hb }, tok, pos).map(|_| 0)
     }
 
     /// Load a [rows, d] weight keeping only the first `rows` of the tensor's
@@ -25233,6 +25238,16 @@ impl LlamaGpuModel {
     pub fn mtp_gpu_step(&mut self, hidden_dev: &CudaSlice<f32>, tok: u32, pos: usize)
         -> Result<u32>
     {
+        self.mtp_gpu_fill(hidden_dev, tok, pos)?;
+        self.mtp_gpu_head()
+    }
+
+    /// The drafter's module pass at `pos` without the shared head: writes the
+    /// module KV slot (and `g.out`). Cache fills, warm-up and post-verify
+    /// settles only need the slot; running the vocabulary head there read the
+    /// whole LM head per call (~417 MB on Ornith-35B) for a token nobody used.
+    #[cfg(feature = "cuda")]
+    pub fn mtp_gpu_fill(&mut self, hidden_dev: &CudaSlice<f32>, tok: u32, pos: usize) -> Result<()> {
 
         // Embedding row: dequantized on the host from the same table the trunk
         // reads (`tok_host` / `tok_fmt`), then uploaded — one row, format
@@ -25260,10 +25275,14 @@ impl LlamaGpuModel {
             self.ctx.memcpy_htod_f32(&row_out, emb_buf)
                 .map_err(|e| InfernixError::BackendError(format!("MTP emb: {e}")))?;
         }
-        self.mtp_gpu_forward(hidden_dev, emb_buf, pos)?;
-        // Shared head: the module's output norm is already applied inside the
-        // forward, so this is exactly `output_norm → output.weight → argmax`
-        // with no host round trip (module #1).
+        self.mtp_gpu_forward(hidden_dev, emb_buf, pos)
+    }
+
+    /// Shared head over the drafter output left by `mtp_gpu_fill`: the
+    /// module's output norm is already applied inside the forward, so this is
+    /// exactly `output_norm → output.weight → argmax` with no host round trip.
+    #[cfg(feature = "cuda")]
+    fn mtp_gpu_head(&mut self) -> Result<u32> {
         let g_ptr: *mut MtpGpu = self.mtp_gpu.as_mut().map(|g| g as *mut MtpGpu)
             .ok_or_else(|| InfernixError::BackendError("MTP: no GPU drafter".into()))?;
         let g: &mut MtpGpu = unsafe { &mut *g_ptr };
@@ -25306,245 +25325,12 @@ impl LlamaGpuModel {
         r
     }
 
-    fn load_mtp_q_half(gguf: &infernix_model::GgufReader, names: &[String],
-                       rows: usize, d: usize) -> Result<Vec<f32>> {
-        for n in names {
-            if gguf.tensor_exists(n) {
-                let mut v = gguf.load_tensor_f32(n)?;
-                let total_rows = v.len() / d;
-                if total_rows < rows {
-                    return Err(InfernixError::BackendError(format!(
-                        "MTP: {n} has {total_rows} rows, expected >= {rows}")));
-                }
-                v.truncate(rows * d);
-                return Ok(v);
-            }
-        }
-        Err(InfernixError::BackendError(format!(
-            "MTP: none of {names:?} present")))
-    }
-
     /// Load DeepSeek-style MTP (NextN) weights from a GGUF carrying
     /// `blk.{i}.nextn.*` tensors. Dims come from the tensors themselves —
     /// the NextN block can be a different width than the trunk (e.g. a
     /// 4096-wide dense head on a 2048-wide MoE trunk).
     pub fn load_mtp_from_gguf(&mut self, gguf: &infernix_model::GgufReader) -> Result<()> {
-        let idx = (0..gguf.tensors.len())
-            .find(|i| gguf.tensor_exists(&format!("blk.{i}.nextn.eh_proj.weight")))
-            .ok_or_else(|| InfernixError::BackendError(
-                "MTP: no blk.*.nextn.eh_proj.weight in GGUF".to_string()))?;
-        let p = format!("blk.{idx}.nextn");
-
-        let info = |name: &str| -> Result<infernix_model::gguf::TensorInfo> {
-            gguf.tensors.get(name).cloned().ok_or_else(|| {
-                InfernixError::BackendError(format!("MTP: missing tensor {name}"))
-            })
-        };
-        // MTP module width = trunk hidden (enorm length) — the module output
-        // feeds the shared lm_head, so it MUST match the trunk. This converter's
-        // blk.40.attn_q is head-packed (rows = n_heads*head_dim > d), so
-        // deriving d from eh_proj shape would give 4096 vs the trunk's 2048.
-        let d = info(&format!("{p}.enorm.weight"))?.n_elements;
-        let eh = info(&format!("{p}.eh_proj.weight"))?;
-        if eh.n_elements != 2 * d * d {
-            return Err(InfernixError::BackendError(format!(
-                "MTP: eh_proj has {} elements, expected {} (2*{}*{}) — \
-                 converter layout unsupported", eh.n_elements, 2*d*d, d, d)));
-        }
-        let eh_elems = eh.n_elements;
-
-        let load = |name: &str, expect: usize| -> Result<Vec<f32>> {
-            let i = info(name)?;
-            if i.n_elements != expect {
-                return Err(InfernixError::BackendError(format!(
-                    "MTP: {name} has {} elements, expected {expect}", i.n_elements)));
-            }
-            gguf.load_tensor_f32(name)
-        };
-        // attn/ffn tensors: prefer nextn.* (correct for models whose nextn
-        // block differs from the trunk); fall back to blk.{idx}.* (converters
-        // that inline the nextn block).
-        let tl = |names: &[String], expect: usize| -> Result<Vec<f32>> {
-            for n in names {
-                if gguf.tensor_exists(n) { return load(n, expect); }
-            }
-            Err(InfernixError::BackendError(format!(
-                "MTP: none of {:?} present", names)))
-        };
-        let nx = |s: &str| format!("{p}.{s}");
-        let blk = |s: &str| format!("blk.{idx}.{s}");
-
-        // Attention dims from the block's own tensors (this converter keeps
-        // attn/ffn under blk.{idx}.* and only enorm/hnorm/eh_proj under
-        // nextn.*). FFN: the block ships BOTH the shared expert (dense
-        // ffn_*_shexp, loaded as w_gate/w_up/w_down below) and the routed
-        // experts (quantized ffn_*_exps, loaded as `routed` below) — graph_mtp
-        // runs the two halves together.
-        // NOTE: TensorInfo.shape mirrors GGUF ne = [cols, rows] (column-major
-        // convention), so shape[0] is the INPUT width here — derive the output
-        // rows from n_elements / d instead.
-        // True attention width from attn_output's input side (o: [d, attn_w]);
-        // attn_q packs 2x that (q + gate).
-        let n_attn = gguf.tensors.get(&nx("attn_output.weight"))
-            .or_else(|| gguf.tensors.get(&blk("attn_output.weight")))
-            .map(|t| t.n_elements / d).unwrap_or(d);
-        let n_kv_dim = gguf.tensors.get(&nx("attn_k.weight"))
-            .or_else(|| gguf.tensors.get(&blk("attn_k.weight")))
-            .map(|t| t.n_elements / d).unwrap_or(d);
-        let d_ffn = gguf.tensors.get(&nx("ffn_down.weight"))
-            .or_else(|| gguf.tensors.get(&blk("ffn_down.weight")))
-            .or_else(|| gguf.tensors.get(&blk("ffn_down_shexp.weight")))
-            .map(|t| t.n_elements / d).unwrap_or(4 * d);
-
-        let arch = gguf.architecture().to_string();
-        let num_heads = gguf.get_usize(&format!("{arch}.attention.head_count"))
-            .unwrap_or((n_attn / 64).max(1)).max(1);
-        let head_dim = n_attn / num_heads;
-        let rope_dim = gguf.get_usize(&format!("{arch}.rope.dimension_count"))
-            .unwrap_or(head_dim).min(head_dim);
-        let rope_freq_base = crate::rope_scaling::RopeScaling::from_gguf(gguf)
-            .base(gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0));
-        // shared_head_norm: the final RMSNorm applied to h' BEFORE the shared
-        // lm_head. Without it the LM head sees the module's raw residual and
-        // argmax degenerates (measured: token 0 wins every draft).
-        let shared_head_norm = tl(&[nx("shared_head_norm.weight"),
-                                     blk("output_norm.weight")], d)?;
-
-        // ── Routed experts (optional) ──
-        // graph_mtp (qwen35moe.cpp:677+) runs build_moe_ffn over the block's
-        // ffn_{gate,up,down}_exps (SOFTMAX, norm_w=true,
-        // w_scale=expert_weights_scale) IN ADDITION TO the gated shared
-        // expert. This converter ships both under blk.{idx}. Missing the
-        // routed half made the drafter a shared-expert-only network — a
-        // different function than the trunk's NextN block — and drafts were
-        // never accepted (measured 0/16 before this loader change).
-        // Converters without routed MTP tensors keep routed = None (the old
-        // shared-only fallback).
-        let routed = if gguf.tensor_exists(&blk("ffn_gate_inp.weight")) {
-            let n_expert = gguf.get_usize(&format!("{arch}.expert_count")).unwrap_or(0);
-            let n_used = gguf.get_usize(&format!("{arch}.expert_used_count"))
-                .unwrap_or(if n_expert > 0 { 8 } else { 0 });
-            let weights_scale = gguf.get_f32(&format!("{arch}.expert_weights_scale"))
-                .unwrap_or(1.0);
-            if n_expert == 0 || n_used == 0 {
-                return Err(InfernixError::BackendError(format!(
-                    "MTP: {p}.ffn_gate_inp present but expert_count={n_expert} \
-                     expert_used_count={n_used}")));
-            }
-            let gate_inp = load(&blk("ffn_gate_inp.weight"), n_expert * d)?;
-            // Raw quantized slab, [cols, rows, n_expert] GGUF shape order —
-            // same math as load_quant_3d_host (expert e at e * stride).
-            let slab = |name: &str|
-                -> Result<(crate::cpu_moe::CpuQuantFormat, usize, Vec<u8>)> {
-                let shape = gguf.tensors.get(name)
-                    .map(|t| t.shape.clone()).unwrap_or_default();
-                if shape.len() != 3 || shape[2] != n_expert {
-                    return Err(InfernixError::BackendError(format!(
-                        "MTP: {name}: expected 3D expert tensor with {n_expert} \
-                         experts, got shape {shape:?}")));
-                }
-                let (cols, rows) = (shape[0], shape[1]);
-                if cols % 256 != 0 {
-                    return Err(InfernixError::BackendError(format!(
-                        "MTP: {name}: cols {cols} not a multiple of 256")));
-                }
-                let ffmt = detect_ffn_format(gguf, name);
-                let block_bytes = match ffmt {
-                    FfnFormat::Q4_K => crate::cpu_moe::Q4_K_BYTES,
-                    FfnFormat::Q6_K => crate::cpu_moe::Q6_K_BYTES,
-                    other => {
-                        return Err(InfernixError::BackendError(format!(
-                            "MTP: {name}: expert format {other:?} not supported \
-                             (need Q4_K/Q6_K)")));
-                    }
-                };
-                let fmt = host_fmt(ffmt)?;
-                let stride = rows * (cols / 256) * block_bytes;
-                let bytes = gguf.tensor_bytes(name)?.to_vec();
-                if bytes.len() != stride * n_expert {
-                    return Err(InfernixError::BackendError(format!(
-                        "MTP: {name}: size {} != stride {stride} x {n_expert} experts",
-                        bytes.len())));
-                }
-                Ok((fmt, stride, bytes))
-            };
-            let (fmt_gate, gate_stride, gate) = slab(&blk("ffn_gate_exps.weight"))?;
-            let (fmt_up, up_stride, up) = slab(&blk("ffn_up_exps.weight"))?;
-            let (fmt_down, down_stride, down) = slab(&blk("ffn_down_exps.weight"))?;
-            let ffn = info(&blk("ffn_up_exps.weight"))?.n_elements / (n_expert * d);
-            if ffn == 0 {
-                return Err(InfernixError::BackendError(format!(
-                    "MTP: {p}.ffn_up_exps has zero per-expert FFN width")));
-            }
-            tracing::info!(
-                "MTP routed experts: blk.{idx} n_expert={n_expert} used={n_used} \
-                 ffn={ffn} scale={weights_scale} gate={}B up={}B down={}B",
-                gate.len(), up.len(), down.len());
-            Some(crate::mtp::RoutedExperts {
-                gate_inp, gate, up, down,
-                gate_stride, up_stride, down_stride,
-                fmt_gate, fmt_up, fmt_down,
-                n_expert, n_expert_used: n_used, ffn, weights_scale,
-            })
-        } else {
-            None
-        };
-        let routed_info = if routed.is_some() { "yes" } else { "no" };
-
-        let weights = crate::mtp::MtpWeights {
-            enorm: load(&nx("enorm.weight"), d)?,
-            hnorm: load(&nx("hnorm.weight"), d)?,
-            eh_proj: load(&nx("eh_proj.weight"), eh_elems)?,
-            // qwen3.5 standard-attn packs q+gate into attn_q (rows = 2*n_attn,
-            // second half = sigmoid gate). The MTP drafter uses only the q half;
-            // drafts are verified losslessly by the trunk anyway.
-            w_q: Self::load_mtp_q_half(gguf, &[nx("attn_q.weight"), blk("attn_q.weight")], n_attn, d)?,
-            w_k: tl(&[nx("attn_k.weight"), blk("attn_k.weight")], n_kv_dim * d)?,
-            w_v: tl(&[nx("attn_v.weight"), blk("attn_v.weight")], n_kv_dim * d)?,
-            w_o: tl(&[nx("attn_o.weight"), nx("attn_output.weight"),
-                      blk("attn_o.weight"), blk("attn_output.weight")], d * n_attn)?,
-            w_gate: tl(&[nx("ffn_gate.weight"), blk("ffn_gate.weight"),
-                         blk("ffn_gate_shexp.weight")], d_ffn * d)?,
-            w_up: tl(&[nx("ffn_up.weight"), blk("ffn_up.weight"),
-                       blk("ffn_up_shexp.weight")], d_ffn * d)?,
-            w_down: tl(&[nx("ffn_down.weight"), blk("ffn_down.weight"),
-                         blk("ffn_down_shexp.weight")], d * d_ffn)?,
-            // qwen3.5 packs q+gate interleaved in attn_q rows; keep BOTH halves
-            // (the gate multiplies the attention output after w_o).
-            w_q_gate: tl(&[nx("attn_q.weight"), blk("attn_q.weight")], 2 * n_attn * d)?,
-            q_norm: tl(&[nx("attn_q_norm.weight"), blk("attn_q_norm.weight")], head_dim)?,
-            k_norm: tl(&[nx("attn_k_norm.weight"), blk("attn_k_norm.weight")], head_dim)?,
-            // Shared-expert scalar gate (sigmoid) — ffn_gate_inp_shexp is a
-            // single-row projection producing the gate logit.
-            // Absent on a dense NextN head (plain ffn_gate/up/down, no gate).
-            shexp_gate: if gguf.tensor_exists(&nx("ffn_gate_inp_shexp.weight"))
-                || gguf.tensor_exists(&blk("ffn_gate_inp_shexp.weight")) {
-                tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?
-            } else { Vec::new() },
-            shared_head_norm,
-            input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
-            post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
-                                      blk("post_attention_norm.weight")], d)?,
-            head_dim,
-            rope_dim,
-            rope_freq_base,
-            d_model: d,
-            num_heads,
-            n_kv_dim,
-            n_q_dim: n_attn,
-            d_ffn,
-            routed,
-        };
-
-        let eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
-            .unwrap_or(1e-6);
-        let depth = std::env::var("INFERNIX_MTP_DEPTH")
-            .ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1).clamp(1, 4);
-
-        let mut proposer = crate::mtp::MtpProposer::new(weights, eps, depth)?;
-        proposer.set_rope_scaling(&crate::rope_scaling::RopeScaling::from_gguf(gguf));
-        tracing::info!("MTP (NextN) drafter loaded: blk.{idx} d={d} d_ffn={d_ffn} heads={num_heads} depth={depth} routed={routed_info}");
+        let proposer = crate::mtp::proposer_from_gguf(gguf)?;
         // GPU drafter (INFERNIX_MTP_GPU=1). Built from the SAME tensors, in
         // their GGUF format, and arch-derived exactly like the CPU proposer —
         // this is a second implementation of one graph, not a second model.
@@ -26198,15 +25984,23 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
     /// h at all), then h resolution, then the embedding.
     fn mtp_fill_slot(&mut self, token: u32, pos: usize) {
         let t0 = std::time::Instant::now();
-        self.mtp_fill_slot_inner(token, pos);
+        let prev = self.mtp_plain_pos.take();
+        self.mtp_fill_slot_inner(token, pos, prev);
+        // The plain forward at `pos` runs right after this call.
+        self.mtp_plain_pos = Some(pos);
         self.mtp_fill_ms += t0.elapsed().as_secs_f64() * 1e3;
     }
 
-    fn mtp_fill_slot_inner(&mut self, token: u32, pos: usize) {
+    fn mtp_fill_slot_inner(&mut self, token: u32, pos: usize, prev_plain: Option<usize>) {
+        // Not skipped while the gate is paused: the gate retries after 128 plain
+        // steps, and a cache that stopped at the pause left those positions a
+        // hole the drafter then attended over ("module cache desync (clen=137
+        // pos=265)", every later fill skipped). The GPU fill is the module pass
+        // alone, without the vocabulary head.
         if !self.mtp_engaged
             || self.mtp.is_none()
             || !self.mtp_verify_enabled
-            || self.mtp_gate_paused
+            || (self.mtp_gate_paused && self.mtp_gpu.is_none())
         {
             return;
         }
@@ -26260,6 +26054,28 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 }
             }
         };
+        // After a plain step at pos-1 the trunk's own state is h_{pos-1}: still
+        // in `hidden_buf` (pre-final-norm), since this fill runs before the
+        // step at `pos`. Norm it on the device and fill from there. Without
+        // this every plain-step slot past the first after a prompt or verify
+        // was pushed with h = 0.
+        if h_missing && gpu_active && pos > 0 && prev_plain == Some(pos - 1) {
+            let r = (|| -> Result<()> {
+                let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, qwen35moe, .. } = self;
+                let weight: &CudaSlice<f32> = qwen35moe.as_ref().map(|d| &d.output_norm).unwrap_or(norm);
+                Self::gpu_rms_norm_into_ref(ctx, hidden_buf, weight, scratch, spec.hidden_size, spec.rms_norm_eps)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP fill norm: {e}")))?;
+                let hb: *const CudaSlice<f32> = &self.scratch;
+                self.mtp_gpu_fill(unsafe { &*hb }, token, pos)
+            })();
+            if let Err(e) = r {
+                if !self.mtp_hook_warned {
+                    tracing::warn!("MTP fill: trunk-row slot push failed at pos={pos}: {e}");
+                    self.mtp_hook_warned = true;
+                }
+            }
+            return;
+        }
         if h_missing && !self.mtp_hook_warned {
             // No h available (e.g. warm early-returned, pos==0). Push zeros
             // so index/position stay aligned — the slot only exists as
@@ -26316,6 +26132,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
     /// how the NextN layer was trained — without this it attends over one
     /// token and acceptance collapses on real prompts.
     fn mtp_warm_after_prefill(&mut self, tokens: &[u32], _pos0: usize) {
+        self.mtp_plain_pos = None;
         if self.mtp.is_none() { return; }
         let base = self.mtp_warm_pos0; // absolute position of capture row 0
         // Fresh sequence (absolute position 0): drop whatever cache the
