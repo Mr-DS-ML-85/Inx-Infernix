@@ -2800,6 +2800,24 @@ fn batch_gemv_max_or(default: usize) -> usize {
 /// the cost.
 pub const PREFILL_GEMM_N: usize = 512;
 
+/// Columns per prefill GEMM call for a model whose activations take
+/// `col_bytes` of scratch per column: `INX_PREFILL_GEMM_N` (multiple of 64,
+/// 256..=4096), else the widest of 2048/1024/512 within ~160 MB of scratch.
+/// Wider calls give a narrow matrix enough tiles to fill the GPU: Qwen2.5-0.5B
+/// (896 wide) has 56 128x64 tiles per 512-column call on 24 SMs; its 6.8k
+/// prompt went 442 -> 388 ms at 2048 (int8 GEMM), while a 7B-class model's
+/// scratch keeps it at 512.
+#[cfg(feature = "cuda")]
+fn prefill_gemm_n(col_bytes: usize) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *ENV.get_or_init(|| std::env::var("INX_PREFILL_GEMM_N").ok()
+        .and_then(|v| v.parse::<usize>().ok()).map(|v| (v.clamp(256, 4096) / 64) * 64)) {
+        return v;
+    }
+    const BUDGET: usize = 160 << 20;
+    [2048, 1024].into_iter().find(|&n| n * col_bytes <= BUDGET).unwrap_or(PREFILL_GEMM_N)
+}
+
 /// `prefill_gemm_f16mma` format code, or `None` when the format has no GEMM
 /// dequantizer (those layers keep the dp4a N-column path).
 #[cfg(feature = "cuda")]
@@ -8643,11 +8661,12 @@ impl LlamaGpuModel {
                         false
                     }
                 };
-            let n = if gemm { PREFILL_GEMM_N } else { PREFILL_MAX_N };
-            let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let hd_h2 = dims.head_dim * dims.n_head * 2;
             let widest_in = n_embd.max(dims.value_dim).max(dims.head_dim * dims.n_head)
                 .max(dims.n_ff).max(dims.n_ff_shexp);
+            let col_bytes = 4 * (2 * dims.n_ff.max(dims.n_ff_shexp) + 4 * n_embd + hd_h2 + 2 * widest_in);
+            let n = if gemm { prefill_gemm_n(col_bytes) } else { PREFILL_MAX_N };
+            let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let batch = Qwen35Batch {
                 max_n: n,
                 pos:     ctx.alloc_i32(n).map_err(InfernixError::BackendError)?,
@@ -22192,11 +22211,18 @@ impl LlamaGpuModel {
     fn prefill_q8_dense_ok(fmt: FfnFormat, cols: usize) -> bool {
         use infernix_tensor::ggml_quant::QFmt;
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // Default off: on narrow models (Qwen2.5-0.5B, 896 wide) the int8
-        // kernel under-fills the GPU and measured slower than the f16 GEMM
-        // for these formats (453 vs 421 ms per 8K prompt).
         let all = *ALL.get_or_init(|| std::env::var("INX_Q8_ALLFMT").is_ok_and(|v| v == "1"));
-        Self::prefill_q8_ok(fmt, cols) || all && match fmt {
+        // IQ4_NL / Q4_0 (min-free 32-blocks) and Q3_K (integer half scales)
+        // have D4 epilogues and beat the f16 GEMM (Qwen2.5-0.5B 6.8k prompt,
+        // 2048-column calls: 388 vs 423 ms). INX_Q8_ALLFMT=0 keeps f16.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("INX_Q8_ALLFMT").is_ok_and(|v| v == "0"));
+        let d4_fast = !off && prefill_d4(cols) && match fmt {
+            FfnFormat::Gq(QFmt::Q4_0 | QFmt::IQ4_NL) => cols % 128 == 0,
+            FfnFormat::Gq(QFmt::Q3_K) => cols % 256 == 0,
+            _ => false,
+        };
+        Self::prefill_q8_ok(fmt, cols) || d4_fast || all && match fmt {
             FfnFormat::Gq(QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_1 | QFmt::IQ4_NL) => cols % 128 == 0,
             FfnFormat::Gq(QFmt::Q2_K | QFmt::Q3_K | QFmt::Q5_K | QFmt::IQ4_XS) => cols % 256 == 0,
             _ => false,
@@ -22509,12 +22535,13 @@ impl LlamaGpuModel {
         // Offloaded (host) experts: each chunk streams or host-computes every
         // expert layer once, so the chunk is `--prefill-chunk` wide, not 256.
         let offloaded = self.layers.iter().any(|l| matches!(l.ffn, FfnKind::MoeCpuFused(_)));
-        let n = if gemm && offloaded { PREFILL_GEMM_N.max(prefill_chunk_gpu()) }
-                else if gemm { PREFILL_GEMM_N } else { PREFILL_MAX_N };
         let hidden_dim = self.spec.hidden_size;
         let q_rows = self.spec.num_heads * self.spec.head_dim;
         let kv_rows = self.kv_dim;
         let inter = self.max_dense_inter();
+        let col_bytes = 4 * (2 * inter + 4 * hidden_dim + q_rows + 2 * kv_rows);
+        let n = if gemm && offloaded { PREFILL_GEMM_N.max(prefill_chunk_gpu()) }
+                else if gemm { prefill_gemm_n(col_bytes) } else { PREFILL_MAX_N };
         let moe_dims = self.layers.iter().filter_map(|l| match &l.ffn {
             FfnKind::Moe(m) => Some((m.n_expert, m.n_expert_used, m.gate.rows)),
             FfnKind::MoeCpuFused(m) => Some((m.n_expert, m.n_expert_used, m.gate.rows)),
