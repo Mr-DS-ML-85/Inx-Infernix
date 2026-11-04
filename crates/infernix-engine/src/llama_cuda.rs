@@ -22337,6 +22337,27 @@ impl LlamaGpuModel {
     /// Projection for the prefill chunk: int8 tensor cores when the weight
     /// format allows (input quantized once per `xq_ready` epoch), else f16.
     #[allow(clippy::too_many_arguments)]
+    /// SwiGLU fused into the down projection's D4 quantization, when `down`
+    /// takes the int8 GEMM with D4 activations (what `prefill_proj` would pick
+    /// for it). True: `xq` holds the down input and `gate` was not written.
+    fn prefill_swiglu_q8(&self, down: &QWeight, gate: &CudaSlice<f32>, up: &CudaSlice<f32>,
+                         xq: &mut CudaSlice<u8>, n: usize, inter: usize) -> Result<bool> {
+        if !(Self::prefill_q8_dense_ok(down.fmt, down.cols) && self.use_d4(down.cols) && down.cols == inter)
+            || std::env::var_os("INX_NO_SWIGLU_Q8").is_some() {
+            return Ok(false);
+        }
+        let Some(module) = self.ctx.get_module("quantize_q8_1") else { return Ok(false) };
+        let Ok(f) = module.load_function("swiglu_quantize_d4_blocks") else { return Ok(false) };
+        let total = (n * inter) as i32;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(gate).arg(up).arg(xq).arg(&total)
+                .launch(LaunchConfig { grid_dim: ((n * inter / 128) as u32, 1, 1),
+                                       block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(|e| InfernixError::BackendError(format!("swiglu_quantize_d4: {e}")))?;
+        Ok(true)
+    }
+
     fn prefill_proj(&self, w: &CudaSlice<u8>, rows: usize, cols: usize, fmt: FfnFormat,
                     x: &CudaSlice<f32>, xq: &mut CudaSlice<u8>, xq_ready: &mut bool,
                     y: &mut CudaSlice<f32>, n: usize, y_stride: usize, accumulate: bool,
@@ -22999,9 +23020,11 @@ impl LlamaGpuModel {
                                       &pb.ffn, &mut pb.xq, &mut rdy, &mut pb.gate, n, inter, false, "gate_proj")?;
                     self.prefill_proj(&d.up.buf, d.up.rows, d.up.cols, d.up.fmt,
                                       &pb.ffn, &mut pb.xq, &mut rdy, &mut pb.up, n, inter, false, "up_proj")?;
-                    self.gpu_silu_mul_n(&mut pb.gate, &pb.up, n * inter)?;
                     // [10] down projection accumulated straight into the residual.
-                    let mut rdy = false;
+                    // When it runs on the int8 GEMM with D4 activations, SwiGLU
+                    // writes its Q8_1 input directly (no f32 round trip).
+                    let mut rdy = self.prefill_swiglu_q8(&d.down, &pb.gate, &pb.up, &mut pb.xq, n, inter)?;
+                    if !rdy { self.gpu_silu_mul_n(&mut pb.gate, &pb.up, n * inter)?; }
                     self.prefill_proj(&d.down.buf, d.down.rows, d.down.cols, d.down.fmt,
                                       &pb.gate, &mut pb.xq, &mut rdy, &mut pb.hidden, n, hidden_dim, true, "down_proj")?;
                 } else {
