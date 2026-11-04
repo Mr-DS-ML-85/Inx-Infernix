@@ -2153,6 +2153,12 @@ thread_local! {
 /// gaps between the ~160 MoE dispatches per token; only parks at true idle.
 const SPIN_ROUNDS: u64 = 4_000_000;
 
+/// Spin budget in effect (`INX_SPIN_ROUNDS` overrides `SPIN_ROUNDS`).
+fn spin_rounds() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("INX_SPIN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(SPIN_ROUNDS))
+}
+
 #[inline(always)]
 fn cpu_relax() {
     #[cfg(target_arch = "x86_64")]
@@ -2258,7 +2264,7 @@ fn worker_loop(s: std::sync::Arc<PoolShared>) {
             if g != last_gen { break g; }
             if s.stop.load(Ordering::Relaxed) { return; }
             spins += 1;
-            if spins < SPIN_ROUNDS {
+            if spins < spin_rounds() {
                 cpu_relax();
             } else {
                 s.n_parked.fetch_add(1, Ordering::Release);

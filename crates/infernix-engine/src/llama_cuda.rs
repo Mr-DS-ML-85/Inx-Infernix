@@ -14102,7 +14102,6 @@ impl LlamaGpuModel {
             }
         }
 
-        use rayon::prelude::*;
         // Same shared host kernels as every other CPU MoE path: flat
         // (expert, row) parallelism, repacked 8-row GEMV when available.
         let _ = (gate_stride, up_stride, down_stride, fmt_gate, fmt_up, fmt_down);
@@ -15837,7 +15836,6 @@ impl LlamaGpuModel {
             experts[kx] = e;
         }
 
-        use rayon::prelude::*;
         if prof {
             use std::sync::atomic::AtomicBool as AB;
             static ONCE: AB = AB::new(false);

@@ -1117,20 +1117,18 @@ impl LlamaModel {
             }
             if self.rope_q_scale != 1.0 { for x in q_data.iter_mut() { *x *= self.rope_q_scale; } }
             // Each sequence: append its K/V row, attend over its own cache.
+            // One sequence at a time: `attend` parallelizes inside on the shared
+            // pool (a Rayon loop here competed with the spin pool for cores).
             let mut attn_out = vec![0f32; n * q_dim];
-            {
-                use rayon::prelude::*;
-                let (qd, kd, vd) = (&q_data, &k_data, &v_data);
-                attn_out.par_chunks_mut(q_dim).zip(seqs.par_iter_mut()).enumerate().for_each(|(i, (o, s))| {
-                    let c = &mut s.kv[layer_idx];
-                    c.k.truncate(pos[i]);
-                    c.v.truncate(pos[i]);
-                    c.k.push(&kd[i * kv_dim..(i + 1) * kv_dim]);
-                    c.v.push(&vd[i * kv_dim..(i + 1) * kv_dim]);
-                    let a = attend(&qd[i * q_dim..(i + 1) * q_dim], &c.k, &c.v, 1,
-                                   num_heads, num_kv_heads, head_dim, pos[i]);
-                    o.copy_from_slice(&a[..q_dim]);
-                });
+            for (i, (o, s)) in attn_out.chunks_mut(q_dim).zip(seqs.iter_mut()).enumerate() {
+                let c = &mut s.kv[layer_idx];
+                c.k.truncate(pos[i]);
+                c.v.truncate(pos[i]);
+                c.k.push(&k_data[i * kv_dim..(i + 1) * kv_dim]);
+                c.v.push(&v_data[i * kv_dim..(i + 1) * kv_dim]);
+                let a = attend(&q_data[i * q_dim..(i + 1) * q_dim], &c.k, &c.v, 1,
+                               num_heads, num_kv_heads, head_dim, pos[i]);
+                o.copy_from_slice(&a[..q_dim]);
             }
             let attn_proj = layer.o_proj.mm(&attn_out, n, q_dim, hidden);
             let h_attn_vec = ops::add(&h, attn_proj.as_slice()).as_slice().to_vec();
@@ -1917,16 +1915,12 @@ mod q35 {
                         let kvd = nkv * hd;
                         let qd = nh * hd;
                         let mut att = vec![0f32; n * qd];
-                        {
-                            use rayon::prelude::*;
-                            let (qr, kr, vr) = (&q, &k, &v);
-                            att.par_chunks_mut(qd).zip(seqs.par_iter_mut()).enumerate().for_each(|(t, (o, sq))| {
-                                let c = &mut sq.kv[li];
-                                c.k.truncate(pos[t]); c.v.truncate(pos[t]);
-                                c.k.push(&kr[t * kvd..(t + 1) * kvd]); c.v.push(&vr[t * kvd..(t + 1) * kvd]);
-                                let a = super::attend(&qr[t * qd..(t + 1) * qd], &c.k, &c.v, 1, nh, nkv, hd, pos[t]);
-                                o.copy_from_slice(&a[..qd]);
-                            });
+                        for (t, (o, sq)) in att.chunks_mut(qd).zip(seqs.iter_mut()).enumerate() {
+                            let c = &mut sq.kv[li];
+                            c.k.truncate(pos[t]); c.v.truncate(pos[t]);
+                            c.k.push(&k[t * kvd..(t + 1) * kvd]); c.v.push(&v[t * kvd..(t + 1) * kvd]);
+                            let a = super::attend(&q[t * qd..(t + 1) * qd], &c.k, &c.v, 1, nh, nkv, hd, pos[t]);
+                            o.copy_from_slice(&a[..qd]);
                         }
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
                         wo.mm(&att, n, nh * hd, d).as_slice().to_vec()

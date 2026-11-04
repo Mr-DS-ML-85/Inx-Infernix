@@ -104,6 +104,15 @@ pub struct GenStats {
 
 impl CpuSession {
     pub fn load(gguf: &GgufReader) -> Result<Self> {
+        // The CPU forward runs ~170 short parallel regions per token: workers
+        // that spin briefly between them skip Rayon's park/wake per region, and
+        // a short budget (2000 rounds) lets them sleep through anything longer
+        // instead of taking cores from other threads (the 4M-round default for
+        // host MoE halved serve --parallel here). Qwen2.5-0.5B CPU decode
+        // 82 -> 98 tok/s, serve --parallel 8 at 8 requests 233 -> 261.
+        // --spinpool / INX_SPIN_ROUNDS still override.
+        if std::env::var_os("INX_SPINPOOL").is_none() { std::env::set_var("INX_SPINPOOL", "1"); }
+        if std::env::var_os("INX_SPIN_ROUNDS").is_none() { std::env::set_var("INX_SPIN_ROUNDS", "2000"); }
         let n = LlamaModel::gguf_layer_count(gguf);
         let model = LlamaModel::from_gguf_range(gguf, 0, n, true, true, true)?;
         tracing::info!("CPU backend: {} layers, {:.2} GB of weights in RAM, kernels {}",
