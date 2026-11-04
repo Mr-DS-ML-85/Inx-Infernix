@@ -3296,6 +3296,11 @@ pub struct LlamaGpuModel {
     q35_state_ptrs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
     /// `[m x vocab]` staging for the per-column LM head during verify.
     verify_logits: Option<CudaSlice<f32>>,
+    /// Set by a greedy speculative round before `forward_qwen35_verify`: the
+    /// eager verify then takes each column's argmax on the GPU and leaves the
+    /// ids in `verify_ids` instead of copying n x vocab logits to the host.
+    verify_ids_wanted: bool,
+    verify_ids: Option<Vec<u32>>,
 
     /// Tokens the KV cache and recurrent state currently hold, in order.
     ///
@@ -7830,7 +7835,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul: None,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None, verify_ids_wanted: false, verify_ids: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -8708,7 +8713,7 @@ impl LlamaGpuModel {
         Ok(Self {
             rope_pair_mul,
             verify_snap: None, verify_snap_depth: 0, vg: None, cpu_front, vg_mode: false, vg_off: false,
-            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None,
+            verify_all_logits: false, prefill_skip_head: false, batch_multi: None, splitk_part: std::cell::OnceCell::new(), batch_graphs: std::collections::HashMap::new(), batch_graph_seen: std::collections::HashSet::new(), batch_graph_off: false, q35_slot_state: Vec::new(), q35_state_ptrs: Vec::new(), verify_logits: None, verify_ids_wanted: false, verify_ids: None,
             cache_tokens: Vec::new(), cache_snap: None,
             cache_snap_prompt: None, cache_prompt_len: 0, cache_snap_msg: None, cache_msg_len: 0, prompt_boundary: None,
             prefix_cache_disabled: lay_off > 0 || matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(),
@@ -9180,6 +9185,14 @@ impl LlamaGpuModel {
         }
         r?;
 
+        if self.verify_ids_wanted {
+            let vb: *const CudaSlice<f32> = self.verify_logits.as_ref().unwrap();
+            let rows: Vec<usize> = (0..n).collect();
+            if let Some(ids) = self.argmax_rows_of(unsafe { &*vb }, &rows, vocab)? {
+                self.verify_ids = Some(ids);
+                return Ok(Vec::new());
+            }
+        }
         let vbuf = self.verify_logits.as_ref().unwrap();
         let mut flat = vec![0f32; n * vocab];
         self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("verify sync: {e}")))?;
@@ -9194,7 +9207,11 @@ impl LlamaGpuModel {
     /// the routed experts against.
     #[cfg(feature = "cuda")]
     fn vg_ready(&self) -> bool {
-        !self.vg_off && crate::mtp::mtp_shared() && self.gpu_expert_cache.is_some()
+        // Dense-FFN hybrids (no routed layers) need no expert pool: their window
+        // is the same captured chunk forward with no doorbells.
+        let dense = self.qwen35moe.as_ref().map_or(false, |d|
+            d.layers.iter().all(|l| !matches!(l.ffn, Qwen35Ffn::Moe { .. })));
+        !self.vg_off && (dense || crate::mtp::mtp_shared() && self.gpu_expert_cache.is_some())
             && self.paged_kv.is_none() && self.oe.is_none() && self.qwen35moe.is_some()
             && self.ctx.has_module("prefill")
             && std::env::var("INFERNIX_NO_VERIFY_GRAPH").is_err()
@@ -9233,11 +9250,17 @@ impl LlamaGpuModel {
         let dims = data.dims;
         let (n_embd, n_used, n_expert) = (dims.n_embd, dims.n_expert_used.max(1), dims.n_expert);
         self.qwen35_super_alloc(PREFILL_MAX_N, data)?;
-        if data.super_buf.as_ref().map_or(true, |s| s.pf.is_none()) { return Ok(None); }
-        if data.scratch.as_ref().and_then(|s| s.batch.as_ref()).is_none() { return Ok(None); }
         let moe_layers: Vec<usize> = (0..data.n_layer_trunk)
             .filter(|&l| matches!(data.layers[l].ffn, Qwen35Ffn::Moe { .. })).collect();
-        if moe_layers.is_empty() { return Ok(None); }
+        // The routed-MoE prefill buffers matter only to routed layers.
+        if !moe_layers.is_empty() && data.super_buf.as_ref().map_or(true, |s| s.pf.is_none()) { return Ok(None); }
+        if data.super_buf.is_none() { return Ok(None); }
+        if data.scratch.as_ref().and_then(|s| s.batch.as_ref()).is_none() {
+            if std::env::var_os("INFERNIX_DBG_VERIFY").is_some() { eprintln!("[verify-graph] no batch scratch"); }
+            return Ok(None);
+        }
+        // Routed layers need the expert pool the doorbells serve from.
+        if !moe_layers.is_empty() && self.gpu_expert_cache.is_none() { return Ok(None); }
         let mut n_ff = 0;
         for &l in &moe_layers {
             let r = &data.routed[l];
@@ -9263,8 +9286,8 @@ impl LlamaGpuModel {
                 vpos: ai(m_cap)?, vpos4: ai(4 * m_cap)?, vslots: ai(m_cap * n_used)?, fp: 0,
             }));
         }
-        {
-            let cache: *mut GpuExpertCache = &mut **self.gpu_expert_cache.as_mut().unwrap();
+        if let Some(c) = self.gpu_expert_cache.as_mut() {
+            let cache: *mut GpuExpertCache = &mut **c;
             unsafe {
                 self.ensure_vx(&mut *cache, PREFILL_MAX_N, n_ff, n_embd, n_embd, n_used)?;
                 (*cache).wait_prefetch(&self.ctx)?;
@@ -9373,16 +9396,28 @@ impl LlamaGpuModel {
         }
         self.ctx.memcpy_htod_i32(&[(pos0 + m - 1) as i32], &mut self.pos_buf).map_err(|e| be("pos restore", e))?;
         let _ = n_expert;
-        let vbuf = self.verify_logits.as_ref().unwrap();
-        let mut flat = vec![0f32; m * vocab];
-        self.ctx.sync().map_err(|e| be("logits sync", e))?;
-        self.ctx.memcpy_dtoh_f32_view(&vbuf.slice(0..m * vocab), &mut flat).map_err(|e| be("logits d2h", e))?;
+        let mut flat = Vec::new();
+        let mut ids_done = false;
+        if self.verify_ids_wanted {
+            let vb: *const CudaSlice<f32> = self.verify_logits.as_ref().unwrap();
+            let rows: Vec<usize> = (0..m).collect();
+            if let Some(ids) = self.argmax_rows_of(unsafe { &*vb }, &rows, vocab)? {
+                self.verify_ids = Some(ids);
+                ids_done = true;
+            }
+        }
+        if !ids_done {
+            let vbuf = self.verify_logits.as_ref().unwrap();
+            flat = vec![0f32; m * vocab];
+            self.ctx.sync().map_err(|e| be("logits sync", e))?;
+            self.ctx.memcpy_dtoh_f32_view(&vbuf.slice(0..m * vocab), &mut flat).map_err(|e| be("logits d2h", e))?;
+        }
         // ── after the window: the hits' LRU/LFU bookkeeping (slot_for), then
         // promote the kept token's misses, as decode would. Without the touch
         // every promotion evicts the hottest experts — hits inside the graph
         // never refreshed their slots. The routing is still in the mapped rows.
-        {
-            let cache: *mut GpuExpertCache = &mut **self.gpu_expert_cache.as_mut().unwrap();
+        if let Some(c) = self.gpu_expert_cache.as_mut() {
+            let cache: *mut GpuExpertCache = &mut **c;
             let vg = self.vg.as_ref().unwrap();
             let base = vg.map.host_ptr();
             for (k, &il) in vg.moe_layers.iter().enumerate() {
@@ -9412,7 +9447,7 @@ impl LlamaGpuModel {
         let t_prom = std::time::Instant::now();
         let budget: usize = std::env::var("INFERNIX_VG_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let mut promoted = 0usize;
-        if !anchor.is_empty() && budget > 0 {
+        if !anchor.is_empty() && budget > 0 && self.gpu_expert_cache.is_some() {
             let cache: *mut GpuExpertCache = &mut **self.gpu_expert_cache.as_mut().unwrap();
             let mut seen = std::collections::HashSet::new();
             for (il, e) in anchor {
@@ -9438,6 +9473,7 @@ impl LlamaGpuModel {
             eprintln!("[verify-graph] run_ms={:.2} epilogue_ms={:.2} promote_ms={:.2} promoted={promoted}",
                       ms(t_run, t_epi), ms(t_epi, t_prom), ms(t_prom, now));
         }
+        if ids_done { return Ok(Some(Vec::new())); }
         Ok(Some(flat.chunks(vocab).map(|c| c.to_vec()).collect()))
     }
 
@@ -18142,8 +18178,21 @@ impl LlamaGpuModel {
         if rows.len() > self.argmax_out_buf.len() || rows.iter().any(|&r| (r + 1) * v > self.logits_buf.len()) {
             return Ok(None);
         }
+        let src: *const CudaSlice<f32> = &self.logits_buf;
+        self.argmax_rows_of(unsafe { &*src }, rows, v)
+    }
+
+    /// Argmax of rows `rows` (each `v` wide) of `buf` on the GPU; one id each.
+    fn argmax_rows_of(&mut self, buf: &CudaSlice<f32>, rows: &[usize], v: usize) -> Result<Option<Vec<u32>>> {
+        let Some(module) = self.ctx.get_module("gemv_f32_base").or_else(|| self.ctx.get_module("gemv_quant"))
+            else { return Ok(None) };
+        let (Ok(f_part), Ok(f_final)) = (module.load_function("argmax_partial"), module.load_function("argmax_final"))
+            else { return Ok(None) };
+        if rows.len() > self.argmax_out_buf.len() || rows.iter().any(|&r| (r + 1) * v > buf.len()) {
+            return Ok(None);
+        }
         for (i, &r) in rows.iter().enumerate() {
-            let row = self.logits_buf.slice(r * v..(r + 1) * v);
+            let row = buf.slice(r * v..(r + 1) * v);
             unsafe {
                 self.ctx.stream.launch_builder(&f_part)
                     .arg(&row).arg(&mut self.argmax_part_val).arg(&mut self.argmax_part_idx).arg(&(v as i32))
@@ -24810,17 +24859,20 @@ impl LlamaGpuModel {
         m.gpu_gemv(&g.normed, &g.w_q_gate.buf, &mut g.qg,
                    g.w_q_gate.rows, g.w_q_gate.cols, g.w_q_gate.blocks, g.w_q_gate.fmt)?;
         m.gpu_qwen35_split_qg(&g.qg, &mut g.q, &mut g.gate, hd, g.n_head)?;
-        {
-            let qin: *const CudaSlice<f32> = &g.q;   // in-place: shared alias of the output
-            let kin: *const CudaSlice<f32>;
-            m.gpu_rms_norm_per_head(unsafe { &*qin }, &g.q_norm, &mut g.q, g.n_head, hd)?;
-            kin = &g.k;
-            m.gpu_rms_norm_per_head(unsafe { &*kin }, &g.k_norm, &mut g.k, g.n_kv_head, hd)?;
-        }
+        // K and V first: the per-head norms below must see THIS step's K. The
+        // K norm used to run before the K projection, normalizing the previous
+        // step's K and leaving every cached key un-normed (GPU drafter
+        // acceptance 0.31/round against 0.66 for the host drafter).
         m.gpu_gemv(&g.normed, &g.w_k.buf, &mut g.k,
                    g.w_k.rows, g.w_k.cols, g.w_k.blocks, g.w_k.fmt)?;
         m.gpu_gemv(&g.normed, &g.w_v.buf, &mut g.v,
                    g.w_v.rows, g.w_v.cols, g.w_v.blocks, g.w_v.fmt)?;
+        {
+            let qin: *const CudaSlice<f32> = &g.q;   // in-place: shared alias of the output
+            let kin: *const CudaSlice<f32> = &g.k;
+            m.gpu_rms_norm_per_head(unsafe { &*qin }, &g.q_norm, &mut g.q, g.n_head, hd)?;
+            m.gpu_rms_norm_per_head(unsafe { &*kin }, &g.k_norm, &mut g.k, g.n_kv_head, hd)?;
+        }
         // RoPE: all four streams carry the same text position, so one H2D of
         // pos1 (read by the cache store + attention) and one of pos4 (read by
         // the rope kernel) covers both.
@@ -25185,9 +25237,21 @@ impl LlamaGpuModel {
         std::mem::swap(&mut self.logits_buf, g.head_logits.as_mut().unwrap());
         let in_ptr: *const CudaSlice<f32> = &self.embed_buf;
         let out_ptr: *mut CudaSlice<f32> = &mut self.logits_buf;
+        // Draft vocabulary shortlist (INX_MTP_DRAFT_VOCAB): the first N rows of
+        // the head (BPE ids run roughly in frequency order). A draft is only a
+        // guess the full-vocabulary verify checks, so a miss outside the
+        // shortlist costs acceptance, never correctness.
+        static DV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let dv = *DV.get_or_init(|| std::env::var("INX_MTP_DRAFT_VOCAB").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(0));
+        let rows = if dv > 0 { dv.min(head.rows) } else { head.rows };
         let r = self.gpu_gemv(unsafe { &*in_ptr }, &head.buf, unsafe { &mut *out_ptr },
-                              head.rows, head.cols, head.blocks, head.fmt)
-            .and_then(|_| self.gpu_argmax());
+                              rows, head.cols, head.blocks, head.fmt)
+            .and_then(|_| if rows == head.rows { self.gpu_argmax() } else {
+                let lb: *const CudaSlice<f32> = &self.logits_buf;
+                self.argmax_rows_of(unsafe { &*lb }, &[0], rows)?
+                    .map(|v| v[0]).ok_or_else(|| InfernixError::BackendError("MTP: shortlist argmax".into()))
+            });
         std::mem::swap(&mut self.logits_buf, g.head_logits.as_mut().unwrap());
         r
     }
@@ -25770,7 +25834,14 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         let mut tokens = Vec::with_capacity(drafted.len() + 1);
         tokens.push(anchor);
         tokens.extend_from_slice(&drafted);
-        let logits_cols = match self.forward_qwen35_verify(&tokens, pos0) {
+        // Greedy rounds take the argmax on the GPU: ids back, not n x vocab
+        // logits (2 MB a round on a 248k vocabulary) plus a host scan.
+        self.verify_ids_wanted = sampler.map_or(true, |s| s.is_greedy());
+        self.verify_ids = None;
+        let verified = self.forward_qwen35_verify(&tokens, pos0);
+        self.verify_ids_wanted = false;
+        let verify_ids = self.verify_ids.take();
+        let logits_cols = match verified {
             Ok(v) => v,
             Err(e) => {
                 // Verify failed — roll the position pointer back so the next
@@ -25800,7 +25871,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         for i in 0..=drafted.len() {
             let t = match sampled {
                 Some(sm) => { let mut row = logits_cols[i].clone(); sm.sample(&mut row, &prev) as u32 }
-                None => argmax(&logits_cols[i]),
+                None => match verify_ids.as_ref() { Some(v) => v[i], None => argmax(&logits_cols[i]) },
             };
             out.push(t);
             if i < drafted.len() && t == drafted[i] {
