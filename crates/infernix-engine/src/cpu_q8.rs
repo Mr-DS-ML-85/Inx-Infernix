@@ -9,7 +9,6 @@
 //! the 4/5/8-bit 32-blocks up to the new scale's rounding) and multiplied
 //! against activations quantized per 32 (f32 scale + 32 i8).
 
-use rayon::prelude::*;
 
 /// Bytes of one Q8_0 weight block (f16 d + 32 i8), GGML layout.
 pub const W_BLOCK: usize = 34;
@@ -187,7 +186,14 @@ fn quantize_rows(a: &[f32], cols: usize, ab: usize, act: &mut [u8]) {
     if a.len() <= 4 * cols {
         for (o, x) in act.chunks_mut(ab).zip(a.chunks(cols)) { quantize_act(x, o); }
     } else {
-        act.par_chunks_mut(ab).zip(a.par_chunks(cols)).for_each(|(o, x)| quantize_act(x, o));
+        // On the shared pool (spin pool when on), not a second Rayon pool.
+        let m = a.len() / cols;
+        let op = act.as_mut_ptr() as usize;
+        crate::cpu_moe::par_for(m, |t| {
+            // SAFETY: row t of `act` is written by this task only.
+            let o = unsafe { std::slice::from_raw_parts_mut((op as *mut u8).add(t * ab), ab) };
+            quantize_act(&a[t * cols..(t + 1) * cols], o);
+        });
     }
 }
 
