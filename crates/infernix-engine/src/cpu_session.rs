@@ -10,14 +10,21 @@ use infernix_model::GgufReader;
 use crate::llama::LlamaModel;
 use crate::sampler::Sampler;
 
-/// Prompt rows processed per forward: big enough that the batched kernels
-/// read each weight once for many rows, small enough to bound activations.
-/// Prompt tokens per forward call: `-ub` / `--ubatch-size` (`INX_UBATCH`),
-/// llama.cpp's physical batch; default 512 as there.
-fn prefill_chunk() -> usize {
+/// Prompt tokens per forward call: `-ub` / `--ubatch-size` (`INX_UBATCH`,
+/// llama.cpp's physical batch), else `--prefill-chunk`
+/// (`INFERNIX_PREFILL_CHUNK`; on a routed-MoE model a wider chunk groups more
+/// tokens per expert, so each expert's slab is read fewer times per prompt),
+/// else 512 as llama.cpp.
+pub(crate) fn prefill_chunk() -> usize {
     static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("INX_UBATCH").ok().and_then(|v| v.parse().ok())
-        .filter(|&v: &usize| v >= 1).unwrap_or(512))
+    *C.get_or_init(|| ["INX_UBATCH", "INFERNIX_PREFILL_CHUNK"].iter()
+        .find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| v >= 1))
+        .unwrap_or(512))
+}
+
+/// `--no-prefix-cache`: every prompt is prefilled from scratch (A/B checks).
+fn no_prefix_cache() -> bool {
+    matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("on") | Ok("yes"))
 }
 
 pub struct CpuSession {
@@ -131,7 +138,8 @@ impl CpuSession {
     /// cache the prompt extends, since their state cannot rewind.
     pub fn prefill(&mut self, ids: &[u32]) -> (Vec<f32>, usize) {
         assert!(!ids.is_empty(), "prefill of an empty prompt");
-        let common = self.history.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let common = if no_prefix_cache() { 0 }
+                     else { self.history.iter().zip(ids).take_while(|(a, b)| a == b).count() };
         let mut reuse = common.min(ids.len() - 1);
         let recurrent = self.model.is_recurrent();
         if recurrent && reuse < self.history.len() {
