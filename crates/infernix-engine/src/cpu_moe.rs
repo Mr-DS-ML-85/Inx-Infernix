@@ -40,7 +40,19 @@ pub const Q8_K_BYTES: usize = 4 + QK_K + (QK_K / 16) * 2;
 /// the cudarc tensor crate.
 #[inline]
 fn f16_to_f32(bits: u16) -> f32 {
-    half::f16::from_bits(bits).to_f32()
+    f16_lut(bits)
+}
+
+/// f16 -> f32 through a 65536-entry table (ggml's `table_f32_f16`). This
+/// crate is not built for a specific CPU, so `half`'s conversion is the
+/// software routine; the block scales of every quantized CPU kernel go
+/// through here once per block per row.
+#[inline]
+pub(crate) fn f16_lut(bits: u16) -> f32 {
+    static T: OnceLock<Box<[f32]>> = OnceLock::new();
+    let t = T.get_or_init(|| (0..=u16::MAX).map(|b| half::f16::from_bits(b).to_f32()).collect());
+    // SAFETY: the table has 65536 entries, one per u16.
+    unsafe { *t.get_unchecked(bits as usize) }
 }
 
 #[inline]

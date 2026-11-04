@@ -31,7 +31,7 @@ pub struct Tile {
 }
 
 #[inline]
-fn f16(b: &[u8], o: usize) -> f32 { half::f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32() }
+fn f16(b: &[u8], o: usize) -> f32 { crate::cpu_moe::f16_lut(u16::from_le_bytes([b[o], b[o + 1]])) }
 
 /// The 8 scales and 8 mins of a Q4_K block (6 bits each).
 fn q4k_scales(bx: &[u8]) -> ([u8; 8], [u8; 8]) {
