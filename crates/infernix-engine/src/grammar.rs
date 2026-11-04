@@ -28,22 +28,6 @@ use crate::json_pda::{JsonPda, Root, StateKey};
 /// distinct states, so in practice the limit is never reached.
 const MAX_CACHED_MASKS: usize = 128;
 
-/// Read the top-level `"type"` out of a JSON Schema.
-///
-/// This is the one part of a schema that maps directly onto something the
-/// recognizer can enforce today. Anything unparseable or unrecognised falls
-/// back to "any JSON value", which is weaker but never wrong.
-fn root_type_of(schema: &str) -> Root {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(schema) else {
-        return Root::Any;
-    };
-    match v.get("type").and_then(|t| t.as_str()) {
-        Some("object") => Root::Object,
-        Some("array") => Root::Array,
-        _ => Root::Any,
-    }
-}
-
 // ══════════════════════════════════════════════════════════════════════════════
 // TRAIT
 // ══════════════════════════════════════════════════════════════════════════════
@@ -86,9 +70,8 @@ pub trait GrammarBackend {
 /// unconstrained. It is borrowed, not cloned — it is ~150k strings and the
 /// tokenizer caches it for the process lifetime.
 ///
-/// Returns `Err` for grammar kinds that are not implemented yet, so the server
-/// can reject the request instead of quietly applying a weaker constraint than
-/// the caller asked for.
+/// Returns `Err` for a grammar, regex or schema that does not compile, so the
+/// server rejects the request instead of generating unconstrained text.
 ///
 /// [`GrammarSpec`]: infernix_core::GrammarSpec
 pub fn compile<'v>(
@@ -101,30 +84,18 @@ pub fn compile<'v>(
         // object, not an arbitrary JSON value.
         S::JsonObject => Ok(Box::new(JsonGrammar::new(vocab, Root::Object))),
 
+        // Every grammar kind compiles to GBNF and runs on one engine:
+        // JSON Schema (properties, required, enum, $ref, anyOf, arrays,
+        // string patterns and formats) and regex both, as llama.cpp does.
         S::JsonSchema(schema) => {
-            // The root `"type"` is enforced. Per-property enforcement
-            // (required keys, value types, enums) is not built yet — say so
-            // rather than let the caller believe the whole schema was applied.
-            tracing::warn!(
-                "guided_json/json_schema: enforcing well-formed JSON and the root type only; \
-                 property-level schema constraints are not implemented yet"
-            );
-            Ok(Box::new(JsonGrammar::new(vocab, root_type_of(schema))))
+            let g = crate::json_schema::schema_grammar(schema)?;
+            Ok(Box::new(crate::gbnf::GbnfGrammar::new(&g, vocab)?))
         }
-
-        // The previous implementations built an FSM that treated every regex
-        // metacharacter as a literal and parsed GBNF by scanning lines for
-        // `::=`. Neither enforced anything close to the requested language.
-        // Failing loudly beats returning text that looks constrained but is
-        // not.
-        S::Regex(_) => Err(
-            "guided_regex is not implemented yet (no regex engine is wired to the sampler)"
-                .to_string(),
-        ),
-        S::Gbnf(_) => Err(
-            "guided_grammar (GBNF) is not implemented yet (no GBNF parser is wired to the sampler)"
-                .to_string(),
-        ),
+        S::Regex(re) => {
+            let g = crate::json_schema::regex_grammar(re)?;
+            Ok(Box::new(crate::gbnf::GbnfGrammar::new(&g, vocab)?))
+        }
+        S::Gbnf(src) => Ok(Box::new(crate::gbnf::GbnfGrammar::new(src, vocab)?)),
     }
 }
 
@@ -137,7 +108,7 @@ pub fn compile<'v>(
 /// Ids past the end of `mask` are masked, not left alone. They are positions in
 /// the logit vector with no corresponding vocabulary entry, and leaving them
 /// live lets argmax select an id that cannot be detokenized.
-fn apply_mask(logits: &mut [f32], mask: &[u64]) {
+pub(crate) fn apply_mask(logits: &mut [f32], mask: &[u64]) {
     for (w, chunk) in logits.chunks_mut(64).enumerate() {
         let bits = mask.get(w).copied().unwrap_or(0);
         if bits == u64::MAX {
@@ -618,22 +589,25 @@ mod tests {
         assert!(logits[2].is_finite(), "`[` must open an array-rooted document");
         assert!(!logits[0].is_finite(), "`{{` must not");
 
-        // An unparseable or type-less schema falls back to any JSON value —
-        // weaker, but never wrong.
-        let mut g = compile(&S::JsonSchema("not json".into()), &vocab).unwrap();
+        // A type-less schema admits any JSON value; an unparseable one is
+        // refused rather than generating unconstrained text.
+        let mut g = compile(&S::JsonSchema("{}".into()), &vocab).unwrap();
         let mut logits = vec![0.0f32; n];
         g.apply_constraint(&mut logits, &[], n);
         assert!(logits[0].is_finite() && logits[2].is_finite());
+        assert!(compile(&S::JsonSchema("not json".into()), &vocab).is_err());
     }
 
     #[test]
-    fn unimplemented_grammars_are_rejected_not_silently_weakened() {
+    fn every_grammar_kind_compiles_and_bad_input_is_rejected() {
         let vocab = test_vocab();
         use infernix_core::GrammarSpec as S;
 
         assert!(compile(&S::JsonObject, &vocab).is_ok());
         assert!(compile(&S::JsonSchema("{}".into()), &vocab).is_ok());
-        assert!(compile(&S::Regex("[0-9]+".into()), &vocab).is_err());
-        assert!(compile(&S::Gbnf("root ::= \"a\"".into()), &vocab).is_err());
+        assert!(compile(&S::Regex("[0-9]+".into()), &vocab).is_ok());
+        assert!(compile(&S::Gbnf("root ::= \"a\"".into()), &vocab).is_ok());
+        assert!(compile(&S::Regex("(?=a)".into()), &vocab).is_err());
+        assert!(compile(&S::Gbnf("root ::= undefined-rule".into()), &vocab).is_err());
     }
 }

@@ -27,8 +27,40 @@ fn no_prefix_cache() -> bool {
     matches!(std::env::var("INX_NO_PREFIX_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("on") | Ok("yes"))
 }
 
+/// Host-RAM prompt cache budget in bytes: `--cache-ram N` MiB as llama.cpp's
+/// -cram (default 8192, -1 = no limit, 0 = off).
+fn cache_ram_bytes() -> usize {
+    match std::env::var("INX_CACHE_RAM_MB").ok().and_then(|v| v.parse::<i64>().ok()) {
+        Some(n) if n < 0 => usize::MAX,
+        Some(n) => n as usize * (1 << 20),
+        None => 8192 << 20,
+    }
+}
+
+/// A sequence parked in the prompt cache.
+struct Stashed {
+    kv: crate::llama::SeqKv,
+    history: Vec<u32>,
+    ckpts: Vec<(usize, Vec<(Vec<f32>, Vec<f32>)>)>,
+}
+
+impl Stashed {
+    fn bytes(&self) -> usize {
+        self.kv.bytes() + self.ckpts.iter().flat_map(|(_, s)| s.iter()).map(|(c, s)| (c.len() + s.len()) * 4).sum::<usize>()
+    }
+}
+
+/// Least recently used sequences parked in the prompt cache are dropped first
+/// once their size passes the budget; one this short is not worth keeping.
+const STASH_MIN_TOKENS: usize = 32;
+
 pub struct CpuSession {
     pub model: LlamaModel,
+    /// Prompt cache (`--cache-ram` / `--radix-cache`): earlier sequences,
+    /// least recently used first. A prompt that shares more with one of them
+    /// than with the live sequence swaps it in.
+    stash: Vec<Stashed>,
+    stash_budget: usize,
     /// Tokens whose KV / state the model holds, in position order.
     history: Vec<u32>,
     /// Recurrent models: state checkpoints `(position, state)`, oldest first
@@ -124,7 +156,12 @@ impl CpuSession {
                 Err(e) => { tracing::warn!("MTP drafter unavailable on the CPU backend: {e}"); None }
             }
         } else { None };
-        Ok(CpuSession { model, history: Vec::new(), ckpts: Vec::new(), boundary: None,
+        let stash_budget = if model.supports_multi() { cache_ram_bytes() } else { 0 };
+        if stash_budget > 0 {
+            tracing::info!("CPU prompt cache: up to {} MiB of earlier sequences in RAM",
+                           if stash_budget == usize::MAX { -1 } else { (stash_budget >> 20) as i64 });
+        }
+        Ok(CpuSession { model, stash: Vec::new(), stash_budget, history: Vec::new(), ckpts: Vec::new(), boundary: None,
                         ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
                         mtp, lookup: crate::mtp::lookup_requested(), capture_rows: 0,
                         captured: Vec::new(), spec_stats: (0, 0, 0) })
@@ -141,12 +178,81 @@ impl CpuSession {
     /// Drop the cached conversation (next prompt starts at position 0).
     pub fn clear(&mut self) { self.history.clear(); self.ckpts.clear(); }
 
+    /// Leading tokens of `ids` a sequence with this history and these
+    /// checkpoints can serve without recomputing.
+    fn usable(&self, history: &[u32], ckpts: &[(usize, Vec<(Vec<f32>, Vec<f32>)>)], ids: &[u32]) -> usize {
+        let common = history.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        if !self.model.is_recurrent() || common == history.len() { return common; }
+        ckpts.iter().rev().find(|(n, _)| *n <= common).map_or(0, |c| c.0)
+    }
+
+    /// For a request served on its own KV (`--parallel`): a copy of the
+    /// parked sequence that serves the longest prefix of `ids`, cut to that
+    /// prefix, and its length.
+    pub fn cached_prefix(&mut self, ids: &[u32]) -> Option<(crate::llama::SeqKv, usize)> {
+        if self.stash_budget == 0 || no_prefix_cache() || ids.is_empty() { return None; }
+        let (n, i) = (0..self.stash.len())
+            .map(|i| (self.usable(&self.stash[i].history, &self.stash[i].ckpts, ids), i))
+            .max()?;
+        if n == 0 { return None; }
+        let e = self.stash.remove(i);
+        let kv = if !self.model.is_recurrent() || n == e.history.len() { e.kv.prefix(n, None) }
+                 else { e.kv.prefix(n, e.ckpts.iter().find(|c| c.0 == n).map(|c| c.1.as_slice())) };
+        self.stash.push(e); // most recently used
+        Some((kv, n))
+    }
+
+    /// Park a finished request's sequence (`history` = the tokens its KV
+    /// holds) in the prompt cache.
+    /// `ckpts`: recurrent-state checkpoints taken inside `history`.
+    pub fn park(&mut self, kv: crate::llama::SeqKv, history: Vec<u32>,
+                ckpts: Vec<(usize, Vec<(Vec<f32>, Vec<f32>)>)>) {
+        if self.stash_budget == 0 || history.len() < STASH_MIN_TOKENS || history.len() != kv.len() { return; }
+        self.stash.push(Stashed { kv, history, ckpts });
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        let mut total: usize = self.stash.iter().map(Stashed::bytes).sum();
+        while total > self.stash_budget && !self.stash.is_empty() {
+            total -= self.stash.remove(0).bytes();
+        }
+    }
+
+    /// Prompt cache: before `ids` overwrites the live sequence, park it if a
+    /// worthwhile part of it would be lost, and bring in the parked sequence
+    /// that serves the longest prefix of `ids` if it beats the live one.
+    fn stash_select(&mut self, ids: &[u32]) {
+        let live = self.usable(&self.history, &self.ckpts, ids);
+        let best = (0..self.stash.len())
+            .map(|i| (self.usable(&self.stash[i].history, &self.stash[i].ckpts, ids), i))
+            .max();
+        match best {
+            Some((n, i)) if n > live => {
+                // Swap: the live sequence takes the parked one's place.
+                let mut e = self.stash.remove(i);
+                self.model.swap_seq_kv(&mut e.kv);
+                std::mem::swap(&mut self.history, &mut e.history);
+                std::mem::swap(&mut self.ckpts, &mut e.ckpts);
+                if e.history.len() >= STASH_MIN_TOKENS { self.stash.push(e); }
+            }
+            _ if self.history.len() >= live + STASH_MIN_TOKENS => {
+                // The prompt diverges from the live sequence: keep a copy.
+                self.stash.push(Stashed { kv: self.model.export_seq_kv(), history: self.history.clone(),
+                                          ckpts: self.ckpts.clone() });
+            }
+            _ => {}
+        }
+        self.evict();
+    }
+
     /// Run `ids` (the whole prompt) and return the last row's logits and how
     /// many leading tokens were reused from the cache. Attention-only models
     /// reuse the longest common prefix; recurrent ones (Qwen3.5 / 3.8) only a
     /// cache the prompt extends, since their state cannot rewind.
     pub fn prefill(&mut self, ids: &[u32]) -> (Vec<f32>, usize) {
         assert!(!ids.is_empty(), "prefill of an empty prompt");
+        if self.stash_budget > 0 && !no_prefix_cache() { self.stash_select(ids); }
         let common = if no_prefix_cache() { 0 }
                      else { self.history.iter().zip(ids).take_while(|(a, b)| a == b).count() };
         let mut reuse = common.min(ids.len() - 1);
@@ -218,8 +324,17 @@ impl CpuSession {
     /// Prefill `ids`, then sample up to `max_new` tokens. `on_token` sees each
     /// token as it is drawn (EOS excluded) and returns `false` to stop.
     pub fn generate(&mut self, ids: &[u32], sampler: &Sampler, max_new: usize, eos: &[u32],
-                    mut on_token: impl FnMut(u32) -> bool) -> GenStats {
-        if self.mtp.is_some() || self.lookup {
+                    on_token: impl FnMut(u32) -> bool) -> GenStats {
+        self.generate_g(ids, sampler, max_new, eos, None, on_token)
+    }
+
+    /// `generate` under a grammar (`--grammar`, `--json-schema`, regex): every
+    /// token is drawn from the grammar-masked logits and fed back to it. A
+    /// grammar turns speculative decoding off for the request.
+    pub fn generate_g(&mut self, ids: &[u32], sampler: &Sampler, max_new: usize, eos: &[u32],
+                      mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
+                      mut on_token: impl FnMut(u32) -> bool) -> GenStats {
+        if grammar.is_none() && (self.mtp.is_some() || self.lookup) {
             return self.generate_spec(ids, sampler, max_new, eos, on_token);
         }
         let t0 = std::time::Instant::now();
@@ -230,8 +345,10 @@ impl CpuSession {
         let mut out = Vec::new();
         let mut finish = "length";
         for i in 0..max_new {
-            let t = sampler.sample(&mut logits, &seen) as u32;
+            let t = sampler.sample_constrained(&mut logits, &seen,
+                grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend)) as u32;
             if eos.contains(&t) { finish = "stop"; break; }
+            if let Some(g) = grammar.as_deref_mut() { g.accept_token_id(t); }
             out.push(t);
             seen.push(t);
             if !on_token(t) { finish = "stop"; break; }

@@ -426,6 +426,7 @@ struct LayerWeights {
 
 /// Per-layer KV cache for incremental generation.
 /// K and V rows in the `-ctk` / `-ctv` formats (`kv_store`).
+#[derive(Clone)]
 struct KvLayerCache {
     k: crate::kv_store::KvStore,
     v: crate::kv_store::KvStore,
@@ -482,6 +483,25 @@ pub struct SeqKv {
     len: usize,
     /// Recurrent (DeltaNet) layers: this sequence's (conv, ssm) state each.
     rec: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl SeqKv {
+    /// Tokens the sequence holds.
+    pub fn len(&self) -> usize { self.len }
+
+    /// A copy cut to its first `n` tokens; recurrent models also need the
+    /// state after those `n` (a checkpoint) unless `n` is the whole sequence.
+    pub fn prefix(&self, n: usize, rec: Option<&[(Vec<f32>, Vec<f32>)]>) -> SeqKv {
+        let mut kv = self.kv.clone();
+        for l in &mut kv { l.k.truncate(n); l.v.truncate(n); }
+        SeqKv { kv, len: n.min(self.len), rec: rec.map_or_else(|| self.rec.clone(), |r| r.to_vec()) }
+    }
+
+    /// Host memory the sequence holds.
+    pub fn bytes(&self) -> usize {
+        self.kv.iter().map(|l| l.k.bytes_len() + l.v.bytes_len()).sum::<usize>()
+            + self.rec.iter().map(|(c, s)| (c.len() + s.len()) * 4).sum::<usize>()
+    }
 }
 
 /// Rotate one row of heads in place: NEOX (split halves) or NORM (adjacent
@@ -650,9 +670,10 @@ impl LlamaModel {
 
             let q_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_q_norm.weight")).ok();
             let k_norm = gguf.load_tensor_f32(&format!("{prefix}.attn_k_norm.weight")).ok();
-            let q_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_q.bias")).ok();
-            let k_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_k.bias")).ok();
-            let v_bias = gguf.load_tensor_f32(&format!("{prefix}.attn_v.bias")).ok();
+            // --no-bias: drop the QKV biases (debug A/B).
+            let no_bias = infernix_core::env_on("INFERNIX_NO_BIAS");
+            let bias = |n: &str| if no_bias { None } else { gguf.load_tensor_f32(&format!("{prefix}.{n}")).ok() };
+            let (q_bias, k_bias, v_bias) = (bias("attn_q.bias"), bias("attn_k.bias"), bias("attn_v.bias"));
 
             layers.push(LayerWeights {
                 q_proj, k_proj, v_proj, o_proj, attn_norm,
@@ -744,7 +765,7 @@ impl LlamaModel {
             let normed = normed.as_slice();
             cap(&format!("layer{}.attn_norm", _li), normed, hidden);
 
-            let trace_on = std::env::var("INFERNIX_CPU_TRACE").is_ok();
+            let trace_on = infernix_core::env_on("INFERNIX_CPU_TRACE");
             if trace_on {
                 // Look only at the LAST position's hidden vector.
                 let last = &h[(seq_len-1)*hidden..seq_len*hidden];
@@ -774,7 +795,7 @@ impl LlamaModel {
             cap(&format!("layer{}.v_proj", _li), &v_data, kv_dim);
 
             // Apply Qwen2-style QKV bias (broadcast over sequence positions).
-            let no_bias = std::env::var("INFERNIX_NO_BIAS").is_ok();
+            let no_bias = infernix_core::env_on("INFERNIX_NO_BIAS");
             if dbg { if let Some(qb) = &layer.q_bias {
                 let mx = qb.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let mn = qb.iter().cloned().fold(f32::INFINITY, f32::min);
@@ -870,7 +891,7 @@ impl LlamaModel {
         // Final RMSNorm
         let h_normed = ops::rms_norm(&h, &self.norm, self.spec.rms_norm_eps);
         cap("final_norm", h_normed.as_slice(), hidden);
-        if std::env::var("INFERNIX_CPU_TRACE").is_ok() {
+        if infernix_core::env_on("INFERNIX_CPU_TRACE") {
             let hn = h_normed.as_slice();
             let last = &hn[(seq_len-1)*hidden..seq_len*hidden];
             let mx = last.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -1062,6 +1083,11 @@ impl LlamaModel {
 
     /// Exchange the model's KV cache with `s` (the model then forwards that
     /// sequence; swap again to put it back).
+    /// A copy of the sequence the model holds (KV and recurrent state).
+    pub fn export_seq_kv(&self) -> SeqKv {
+        SeqKv { kv: self.kv_cache.clone(), len: self.kv_seq_len, rec: self.state_snapshot() }
+    }
+
     pub fn swap_seq_kv(&mut self, s: &mut SeqKv) {
         std::mem::swap(&mut self.kv_cache, &mut s.kv);
         std::mem::swap(&mut self.kv_seq_len, &mut s.len);

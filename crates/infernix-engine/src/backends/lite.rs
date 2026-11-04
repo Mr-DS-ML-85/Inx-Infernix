@@ -60,9 +60,14 @@ fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper
         .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p))
         .map(|p| p.len());
     sess.set_boundary(boundary);
+    let mut grammar = match request.grammar.as_ref() {
+        Some(spec) => Some(crate::grammar::compile(spec, tokenizer.vocab_map()).map_err(InfernixError::InvalidRequest)?),
+        None => None,
+    };
     let mut dec = tokenizer.stream_decoder();
     let mut text = String::new();
-    let stats = sess.generate(&ids, &sampler, request.max_tokens, &eos, |t| {
+    let stats = sess.generate_g(&ids, &sampler, request.max_tokens, &eos,
+                                grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend), |t| {
         let piece = dec.push(t);
         text.push_str(&piece);
         let stop_hit = !stops.is_empty() && stops.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));

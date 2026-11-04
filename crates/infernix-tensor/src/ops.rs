@@ -241,7 +241,7 @@ pub fn add(a: &[f32], b: &[f32]) -> CpuStorage {
 pub fn rope_inplace(input: &mut [f32], dim: usize, pos: usize, theta: f32) {
     assert!(dim % 2 == 0, "RoPE dimension must be even");
     let half_dim = dim / 2;
-    let interleaved = std::env::var("INFERNIX_ROPE_INTERLEAVED").is_ok();
+    let interleaved = infernix_core::env_on("INFERNIX_ROPE_INTERLEAVED");
     let total_pairs = input.len() / dim;
 
     for i in 0..half_dim {

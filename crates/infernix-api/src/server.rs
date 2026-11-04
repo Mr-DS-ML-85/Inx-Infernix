@@ -27,6 +27,8 @@ struct AppState {
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct ChatCompletionRequest {
+    /// Optional, as in llama-server: empty means the loaded model.
+    #[serde(default)]
     model: String,
     messages: Vec<ChatMessage>,
     #[serde(default = "default_max_tokens")]
@@ -98,6 +100,11 @@ struct ChatCompletionRequest {
     /// vLLM / SGLang extension — GBNF source (llama.cpp compatible).
     #[serde(default)]
     guided_grammar: Option<String>,
+    /// llama-server's own fields: GBNF source and a JSON schema.
+    #[serde(default)]
+    grammar: Option<String>,
+    #[serde(default)]
+    json_schema: Option<serde_json::Value>,
 }
 
 impl ChatCompletionRequest {
@@ -119,13 +126,13 @@ impl ChatCompletionRequest {
     fn grammar_spec(&self) -> Option<infernix_core::GrammarSpec> {
         use infernix_core::GrammarSpec;
 
-        if let Some(g) = &self.guided_grammar {
+        if let Some(g) = self.guided_grammar.as_ref().or(self.grammar.as_ref()).filter(|g| !g.is_empty()) {
             return Some(GrammarSpec::Gbnf(g.clone()));
         }
         if let Some(r) = &self.guided_regex {
             return Some(GrammarSpec::Regex(r.clone()));
         }
-        if let Some(j) = &self.guided_json {
+        if let Some(j) = self.guided_json.as_ref().or(self.json_schema.as_ref()) {
             // Accept either a JSON object or a pre-serialized schema string.
             let schema = match j {
                 serde_json::Value::String(s) => s.clone(),
@@ -574,7 +581,7 @@ async fn chat_completions(
             o.entry("max_tokens").or_insert(v);
         }
     }
-    let req: ChatCompletionRequest = match serde_json::from_value(raw) {
+    let mut req: ChatCompletionRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -588,6 +595,7 @@ async fn chat_completions(
             ).into_response();
         }
     };
+    if req.model.is_empty() { req.model = state.engine.served_model_name(); }
     // OpenAI requires at least one message. Accepting an empty array and
     // generating from nothing produced a 200 with an invented reply, which is
     // worse than an error: the caller believes their (dropped) messages were
@@ -670,7 +678,7 @@ async fn chat_completions(
         let stable = infernix_model::chat_template::render_chat(
             state.engine.loaded_chat_template(), &arch, &req.messages, tools, false);
         let stable_len = (stable.len() < full.len() && full.starts_with(&stable)).then_some(stable.len());
-        if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() && stable_len.is_none() {
+        if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") && stable_len.is_none() {
             let common = full.bytes().zip(stable.bytes()).take_while(|(a, b)| a == b).count();
             eprintln!("  [PREFIX] stable render is not a prefix: full {} stable {} common {}; full tail {:?} stable tail {:?}",
                 full.len(), stable.len(), common,
@@ -1004,6 +1012,27 @@ pub async fn run(engine: Arc<InfernixEngine>) -> Result<(), anyhow::Error> {
         .route("/models", get(list_models))
         .route("/health", get(health))
         .route("/v1/health", get(health))
+        // `--api-key`: every route but /health needs `Authorization: Bearer
+        // <key>` (or `x-api-key: <key>`), as llama-server does. Innermost, so
+        // the CORS layer still answers OPTIONS preflights, which carry no key.
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let key = KEY.get_or_init(|| std::env::var("INFERNIX_API_KEY").ok().filter(|k| !k.is_empty()));
+            let Some(key) = key else { return next.run(req).await };
+            if matches!(req.uri().path(), "/health" | "/v1/health") { return next.run(req).await; }
+            let h = req.headers();
+            let given = h.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ")).map(str::trim)
+                .or_else(|| h.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim));
+            // Length plus XOR fold: the time taken does not depend on where the
+            // first wrong byte is.
+            let ok = given.is_some_and(|g| g.len() == key.len()
+                && g.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0);
+            if ok { return next.run(req).await; }
+            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
+                "error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}
+            }))).into_response()
+        }))
         // Browser-hosted clients (VS Code webviews, local web UIs) send an
         // OPTIONS preflight before any cross-origin POST. Without a handler
         // axum answers 405 and the real request is never sent, so the failure

@@ -85,12 +85,12 @@ fn mmvq_module_name() -> &'static str {
 }
 
 fn init_debug_flags() {
-    if std::env::var("INFERNIX_DEBUG_MITM").is_ok() {
+    if infernix_core::env_on("INFERNIX_DEBUG_MITM") {
         DEBUG_MITM.store(true, Ordering::Relaxed);
     }
-    if std::env::var("INFERNIX_DEBUG_TOKENS").is_ok() {
+    if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") {
         DEBUG_TOKENS.store(true, Ordering::Relaxed);
-        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() { DEBUG_MAMBA.store(true, Ordering::Relaxed); }
+        if infernix_core::env_on("INFERNIX_DEBUG_MAMBA") { DEBUG_MAMBA.store(true, Ordering::Relaxed); }
     }
 }
 
@@ -861,13 +861,13 @@ impl Qwen35Dims {
 #[inline]
 fn cpu_moe_repack_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("INX_REPACK").map(|v| v != "0").unwrap_or(true))
+    *ON.get_or_init(|| std::env::var("INX_REPACK").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true))
 }
 
 #[inline]
 fn dbg_embed() -> bool {
     static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DBG.get_or_init(|| std::env::var("INX_DBG").is_ok())
+    *DBG.get_or_init(|| infernix_core::env_on("INX_DBG"))
 }
 
 /// Whether CPU-MoE expert weights are referenced zero-copy from the mmap'd
@@ -6002,7 +6002,7 @@ impl LlamaGpuModel {
             // before the forward path lands. Especially valuable for the
             // qwen35moe Session A workflow.
             let probe = ArchVariant::from_arch(&arch, gguf);
-            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
                 eprintln!("[arch-probe] '{}' rejected ({}); inspected hparams: \
                     n_ff_exp={} n_ff_shexp={} ssm_d_state={} ssm_d_inner={} \
                     ssm_n_group={} ssm_dt_rank={} ssm_d_conv={} \
@@ -6107,7 +6107,7 @@ impl LlamaGpuModel {
             // get silent garbage output. Set INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1
             // to bypass — useful when DEVELOPING the missing path, but the
             // output WILL be wrong until the arch port lands.
-            if std::env::var("INFERNIX_ALLOW_EXPERIMENTAL_ARCH").is_ok() {
+            if infernix_core::env_on("INFERNIX_ALLOW_EXPERIMENTAL_ARCH") {
                 eprintln!("[stability-gate] arch '{arch}' ({phase}) is EXPERIMENTAL: {reason}");
                 eprintln!("[stability-gate] proceeding because INFERNIX_ALLOW_EXPERIMENTAL_ARCH=1 — output will be incorrect.");
             } else {
@@ -6135,7 +6135,7 @@ impl LlamaGpuModel {
             let blockers = dense_graph_blockers(&arch, gguf, &arch_variant, head_dim);
             if !blockers.is_empty() {
                 let list = blockers.iter().map(|b| format!("  - {b}")).collect::<Vec<_>>().join("\n");
-                if std::env::var("INFERNIX_ALLOW_EXPERIMENTAL_ARCH").is_ok() {
+                if infernix_core::env_on("INFERNIX_ALLOW_EXPERIMENTAL_ARCH") {
                     eprintln!("[stability-gate] '{arch}' has structure the dense forward does not \
                                implement — output WILL be wrong:\n{list}");
                 } else {
@@ -6153,7 +6153,7 @@ impl LlamaGpuModel {
         {
             crate::gpt2_gpu::ensure_loaded(&ctx)?;
         }
-        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             eprintln!("[arch] {} → variant: moe_norm_w={} qk_norm_per_head={} qk_norm_post_rope={} \
                        embed_scale={:.2} sliding_window={} sandwich_norm=[{},{}] softcap=[{:.1},{:.1}]",
                 arch,
@@ -6314,7 +6314,7 @@ impl LlamaGpuModel {
         } else {
             arch_gated_skipped.push("post_norm(shared rms_norm)");
         }
-        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             eprintln!("[kernel] arch-gated for '{}': loaded={:?} skipped={:?}",
                 arch, arch_gated_loaded, arch_gated_skipped);
         }
@@ -6328,7 +6328,7 @@ impl LlamaGpuModel {
         // suite is NOT qwen35-specific; tests 7-8 are the Mamba kernels).
         // Also needs the kernels loaded, i.e. set
         // INFERNIX_PROBE_QWEN35_GDN_CONV=1 on non-qwen3.5 arches.
-        let validate_kernels = std::env::var("INFERNIX_VALIDATE_KERNELS").is_ok()
+        let validate_kernels = infernix_core::env_on("INFERNIX_VALIDATE_KERNELS")
             || std::env::var("INFERNIX_QWEN35_VALIDATE_KERNELS").is_ok();
         if validate_kernels {
             match ArchVariant::validate_qwen35_kernels(&ctx) {
@@ -6667,7 +6667,7 @@ impl LlamaGpuModel {
                       norm_rope_row_perm(num_kv_heads, head_dim),
                       norm_rope_row_perm(1, head_dim)))
             } else { None };
-        if rope_perm.is_some() && std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if rope_perm.is_some() && !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             eprintln!("[rope] {arch}: NORM (adjacent-pair) RoPE — Q/K rows de-interleaved at load");
         }
         let (q_perm, k_perm, head_perm) = match &rope_perm {
@@ -6802,7 +6802,11 @@ impl LlamaGpuModel {
                 return Err(InfernixError::ModelLoadError(format!(
                     "{p}: fused attn_qkv.bias under NORM RoPE is not wired")));
             }
-            let (q_bias, k_bias, v_bias) = if let Some([q, k, v]) = qkv_bias {
+            // --no-bias: drop the QKV biases (debug A/B, same as the CPU forward).
+            let no_bias = infernix_core::env_on("INFERNIX_NO_BIAS");
+            let (q_bias, k_bias, v_bias) = if no_bias {
+                (None, None, None)
+            } else if let Some([q, k, v]) = qkv_bias {
                 (Some(q), Some(k), Some(v))
             } else {
                 (load_vec_perm("attn_q.bias", q_perm)?, load_vec_perm("attn_k.bias", k_perm)?,
@@ -7375,7 +7379,7 @@ impl LlamaGpuModel {
             }
         }
 
-        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             let kv_mb = max_seq_len * bytes_per_pos / (1024*1024);
             eprintln!("[kv] max_seq_len = {} (gguf={}, env={:?}) — KV cache {} MB across {} layers ({})",
                 max_seq_len, gguf_ctx, env_ctx, kv_mb, n_logical, kv_name);
@@ -7466,7 +7470,7 @@ impl LlamaGpuModel {
             (false, _,     true ) => "Hybrid-DeltaNet",
             (true,  _,     true ) => "Hybrid-DeltaNet-MoE",
         };
-        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             eprintln!(
                 "[model-type] {} (dense_layers={} moe_layers={} ssm_layers={} deltanet_arch={})",
                 model_type, n_dense_layers, n_moe_layers, n_ssm_layers, is_deltanet_arch
@@ -7534,12 +7538,12 @@ impl LlamaGpuModel {
                 ctx.load_ptx("gemv_q4k_mmvq", infernix_tensor::cuda::GEMV_Q4K_MMVQ_KERNEL)
                     .map_err(|e| InfernixError::BackendError(format!("gemv_q4k_mmvq module: {e}")))?;
             }
-            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
                 let id_note = if any_moe { "(mmvq + mmvq_id both live)" }
                               else { "(mmvq_id dead — dense-only model, split module to save compile)" };
                 eprintln!("[kernel] Q4_K mmvq fast-path: enabled {}", id_note);
             }
-        } else if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        } else if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             eprintln!("[kernel] Q4_K mmvq fast-path: skipped (no Q4_K tensors)");
         }
         let q8_1_cols = ((hidden_dim.max(max_inter) + 31) / 32) * 32;
@@ -7704,7 +7708,7 @@ impl LlamaGpuModel {
                 v_scale_q8.push(ctx.alloc_f16(scales_per_layer)
                     .map_err(|e| InfernixError::BackendError(format!("kv scale alloc: {e}")))?);
             }
-            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
                 // Measured from the real byte budget (scales included), not a nominal ratio.
                 eprintln!("[kv] {} KV cache enabled — {} MB across {} layers ({:.1}× smaller than f32)",
                     kv_name,
@@ -7745,7 +7749,7 @@ impl LlamaGpuModel {
                 v_cache_f16.push(ctx.stream.alloc_zeros::<half::f16>(n)
                     .map_err(|e| InfernixError::BackendError(format!("kv_f16 alloc: {e}")))?);
             }
-            if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+            if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
                 let kv_mb = f16_elems * 2 * 2 / (1024*1024);
                 eprintln!("[kv] f16 KV cache enabled — {} MB across {} layers (50% smaller than f32)",
                     kv_mb, n_logical);
@@ -7867,7 +7871,7 @@ impl LlamaGpuModel {
             mtp: None,
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
-            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
@@ -7935,7 +7939,7 @@ impl LlamaGpuModel {
         // this arch has every `full_attention_interval`-th block.
         let mut arch_variant = ArchVariant::from_arch(gguf.architecture(), gguf);
         let dense_ffn = dims.is_dense_ffn();
-        let quiet = std::env::var("INFERNIX_KERNEL_QUIET").is_ok();
+        let quiet = infernix_core::env_on("INFERNIX_KERNEL_QUIET");
         if !quiet {
             eprint!("[qwen35] L1 load — arch={} n_embd={} vocab={} n_layer={} \
                      head_dim={} n_head={}/{}kv conv_dim={} value_dim={} key_dim={}",
@@ -8225,7 +8229,7 @@ impl LlamaGpuModel {
         // attn / DeltaNet / MoE split, but the MoE-scratch allocations further
         // down only kick in when `dims.n_expert > 0`. We log the classification
         // once so `[model-type]` shows up in bench for both loader paths.
-        if std::env::var("INFERNIX_KERNEL_QUIET").is_err() {
+        if !infernix_core::env_on("INFERNIX_KERNEL_QUIET") {
             let mtype = if dims.n_expert > 0 { "Hybrid-DeltaNet-MoE" } else { "Hybrid-DeltaNet-Dense" };
             let n_recr = arch_variant.is_recr_per_layer.iter().filter(|&&b| b).count();
             // `full_attn_interval` reports the real value from ArchVariant. It
@@ -8748,7 +8752,7 @@ impl LlamaGpuModel {
             mtp: None,
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
-            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| v != "0").unwrap_or(true),
+            mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
             mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
@@ -8979,7 +8983,7 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn qwen35_prefill_reject_reason(&self) -> Option<String> {
         let Some(ref d) = self.qwen35moe else { return Some("not a qwen35 model".into()) };
-        if std::env::var("INFERNIX_NO_QWEN_PREFILL_BATCH").is_ok() {
+        if infernix_core::env_on("INFERNIX_NO_QWEN_PREFILL_BATCH") {
             return Some("INFERNIX_NO_QWEN_PREFILL_BATCH set".into());
         }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() {
@@ -10873,7 +10877,7 @@ impl LlamaGpuModel {
                             && matches!(routed.down.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
                             && routed.gate.cols % 256 == 0 && routed.down.cols % 256 == 0
                             && routed.down.cols == routed.gate.rows && routed.gate.rows == routed.up.rows
-                            && std::env::var("INFERNIX_NO_MMVQ").is_err();
+                            && !infernix_core::env_on("INFERNIX_NO_MMVQ");
                         // Strata verify window: every column's VRAM-resident
                         // experts in one set of grouped tensor-core GEMMs, the
                         // union of the columns' misses on the host at the same
@@ -11323,8 +11327,8 @@ impl LlamaGpuModel {
         if !dense_ok { return false; }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
         if std::env::var("INX_PROF").is_ok() { return false; }
-        if std::env::var("INFERNIX_NO_QWEN_GRAPH").is_ok() { return false; }
-        if std::env::var("INFERNIX_NO_GRAPH").is_ok() { return false; }
+        if infernix_core::env_on("INFERNIX_NO_QWEN_GRAPH") { return false; }
+        if infernix_core::env_on("INFERNIX_NO_GRAPH") { return false; }
         true
     }
 
@@ -11971,7 +11975,7 @@ impl LlamaGpuModel {
 
         // DEBUG: force a tensor to full-f32 (no Q8 activation quant) to isolate
         // precision vs structural bugs. INFERNIX_F32_DOWN affects ffn_down.
-        if std::env::var("INFERNIX_F32_DOWN").is_ok() && name.contains("blk.2.ffn_down") {
+        if infernix_core::env_on("INFERNIX_F32_DOWN") && name.contains("blk.2.ffn_down") {
             let f32_data = Self::dequant_to_f32(&bytes, n_elements, fmt);
             let raw: Vec<u8> = f32_data.iter().flat_map(|v| v.to_le_bytes()).collect();
             let dev = ctx.host_to_device_u8(&raw).map_err(|e| InfernixError::BackendError(e))?;
@@ -12424,7 +12428,7 @@ impl LlamaGpuModel {
                     };
                     // hidden += ssm_out — the residual. No FFN, no post norms.
                     self.gpu_add_into(hidden, &*ob)?;
-                    if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+                    if infernix_core::env_on("INFERNIX_DEBUG_MAMBA") {
                         if let Ok(dbg_h) = self.ctx.device_to_host(hidden) {
                             eprintln!("[MDBG fwd] layer={layer_idx} pos={pos} hidden[:8]={:?} norm={:.4}", &dbg_h[..8], dbg_h.iter().map(|x|x*x).sum::<f32>().sqrt());
                         }
@@ -12698,7 +12702,7 @@ impl LlamaGpuModel {
                             }
                             mitm_check!(ctx_ptr, gate, &format!("layer{}.silu_mul", layer_idx), pos);
                         }
-                        if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
+                        if infernix_core::env_on("INFERNIX_DIM_PROBE") {
                             let ctx: &CudaContextWrapper = &*ctx_ptr;
                             if let Ok(gv) = ctx.device_to_host(gate) {
                                 let (mi, mv) = gv.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).map(|(i, v)| (i, *v)).unwrap_or((0, 0.0));
@@ -12782,7 +12786,7 @@ impl LlamaGpuModel {
                         }
                     }
                 }
-                if std::env::var("INFERNIX_DIM_PROBE").is_ok() {
+                if infernix_core::env_on("INFERNIX_DIM_PROBE") {
                     let ctx: &CudaContextWrapper = &*ctx_ptr;
                     if let Ok(hv) = ctx.device_to_host(hidden) {
                         eprintln!("  [GPU-PROBE] layer{} out d62={:.3} d490={:.3}", layer_idx, hv[62], hv[490]);
@@ -12938,7 +12942,7 @@ impl LlamaGpuModel {
     /// activation? Split out of `gpu_gemv` so callers that want to quantize
     /// ONCE for several projections can test eligibility up front.
     fn mmvq_eligible(&self, cols: usize, fmt: FfnFormat) -> bool {
-        if std::env::var("INFERNIX_NO_MMVQ").is_ok() { return false; }
+        if infernix_core::env_on("INFERNIX_NO_MMVQ") { return false; }
         match fmt {
             FfnFormat::Q4_K => cols % 256 == 0,
             FfnFormat::Q6_K => cols % 256 == 0,
@@ -13259,7 +13263,7 @@ impl LlamaGpuModel {
         // exported it and (b) the user didn't force the legacy path.
         // Falls through to the 1-row kernel on any error so a single bad
         // PTX compile never bricks decode.
-        let want_nrows2 = std::env::var("INFERNIX_NO_NROWS2").is_err();
+        let want_nrows2 = !infernix_core::env_on("INFERNIX_NO_NROWS2");
         if want_nrows2 {
             if let Ok(func) = module.load_function("gemv_q4k_mmvq_gate_up_silu_mul_nrows2_f32") {
                 let grid_x = ((rows as u32) + 1) / 2;
@@ -13601,8 +13605,8 @@ impl LlamaGpuModel {
     fn gpu_gemv_residual_add(&self, input: &CudaSlice<f32>, weight: &CudaSlice<u8>,
                              output: &mut CudaSlice<f32>, rows: usize, cols: usize,
                              fmt: FfnFormat) -> Result<bool> {
-        if std::env::var("INFERNIX_NO_MMVQ").is_ok() { return Ok(false); }
-        if std::env::var("INFERNIX_FUSED_DOWN").is_err() { return Ok(false); }
+        if infernix_core::env_on("INFERNIX_NO_MMVQ") { return Ok(false); }
+        if !infernix_core::env_on("INFERNIX_FUSED_DOWN") { return Ok(false); }
         let (kernel, blocks_per_row, block_dim) = match fmt {
             FfnFormat::Q4_K if cols % 256 == 0 =>
                 ("gemv_q4k_mmvq_q8_1_f32_radd", cols / 256, (32u32, 2u32, 1u32)),
@@ -14313,7 +14317,7 @@ impl LlamaGpuModel {
         // Shape the all-experts-per-launch chain needs; the hybrid CPU/GPU
         // split rides on it (a deferred expert is a zero slot in that launch).
         let fused_ok = matches!(gate.fmt, FfnFormat::Q4_K) && matches!(up.fmt, FfnFormat::Q4_K)
-            && gate.cols % 256 == 0 && std::env::var("INFERNIX_NO_MMVQ").is_err()
+            && gate.cols % 256 == 0 && !infernix_core::env_on("INFERNIX_NO_MMVQ")
             && matches!(down.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
             && down.cols % 256 == 0 && down.cols == gate.rows && gate.rows == up.rows
             && n_used <= 64;
@@ -14441,7 +14445,7 @@ impl LlamaGpuModel {
         let mmvq_ok = matches!(gate.fmt, FfnFormat::Q4_K)
             && matches!(up.fmt, FfnFormat::Q4_K)
             && gate.cols % 256 == 0
-            && std::env::var("INFERNIX_NO_MMVQ").is_err();
+            && !infernix_core::env_on("INFERNIX_NO_MMVQ");
         if mmvq_ok { self.gpu_quantize_q8_1(x, cols)?; }
 
         // [5] Per-expert chain — mirrors gpu_moe_ffn, reading the VRAM pool
@@ -15343,7 +15347,7 @@ impl LlamaGpuModel {
         let mmvq_ok = has(gate.fmt) && has(up.fmt) && has(down.fmt)
             && gate.cols % 256 == 0
             && inter % 256 == 0
-            && std::env::var("INFERNIX_NO_MMVQ").is_err();
+            && !infernix_core::env_on("INFERNIX_NO_MMVQ");
         if !mmvq_ok {
             return Err(InfernixError::BackendError(format!(
                 "moe-batch: no slot-indirect ncols kernel for gate={:?} up={:?} down={:?}",
@@ -15777,7 +15781,7 @@ impl LlamaGpuModel {
         let gi_bytes: &CudaSlice<u8> =
             unsafe { &*(gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
         self.gpu_gemv_f32(x, gi_bytes, logits, n_expert, cols)?;
-        if std::env::var("INX_DBG").is_ok() {
+        if infernix_core::env_on("INX_DBG") {
             self.validate_buffer(x, "moe.x(normed_ffn)", 0);
             self.validate_buffer(logits, "moe.router_logits", 0);
             eprintln!("  [moe] n_expert={n_expert} n_used={n_used} cols={cols} inter={inter} hidden_dim={hidden_dim}");
@@ -16318,7 +16322,7 @@ impl LlamaGpuModel {
         // expert-indirect mmvq kernel. The quantize runs ONCE per gpu_gemv_id
         // call; for gate+up with the same input, the second call's quantize
         // is technically redundant but the cost is small vs the GEMV win.
-        if std::env::var("INFERNIX_NO_MMVQ").is_err()
+        if !infernix_core::env_on("INFERNIX_NO_MMVQ")
             && matches!(wv.fmt, FfnFormat::Q4_K)
             && wv.cols % 256 == 0
         {
@@ -16524,7 +16528,7 @@ impl LlamaGpuModel {
                 "Mamba1: ssm_dt is {:?}, scan kernel requires F32", ssm_dt.fmt)));
         }
         // Dump the INCOMING recurrent state (before any kernel touches it)
-        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+        if infernix_core::env_on("INFERNIX_DEBUG_MAMBA") {
             {
                 let f32_of = |bytes: &[u8]| -> Vec<f32> {
                     bytes.chunks_exact(4).take(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect()
@@ -16606,7 +16610,7 @@ impl LlamaGpuModel {
         // [6] out_proj: out = ssm_out · y
         self.gpu_gemv(y, &mb.ssm_out.buf, out, mb.ssm_out.rows, mb.ssm_out.cols, mb.ssm_out.blocks, mb.ssm_out.fmt)?;
         // Mamba1 op-by-op debug (temporary — numpy crosscheck)
-        if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+        if infernix_core::env_on("INFERNIX_DEBUG_MAMBA") {
             let dmp = |nm: &str, b: &CudaSlice<f32>| {
                 if let Ok(v) = self.ctx.device_to_host(b) {
                     let n: f32 = v.iter().take(16).map(|x| x * x).sum();
@@ -17989,7 +17993,7 @@ impl LlamaGpuModel {
     fn gpu_fused_gate_up(&self, input: &CudaSlice<f32>, gate_data: &CudaSlice<u8>, up_data: &CudaSlice<u8>,
                           output: &mut CudaSlice<f32>, rows: usize, cols: usize, num_blocks: usize,
                           gate_fmt: FfnFormat, up_fmt: FfnFormat) -> Result<()> {
-        if std::env::var("INFERNIX_NO_FUSED_FFN").is_ok() {
+        if infernix_core::env_on("INFERNIX_NO_FUSED_FFN") {
             return Err(InfernixError::BackendError("fused ffn disabled".into()));
         }
         // mmvq fused gate+up fast-path — port of mmvq.cu has_fusion=true SwiGLU
@@ -17997,7 +18001,7 @@ impl LlamaGpuModel {
         // kernel reads it against gate AND up + applies silu(gate)*up inline.
         // Replaces the bigrows fused gate+up — measured Falcon-H1 +53% graph.
         // DEFAULT for Q4_K/Q4_K; opt-out via INFERNIX_NO_MMVQ=1.
-        if std::env::var("INFERNIX_NO_MMVQ").is_err()
+        if !infernix_core::env_on("INFERNIX_NO_MMVQ")
             && cols % 256 == 0
             && matches!(gate_fmt, FfnFormat::Q4_K)
             && matches!(up_fmt,   FfnFormat::Q4_K)
@@ -18011,9 +18015,9 @@ impl LlamaGpuModel {
         // up (the unfused route did both twice: quantize_q8_1 ran 132×/token,
         // gemv_q5_0_mmvq 96×/token), and drops the silu_mul launch.
         // A/B: INFERNIX_NO_FUSED_Q5_0_MMVQ=1 re-enters the unfused decline.
-        if std::env::var("INFERNIX_NO_MMVQ").is_err()
-            && std::env::var("INFERNIX_NO_FUSED_Q5_0_MMVQ").is_err()
-            && std::env::var("INFERNIX_FORCE_FUSED_Q5_0").is_err()
+        if !infernix_core::env_on("INFERNIX_NO_MMVQ")
+            && !infernix_core::env_on("INFERNIX_NO_FUSED_Q5_0_MMVQ")
+            && !infernix_core::env_on("INFERNIX_FORCE_FUSED_Q5_0")
             && cols % 32 == 0
             && matches!(gate_fmt, FfnFormat::Q5_0)
             && matches!(up_fmt,   FfnFormat::Q5_0)
@@ -18049,7 +18053,7 @@ impl LlamaGpuModel {
         // Set INFERNIX_FORCE_FUSED_Q5_0=1 to re-enter the legacy path for A/B.
         if matches!(gate_fmt, FfnFormat::Q5_0)
             && matches!(up_fmt, FfnFormat::Q5_0)
-            && std::env::var("INFERNIX_FORCE_FUSED_Q5_0").is_err()
+            && !infernix_core::env_on("INFERNIX_FORCE_FUSED_Q5_0")
         {
             return Err(InfernixError::BackendError(
                 "fused gate+up declined for Q5_0 (unfused mmvq is faster)".into()));
@@ -18872,7 +18876,7 @@ impl LlamaGpuModel {
         // for ~33 KB of reads — dependent-chain latency, not bandwidth.
         // Identical signature and smem layout, so only the name switches.
         // INFERNIX_NO_FA_V2=1 restores v1 for A/B.
-        let want_v2 = std::env::var("INFERNIX_NO_FA_V2").is_err();
+        let want_v2 = !infernix_core::env_on("INFERNIX_NO_FA_V2");
         if want_v2 {
             let (ns, part) = self.attn_splits(rows);
             let cfg = LaunchConfig { grid_dim: (rows as u32, ns, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
@@ -18970,7 +18974,7 @@ impl LlamaGpuModel {
         // the free list and refilling it in reverse makes the allocator hand out
         // the highest block first, giving a map that is consistent but nowhere
         // equal to identity.
-        if std::env::var("INFERNIX_PAGED_SHUFFLE").as_deref() == Ok("1") {
+        if infernix_core::env_on("INFERNIX_PAGED_SHUFFLE") {
             let all = allocator.allocate(num_blocks, 0.0)
                 .map_err(InfernixError::BackendError)?;
             let mut rev = all.clone();
@@ -21494,7 +21498,7 @@ impl LlamaGpuModel {
                         MambaVariant::Mamba1 => self.gpu_mamba1(mb, &*xin, &mut *zx, &mut *xc, &mut *xdb, &mut *yb, &mut *ob, &mut cs_vec[layer_idx], &mut ss_vec[layer_idx])?,
                     };
                     self.gpu_add_into(hidden, &*ob)?;
-                    if std::env::var("INFERNIX_DEBUG_MAMBA").is_ok() {
+                    if infernix_core::env_on("INFERNIX_DEBUG_MAMBA") {
                         if let Ok(dbg_h) = self.ctx.device_to_host(hidden) {
                             eprintln!("[MDBG fdec] layer={layer_idx} hidden[:8]={:?} norm={:.4}", &dbg_h[..8], dbg_h.iter().map(|x|x*x).sum::<f32>().sqrt());
                         }
@@ -23078,7 +23082,7 @@ impl LlamaGpuModel {
     /// Is the batched prefill path live for this model right now?
     /// (`INFERNIX_NO_PREFILL_BATCH=1` forces it off for A/B comparison.)
     pub fn prefill_is_batched(&self) -> bool {
-        if std::env::var("INFERNIX_NO_PREFILL_BATCH").is_ok() { return false; }
+        if infernix_core::env_on("INFERNIX_NO_PREFILL_BATCH") { return false; }
         // qwen35 has its own batched chunker — it owns a separate forward, and
         // 24 of its 32 layers are recurrent, so it could never share the generic
         // one. Reporting `false` here used to make the benchmark run 512
@@ -23140,7 +23144,7 @@ impl LlamaGpuModel {
                 // is the reference; the batched chunker then recomputes it from
                 // a reset state (pos0 == 0 zeroes the recurrent layers in both
                 // paths) and owns the final KV/state, as the fast path would.
-                let verify = pos0 == 0 && std::env::var("INFERNIX_PREFILL_VERIFY").is_ok();
+                let verify = pos0 == 0 && infernix_core::env_on("INFERNIX_PREFILL_VERIFY");
                 let reference = if verify {
                     for (i, &tok) in tokens.iter().enumerate() {
                         self.qwen_token = tok;
@@ -23178,7 +23182,7 @@ impl LlamaGpuModel {
             // owning the KV cache (it overwrites every slot it reads, in order), which
             // leaves the model in exactly the state the fast path would have produced.
             // Off unless asked for; one env read per prompt, not per token.
-            if std::env::var("INFERNIX_PREFILL_VERIFY").is_ok() {
+            if infernix_core::env_on("INFERNIX_PREFILL_VERIFY") {
                 // `INFERNIX_PREFILL_N=1` narrows the batch to a single column. That
                 // isolates the two candidate error sources: at N=1 the column-packing
                 // and multi-column kernel indexing are inert, so whatever delta remains
@@ -23630,7 +23634,7 @@ impl LlamaGpuModel {
 
         // Debug escape hatch: INFERNIX_NO_GRAPH=1 forces the live decode path
         // every step (used to bisect hybrid-SSM correctness vs graph capture).
-        if std::env::var("INFERNIX_NO_GRAPH").is_ok() {
+        if infernix_core::env_on("INFERNIX_NO_GRAPH") {
             self.graph_captured = true;
             self.decode_graph = None;
             return Ok(());
@@ -23813,10 +23817,10 @@ impl LlamaGpuModel {
         // check now returns false for qwen35moe, but this second gate makes
         // the invariant local to the code that would OTHERWISE run the
         // unguarded `run_gpu_embedding` against the 1-elem embed_tokens stub.
-        let use_batched = std::env::var("INFERNIX_NO_N2_BATCH").is_err()
+        let use_batched = !infernix_core::env_on("INFERNIX_NO_N2_BATCH")
             && self.qwen35moe.is_none()
             && self.n2_batched_eligible();
-        if std::env::var("INFERNIX_N2_DEBUG").is_ok() {
+        if infernix_core::env_on("INFERNIX_N2_DEBUG") {
             eprintln!("  [n2] pos={} eligible={} batched_taken={}",
                 pos, self.n2_batched_eligible(), use_batched);
         }
@@ -24285,7 +24289,7 @@ impl LlamaGpuModel {
                 // state; discard that before the clean replay.
                 self.gpuxpert_state_restore()?;
             }
-            if round > 0 && std::env::var("INX_GPUEXPERT_DEBUG_LIVE").is_ok() {
+            if round > 0 && infernix_core::env_on("INX_GPUEXPERT_DEBUG_LIVE") {
                 self.forward_qwen35moe_body(pos)?;
                 let mut idh = vec![0i32; 8];
                 if let Some(ids) = self.moe_ids_buf.as_ref() {
@@ -25409,7 +25413,7 @@ impl LlamaGpuModel {
         // ~3 MB/round at depth 3, and it was the single largest PCIe transfer in
         // the whole MTP path. `gpu_argmax` reduces it to one u32. The host copy
         // now happens only for the top-5 debug readout, and only on request.
-        let head_top5 = std::env::var("INFERNIX_MTP_HEADTOP5").is_ok()
+        let head_top5 = infernix_core::env_on("INFERNIX_MTP_HEADTOP5")
             || (self.mtp_stats_drafted < 1
                 && tracing::enabled!(tracing::Level::DEBUG)
                 && self.spec.vocab_size <= 4096);
@@ -25578,7 +25582,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // previous round (rejected drafts), then attend over the full prefix.
         // A full reset made every draft attend over ONE token — drafts were
         // exact near pos 0 (warmup) and garbage once real context mattered.
-        let hard_reset = std::env::var("INFERNIX_MTP_RESET").is_ok();
+        let hard_reset = infernix_core::env_on("INFERNIX_MTP_RESET");
         if let Some(m) = self.mtp.as_mut() {
             if hard_reset { m.reset_cache(); } else { m.truncate_cache(pos.min(m.cache_len())); }
         }
@@ -26226,7 +26230,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         //           miss lives in the hook slot or the draft-time hidden.
         // Miss   => a weight slab decodes wrong or the warm rows/tokens are
         //           misaligned; the graph itself is provably faithful.
-        if std::env::var("INFERNIX_MTP_SELFTEST").is_ok() {
+        if infernix_core::env_on("INFERNIX_MTP_SELFTEST") {
             if let Some((hp, p)) = last_h_prime.as_ref() {
                 // Trunk oracle FIRST: logits_buf still holds the prefill logits
                 // for the last prompt position, whose argmax IS the first
