@@ -54,7 +54,7 @@ pub fn decode_row(data: &[u8], cols: usize, r: usize) -> Vec<f32> {
     let rb = cols / 32 * W_BLOCK;
     let mut out = Vec::with_capacity(cols);
     for blk in data[r * rb..(r + 1) * rb].chunks_exact(W_BLOCK) {
-        let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+        let d = crate::cpu_moe::f16_lut(u16::from_le_bytes([blk[0], blk[1]]));
         out.extend(blk[2..].iter().map(|&q| q as i8 as f32 * d));
     }
     out
@@ -65,7 +65,7 @@ fn dot_scalar(w: &[u8], a: &[u8], nb: usize) -> f32 {
     for i in 0..nb {
         let wb = &w[i * W_BLOCK..(i + 1) * W_BLOCK];
         let ab = &a[i * A_BLOCK..(i + 1) * A_BLOCK];
-        let dw = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+        let dw = crate::cpu_moe::f16_lut(u16::from_le_bytes([wb[0], wb[1]]));
         let da = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
         let mut acc = 0i32;
         for j in 0..32 { acc += (wb[2 + j] as i8 as i32) * (ab[4 + j] as i8 as i32); }
@@ -87,7 +87,7 @@ unsafe fn dot_mr_avx2(w: &[u8], rows: &[&[u8]], nb: usize, out: &mut [f32]) {
     let mut acc = [_mm256_setzero_ps(); MR];
     for i in 0..nb {
         let wb = w.as_ptr().add(i * W_BLOCK);
-        let dw = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+        let dw = crate::cpu_moe::f16_lut(u16::from_le_bytes([*wb, *wb.add(1)]));
         let wq = _mm256_loadu_si256(wb.add(2) as *const __m256i);
         let aw = _mm256_sign_epi8(wq, wq);
         for r in 0..m {
@@ -328,6 +328,33 @@ mod tests {
                 let e = dot_scalar(&w[r * rb..(r + 1) * rb], &acts[t], nb);
                 assert!((y[t * rows + r] - e).abs() <= 1e-3 * e.abs().max(1.0), "gemm m={m} t={t} r={r}");
             } }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    /// Throughput of the 32-block matmul on decode shapes (ignored):
+    /// `cargo test --release -p infernix-engine --lib b32_decode_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn b32_decode_bench() {
+        use infernix_tensor::ggml_quant::QFmt;
+        for (rows, cols) in [(4864usize, 896usize), (896, 896), (896, 4864)] {
+            let q = QFmt::IQ4_NL;
+            let rb = q.row_bytes(cols);
+            let mut st = 0x2468_ace1u32;
+            let data: Vec<u8> = (0..rows * rb).map(|i| {
+                st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+                if i % 18 < 2 { if i % 18 == 0 { 0x00 } else { 0x20 } } else { st as u8 }
+            }).collect();
+            let a: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+            for _ in 0..20 { std::hint::black_box(super::matmul_b32(q, &data, &a, 1, cols, rows)); }
+            let n = 400;
+            let t = std::time::Instant::now();
+            for _ in 0..n { std::hint::black_box(super::matmul_b32(q, &data, &a, 1, cols, rows)); }
+            let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            eprintln!("IQ4_NL {rows}x{cols}: {us:.1} us/call, {:.1} GB/s", (rows * rb) as f64 / us / 1e3);
         }
     }
 }

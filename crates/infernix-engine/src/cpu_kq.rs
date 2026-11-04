@@ -50,7 +50,7 @@ fn iq4nl_native() -> bool {
 }
 
 #[inline]
-fn h(b: &[u8], o: usize) -> f32 { half::f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32() }
+fn h(b: &[u8], o: usize) -> f32 { crate::cpu_moe::f16_lut(u16::from_le_bytes([b[o], b[o + 1]])) }
 
 /// Scale/min pair `j` of the 12-byte K-quant scale array (Q4_K / Q5_K).
 #[inline]
@@ -317,8 +317,8 @@ unsafe fn isum32_avx2(u: &[u8; 32], a: &[u8]) -> (i32, i32) {
 pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
-            // SAFETY: AVX2 checked; slices sized by the caller.
+        if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 && has_f16c() {
+            // SAFETY: AVX2 and F16C checked; slices sized by the caller.
             unsafe { dot_32_mr_avx2(q, nb, w, ys, out) };
             return;
         }
@@ -363,8 +363,27 @@ pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
 /// AVX2: codes unpacked in registers (nibble masks; the Q5 high bits expanded
 /// from the 32-bit mask), `maddubs` against each row, accumulation in f32
 /// vectors with one horizontal sum per row at the end.
+/// F16C present (every AVX2 part we target has it; checked once).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+fn has_f16c() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::is_x86_feature_detected!("f16c"))
+}
+
+/// f16 -> f32 in one instruction. `half` falls back to a software
+/// conversion unless the crate is built with F16C enabled, and this crate is
+/// not built for a specific CPU: that conversion, once per 32-weight block
+/// per row, was most of the 32-block kernel's time (IQ4_NL ~34 cycles/block).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "f16c")]
+unsafe fn f16_hw(bits: u16) -> f32 {
+    use std::arch::x86_64::*;
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn dot_32_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     use std::arch::x86_64::*;
@@ -391,7 +410,7 @@ unsafe fn dot_32_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [
     let mut accs = [0f32; MR];
     for i in 0..nb {
         let b = w.as_ptr().add(i * bb);
-        let d = half::f16::from_bits(u16::from_le_bytes([*b, *b.add(1)])).to_f32();
+        let d = f16_hw(u16::from_le_bytes([*b, *b.add(1)]));
         let qv = _mm_loadu_si128(b.add(qs_off) as *const __m128i);
         let lo = _mm_and_si128(qv, m4);
         let hi = _mm_and_si128(_mm_srli_epi16::<4>(qv), m4);
@@ -418,7 +437,7 @@ unsafe fn dot_32_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [
             continue;
         }
         // weight = d*u + mo  (Q4_0: mo = -8d, Q5_0: -16d, Q4_1/Q5_1: the stored min)
-        let mo = if has_min { half::f16::from_bits(u16::from_le_bytes([*b.add(2), *b.add(3)])).to_f32() }
+        let mo = if has_min { f16_hw(u16::from_le_bytes([*b.add(2), *b.add(3)])) }
                  else if five { -16.0 * d } else { -8.0 * d };
         for r in 0..m {
             let ab = ys[r].as_ptr().add(i * A_BLOCK);
