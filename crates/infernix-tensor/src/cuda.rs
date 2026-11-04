@@ -10141,6 +10141,41 @@ extern "C" __global__ void quantize_q8_1_d4_blocks(
     }
 }
 
+// silu(gate) * up, quantized straight to D4 Q8_1 blocks (the down
+// projection's input): the f32 SwiGLU output never round-trips through
+// memory. Same SwiGLU expression as fused_silu_mul_f32, same quantization as
+// quantize_q8_1_d4_blocks. Grid total/128, block 128.
+extern "C" __global__ void swiglu_quantize_d4_blocks(
+    const float* __restrict__ gate, const float* __restrict__ up, char* __restrict__ vy, int total
+) {
+    __shared__ float wmax[4];
+    const int g = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int idx = g * 128 + tid;
+    float xi = 0.0f;
+    if (idx < total) { const float gv = gate[idx]; xi = (gv / (1.0f + expf(-gv))) * up[idx]; }
+    float amax = fabsf(xi), sum = xi;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        sum += __shfl_xor_sync(0xffffffff, sum, o);
+    }
+    if (lane == 0) wmax[warp] = amax;
+    __syncthreads();
+    amax = fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+    if (idx >= total) return;
+    const float d = amax / 127.0f;
+    const float id = (amax == 0.0f) ? 0.0f : (1.0f / d);
+    int q = __float2int_rn(xi * id);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    char* y = vy + (size_t)(g * 4 + warp) * 36;
+    ((signed char*)y)[lane] = (signed char)q;
+    if (lane == 0) {
+        unsigned short* ds = (unsigned short*)(y + 32);
+        ds[0] = f32_to_f16_rn(d);
+        ds[1] = f32_to_f16_rn(sum);
+    }
+}
+
 // Same as quantize_q8_1_f32_blocks but reads row `x_elem_offset / cols` of a
 // MULTI-ROW source buffer, writing this call's Q8_1 row at `vy_byte_offset`.
 //
