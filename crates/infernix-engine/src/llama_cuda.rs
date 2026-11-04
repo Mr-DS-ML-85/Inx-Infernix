@@ -22214,10 +22214,19 @@ impl LlamaGpuModel {
         let tiles = rows.div_ceil(MQ_BM as usize) * n.div_ceil(MQ_BN as usize);
         let ksteps = cols / 128;
         let sms = self.sm_count();
-        // Capacity: up to 16 slices of 2*SMs full tiles.
-        let cap = 16 * 2 * sms * (MQ_BM * MQ_BN) as usize;
-        let mut ks = if tiles < 2 * sms && ksteps >= 2 && std::env::var_os("INX_NO_GEMM_SPLITK").is_none() {
-            (2 * sms).div_ceil(tiles).min(ksteps).min(16)
+        // Split K until there are ~mul*SMs blocks (INX_SPLITK_MUL overrides).
+        // The 128-thread decode tile wants 8 (Qwen2.5-0.5B batch step at width
+        // 9/16/32: 5.91/6.10/6.59 -> 5.66/5.84/6.35 ms); the prefill tile keeps
+        // 2 (8 cost Qwen3.5-0.8B's 6.9k-token prompt 495 -> 511 ms).
+        static MUL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let mul = MUL.get_or_init(|| std::env::var("INX_SPLITK_MUL").ok().and_then(|v| v.parse().ok()))
+            .unwrap_or(if small { 8 } else { 2 });
+        // Partials capacity. ks*tiles < 2*mul*SMs, so 2*mul*SMs big (128x64)
+        // tiles hold any split. One size for both tile shapes: the buffer is
+        // allocated once, by whichever call splits first.
+        let cap = 2 * 8usize.max(mul) * sms * 128 * 64;
+        let mut ks = if tiles < mul * sms && ksteps >= 2 && std::env::var_os("INX_NO_GEMM_SPLITK").is_none() {
+            (mul * sms).div_ceil(tiles).min(ksteps).min(16)
         } else { 1 };
         let kchunk = ksteps.div_ceil(ks) * 128;
         ks = cols.div_ceil(kchunk);
