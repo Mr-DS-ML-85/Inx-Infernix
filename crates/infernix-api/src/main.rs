@@ -2445,10 +2445,14 @@ async fn main() -> Result<()> {
                             .as_deref_mut()
                             .map(|g| g as &mut dyn infernix_engine::grammar::GrammarBackend),
                     )?;
+                    // Prompt + first token; the summary reports decode from here
+                    // (llama.cpp's prompt eval / eval split), so short runs and
+                    // cold first-token work no longer dilute the decode rate.
+                    let ttft = start.elapsed().as_secs_f64();
                     if debug {
                         eprintln!(
                             "  [TTFT: {:.1}ms] first={}",
-                            start.elapsed().as_secs_f64() * 1000.0,
+                            ttft * 1000.0,
                             first
                         );
                     }
@@ -2962,11 +2966,18 @@ async fn main() -> Result<()> {
                     let elapsed = start.elapsed().as_secs_f64();
                     let generated = tokens.len() - token_ids.len();
                     if generated > 0 {
+                        // Decode rate over tokens 2..N (the first one is part of
+                        // the prompt time), plus the prompt split out.
+                        let dec_s = (elapsed - ttft).max(1e-9);
+                        let dec_rate = if generated > 1 { (generated - 1) as f64 / dec_s } else { 0.0 };
                         eprintln!(
-                            "\n  [{} tokens in {:.1}s, {:.1} tok/s]",
+                            "\n  [{} tokens in {:.1}s, {:.1} tok/s | prompt {} tokens + first token in {:.2}s | decode {:.1} tok/s]",
                             generated,
                             elapsed,
-                            generated as f64 / elapsed
+                            generated as f64 / elapsed,
+                            token_ids.len(),
+                            ttft,
+                            dec_rate
                         );
                     }
                     if let Some(r) = gpu_model.kv_policy_report() { eprintln!("{r}"); }
