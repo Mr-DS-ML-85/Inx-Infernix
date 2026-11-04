@@ -348,13 +348,15 @@ mod bench {
                 st ^= st << 13; st ^= st >> 17; st ^= st << 5;
                 if i % 18 < 2 { if i % 18 == 0 { 0x00 } else { 0x20 } } else { st as u8 }
             }).collect();
-            let a: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
-            for _ in 0..20 { std::hint::black_box(super::matmul_b32(q, &data, &a, 1, cols, rows)); }
-            let n = 400;
-            let t = std::time::Instant::now();
-            for _ in 0..n { std::hint::black_box(super::matmul_b32(q, &data, &a, 1, cols, rows)); }
-            let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
-            eprintln!("IQ4_NL {rows}x{cols}: {us:.1} us/call, {:.1} GB/s", (rows * rb) as f64 / us / 1e3);
+            for m in [1usize, 8] {
+                let a: Vec<f32> = (0..m * cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+                for _ in 0..20 { std::hint::black_box(super::matmul_b32(q, &data, &a, m, cols, rows)); }
+                let n = 400;
+                let t = std::time::Instant::now();
+                for _ in 0..n { std::hint::black_box(super::matmul_b32(q, &data, &a, m, cols, rows)); }
+                let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                eprintln!("IQ4_NL {rows}x{cols} m={m}: {us:.1} us/call, {:.1} GB/s", (rows * rb) as f64 / us / 1e3);
+            }
         }
     }
 }
