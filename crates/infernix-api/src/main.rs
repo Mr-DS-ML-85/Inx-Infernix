@@ -3951,6 +3951,10 @@ fn run_cpu(
         let n = st.generated.len();
         eprintln!("  [{n} tokens in {:.1}s, {:.1} tok/s | prompt {} tokens ({} cached) in {:.2}s]",
                   st.decode_secs, n as f64 / st.decode_secs.max(1e-9), st.prompt_tokens, st.cached_tokens, st.prefill_secs);
+        let (dr, ac, rd) = sess.spec_stats;
+        if rd > 0 {
+            eprintln!("  [spec] rounds={rd} drafted={dr} accepted={ac} accepted/round={:.2}", ac as f64 / rd as f64);
+        }
         msgs.push(msg("assistant", out));
         Ok(())
     };

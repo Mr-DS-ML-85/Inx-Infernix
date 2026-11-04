@@ -1046,6 +1046,39 @@ impl LlamaModel {
         self.lm_head.mm(normed.as_slice(), r1 - r0, hidden, self.spec.vocab_size).as_slice().to_vec()
     }
 
+    /// Final RMSNorm of `h` rows (what the LM head and an MTP drafter read).
+    pub fn norm_rows(&self, h: &[f32]) -> Vec<f32> {
+        ops::rms_norm(h, &self.norm, self.spec.rms_norm_eps).as_slice().to_vec()
+    }
+
+    /// LM head over `rows` already-normed rows: `[rows, vocab]` logits.
+    pub fn lm_head_rows(&self, x: &[f32], rows: usize) -> Vec<f32> {
+        self.lm_head.mm(x, rows, self.spec.hidden_size, self.spec.vocab_size).as_slice().to_vec()
+    }
+
+    /// Argmax of the LM head over one normed row, restricted to the first `n`
+    /// vocabulary rows when the head is block-quantized (rows are contiguous,
+    /// so the GEMV simply stops early); other layouts score the full head.
+    /// A drafter's guess, verified against the full head, so a shortlist
+    /// miss costs acceptance, never correctness.
+    pub fn head_argmax_prefix(&self, x: &[f32], n: usize) -> u32 {
+        let hidden = self.spec.hidden_size;
+        let logits = match &self.lm_head {
+            Mat::Q { fmt, rows, cols, data } if n < *rows && n > 0 => {
+                let xrow = (cols / QK_K) * Q8_K_BYTES;
+                let mut xq = vec![0u8; xrow];
+                cpu_moe::quantize_row_q8_k(&x[..hidden], &mut xq);
+                let mut out = vec![0f32; n];
+                cpu_moe::cpu_gemv(*fmt, data, &xq, *cols, n, &mut out);
+                out
+            }
+            _ => self.lm_head_rows(&x[..hidden], 1),
+        };
+        logits.iter().enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32).unwrap_or(0)
+    }
+
     pub fn head_logits(&self, h: &[f32], seq_len: usize) -> Vec<f32> {
         let hidden = self.spec.hidden_size;
         let h_normed = ops::rms_norm(h, &self.norm, self.spec.rms_norm_eps);
