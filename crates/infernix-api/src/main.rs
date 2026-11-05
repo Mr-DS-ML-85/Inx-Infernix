@@ -1931,9 +1931,10 @@ async fn main() -> Result<()> {
                 // to fast on-GPU argmax (no full logits download per token) —
                 // but NOT when a grammar is active (masking needs host logits).
                 let sparams = sampling.to_params();
-                let greedy_params =
-                    sparams.temperature <= 0.0 || sparams.top_k == 1;
                 let sampler = infernix_engine::Sampler::from_params(sparams);
+                // Argmax-equivalent only without penalties: greedy with
+                // --repeat-penalty etc. still reshapes the logits (llama.cpp).
+                let greedy_params = sampler.is_greedy();
                 let max_tokens = sampling.max_tokens();
 
                 let grammar_spec = cli_grammar_spec(&runtime, &sampling);
