@@ -16,7 +16,7 @@ use crate::cpu_moe::{self, CpuQuantFormat, QK_K, Q8_K_BYTES};
 /// the host MoE kernels. Distributed stages keep the quantized form, so a
 /// phone holds a Q4_K layer in ~1/7 of the f32 memory.
 #[derive(Clone)]
-enum Mat {
+pub(crate) enum Mat {
     F32(Vec<f32>),
     Q { fmt: CpuQuantFormat, rows: usize, cols: usize, data: WBytes },
     /// Q8_0 blocks (`cpu_q8`): every format and width the native kernels
@@ -271,7 +271,7 @@ pub static MM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl Mat {
     /// `a [m x k] @ Wᵀ` -> `[m x n]`.
-    fn mm(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
+    pub(crate) fn mm(&self, a: &[f32], m: usize, k: usize, n: usize) -> CpuStorage {
         let t0 = std::time::Instant::now();
         let r = self.mm_inner(a, m, k, n);
         MM_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -372,7 +372,7 @@ fn load_table(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
 
 /// Load `name` quantized when asked and the format/shape allow it (2D,
 /// columns a multiple of 256, a block format the CPU kernels decode), else f32.
-fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
+pub(crate) fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat> {
     if quant {
         if let Some(info) = gguf.tensors.get(name) {
             if info.shape.len() == 2 {
@@ -941,6 +941,9 @@ impl LlamaModel {
         let hidden = self.spec.hidden_size;
         let mut h = vec![0.0f32; token_ids.len() * hidden];
         for (i, &tok) in token_ids.iter().enumerate() {
+            // Image placeholder ids (above the vocabulary) stay zero; the
+            // caller writes the image embeddings there.
+            if tok as usize >= self.spec.vocab_size { continue; }
             if let Some(r) = self.embed_tokens.row(tok as usize, hidden) {
                 h[i * hidden..(i + 1) * hidden].copy_from_slice(&r);
             }
@@ -1165,6 +1168,26 @@ impl LlamaModel {
     /// Whether `run_layers_multi` serves this model (any stack without KV
     /// eviction: OpusEdge keeps one retained-row map per model).
     pub fn supports_multi(&self) -> bool { self.oe.is_none() }
+
+    /// Whether this model takes image embeddings (`--mmproj`): the Qwen3.5
+    /// stack with interleaved M-RoPE.
+    pub fn supports_images(&self) -> bool { self.q35.is_some() }
+
+    /// M-RoPE positions for image rows of the next `run_layers` call (row
+    /// index within that call, [t, h, w]), and the shift text positions take
+    /// after the image.
+    pub fn set_image_positions(&mut self, rows: Vec<(usize, [i64; 3])>, text_shift: i64) {
+        if let Some(q) = self.q35.as_mut() { q.mrope = rows; q.rope_off += text_shift; }
+    }
+
+    /// Set the accumulated image shift of text positions outright (a cached
+    /// prefix was kept or cut).
+    pub fn set_rope_off(&mut self, off: i64) {
+        if let Some(q) = self.q35.as_mut() { q.rope_off = off; }
+    }
+
+    /// Text RoPE position of KV index `i` (KV index + the image shifts so far).
+    pub fn rope_pos(&self, i: usize) -> i64 { i as i64 + self.q35.as_ref().map_or(0, |q| q.rope_off) }
 
     /// OpusEdge CAL: classify the request text into an integrity tier.
     pub fn oe_set_prompt(&mut self, prompt: &str) {
@@ -1660,6 +1683,18 @@ mod q35 {
         }
     }
 
+    /// Which (t, h, w) stream rotary pair `i` turns with under interleaved
+    /// M-RoPE: pairs cycle t, h, w while each section lasts (ggml IMROPE).
+    fn imrope_section(s: &[usize; 4], i: usize) -> usize {
+        if s.iter().all(|&x| x == 0) { return 0; }
+        let sector = i % s.iter().sum::<usize>().max(1);
+        match sector % 3 {
+            1 if sector < 3 * s[1] => 1,
+            2 if sector < 3 * s[2] => 2,
+            _ => 0,
+        }
+    }
+
     pub struct Q35 {
         pub layers: Vec<Layer>,
         hidden: usize, ffn: usize,
@@ -1673,6 +1708,15 @@ mod q35 {
         verify: bool,
         /// Columns of the batch run in verify mode (0 = none pending).
         verify_cols: usize,
+        /// Interleaved M-RoPE (Qwen3-VL / 3.5): `rope.dimension_sections`
+        /// (t, h, w, e) in rotary pairs.
+        sections: [usize; 4],
+        /// Image rows of the next `run`: (row index, [t, h, w] positions).
+        /// Set by the caller, consumed by `run`.
+        pub mrope: Vec<(usize, [i64; 3])>,
+        /// Added to every text row's RoPE position: an image of r x c tokens
+        /// advances the positions by max(r, c), not r * c.
+        pub rope_off: i64,
     }
 
     impl Q35 {
@@ -1741,8 +1785,10 @@ mod q35 {
                     mixer,
                 });
             }
+            let sec = g.get_array_i32(&format!("{a}.rope.dimension_sections")).unwrap_or_default();
+            let sections = std::array::from_fn(|i| sec.get(i).copied().unwrap_or(0).max(0) as usize);
             Ok(Q35 { layers, hidden, ffn, n_head, n_kv, head_dim, n_rot, theta, rope_mul, q_scale, d_conv, s_k, h_k, h_v,
-                      verify: false, verify_cols: 0 })
+                      verify: false, verify_cols: 0, sections, mrope: Vec::new(), rope_off: 0 })
         }
 
         /// Run the held layers over `n` rows at positions `pos0..`. Position 0
@@ -1752,6 +1798,7 @@ mod q35 {
         pub fn run(&mut self, mut h: Vec<f32>, pos0: usize, n: usize,
                    kv: &mut [super::KvLayerCache], mut oe: Option<&mut crate::cpu_oe::CpuOe>,
                    eps: f32) -> Vec<f32> {
+            if pos0 == 0 && self.mrope.is_empty() { self.rope_off = 0; }
             let d = self.hidden;
             let mut x = vec![0f32; n * d];
             let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok() || infernix_core::env_on("INX_PROF");
@@ -1781,10 +1828,15 @@ mod q35 {
                         // Partial NEOX RoPE on the first n_rot dims of every head
                         // (text positions: every mRoPE section uses the same pos).
                         let half = self.n_rot / 2;
+                        let mut img = self.mrope.iter().peekable();
                         for t in 0..n {
-                            let pos = (pos0 + t) as f32;
+                            let text = (pos0 + t) as i64 + self.rope_off;
+                            // Image rows carry (t, h, w); text rows the same
+                            // position in every section.
+                            let tw = match img.peek() { Some(&&(r, p)) if r == t => { img.next(); p } _ => [text; 3] };
                             for i in 0..half {
                                 let fr = self.theta.powf(-2.0 * i as f32 / self.n_rot as f32) * self.rope_mul[i];
+                                let pos = tw[imrope_section(&self.sections, i)] as f32;
                                 let (sn, cs) = (pos * fr).sin_cos();
                                 for (buf, heads) in [(&mut q, nh), (&mut k, nkv)] {
                                     for hh in 0..heads {
@@ -1967,6 +2019,7 @@ mod q35 {
                           ns as f64 / 1e6, by as f64 / ns.max(1) as f64, t_attn * 1e3, t_rec * 1e3, t_conv * 1e3);
             }
             if self.verify { self.verify = false; self.verify_cols = n; }
+            self.mrope.clear();
             h
         }
 

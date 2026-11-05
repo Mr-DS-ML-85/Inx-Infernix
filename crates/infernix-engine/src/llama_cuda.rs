@@ -3412,6 +3412,14 @@ pub struct LlamaGpuModel {
     /// declines) to keep `mtp_plain_ms` a current measurement, not the slow
     /// first step after the prompt.
     pub spec_rounds_since_plain: u32,
+    /// Image of the prompt being prefilled (`--mmproj`): first row, rows,
+    /// cols, embeddings, and the text RoPE offset before it.
+    img: Option<(usize, crate::vision::ImageEmbeds, i64)>,
+    /// Shift of text RoPE positions after the images in the sequence
+    /// (an r x c image advances positions by max(r, c), not r * c).
+    pub rope_off: i64,
+    /// Images in the resident sequence: (end row, shift).
+    img_shifts: Vec<(usize, i64)>,
     /// `--spec-type ngram-*` drafter state for this sequence.
     pub ngram_drafter: crate::ngram_spec::Drafter,
     /// Time the last plain step spent filling the drafter's KV slot — an MTP
@@ -7879,7 +7887,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: None, rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8760,7 +8768,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: None, rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8922,7 +8930,7 @@ impl LlamaGpuModel {
         }
 
         // ── pos (4-stream IM-RoPE position; text-only → all four equal) ──
-        let pos4_host = [pos as i32; 4];
+        let pos4_host = [(pos as i64 + self.rope_off) as i32; 4];
         {
             let sc = data.scratch.as_mut().ok_or_else(|| InfernixError::BackendError(
                 "qwen35moe: scratch missing".into()))?;
@@ -9351,7 +9359,7 @@ impl LlamaGpuModel {
                 self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut dst).map_err(|e| be("embed dtod", e.to_string()))?;
             }
             let pos: Vec<i32> = (0..m).map(|i| (pos0 + i) as i32).collect();
-            let pos4: Vec<i32> = pos.iter().flat_map(|&p| [p; 4]).collect();
+            let pos4: Vec<i32> = pos.iter().flat_map(|&p| [(p as i64 + self.rope_off) as i32; 4]).collect();
             let b = sc.batch.as_mut().unwrap();
             self.ctx.stream.memcpy_htod(&pos, &mut b.pos.slice_mut(0..m)).map_err(|e| be("pos h2d", e.to_string()))?;
             let vg = self.vg.as_mut().unwrap();
@@ -9875,8 +9883,55 @@ impl LlamaGpuModel {
     /// extends its prompt, so that is exactly the case that matters; an edited
     /// history falls back to a full prefill, which is correct and no slower than
     /// today.
+    /// The next prompt holds an image at rows `start ..` (ids from
+    /// `cpu_session::image_token_ids`): its embeddings replace those rows and
+    /// they take Qwen-VL (t, h, w) M-RoPE positions.
+    pub fn set_image(&mut self, start: usize, e: crate::vision::ImageEmbeds) -> Result<()> {
+        if self.qwen35moe.is_none() || !self.arch_variant.use_rope_multi {
+            return Err(InfernixError::InvalidRequest(
+                "this model's GPU forward takes no image input (Qwen3.5 / 3.6 / 3.8 family only)".into()));
+        }
+        if self.cpu_front.is_some() {
+            return Err(InfernixError::InvalidRequest("image input with host layers (--pof) is not supported; use -ngl 0 or full GPU".into()));
+        }
+        if e.data.len() != e.rows * e.cols * self.spec.hidden_size {
+            return Err(InfernixError::InvalidRequest(format!(
+                "image embeddings are {} wide, the model's hidden size is {} (mmproj for another model?)",
+                e.data.len() / (e.rows * e.cols).max(1), self.spec.hidden_size)));
+        }
+        if infernix_core::env_on("INX_DBG") { eprintln!("[img] set at row {start}: {}x{}", e.rows, e.cols); }
+        self.img = Some((start, e, 0));
+        Ok(())
+    }
+
+    /// RoPE position (all sections, text) or the image's (t, h, w) for row `p`.
+    fn rope_of(&self, p: usize) -> [i32; 4] {
+        if let Some((st, e, off)) = &self.img {
+            let n = e.rows * e.cols;
+            if p >= *st && p < st + n {
+                let t0 = *st as i64 + off;
+                let i = p - st;
+                return [t0 as i32, (t0 + (i / e.cols) as i64) as i32, (t0 + (i % e.cols) as i64) as i32, t0 as i32];
+            }
+            if p >= st + n {
+                let r = p as i64 + off + e.rows.max(e.cols) as i64 - n as i64;
+                return [r as i32; 4];
+            }
+            return [(p as i64 + off) as i32; 4];
+        }
+        [(p as i64 + self.rope_off) as i32; 4]
+    }
+
     pub fn prefill_prompt_cached(&mut self, tokens: &[u32]) -> Result<usize> {
         if tokens.is_empty() { return Ok(0); }
+        // An image whose rows are already resident (same image, a later turn)
+        // is an ordinary cached prefix.
+        if let Some((st, e, _)) = &self.img {
+            let end = st + e.rows * e.cols;
+            let resident = self.cache_tokens.len() >= end && tokens.len() >= end && self.cache_tokens[..end] == tokens[..end]
+                && self.img_shifts.iter().any(|x| x.0 == end);
+            if resident { self.img = None; } else { return self.prefill_with_image(tokens); }
+        }
         if self.radix.is_some() && !self.prefix_cache_disabled { return self.radix_prefill(tokens); }
         let mut reuse = 0usize;
         let mut from_prompt_ckpt = false;
@@ -9928,6 +9983,8 @@ impl LlamaGpuModel {
             }
         }
 
+        self.img_shifts.retain(|(e, _)| *e <= reuse);
+        self.rope_off = self.img_shifts.iter().map(|s| s.1).sum();
         if reuse > 0 {
             if from_msg_ckpt { self.cache_state_msg(false)?; }
             else if from_prompt_ckpt { self.cache_state_restore_prompt()?; }
@@ -9960,6 +10017,31 @@ impl LlamaGpuModel {
         self.cache_state_save()?;
         self.cache_state_save_prompt()?;
         Ok(reuse)
+    }
+
+    /// `prefill_prompt_cached` for a prompt holding an image: recomputed from
+    /// the start (the image rows' ids are image-specific, so a later prompt
+    /// with the same image still reuses the result), then committed with the
+    /// image's text-position shift.
+    fn prefill_with_image(&mut self, tokens: &[u32]) -> Result<usize> {
+        let boundary = self.prompt_boundary.take();
+        self.rollback_to(0)?;
+        self.img_shifts.clear();
+        self.rope_off = 0;
+        let r = self.prefill_split(tokens, 0, boundary);
+        if let Some((st, e, _)) = self.img.take() {
+            let n = e.rows * e.cols;
+            let shift = e.rows.max(e.cols) as i64 - n as i64;
+            self.rope_off += shift;
+            self.img_shifts.push((st + n, shift));
+        }
+        r?;
+        self.cache_tokens.clear();
+        self.cache_tokens.extend_from_slice(tokens);
+        self.cache_prompt_len = tokens.len();
+        self.cache_state_save()?;
+        self.cache_state_save_prompt()?;
+        Ok(0)
     }
 
     /// Record the full sequence (prompt + generated) as resident.
@@ -10145,7 +10227,9 @@ impl LlamaGpuModel {
             Some(p) => p.iter().map(|&x| x as i32).collect(),
             None => (0..m).map(|i| (pos0 + i) as i32).collect(),
         };
-        let pos4_all: Vec<i32> = pos_all.iter().flat_map(|&p| [p; 4]).collect();
+        // RoPE positions: the KV index, shifted after images, or an image
+        // row's (t, h, w).
+        let pos4_all: Vec<i32> = pos_all.iter().flat_map(|&p| self.rope_of(p as usize)).collect();
         // Per-sub-chunk staging for `Qwen35Batch::pos`, which is `PREFILL_MAX_N`
         // wide and must be written whole.
         let mut pos_stage = vec![0i32; gemm_w.unwrap_or(PREFILL_MAX_N)];
@@ -10163,9 +10247,24 @@ impl LlamaGpuModel {
             if let Some(f) = self.cpu_front.as_deref() { f.prepare(tokens, pos0); }
             for (c, &tok) in tokens.iter().enumerate() {
                 let t = tok as usize;
+                let img_row = self.img.as_ref().and_then(|(st, e, _)| {
+                    let p = pos0 + c;
+                    (p >= *st && p < st + e.rows * e.cols).then(|| &e.data[(p - st) * n_embd..(p - st + 1) * n_embd])
+                });
+                if let Some(r) = img_row {
+                    sc.embed_host.copy_from_slice(r);
+                    self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.embed_buf)
+                        .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill image h2d: {e}")))?;
+                    // SAFETY: as for the token rows below.
+                    let mut dst = unsafe { (*sup).hidden.slice_mut(c * n_embd..(c + 1) * n_embd) };
+                    self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut dst)
+                        .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill image dtod: {e}")))?;
+                    continue;
+                }
                 if data.tok_row_bytes == 0 || (t + 1) * data.tok_row_bytes > data.tok_host.len() {
                     return Err(InfernixError::BackendError(format!(
-                        "qwen35 prefill embedding: token {t} out of range")));
+                        "qwen35 prefill embedding: token {t} out of range (column {c}, pos0 {pos0}, image {:?})",
+                        self.img.as_ref().map(|(st, e, _)| (*st, e.rows * e.cols)))));
                 }
                 let row = t * data.tok_row_bytes;
                 match self.cpu_front.as_deref() {

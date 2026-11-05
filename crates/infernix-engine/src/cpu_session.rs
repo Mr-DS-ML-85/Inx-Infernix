@@ -90,6 +90,20 @@ pub struct CpuSession {
     pub spec_stats: (u64, u64, u64),
     /// `--inx-prof`: decode seconds in (layers, output head, sampling).
     prof: [f64; 3],
+    /// Image of the next prompt (`--image`): its first row and embeddings.
+    image: Option<(usize, crate::vision::ImageEmbeds)>,
+    /// Images in the history: (end row, the text-position shift it added).
+    img_shifts: Vec<(usize, i64)>,
+}
+
+/// Placeholder token ids for the rows of an image: above any vocabulary and
+/// derived from the image, so a cached prefix is reused only for the same
+/// image.
+pub fn image_token_ids(e: &crate::vision::ImageEmbeds) -> Vec<u32> {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for x in e.data.iter().step_by(97) { h ^= x.to_bits() as u64; h = h.wrapping_mul(0x100000001b3); }
+    let base = 0x8000_0000u32 | ((h as u32) & 0x3FFF_0000);
+    (0..(e.rows * e.cols) as u32).map(|i| base | (i & 0xFFFF)).collect()
 }
 
 /// Vocabulary rows a host draft scores (`INX_MTP_DRAFT_VOCAB`, default 65536):
@@ -153,7 +167,8 @@ impl CpuSession {
         Ok(CpuSession { model, stash: Vec::new(), stash_budget, history: Vec::new(), ckpts: Vec::new(), boundary: None,
                         ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
                         mtp, lookup: crate::mtp::lookup_requested(), drafter: Default::default(), capture_rows: 0,
-                        captured: Vec::new(), spec_stats: (0, 0, 0), prof: [0.0; 3] })
+                        captured: Vec::new(), spec_stats: (0, 0, 0), prof: [0.0; 3],
+                        image: None, img_shifts: Vec::new() })
     }
 
     pub fn hidden_size(&self) -> usize { self.model.spec.hidden_size }
@@ -198,7 +213,23 @@ impl CpuSession {
     pub fn set_boundary(&mut self, b: Option<usize>) { self.boundary = b; }
 
     /// Drop the cached conversation (next prompt starts at position 0).
-    pub fn clear(&mut self) { self.history.clear(); self.ckpts.clear(); }
+    pub fn clear(&mut self) { self.history.clear(); self.ckpts.clear(); self.img_shifts.clear(); }
+
+    /// The next prompt holds an image at rows `start ..` (its ids from
+    /// `image_token_ids`); its embeddings replace those rows' token embeddings.
+    pub fn set_image(&mut self, start: usize, e: crate::vision::ImageEmbeds) -> Result<()> {
+        if !self.model.supports_images() {
+            return Err(infernix_core::InfernixError::InvalidRequest(
+                "this model's CPU forward takes no image input (Qwen3.5 / 3.6 / 3.8 family only)".into()));
+        }
+        if e.data.len() != e.rows * e.cols * self.model.spec.hidden_size {
+            return Err(infernix_core::InfernixError::InvalidRequest(format!(
+                "image embeddings are {} wide, the model's hidden size is {} (mmproj for another model?)",
+                e.data.len() / (e.rows * e.cols).max(1), self.model.spec.hidden_size)));
+        }
+        self.image = Some((start, e));
+        Ok(())
+    }
 
     /// Leading tokens of `ids` a sequence with this history and these
     /// checkpoints can serve without recomputing.
@@ -278,6 +309,11 @@ impl CpuSession {
         let common = if no_prefix_cache() { 0 }
                      else { self.history.iter().zip(ids).take_while(|(a, b)| a == b).count() };
         let mut reuse = common.min(ids.len() - 1);
+        // An image is computed whole: a prefix ending inside it stops before it.
+        let img = self.image.take();
+        if let Some((st, e)) = img.as_ref() {
+            if reuse > *st && reuse < st + e.rows * e.cols { reuse = *st; }
+        }
         let recurrent = self.model.is_recurrent();
         if recurrent && reuse < self.history.len() {
             // The state cannot rewind: resume from the latest checkpoint inside
@@ -290,6 +326,10 @@ impl CpuSession {
         self.history.truncate(reuse);
         // Checkpoints past the cut belong to a history that no longer exists.
         self.ckpts.retain(|(n, _)| *n <= reuse);
+        self.img_shifts.retain(|(e, _)| *e <= reuse);
+        self.model.set_rope_off(self.img_shifts.iter().map(|s| s.1).sum());
+        // The image rows still to compute.
+        let img = img.filter(|(st, _)| *st >= reuse);
         let boundary = match self.boundary.take() {
             Some(b) if recurrent && b > reuse && b < ids.len() => Some(b),
             _ => None,
@@ -301,10 +341,28 @@ impl CpuSession {
             // Chunks stop at the boundary so the state there is captured.
             let mut end = (pos + prefill_chunk()).min(ids.len());
             if let Some(b) = boundary { if pos < b { end = end.min(b); } }
+            // An image is one chunk of its own (its rows carry their own
+            // positions and shift the text after them).
+            let mut img_rows = None;
+            if let Some((st, e)) = img.as_ref() {
+                let n_img = e.rows * e.cols;
+                if pos < *st { end = end.min(*st); }
+                else if pos == *st { end = st + n_img; img_rows = Some(e); }
+            }
             let chunk = &ids[pos..end];
-            let m = &mut self.model;
             let p0 = pos;
-            let h = crate::cpu_moe::in_pool(|| { let h = m.embed(chunk); m.run_layers(h, p0, chunk.len()) });
+            let mut h = self.model.embed(chunk);
+            if let Some(e) = img_rows {
+                h.copy_from_slice(&e.data);
+                let t0 = self.model.rope_pos(p0);
+                let rows = (0..e.rows * e.cols)
+                    .map(|i| (i, [t0, t0 + (i / e.cols) as i64, t0 + (i % e.cols) as i64])).collect();
+                let shift = e.rows.max(e.cols) as i64 - (e.rows * e.cols) as i64;
+                self.model.set_image_positions(rows, shift);
+                self.img_shifts.push((end, shift));
+            }
+            let m = &mut self.model;
+            let h = crate::cpu_moe::in_pool(|| m.run_layers(h, p0, chunk.len()));
             // Normed rows of the prompt's tail, for a drafter.
             if self.capture_rows > 0 {
                 let from = ids.len().saturating_sub(self.capture_rows).max(p0);

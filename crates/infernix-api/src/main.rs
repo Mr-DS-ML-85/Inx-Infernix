@@ -491,6 +491,10 @@ impl DistArgs {
 /// Interactive-mode knobs (llama.cpp `main` interactive flags).
 #[derive(Args, Clone, Debug, Default)]
 struct InteractiveArgs {
+    /// Image for the first prompt (needs --mmproj). [llama.cpp --image]
+    #[arg(long = "image")]
+    image: Option<String>,
+
     /// Interactive REPL. [llama.cpp -i/--interactive]
     #[arg(short = 'i', long = "interactive")]
     interactive: bool,
@@ -616,6 +620,7 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "dist-timeout-s" => dist_timeout_s = "INX_DIST_TIMEOUT_S" : u64 => "Seconds the head waits for a distributed worker's reply before treating it as lost (reconnect + replay). Default 180; 0 = wait forever. A phone that sleeps or leaves Wi-Fi otherwise stalls generation indefinitely.";
     "dist-mem-gb" => dist_mem_gb = "INX_DIST_MEM_GB" : f64 => "Memory (GB) this node offers to a distributed ring (default: MemAvailable on Linux/Android, total RAM on macOS/Windows).";
     "override-tensor" => override_tensor = "INX_OVERRIDE_TENSOR" : String => "llama.cpp -ot: `<regex>=<buffer>[,...]`, e.g. `\\.ffn_.*_exps\\.=CPU` keeps every routed-expert slab in host RAM (Unsloth's recommended MoE setup), `blk\\.[0-9]\\.ffn_.*_exps=CPU` only layers 0-9; `=CUDA0` keeps matches in VRAM. inx places routed experts per tensor; other tensors follow -ngl.";
+    "mmproj" => mmproj = "INX_MMPROJ" : String => "Multimodal projector GGUF (llama.cpp --mmproj): the vision tower for image input. Supported: qwen3vl_merger (Qwen3.5 / 3.6 / 3.8, Ornith, Unsloth mmproj-F16/BF16). Images run on the CPU; the text model on CPU or GPU.";
     "mtp-model" => mtp_model = "INX_MTP_MODEL" : String => "Separate GGUF holding the MTP / NextN layer (Unsloth's `MTP/mtp-<model>-Q4_0.gguf` for quants that ship without it); merged into the model at load. Found automatically in `MTP/` beside the model when --spec-type draft-mtp is on and the model lacks the layer.";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
     "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
@@ -2015,6 +2020,12 @@ async fn main() -> Result<()> {
                     || (interactive.prompt.is_none() && interactive.file.is_none());
                 let reverse_prompts: Vec<String> = interactive.reverse_prompt.clone();
                 let in_prefix = interactive.in_prefix.clone();
+                let image = match &interactive.image {
+                    Some(img) => Some(infernix_engine::vision::VisionTower::encode_file_with_env_mmproj(img)?),
+                    None => None,
+                };
+                let mut image_slot = image.is_some();
+                let image_pad = tokenizer.token_to_id("<|image_pad|>");
                 let in_suffix = interactive.in_suffix.clone();
                 let ignore_eos = runtime.ignore_eos;
 
@@ -2166,9 +2177,10 @@ async fn main() -> Result<()> {
                         .into_iter()
                         .collect();
                     messages.extend(history.iter().cloned());
+                    let vision_tag = if std::mem::take(&mut image_slot) { "<|vision_start|><|image_pad|><|vision_end|>" } else { "" };
                     messages.push(infernix_core::ChatMessage {
                         role: "user".into(),
-                        content: format!("{in_prefix}{input}{in_suffix}"),
+                        content: format!("{vision_tag}{in_prefix}{input}{in_suffix}"),
                         name: None,
                         tool_calls: None,
                         tool_call_id: None,
@@ -2197,9 +2209,14 @@ async fn main() -> Result<()> {
                         // No template at all: completion/base-model path.
                         _ => input.to_string(),
                     };
-                    let token_ids = tokenizer.encode(&prompt, false)?;
+                    let mut token_ids = tokenizer.encode(&prompt, false)?;
                     if token_ids.is_empty() {
                         continue;
+                    }
+                    if let (Some(e), Some(pad)) = (image.as_ref(), image_pad) {
+                        if let Some(at) = infernix_engine::vision::expand_image_pad(&mut token_ids, pad, e) {
+                            gpu_model.set_image(at, e.clone())?;
+                        }
                     }
                     gpu_model.opusedge_set_prompt(&input);
 
@@ -3987,6 +4004,11 @@ fn run_cpu(
         None => None,
     };
     let mut sess = infernix_engine::cpu_session::CpuSession::load(gguf)?;
+    let image = match &interactive.image {
+        Some(img) => Some(infernix_engine::vision::VisionTower::encode_file_with_env_mmproj(img)?),
+        None => None,
+    };
+    let mut image_slot = image.is_some();
     eprintln!("[cpu] {:.2} GB of weights, {} kernels, loaded in {:.1}s",
               sess.model.weight_bytes() as f64 / 1e9, infernix_engine::cpu_moe::cpu_kernels_label(), t0.elapsed().as_secs_f64());
     let sampler = infernix_engine::Sampler::from_params(sampling.to_params());
@@ -4007,6 +4029,9 @@ fn run_cpu(
                     msgs: &mut Vec<infernix_core::ChatMessage>, user: String| -> anyhow::Result<()> {
         // --in-prefix / --in-suffix wrap each user turn (llama-cli).
         let user = format!("{}{user}{}", interactive.in_prefix, interactive.in_suffix);
+        // Qwen-VL image slot ahead of the first prompt's text, as its template
+        // renders an image item; later turns carry it in the history.
+        let user = if std::mem::take(&mut image_slot) { format!("<|vision_start|><|image_pad|><|vision_end|>{user}") } else { user };
         msgs.push(msg("user", user.clone()));
         // --template: raw = verbatim, or a named built-in format (as on the GPU path).
         use infernix_model::chat_template as ct;
@@ -4019,8 +4044,17 @@ fn run_cpu(
             _ if chat_tmpl.is_some() => ct::render_chat(chat_tmpl, gguf.architecture(), msgs, &[], true),
             _ => user,
         };
-        let ids = tokenizer.encode(&text, true)?;
+        let mut ids = tokenizer.encode(&text, true)?;
         sess.model.oe_set_prompt(&text);
+        // The image's single pad token becomes one row per image token (every
+        // turn: the history re-renders it; a cached prefix keeps the rows).
+        if let Some(e) = image.as_ref() {
+            let pad = tokenizer.token_to_id("<|image_pad|>")
+                .ok_or_else(|| anyhow::anyhow!("--image: the tokenizer has no <|image_pad|> token"))?;
+            if let Some(at) = infernix_engine::vision::expand_image_pad(&mut ids, pad, e) {
+                sess.set_image(at, e.clone())?;
+            }
+        }
         // Conversation part without the generation tail: where a recurrent
         // model snapshots its state for the next turn.
         if chat_tmpl.is_some() && legacy.is_none() {
