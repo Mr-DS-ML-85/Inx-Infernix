@@ -76,6 +76,9 @@ pub struct TensorInfo {
     pub offset: u64,
     pub n_elements: usize,
     pub n_bytes: usize,
+    /// Which file holds the data: 0 = the opened file, else `extra[file-1]`
+    /// (a split shard or a sidecar such as a separate MTP GGUF).
+    pub file: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,17 @@ pub struct GgufReader {
     // work because `Arc<Mmap>: Deref<Target=Mmap>` and `Mmap: Deref<Target=[u8]>`.
     mmap: Arc<Mmap>,
     data_offset: usize,
+    /// Further files whose tensors belong to this model: the other shards of
+    /// a split GGUF (`-00002-of-00003.gguf` ...) and merged sidecars.
+    extra: Vec<Shard>,
+}
+
+/// One more file backing some of a model's tensors.
+#[derive(Debug)]
+struct Shard {
+    path: String,
+    mmap: Arc<Mmap>,
+    data_offset: usize,
 }
 
 /// `--load-mode mlock|mmap+mlock` / `--mlock` (`INX_MLOCK=1`): map the file
@@ -182,7 +196,7 @@ fn locked_map(path: &Path, file: &File) -> Result<Option<Arc<Mmap>>> {
 
 impl GgufReader {
     /// Open and parse a GGUF file.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    fn open_single(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|e| InfernixError::GgufParseError(
             format!("Cannot open {}: {}", path.display(), e)
@@ -284,12 +298,15 @@ impl GgufReader {
                 offset,
                 n_elements,
                 n_bytes,
+                file: 0,
             });
         }
 
-        // Current position, aligned to 32 bytes
+        // Tensor data starts at the next multiple of `general.alignment`
+        // (default 32).
         let pos = reader.position() as usize;
-        let data_offset = (pos + 31) & !31;
+        let align = metadata.get("general.alignment").and_then(|v| v.as_usize()).filter(|a| a.is_power_of_two()).unwrap_or(32);
+        let data_offset = (pos + align - 1) & !(align - 1);
 
         // Fix tensor names
         let mut named_tensors = HashMap::new();
@@ -307,7 +324,119 @@ impl GgufReader {
             tensors: named_tensors,
             mmap,
             data_offset,
+            extra: Vec::new(),
         })
+    }
+
+    /// Open a GGUF. A split model (`split.count` > 1, llama.cpp gguf-split)
+    /// is opened from any of its shards: all shards are mapped and their
+    /// tensors merged; metadata comes from the first shard.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut g = Self::open_split(path.as_ref())?;
+        g.attach_mtp_sidecar()?;
+        Ok(g)
+    }
+
+    /// Separate MTP head (Unsloth ships the NextN layer of its smaller quants
+    /// as `MTP/mtp-<model>-Q4_0.gguf`): `--mtp-model PATH` (`INX_MTP_MODEL`),
+    /// or, when MTP drafting is requested and this file declares NextN layers
+    /// without carrying their tensors, a `mtp-*.gguf` in `MTP/` beside it.
+    fn attach_mtp_sidecar(&mut self) -> Result<()> {
+        let arch = self.architecture().to_string();
+        let explicit = std::env::var("INX_MTP_MODEL").ok().filter(|s| !s.is_empty());
+        let wants = std::env::var("INFERNIX_SPEC_TYPE").map_or(false, |t| t.split(',').any(|x| x.trim() == "draft-mtp"))
+            || std::env::var("INX_MTP_SHARED").map_or(false, |v| !matches!(v.as_str(), "" | "0" | "false"));
+        let nextn = self.get_usize(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+        let has = self.tensors.keys().any(|k| k.contains(".nextn."));
+        let path = match explicit {
+            Some(p) => Some(std::path::PathBuf::from(p)),
+            None if wants && nextn > 0 && !has => {
+                let dir = Path::new(&self.path).parent().unwrap_or(Path::new(".")).to_path_buf();
+                [dir.join("MTP"), dir.clone()].into_iter().filter_map(|d| std::fs::read_dir(d).ok())
+                    .flat_map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()))
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("mtp-") && n.ends_with(".gguf")))
+                    .min()
+            }
+            None => None,
+        };
+        if let Some(p) = path {
+            let n = self.merge_sidecar(&p)?;
+            tracing::info!("MTP sidecar {}: {n} tensors merged", p.display());
+            eprintln!("[mtp] NextN layer from {} ({n} tensors)", p.display());
+        }
+        Ok(())
+    }
+
+    /// `open` without sidecars: one file, or every shard of a split model.
+    fn open_split(path: &Path) -> Result<Self> {
+        let first = Self::open_single(path)?;
+        let count = first.get_usize("split.count").unwrap_or(1);
+        if count <= 1 { return Ok(first); }
+        // `<prefix>-00001-of-00003.gguf`
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let Some(dash) = name.rfind("-of-").and_then(|i| name[..i].rfind('-')) else {
+            return Err(InfernixError::GgufParseError(format!(
+                "{name}: split.count={count} but the name is not <model>-NNNNN-of-NNNNN.gguf")));
+        };
+        let prefix = &name[..dash];
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let shard_path = |i: usize| dir.join(format!("{prefix}-{:05}-of-{:05}.gguf", i, count));
+        let mut main = if first.get_usize("split.no").unwrap_or(0) == 0 { first } else { Self::open_single(shard_path(1))? };
+        for i in 2..=count {
+            let p = shard_path(i);
+            if !p.exists() {
+                return Err(InfernixError::GgufParseError(format!(
+                    "split GGUF: shard {i} of {count} missing ({})", p.display())));
+            }
+            main.add_file(Self::open_single(&p)?, true);
+        }
+        let want = main.get_usize("split.tensors.count").unwrap_or(main.tensors.len());
+        if main.tensors.len() != want {
+            return Err(InfernixError::GgufParseError(format!(
+                "split GGUF: {} tensors across {count} shards, header says {want}", main.tensors.len())));
+        }
+        tracing::info!("GGUF split into {count} files: {} tensors", main.tensors.len());
+        Ok(main)
+    }
+
+    /// Merge another GGUF's tensors into this model (e.g. Unsloth's separate
+    /// `MTP/mtp-<model>.gguf`, which holds only the NextN layer). Tensors
+    /// already present are kept; returns how many were added.
+    pub fn merge_sidecar(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        let other = Self::open_split(path.as_ref())?;
+        if other.architecture() != self.architecture() {
+            return Err(InfernixError::GgufParseError(format!(
+                "{}: architecture {} does not match the model's {}",
+                path.as_ref().display(), other.architecture(), self.architecture())));
+        }
+        Ok(self.add_file(other, false))
+    }
+
+    /// Take `other`'s tensors (and, for a sidecar, metadata keys this file
+    /// lacks) with their data in `other`'s file(s). Returns tensors added.
+    fn add_file(&mut self, other: GgufReader, shard: bool) -> usize {
+        let base = self.extra.len() + 1;
+        let GgufReader { path, mmap, data_offset, tensors, extra, metadata, .. } = other;
+        self.extra.push(Shard { path, mmap, data_offset });
+        self.extra.extend(extra);
+        if !shard {
+            for (k, v) in metadata { self.metadata.entry(k).or_insert(v); }
+        }
+        let mut added = 0;
+        for (name, mut info) in tensors {
+            if self.tensors.contains_key(&name) { continue; }
+            info.file += base;
+            self.tensors.insert(name, info);
+            added += 1;
+        }
+        self.n_tensors = self.tensors.len() as u64;
+        added
+    }
+
+    /// (mapping, data offset, path) of file `f`.
+    fn file(&self, f: usize) -> (&Arc<Mmap>, usize, &str) {
+        if f == 0 { (&self.mmap, self.data_offset, &self.path) }
+        else { let s = &self.extra[f - 1]; (&s.mmap, s.data_offset, &s.path) }
     }
 
     /// Get a metadata string value.
@@ -355,14 +484,15 @@ impl GgufReader {
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let info = self.tensors.get(name)
             .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
-        let start = self.data_offset + info.offset as usize;
+        let (map, off, _) = self.file(info.file);
+        let start = off + info.offset as usize;
         let end = start + info.n_bytes;
-        if end > self.mmap.len() {
+        if end > map.len() {
             return Err(InfernixError::GgufParseError(
                 format!("Tensor {name} extends beyond file")
             ));
         }
-        Ok(&self.mmap[start..end])
+        Ok(&map[start..end])
     }
 
     /// Byte range in the mmap for a tensor: `Ok((start, end))`.
@@ -370,21 +500,27 @@ impl GgufReader {
     /// slice the shared mmap themselves (used by the GPU loader's zero-copy
     /// `HostBytes::Mapped` variant).
     pub fn tensor_range(&self, name: &str) -> Result<(usize, usize)> {
+        self.tensor_map(name).map(|(_, s, e)| (s, e))
+    }
+
+    /// The mapping holding a tensor (shared handle, keeps it alive after the
+    /// reader is dropped) and its byte range in that mapping.
+    pub fn tensor_map(&self, name: &str) -> Result<(Arc<Mmap>, usize, usize)> {
         let info = self.tensors.get(name)
             .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
-        let start = self.data_offset + info.offset as usize;
+        let (map, off, _) = self.file(info.file);
+        let start = off + info.offset as usize;
         let end = start + info.n_bytes;
-        if end > self.mmap.len() {
+        if end > map.len() {
             return Err(InfernixError::GgufParseError(
                 format!("Tensor {name} extends beyond file")
             ));
         }
-        Ok((start, end))
+        Ok((Arc::clone(map), start, end))
     }
 
-    /// Shared handle to the underlying mmap. Cheap `Arc::clone`. The GPU loader
-    /// holds this alongside the (start, end) tuple to keep the mapping alive
-    /// after `GgufReader` is dropped.
+    /// Shared handle to the first file's mmap. Cheap `Arc::clone`. Use
+    /// `tensor_map` for a tensor: in a split model it may live in another file.
     pub fn mmap_arc(&self) -> Arc<Mmap> {
         Arc::clone(&self.mmap)
     }
@@ -394,6 +530,7 @@ impl GgufReader {
     pub fn tensor_bytes_owned_release(&self, name: &str) -> Result<Vec<u8>> {
         let bytes = self.tensor_bytes(name)?;
         let owned = bytes.to_vec();
+        let (map, _, fpath) = self.file(self.tensors[name].file);
         // The copy leaves the file's pages in the page cache next to the owned
         // Vec. MemAvailable counts them as free, but under pressure the kernel
         // swapped the fresh anonymous copies out instead (Ornith --no-mmap:
@@ -401,8 +538,8 @@ impl GgufReader {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let off = bytes.as_ptr() as usize - self.mmap.as_ptr() as usize;
-            if let Ok(f) = std::fs::File::open(&self.path) {
+            let off = bytes.as_ptr() as usize - map.as_ptr() as usize;
+            if let Ok(f) = std::fs::File::open(fpath) {
                 // SAFETY: advisory call on a valid fd over a range of this file.
                 unsafe {
                     libc::posix_fadvise(f.as_raw_fd(), off as libc::off_t, bytes.len() as libc::off_t,
@@ -418,17 +555,18 @@ impl GgufReader {
     /// source bytes are not left resident next to the converted copy.
     pub fn release_tensor_pages(&self, name: &str) {
         #[cfg(unix)]
-        if let Ok((start, end)) = self.tensor_range(name) {
+        if let Ok((map, start, end)) = self.tensor_map(name) {
+            let fpath = self.file(self.tensors[name].file).2;
             let page = 4096usize;
             let s = start / page * page;
             let len = end - s;
             // SAFETY: advisory calls on a range inside this read-only private
             // mapping / its file; touched pages are re-read from the file.
             unsafe {
-                libc::madvise(self.mmap.as_ptr().add(s) as *mut libc::c_void, len, libc::MADV_DONTNEED);
+                libc::madvise(map.as_ptr().add(s) as *mut libc::c_void, len, libc::MADV_DONTNEED);
             }
             use std::os::unix::io::AsRawFd;
-            if let Ok(f) = std::fs::File::open(&self.path) {
+            if let Ok(f) = std::fs::File::open(fpath) {
                 unsafe { libc::posix_fadvise(f.as_raw_fd(), s as libc::off_t, len as libc::off_t, libc::POSIX_FADV_DONTNEED); }
             }
         }

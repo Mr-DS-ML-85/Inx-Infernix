@@ -55,8 +55,8 @@ impl WBytes {
     fn tensor(gguf: &GgufReader, name: &str) -> Result<Self> {
         let mmap_on = std::env::var("INFERNIX_MMAP").map(|v| v != "0").unwrap_or(true);
         if mmap_on {
-            let (start, end) = gguf.tensor_range(name)?;
-            Ok(WBytes::Mapped { map: gguf.mmap_arc(), start, end })
+            let (map, start, end) = gguf.tensor_map(name)?;
+            Ok(WBytes::Mapped { map, start, end })
         } else {
             Ok(WBytes::owned(gguf.tensor_bytes_owned_release(name)?))
         }

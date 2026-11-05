@@ -7055,13 +7055,15 @@ impl LlamaGpuModel {
                 let cpu_fused = std::env::var("INFERNIX_CPU_MOE_F").is_ok();
                 let first_n: usize = std::env::var("INFERNIX_N_CPU_MOE")
                     .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let on_cpu = (cpu_all || cpu_fused) || (first_n > 0 && i < first_n);
+                let on_cpu = crate::tensor_override::host_for(&format!("{}.ffn_up_exps.weight", p))
+                    .unwrap_or((cpu_all || cpu_fused) || (first_n > 0 && i < first_n));
                 // A GGUF stores each role's experts as one 3D tensor, so the
                 // fused layout is the same bytes; it is the one the batched
                 // prefill (grouped host GEMMs / the expert ring) and the GPU
                 // expert cache read. The per-expert layout stays available for
                 // per-expert dispatch experiments (INFERNIX_CPU_MOE_PER_EXPERT).
                 let want_fused = cpu_fused || first_n > 0
+                    || crate::tensor_override::host_for(&format!("{}.ffn_up_exps.weight", p)).is_some()
                     || (cpu_all && std::env::var("INFERNIX_CPU_MOE_PER_EXPERT").is_err());
 
                 if on_cpu {
@@ -12184,7 +12186,7 @@ impl LlamaGpuModel {
         }
         let blocks = cols / bw;
         let expert_stride = (rows * blocks * block_bytes) as u64;
-        let (start, end) = gguf.tensor_range(name)?;
+        let (map, start, end) = gguf.tensor_map(name)?;
         let payload_len = end - start;
         if expert_stride * n_expert as u64 != payload_len as u64 {
             return Err(InfernixError::ModelLoadError(format!(
@@ -12200,7 +12202,7 @@ impl LlamaGpuModel {
         // because Vec heap isn't 2 MB-aligned; a hugepage win needs an aligned
         // mmap-backed allocator, tracked separately.)
         let data = if cpu_moe_mmap_enabled() {
-            HostBytes::mapped(gguf.mmap_arc(), start, payload_len)
+            HostBytes::mapped(map, start, payload_len)
         } else {
             preflight_owned_alloc(payload_len, name)?;
             // `tensor_bytes_owned_release` copies to an owned Vec then MADV_DONTNEEDs

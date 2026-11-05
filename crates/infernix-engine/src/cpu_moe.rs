@@ -1208,6 +1208,7 @@ impl CpuQuantFormat {
 
 /// `<W row, x>` for a generic block format against Q8_K activations.
 fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    if infernix_tensor::ggml_quant::has_i8_codes(q) { return vec_dot_codes_q8_k(q, n, w, x); }
     let span = CpuQuantFormat::Gq(q).bytes_per_qk();
     let mut y = [0f32; 32];
     let mut sum = 0f32;
@@ -1224,6 +1225,65 @@ fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: 
         sum += acc * d;
     }
     sum
+}
+
+/// Codebook formats (IQ1..IQ4) against Q8_K activations: integer codes per
+/// 32 weights (`decode32_i8`) dotted with the int8 activations, two scales
+/// per 32, instead of widening every weight to f32.
+fn vec_dot_codes_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    let mut c = [0i8; 32];
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = cpu_isa() >= CpuIsa::Avx2;
+    let mut sum = 0f32;
+    for b in 0..n / QK_K {
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+        let mut acc = 0f32;
+        for g in 0..QK_K / 32 {
+            let k0 = b * QK_K + g * 32;
+            let qs = &xb[4 + g * 32..4 + g * 32 + 32];
+            #[cfg(target_arch = "x86_64")]
+            let (s0, s1) = if avx2 { crate::cpu_kq::iq_dot32_avx2(q, w, k0, qs) }
+                           else { infernix_tensor::ggml_quant::decode32_i8(q, w, k0, &mut c); i8_dot16x2(&c, qs) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (s0, s1) = { infernix_tensor::ggml_quant::decode32_i8(q, w, k0, &mut c); i8_dot16x2(&c, qs) };
+            let sc = infernix_tensor::ggml_quant::iq_scales(q, w, k0);
+            acc += sc[0] * s0 as f32 + sc[1] * s1 as f32;
+        }
+        sum += acc * d;
+    }
+    sum
+}
+
+/// (<c[0..16], a[0..16]>, <c[16..32], a[16..32]>) in i32.
+#[inline]
+fn i8_dot16x2(c: &[i8; 32], a: &[u8]) -> (i32, i32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cpu_isa() >= CpuIsa::Avx2 {
+            // SAFETY: AVX2 checked; both operands are 32 bytes.
+            return unsafe { i8_dot16x2_avx2(c, a) };
+        }
+    }
+    let (mut s0, mut s1) = (0i32, 0i32);
+    for j in 0..16 {
+        s0 += c[j] as i32 * a[j] as i8 as i32;
+        s1 += c[16 + j] as i32 * a[16 + j] as i8 as i32;
+    }
+    (s0, s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn i8_dot16x2_avx2(c: &[i8; 32], a: &[u8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let cv = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
+    let av = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
+    let p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(cv, cv), _mm256_sign_epi8(av, cv)), _mm256_set1_epi16(1));
+    let lo = _mm256_castsi256_si128(p);
+    let hi = _mm256_extracti128_si256(p, 1);
+    let h = |v: __m128i| { let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10)); _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01))) };
+    (h(lo), h(hi))
 }
 
 /// Dispatch on [`cpu_isa`]: AVX-512 VNNI / AVX-512BW / AVX2 / scalar.
