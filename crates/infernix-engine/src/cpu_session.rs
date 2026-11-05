@@ -169,6 +169,39 @@ impl CpuSession {
 
     pub fn hidden_size(&self) -> usize { self.model.spec.hidden_size }
 
+    /// Context size: `-c`, else the model's trained length.
+    pub fn n_ctx(&self) -> usize {
+        let c = std::env::var("INFERNIX_CTX_SIZE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let c = if c > 0 { c } else { self.model.context_length() };
+        if c == 0 { usize::MAX } else { c }
+    }
+
+    /// The context is full before appending one more token: shift it
+    /// (`--context-shift`, keeping `--keep` leading tokens and dropping half
+    /// of the rest, as llama.cpp) or report that generation must stop.
+    fn make_room(&mut self) -> bool {
+        if self.history.len() < self.n_ctx() { return true; }
+        match self.shift_now() {
+            Some((keep, discard)) => {
+                self.history.drain(keep..keep + discard);
+                self.ckpts.clear();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// With `--context-shift`, shift the sequence the model holds (length
+    /// `kv_len`): `(keep, discard)` on success.
+    pub fn shift_now(&mut self) -> Option<(usize, usize)> {
+        if !infernix_core::env_on("INX_CONTEXT_SHIFT") { return None; }
+        let keep = std::env::var("INX_N_KEEP").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let n = self.model.seq_len();
+        let keep = if keep < 0 { n / 2 } else { (keep as usize).min(n / 2) };
+        let discard = (n - keep) / 2;
+        self.model.context_shift(keep, discard).then_some((keep, discard))
+    }
+
     /// Where the next prompt's conversation ends and its generation tail
     /// (`<|im_start|>assistant ...`) begins, in tokens. A recurrent model
     /// snapshots its state there: the next turn re-renders that tail as part
@@ -334,7 +367,13 @@ impl CpuSession {
     pub fn generate_g(&mut self, ids: &[u32], sampler: &Sampler, max_new: usize, eos: &[u32],
                       mut grammar: Option<&mut dyn crate::grammar::GrammarBackend>,
                       mut on_token: impl FnMut(u32) -> bool) -> GenStats {
-        if grammar.is_none() && (self.mtp.is_some() || self.lookup) {
+        if ids.len() >= self.n_ctx() {
+            tracing::warn!("prompt of {} tokens does not fit the {}-token context (-c)", ids.len(), self.n_ctx());
+            return GenStats { prompt_tokens: ids.len(), finish_reason: "length", ..Default::default() };
+        }
+        // Speculation keeps its drafter's positions in step with the trunk,
+        // so a context that may shift runs the plain loop.
+        if grammar.is_none() && (self.mtp.is_some() || self.lookup) && !infernix_core::env_on("INX_CONTEXT_SHIFT") {
             return self.generate_spec(ids, sampler, max_new, eos, on_token);
         }
         let t0 = std::time::Instant::now();
@@ -353,6 +392,7 @@ impl CpuSession {
             seen.push(t);
             if !on_token(t) { finish = "stop"; break; }
             if i + 1 == max_new { break; }
+            if !self.make_room() { break; }
             logits = self.step(t);
         }
         GenStats { prompt_tokens: ids.len(), cached_tokens: cached, generated: out,
@@ -417,8 +457,11 @@ impl CpuSession {
         }
         let prof = std::env::var_os("INX_SPEC_PROF").is_some();
         let (mut t_draft, mut t_verify, mut t_plain) = (0f64, 0f64, 0f64);
+        let n_ctx = self.n_ctx();
         loop {
             if !emit!(t) { break; }
+            // Context full: stop (the plain loop handles --context-shift).
+            if pos + 1 > n_ctx { break; }
             let tp = std::time::Instant::now();
             // Drafts for positions pos+1 .. pos+k: the NextN drafter chained on
             // its own post-norm output (`--mtp-depth`), else prompt-lookup
@@ -447,6 +490,7 @@ impl CpuSession {
                     match lookup_draft(&tmp) { Some(d) => { drafts.push(d); tmp.push(d); } None => break }
                 }
             }
+            drafts.truncate(n_ctx - pos - 1);
             t_draft += tp.elapsed().as_secs_f64();
             let tp = std::time::Instant::now();
             if drafts.is_empty() {
@@ -531,6 +575,36 @@ mod tests {
     /// Checkpoints: a prompt that shares 1200 tokens with the previous one
     /// resumes from the latest checkpoint inside them and matches a fresh
     /// prefill. Ignored; `INX_TEST_MODEL=<hybrid gguf>`.
+    /// After a shift, every kept row must be what a fresh prefill of the
+    /// kept tokens stores at its new position. Exactly checkable at layer 0,
+    /// whose K/V depend only on the token and its position (deeper rows
+    /// carry attention to the dropped tokens by design, as in llama.cpp).
+    #[test]
+    #[ignore]
+    fn context_shift_rerotates_keys_exactly() {
+        let path = std::env::var("INX_TEST_MODEL").expect("INX_TEST_MODEL");
+        std::env::set_var("INX_CACHE_TYPE_K", "f32");
+        std::env::set_var("INX_CACHE_TYPE_V", "f32");
+        let g = infernix_model::GgufReader::open(std::path::Path::new(&path)).unwrap();
+        let ids: Vec<u32> = (0..48).map(|i| 1000 + (i * 7919) % 30000).collect();
+        let (keep, discard) = (8usize, 16usize);
+        let mut a = super::CpuSession::load(&g).unwrap();
+        a.prefill(&ids);
+        assert!(a.model.context_shift(keep, discard));
+        let mut kept = ids[..keep].to_vec();
+        kept.extend_from_slice(&ids[keep + discard..]);
+        let mut f = super::CpuSession::load(&g).unwrap();
+        f.prefill(&kept);
+        for j in 0..kept.len() {
+            for v in [false, true] {
+                let (x, y) = (a.model.debug_kv_row(0, j, v), f.model.debug_kv_row(0, j, v));
+                let d = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+                let m = y.iter().map(|q| q.abs()).fold(0f32, f32::max);
+                assert!(d <= 1e-5 * m.max(1.0), "row {j} {}: diff {d}", if v { "V" } else { "K" });
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn checkpoints_resume_exactly() {

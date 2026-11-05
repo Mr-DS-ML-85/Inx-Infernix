@@ -209,10 +209,16 @@ struct ModelLoadArgs {
     #[arg(long = "cache-ram", visible_aliases = ["cram"], allow_hyphen_values = true)]
     cache_ram: Option<i64>,
 
-    /// Context shift on overflow: inx never shifts (it stops at -c), which
-    /// is llama.cpp's default too. [llama.cpp --context-shift]
+    /// Context shift on overflow: when generation reaches -c, drop half of
+    /// the tokens after --keep and re-rotate the kept keys, then continue
+    /// (CPU backend, attention-only models; recurrent state cannot shift).
+    /// Without it generation stops at -c. [llama.cpp --context-shift]
     #[arg(long = "context-shift")]
     context_shift: bool,
+    /// Tokens at the start of the context a --context-shift keeps (-1 =
+    /// half). [llama.cpp -k/--keep]
+    #[arg(long = "keep", default_value_t = 0, allow_hyphen_values = true)]
+    keep: i64,
     /// [llama.cpp --no-context-shift] (the default, accepted).
     #[arg(long = "no-context-shift")]
     no_context_shift: bool,
@@ -798,8 +804,9 @@ impl ModelLoadArgs {
             if n < -1 { refuse(format!("--cache-ram {n}: use MiB, -1 (no limit) or 0 (off)")); }
             std::env::set_var("INX_CACHE_RAM_MB", n.to_string());
         }
-        if self.context_shift {
-            refuse("--context-shift is not implemented; inx stops at the context limit (llama.cpp's default)".into());
+        if self.context_shift && !self.no_context_shift {
+            std::env::set_var("INX_CONTEXT_SHIFT", "1");
+            std::env::set_var("INX_N_KEEP", self.keep.to_string());
         }
         match self.flash_attn.to_ascii_lowercase().as_str() {
             "on" | "auto" | "1" | "true" => {}

@@ -507,11 +507,17 @@ impl SeqKv {
 /// Rotate one row of heads in place: NEOX (split halves) or NORM (adjacent
 /// pairs), with optional per-pair frequency factors.
 fn rope_row(x: &mut [f32], head_dim: usize, pos: usize, theta: f32, adjacent: bool, ff: Option<&[f32]>) {
+    rope_row_at(x, head_dim, pos as f32, theta, adjacent, ff)
+}
+
+/// `rope_row` at any (also negative) position: rotations compose, so a row
+/// already rotated to `p` rotated by `-d` is the row at `p - d`.
+fn rope_row_at(x: &mut [f32], head_dim: usize, pos: f32, theta: f32, adjacent: bool, ff: Option<&[f32]>) {
     let half = head_dim / 2;
     for i in 0..half {
         let mut freq = 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32);
         if let Some(f) = ff { if i < f.len() && f[i] > 0.0 { freq /= f[i]; } }
-        let (s, c) = (pos as f32 * freq).sin_cos();
+        let (s, c) = (pos * freq).sin_cos();
         for h in x.chunks_mut(head_dim) {
             let (a, b) = if adjacent { (2 * i, 2 * i + 1) } else { (i, i + half) };
             let (u, v) = (h[a], h[b]);
@@ -1083,6 +1089,47 @@ impl LlamaModel {
 
     /// Exchange the model's KV cache with `s` (the model then forwards that
     /// sequence; swap again to put it back).
+    #[cfg(test)]
+    pub(crate) fn debug_kv_row(&self, layer: usize, j: usize, v: bool) -> Vec<f32> {
+        let st = if v { &self.kv_cache[layer].v } else { &self.kv_cache[layer].k };
+        let mut r = vec![0f32; st.row_len()];
+        st.read(j, 0, &mut r);
+        r
+    }
+
+    /// Tokens the model's KV holds.
+    pub fn seq_len(&self) -> usize { self.kv_seq_len }
+
+    /// The context length the model was trained for.
+    pub fn context_length(&self) -> usize { self.spec.context_length }
+
+    /// Context shift (llama.cpp --context-shift): drop KV positions
+    /// `keep .. keep + discard` and move the later ones down, re-rotating
+    /// their keys by `-discard` positions. Not possible for recurrent state
+    /// or an OpusEdge cache; false then.
+    pub fn context_shift(&mut self, keep: usize, discard: usize) -> bool {
+        if self.q35.is_some() || self.oe.is_some() || discard == 0 || keep + discard > self.kv_seq_len {
+            return false;
+        }
+        let n = self.kv_seq_len;
+        let mask: Vec<bool> = (0..n).map(|i| i < keep || i >= keep + discard).collect();
+        let hd = self.spec.head_dim;
+        let (theta, adj) = (self.spec.rope_theta, self.rope_adjacent);
+        let ff = self.rope_freqs.clone();
+        for l in &mut self.kv_cache {
+            l.k.retain(&mask);
+            l.v.retain(&mask);
+            let mut row = vec![0f32; l.k.row_len()];
+            for j in keep..n - discard {
+                l.k.read(j, 0, &mut row);
+                rope_row_at(&mut row, hd, -(discard as f32), theta, adj, ff.as_deref());
+                l.k.write(j, &row);
+            }
+        }
+        self.kv_seq_len = n - discard;
+        true
+    }
+
     /// A copy of the sequence the model holds (KV and recurrent state).
     pub fn export_seq_kv(&self) -> SeqKv {
         SeqKv { kv: self.kv_cache.clone(), len: self.kv_seq_len, rec: self.state_snapshot() }

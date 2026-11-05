@@ -54,6 +54,10 @@ fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper
     let stops: Vec<String> = request.stop.clone().unwrap_or_default();
     let mut guard = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
     let sess = guard.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
+    if ids.len() >= sess.n_ctx() {
+        return Err(InfernixError::InvalidRequest(format!(
+            "the prompt is {} tokens, the context (-c) holds {}", ids.len(), sess.n_ctx())));
+    }
     let boundary = request.prompt_stable_len
         .filter(|&n| prompt.is_char_boundary(n))
         .and_then(|n| tokenizer.encode(&prompt[..n], true).ok())
