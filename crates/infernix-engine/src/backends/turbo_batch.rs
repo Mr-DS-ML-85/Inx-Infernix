@@ -93,16 +93,16 @@ fn worker(
         }
         while let Ok(j) = rx.try_recv() { pending.push_back(j); }
 
-        // Exclusive request at the head: wait for the batch to drain, then run
-        // it alone in slot 0 through the full single-sequence path.
-        if pending.front().map_or(false, |j| j.req.grammar.is_some()) {
+        // Exclusive request at the head (grammar or images): wait for the batch
+        // to drain, then run it alone in slot 0 through the full single-sequence path.
+        if pending.front().map_or(false, |j| j.req.grammar.is_some() || !j.req.images.is_empty()) {
             if active.is_empty() {
                 let job = pending.pop_front().unwrap();
                 run_exclusive(&model, &shared_tok, job);
             }
         } else {
             // Admit into free slots (lowest first, so columns stay compact).
-            while active.len() < slots && pending.front().map_or(false, |j| j.req.grammar.is_none()) {
+            while active.len() < slots && pending.front().map_or(false, |j| j.req.grammar.is_none() && j.req.images.is_empty()) {
                 let job = pending.pop_front().unwrap();
                 let slot = (0..slots).find(|s| active.iter().all(|a| a.slot != *s)).unwrap();
                 match admit(tok, slot, job) {

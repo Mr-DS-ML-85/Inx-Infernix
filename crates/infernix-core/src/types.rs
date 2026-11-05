@@ -425,6 +425,10 @@ pub struct RequestContext {
     /// point the next turn of an agent loop is guaranteed to reproduce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_stable_len: Option<usize>,
+    /// Images (encoded files, prompt order), one per `<|image_pad|>` slot in
+    /// the rendered prompt (`--mmproj`).
+    #[serde(skip)]
+    pub images: Vec<Vec<u8>>,
 }
 
 impl Default for RequestContext {
@@ -451,6 +455,7 @@ impl Default for RequestContext {
             lora_adapter: None,
             grammar: None,
             prompt_stable_len: None,
+            images: Vec::new(),
         }
     }
 }

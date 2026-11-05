@@ -45,3 +45,4 @@ tokio-stream = { workspace = true }
 reqwest = { workspace = true }
 dirs-next = { workspace = true }
 chrono = { workspace = true }
+base64 = "0.22"
