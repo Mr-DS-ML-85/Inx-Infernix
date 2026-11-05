@@ -4531,6 +4531,22 @@ fn print_runtime_acceptance_report(r: &RuntimeArgs) {
 }
 
 fn export_speculative_env(s: &SpeculativeArgs) {
+    // Draft-model speculation needs a second model, which inx cannot load;
+    // refuse rather than decode without the speculation that was asked for.
+    for t in &s.spec_type {
+        match t.trim() {
+            "draft-simple" | "draft-eagle3" => {
+                eprintln!("error: --spec-type {t} needs a draft model (llama.cpp -md), which inx does not load; \
+                           use draft-mtp (models with an MTP/NextN head) or an ngram-* type");
+                std::process::exit(2);
+            }
+            "" | "none" | "draft-mtp" | "ngram-simple" | "ngram-map-k" | "ngram-map-k4v" | "ngram-mod" | "ngram-cache" => {}
+            other => {
+                eprintln!("error: unknown --spec-type '{other}'");
+                std::process::exit(2);
+            }
+        }
+    }
     if !s.spec_type.is_empty() {
         std::env::set_var("INFERNIX_SPEC_TYPE", s.spec_type.join(","));
     }

@@ -250,7 +250,8 @@ def main():
         for flag, takes, opt_bool in help_flags(cmd):
             if flag in SKIP or (a.only and not re.search(a.only, flag)):
                 continue
-            if flag == "--n-predict":
+            # The harness already passes -n / -p for these.
+            if flag == "--n-predict" or (cmd == "bench" and flag in ("--n-gen", "--n-prompt")):
                 continue
             extra = [flag, VALUES.get(flag, "1")] if takes else ([f"{flag}=true"] if opt_bool else [flag])
             pre = next((p for r, p in PREREQ if r.search(flag)), [])
