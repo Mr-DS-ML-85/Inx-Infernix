@@ -3412,6 +3412,8 @@ pub struct LlamaGpuModel {
     /// declines) to keep `mtp_plain_ms` a current measurement, not the slow
     /// first step after the prompt.
     pub spec_rounds_since_plain: u32,
+    /// `--spec-type ngram-*` drafter state for this sequence.
+    pub ngram_drafter: crate::ngram_spec::Drafter,
     /// Time the last plain step spent filling the drafter's KV slot — an MTP
     /// cost, not the plain decode the gate compares rounds against.
     pub mtp_fill_ms: f64,
@@ -7875,7 +7877,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8756,7 +8758,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -25480,7 +25482,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         let lookup = crate::mtp::lookup_requested() && self.qwen35_verify_eligible();
         if self.mtp.is_none() && !lookup { return Ok(None); }
         let max_drafts = PREFILL_MAX_N - 1;
-        let look = if lookup { crate::ngram_spec::context_lookup(all_tokens, 3, max_drafts) } else { None };
+        let look = if lookup { self.ngram_drafter.propose_scored(all_tokens, max_drafts) } else { None };
         let strong = look.as_ref().is_some_and(|(ml, _)| *ml >= LOOKUP_STRONG);
         // The GPU drafter's KV must cover every position before `pos` (slot
         // index == position); a paused gate stops the per-token fill, so a

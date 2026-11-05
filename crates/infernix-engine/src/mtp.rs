@@ -45,9 +45,7 @@ pub fn mtp_requested() -> bool {
 /// prompt lookup): drafts copied from the request's own history, verified in
 /// the same N-column pass as MTP drafts and combined with them.
 pub fn lookup_requested() -> bool {
-    std::env::var("INFERNIX_SPEC_TYPE")
-        .map(|s| s.split(',').any(|t| matches!(t.trim(), "ngram-simple" | "lookup")))
-        .unwrap_or(false)
+    !crate::ngram_spec::requested().is_empty()
 }
 
 /// One MTP module's weights (all f32, row-major).

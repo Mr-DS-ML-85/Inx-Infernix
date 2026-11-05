@@ -79,8 +79,9 @@ pub struct CpuSession {
     boundary: Option<usize>,
     /// NextN drafter for MTP speculative decoding (`--spec-type draft-mtp`).
     mtp: Option<crate::mtp::MtpProposer>,
-    /// Prompt-lookup drafts (`--spec-type ngram-simple`).
+    /// N-gram drafts (`--spec-type ngram-*`).
     lookup: bool,
+    drafter: crate::ngram_spec::Drafter,
     /// Normed trunk rows of the last `capture_rows` prompt positions, filled
     /// by `prefill` (the drafter's warm-up and its first hidden).
     capture_rows: usize,
@@ -108,20 +109,6 @@ fn spec_draft_n_max() -> usize {
 
 /// Prompt positions the drafter is warmed over before the first draft.
 const MTP_WARM: usize = 256;
-
-/// Token following the most recent earlier occurrence of `seen`'s last
-/// `n` tokens (n = 3, then 2): llama.cpp's ngram-simple / prompt lookup.
-fn lookup_draft(seen: &[u32]) -> Option<u32> {
-    for n in [3usize, 2] {
-        if seen.len() <= n { continue; }
-        let key = &seen[seen.len() - n..];
-        // Latest i < len - n with seen[i..i+n] == key: seen[i+n] follows it.
-        if let Some(i) = (0..seen.len() - n).rev().find(|&i| &seen[i..i + n] == key) {
-            return Some(seen[i + n]);
-        }
-    }
-    None
-}
 
 /// What one `generate` call did.
 #[derive(Debug, Default, Clone)]
@@ -165,7 +152,7 @@ impl CpuSession {
         }
         Ok(CpuSession { model, stash: Vec::new(), stash_budget, history: Vec::new(), ckpts: Vec::new(), boundary: None,
                         ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
-                        mtp, lookup: crate::mtp::lookup_requested(), capture_rows: 0,
+                        mtp, lookup: crate::mtp::lookup_requested(), drafter: Default::default(), capture_rows: 0,
                         captured: Vec::new(), spec_stats: (0, 0, 0), prof: [0.0; 3] })
     }
 
@@ -503,10 +490,7 @@ impl CpuSession {
                 }
             }
             if drafts.is_empty() && self.lookup {
-                let mut tmp = seen.clone();
-                for _ in 0..spec_draft_n_max() {
-                    match lookup_draft(&tmp) { Some(d) => { drafts.push(d); tmp.push(d); } None => break }
-                }
+                drafts = self.drafter.propose(&seen, spec_draft_n_max());
             }
             drafts.truncate(n_ctx - pos - 1);
             t_draft += tp.elapsed().as_secs_f64();

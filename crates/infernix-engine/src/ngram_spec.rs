@@ -494,3 +494,158 @@ mod tests {
         assert_eq!(context_lookup(&[1, 2], 3, 4), None);
     }
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// --spec-type drafting (llama.cpp names), shared by the CPU and GPU decoders
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Which n-gram drafters `--spec-type` asked for, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NgramKind {
+    /// Latest earlier occurrence of the longest suffix (prompt lookup).
+    Simple,
+    /// Most frequent continuation of the last `k` tokens in the history;
+    /// `K4v` keeps at most four candidate continuations per key.
+    MapK,
+    MapK4v,
+    /// Fixed-size table indexed by a hash of the last `k` tokens modulo its
+    /// size; the last writer wins (collisions just give a bad draft that the
+    /// verify rejects).
+    Mod,
+    /// Continuation counts kept across requests in this process.
+    Cache,
+}
+
+/// The n-gram kinds in `INFERNIX_SPEC_TYPE`, cached.
+pub fn requested() -> &'static [NgramKind] {
+    static K: std::sync::OnceLock<Vec<NgramKind>> = std::sync::OnceLock::new();
+    K.get_or_init(|| std::env::var("INFERNIX_SPEC_TYPE").unwrap_or_default().split(',').filter_map(|t| match t.trim() {
+        "ngram-simple" | "lookup" => Some(NgramKind::Simple),
+        "ngram-map-k" => Some(NgramKind::MapK),
+        "ngram-map-k4v" => Some(NgramKind::MapK4v),
+        "ngram-mod" => Some(NgramKind::Mod),
+        "ngram-cache" => Some(NgramKind::Cache),
+        _ => None,
+    }).collect())
+}
+
+/// Key length of the map / mod / cache drafters (`INX_SPEC_NGRAM_K`, default 3).
+fn key_len() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("INX_SPEC_NGRAM_K").ok().and_then(|v| v.parse().ok()).filter(|&k| k >= 1).unwrap_or(3))
+}
+
+const MOD_SLOTS: usize = 1 << 20;
+
+/// Per-sequence drafter state: the indexes are built incrementally from
+/// the history as it grows (a shorter history = a new sequence, rebuilt).
+#[derive(Default)]
+pub struct Drafter {
+    seen: usize,
+    first: Option<TokenId>,
+    /// key hash -> (continuation, count), most frequent first.
+    map: std::collections::HashMap<u64, Vec<(TokenId, u32)>>,
+    modt: Vec<TokenId>,
+}
+
+/// Process-wide continuation counts for `ngram-cache`.
+fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<(TokenId, u32)>>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<(TokenId, u32)>>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn bump(v: &mut Vec<(TokenId, u32)>, t: TokenId, cap: usize) {
+    match v.iter_mut().position(|e| e.0 == t) {
+        Some(i) => v[i].1 += 1,
+        None if v.len() < cap => v.push((t, 1)),
+        None => { if let Some(last) = v.last_mut() { if last.1 <= 1 { *last = (t, 1); } else { last.1 -= 1; } } }
+    }
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+}
+
+impl Drafter {
+    /// Index the k-grams of `hist` not seen yet.
+    fn observe(&mut self, hist: &[TokenId]) {
+        let k = key_len();
+        if hist.len() < self.seen || hist.first().copied() != self.first {
+            *self = Drafter { first: hist.first().copied(), ..Default::default() };
+        }
+        let kinds = requested();
+        let (want_map, want_mod, want_cache) = (
+            kinds.iter().any(|k| matches!(k, NgramKind::MapK | NgramKind::MapK4v)),
+            kinds.contains(&NgramKind::Mod),
+            kinds.contains(&NgramKind::Cache),
+        );
+        let cap = if kinds.contains(&NgramKind::MapK4v) && !kinds.contains(&NgramKind::MapK) { 4 } else { 16 };
+        if want_mod && self.modt.is_empty() { self.modt = vec![u32::MAX; MOD_SLOTS]; }
+        let mut gc = if want_cache { cache().lock().ok() } else { None };
+        // A k-gram ending at i-1 continues with hist[i].
+        for i in self.seen.max(k)..hist.len() {
+            let h = fnv1a(&hist[i - k..i]);
+            if want_map { bump(self.map.entry(h).or_default(), hist[i], cap); }
+            if want_mod { self.modt[h as usize % MOD_SLOTS] = hist[i]; }
+            if let Some(g) = gc.as_mut() { bump(g.entry(h).or_default(), hist[i], 8); }
+        }
+        self.seen = hist.len();
+    }
+
+    /// `propose` with a confidence: the matched suffix length for
+    /// `ngram-simple` (min 3), the key length for the other drafters.
+    pub fn propose_scored(&mut self, hist: &[TokenId], max: usize) -> Option<(usize, Vec<TokenId>)> {
+        if requested().first() == Some(&NgramKind::Simple) {
+            if let Some(m) = context_lookup(hist, 3, max) { return Some(m); }
+        }
+        let d = self.propose(hist, max);
+        (!d.is_empty()).then(|| (key_len(), d))
+    }
+
+    /// Up to `max` draft tokens following `hist`, from the drafters
+    /// `--spec-type` names (the first that proposes anything wins).
+    pub fn propose(&mut self, hist: &[TokenId], max: usize) -> Vec<TokenId> {
+        if max == 0 || hist.is_empty() { return Vec::new(); }
+        self.observe(hist);
+        let k = key_len();
+        for kind in requested() {
+            let d = match kind {
+                NgramKind::Simple => context_lookup(hist, 2, max).map(|(_, c)| c).unwrap_or_default(),
+                _ => {
+                    // Chain: look up the key, append the pick, slide the key.
+                    let mut ctx: Vec<TokenId> = hist[hist.len().saturating_sub(k)..].to_vec();
+                    let mut out = Vec::new();
+                    let gc = if *kind == NgramKind::Cache { cache().lock().ok() } else { None };
+                    while out.len() < max && ctx.len() >= k {
+                        let h = fnv1a(&ctx[ctx.len() - k..]);
+                        let next = match kind {
+                            NgramKind::Mod => self.modt.get(h as usize % MOD_SLOTS).copied().filter(|&t| t != u32::MAX),
+                            NgramKind::Cache => gc.as_ref().and_then(|g| g.get(&h)).and_then(|v| v.first()).map(|e| e.0),
+                            _ => self.map.get(&h).and_then(|v| v.first()).map(|e| e.0),
+                        };
+                        let Some(t) = next else { break };
+                        out.push(t);
+                        ctx.push(t);
+                    }
+                    out
+                }
+            };
+            if !d.is_empty() { return d; }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod spec_type_tests {
+    use super::*;
+
+    #[test]
+    fn map_k_prefers_the_most_frequent_continuation() {
+        std::env::set_var("INFERNIX_SPEC_TYPE", "ngram-map-k");
+        let mut d = Drafter::default();
+        // "1 2 3" -> 9 twice, -> 7 once; then the history ends with "1 2 3".
+        let h = [1, 2, 3, 9, 5, 1, 2, 3, 7, 5, 1, 2, 3, 9, 4, 1, 2, 3];
+        d.observe(&h);
+        let key = fnv1a(&[1, 2, 3]);
+        assert_eq!(d.map.get(&key).and_then(|v| v.first()).map(|e| e.0), Some(9));
+        assert_eq!(d.propose(&h, 2), vec![9, 5]);
+    }
+}
