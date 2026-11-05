@@ -3412,9 +3412,9 @@ pub struct LlamaGpuModel {
     /// declines) to keep `mtp_plain_ms` a current measurement, not the slow
     /// first step after the prompt.
     pub spec_rounds_since_plain: u32,
-    /// Image of the prompt being prefilled (`--mmproj`): first row, rows,
-    /// cols, embeddings, and the text RoPE offset before it.
-    img: Option<(usize, crate::vision::ImageEmbeds, i64)>,
+    /// Images of the prompt being prefilled (`--mmproj`): first row and
+    /// embeddings each, ascending. Positions restart from 0 for such a prompt.
+    img: Vec<(usize, crate::vision::ImageEmbeds)>,
     /// Shift of text RoPE positions after the images in the sequence
     /// (an r x c image advances positions by max(r, c), not r * c).
     pub rope_off: i64,
@@ -7887,7 +7887,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: None, rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: Vec::new(), rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -8768,7 +8768,7 @@ impl LlamaGpuModel {
             mtp_gpu: None,
             mtp_ctx_from_capture: false,
             mtp_verify_enabled: std::env::var("INFERNIX_MTP_VERIFY").map(|v| !matches!(v.as_str(), "0" | "false")).unwrap_or(true),
-            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: None, rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
+            mtp_stats_accepted: 0, mtp_stats_drafted: 0, mtp_stats_rounds: 0, mtp_plain_ms: 0.0, spec_rounds_since_plain: 0, img: Vec::new(), rope_off: 0, img_shifts: Vec::new(), ngram_drafter: Default::default(), mtp_fill_ms: 0.0, mtp_plain_pos: None, spec_calib: 0, mtp_paused_steps: 0,
             mtp_warm_capture: Vec::new(), mtp_warm_pos0: 0, mtp_warm_prev_row: None,
             mtp_gate_window: Vec::new(), mtp_gate_paused: false,
             mtp_engaged: false, mtp_slot_h: None, mtp_hook_warned: false,
@@ -9899,38 +9899,39 @@ impl LlamaGpuModel {
                 "image embeddings are {} wide, the model's hidden size is {} (mmproj for another model?)",
                 e.data.len() / (e.rows * e.cols).max(1), self.spec.hidden_size)));
         }
-        if infernix_core::env_on("INX_DBG") { eprintln!("[img] set at row {start}: {}x{}", e.rows, e.cols); }
-        self.img = Some((start, e, 0));
+        self.img.push((start, e));
         Ok(())
     }
 
-    /// RoPE position (all sections, text) or the image's (t, h, w) for row `p`.
+    /// RoPE position (all sections, text) or an image row's (t, h, w) for
+    /// row `p`. Each image before `p` advances text by max(r, c), not r * c.
     fn rope_of(&self, p: usize) -> [i32; 4] {
-        if let Some((st, e, off)) = &self.img {
+        if self.img.is_empty() { return [(p as i64 + self.rope_off) as i32; 4]; }
+        let mut off = 0i64;
+        for (st, e) in &self.img {
             let n = e.rows * e.cols;
-            if p >= *st && p < st + n {
+            if p < *st { break; }
+            if p < st + n {
                 let t0 = *st as i64 + off;
                 let i = p - st;
                 return [t0 as i32, (t0 + (i / e.cols) as i64) as i32, (t0 + (i % e.cols) as i64) as i32, t0 as i32];
             }
-            if p >= st + n {
-                let r = p as i64 + off + e.rows.max(e.cols) as i64 - n as i64;
-                return [r as i32; 4];
-            }
-            return [(p as i64 + off) as i32; 4];
+            off += e.rows.max(e.cols) as i64 - n as i64;
         }
-        [(p as i64 + self.rope_off) as i32; 4]
+        [(p as i64 + off) as i32; 4]
     }
 
     pub fn prefill_prompt_cached(&mut self, tokens: &[u32]) -> Result<usize> {
         if tokens.is_empty() { return Ok(0); }
         // An image whose rows are already resident (same image, a later turn)
         // is an ordinary cached prefix.
-        if let Some((st, e, _)) = &self.img {
-            let end = st + e.rows * e.cols;
-            let resident = self.cache_tokens.len() >= end && tokens.len() >= end && self.cache_tokens[..end] == tokens[..end]
-                && self.img_shifts.iter().any(|x| x.0 == end);
-            if resident { self.img = None; } else { return self.prefill_with_image(tokens); }
+        if !self.img.is_empty() {
+            let resident = self.img.iter().all(|(st, e)| {
+                let end = st + e.rows * e.cols;
+                self.cache_tokens.len() >= end && tokens.len() >= end && self.cache_tokens[..end] == tokens[..end]
+                    && self.img_shifts.iter().any(|x| x.0 == end)
+            });
+            if resident { self.img.clear(); } else { return self.prefill_with_image(tokens); }
         }
         if self.radix.is_some() && !self.prefix_cache_disabled { return self.radix_prefill(tokens); }
         let mut reuse = 0usize;
@@ -10029,7 +10030,7 @@ impl LlamaGpuModel {
         self.img_shifts.clear();
         self.rope_off = 0;
         let r = self.prefill_split(tokens, 0, boundary);
-        if let Some((st, e, _)) = self.img.take() {
+        for (st, e) in std::mem::take(&mut self.img) {
             let n = e.rows * e.cols;
             let shift = e.rows.max(e.cols) as i64 - n as i64;
             self.rope_off += shift;
@@ -10247,7 +10248,7 @@ impl LlamaGpuModel {
             if let Some(f) = self.cpu_front.as_deref() { f.prepare(tokens, pos0); }
             for (c, &tok) in tokens.iter().enumerate() {
                 let t = tok as usize;
-                let img_row = self.img.as_ref().and_then(|(st, e, _)| {
+                let img_row = self.img.iter().find_map(|(st, e)| {
                     let p = pos0 + c;
                     (p >= *st && p < st + e.rows * e.cols).then(|| &e.data[(p - st) * n_embd..(p - st + 1) * n_embd])
                 });
@@ -10264,7 +10265,7 @@ impl LlamaGpuModel {
                 if data.tok_row_bytes == 0 || (t + 1) * data.tok_row_bytes > data.tok_host.len() {
                     return Err(InfernixError::BackendError(format!(
                         "qwen35 prefill embedding: token {t} out of range (column {c}, pos0 {pos0}, image {:?})",
-                        self.img.as_ref().map(|(st, e, _)| (*st, e.rows * e.cols)))));
+                        self.img.iter().map(|(st, e)| (*st, e.rows * e.cols)).collect::<Vec<_>>())));
                 }
                 let row = t * data.tok_row_bytes;
                 match self.cpu_front.as_deref() {

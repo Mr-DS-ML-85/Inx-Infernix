@@ -581,6 +581,14 @@ async fn chat_completions(
             o.entry("max_tokens").or_insert(v);
         }
     }
+    // Images (`image_url` parts, base64 data URIs): taken out of the request
+    // in order, each replaced by the Qwen-VL image slot the chat template
+    // renders and the engine expands (needs --mmproj).
+    let images = match take_images(&mut raw) {
+        Ok(v) => v,
+        Err(m) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
+            "message": m, "type": "invalid_request_error", "code": null, "param": "messages"}}))).into_response(),
+    };
     let mut req: ChatCompletionRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -716,6 +724,7 @@ async fn chat_completions(
         stream: req.stream,
         grammar,
         prompt_stable_len,
+        images,
         ..Default::default()
     };
 
@@ -990,6 +999,36 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 // ── Server ───────────────────────────────────────────────────────────────
+
+/// Pull every image part out of `raw.messages[*].content` (OpenAI
+/// `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`,
+/// also `image_url` as a bare string and `input_image`), decode it, and put
+/// the Qwen-VL image slot text in its place. Only data URIs: fetching URLs
+/// from the server would let a request reach the server's network.
+fn take_images(raw: &mut serde_json::Value) -> Result<Vec<Vec<u8>>, String> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    let Some(msgs) = raw.get_mut("messages").and_then(|m| m.as_array_mut()) else { return Ok(out) };
+    for m in msgs {
+        let Some(parts) = m.get_mut("content").and_then(|c| c.as_array_mut()) else { continue };
+        for p in parts.iter_mut() {
+            let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if !matches!(ty, "image_url" | "input_image" | "image") { continue; }
+            let url = p.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(|u| u.as_str())
+                .or_else(|| p.get("url").and_then(|u| u.as_str()))
+                .ok_or("image part without a url")?;
+            let data = url.strip_prefix("data:").and_then(|d| d.split_once(','))
+                .filter(|(meta, _)| meta.ends_with(";base64"))
+                .map(|(_, b)| b)
+                .ok_or("images must be base64 data URIs (data:image/...;base64,...); remote URLs are not fetched")?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim())
+                .map_err(|e| format!("image data URI: {e}"))?;
+            out.push(bytes);
+            *p = serde_json::json!({"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"});
+        }
+    }
+    Ok(out)
+}
 
 pub async fn run(engine: Arc<InfernixEngine>) -> Result<(), anyhow::Error> {
     let host = engine.config.server.host.clone();

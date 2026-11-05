@@ -395,6 +395,36 @@ mod tests {
     }
 }
 
+/// The `--mmproj` tower (`INX_MMPROJ`), loaded on first use and shared.
+pub fn tower() -> Result<&'static VisionTower> {
+    static T: std::sync::OnceLock<std::result::Result<VisionTower, String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mm = std::env::var("INX_MMPROJ").map_err(|_| "this server has no vision tower: start it with --mmproj <projector.gguf>".to_string())?;
+        VisionTower::load(&mm).map_err(|e| e.to_string())
+    }).as_ref().map_err(|e| InfernixError::InvalidRequest(e.clone()))
+}
+
+/// Encode `images` (encoded files, in prompt order) and expand each
+/// `<|image_pad|>` of `ids` into that image's rows. Returns (first row,
+/// embeddings) per image for the session's `set_image`.
+pub fn attach(ids: &mut Vec<u32>, pad: Option<u32>, images: &[Vec<u8>]) -> Result<Vec<(usize, ImageEmbeds)>> {
+    if images.is_empty() { return Ok(Vec::new()); }
+    let pad = pad.ok_or_else(|| InfernixError::InvalidRequest("this model's tokenizer has no <|image_pad|> token".into()))?;
+    let n_pads = ids.iter().filter(|&&t| t == pad).count();
+    if n_pads != images.len() {
+        return Err(InfernixError::InvalidRequest(format!(
+            "{} images but {n_pads} image slots in the rendered prompt", images.len())));
+    }
+    let v = tower()?;
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let e = v.encode_bytes(img)?;
+        let at = expand_image_pad(ids, pad, &e).expect("counted above");
+        out.push((at, e));
+    }
+    Ok(out)
+}
+
 /// Expand the image placeholder token `pad` in `ids` into one row per image
 /// token (ids from `cpu_session::image_token_ids`); the row it starts at.
 pub fn expand_image_pad(ids: &mut Vec<u32>, pad: u32, e: &ImageEmbeds) -> Option<usize> {

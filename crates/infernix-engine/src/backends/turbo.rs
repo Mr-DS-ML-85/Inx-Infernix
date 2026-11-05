@@ -233,12 +233,15 @@ mut on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
     let tokenizer = tokenizer.as_ref()
         .ok_or_else(|| InfernixError::BackendError("No tokenizer loaded".into()))?;
 
+    // Tokenize the prompt; images (`image_url`, --mmproj) are encoded before
+    // the model lock, since the vision tower runs on the CPU for seconds.
+    let mut prompt_ids = tokenizer.encode(&request.prompt, true)?;
+    let images = crate::vision::attach(&mut prompt_ids, tokenizer.token_to_id("<|image_pad|>"), &request.images)?;
+
     let mut model = model_m.lock().unwrap();
     let model = model.as_mut()
         .ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
-
-    // Tokenize prompt
-    let prompt_ids = tokenizer.encode(&request.prompt, true)?;
+    for (at, e) in images { model.set_image(at, e)?; }
     let prompt_tokens = prompt_ids.len();
     // Conversation/generation-tail boundary in TOKENS, trusted only when the
     // stable text tokenizes to an exact prefix of the full prompt.

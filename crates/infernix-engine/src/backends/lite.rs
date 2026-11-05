@@ -44,16 +44,19 @@ fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper
     } else {
         infernix_model::chat_template::render_generic(&request.messages)
     };
-    let ids = tokenizer.encode(&prompt, true)?;
+    let mut ids = tokenizer.encode(&prompt, true)?;
     if ids.is_empty() {
         return Err(InfernixError::BackendError("empty prompt".into()));
     }
+    // Images: encoded before the session lock (the vision tower is slow).
+    let images = crate::vision::attach(&mut ids, tokenizer.token_to_id("<|image_pad|>"), &request.images)?;
     let sampler = Sampler::from_params(crate::sampler::SamplingParams::from_request(request));
     let mut eos = tokenizer.eos_token_ids();
     if request.ignore_eos { eos.clear(); }
     let stops: Vec<String> = request.stop.clone().unwrap_or_default();
     let mut guard = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
     let sess = guard.as_mut().ok_or_else(|| InfernixError::BackendError("No model loaded".into()))?;
+    for (at, e) in images { sess.set_image(at, e)?; }
     if ids.len() >= sess.n_ctx() {
         return Err(InfernixError::InvalidRequest(format!(
             "the prompt is {} tokens, the context (-c) holds {}", ids.len(), sess.n_ctx())));
@@ -126,7 +129,8 @@ impl Backend for LiteBackend {
     fn is_loaded(&self) -> bool { self.loaded }
 
     async fn generate(&self, request: &RequestContext) -> Result<GenerationResult> {
-        if let Some(b) = self.batch.as_ref() {
+        // Image requests take the session path (images attach to its prefill).
+        if let Some(b) = self.batch.as_ref().filter(|_| request.images.is_empty()) {
             let start = std::time::Instant::now();
             let (tx, mut rx) = tokio::sync::mpsc::channel(256);
             b.submit(super::lite_batch::Job { req: request.clone(), tx })?;
@@ -179,7 +183,7 @@ impl Backend for LiteBackend {
     }
 
     async fn stream_tokens(&self, request: &RequestContext) -> Result<TokenStream> {
-        if let Some(b) = self.batch.as_ref() {
+        if let Some(b) = self.batch.as_ref().filter(|_| request.images.is_empty()) {
             let (tx, rx) = tokio::sync::mpsc::channel(256);
             b.submit(super::lite_batch::Job { req: request.clone(), tx })?;
             return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));

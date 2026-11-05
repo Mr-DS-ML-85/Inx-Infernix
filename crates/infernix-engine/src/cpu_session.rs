@@ -90,8 +90,9 @@ pub struct CpuSession {
     pub spec_stats: (u64, u64, u64),
     /// `--inx-prof`: decode seconds in (layers, output head, sampling).
     prof: [f64; 3],
-    /// Image of the next prompt (`--image`): its first row and embeddings.
-    image: Option<(usize, crate::vision::ImageEmbeds)>,
+    /// Images of the next prompt (`--image`, `image_url`): first row and
+    /// embeddings each, ascending.
+    images: Vec<(usize, crate::vision::ImageEmbeds)>,
     /// Images in the history: (end row, the text-position shift it added).
     img_shifts: Vec<(usize, i64)>,
 }
@@ -168,7 +169,7 @@ impl CpuSession {
                         ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
                         mtp, lookup: crate::mtp::lookup_requested(), drafter: Default::default(), capture_rows: 0,
                         captured: Vec::new(), spec_stats: (0, 0, 0), prof: [0.0; 3],
-                        image: None, img_shifts: Vec::new() })
+                        images: Vec::new(), img_shifts: Vec::new() })
     }
 
     pub fn hidden_size(&self) -> usize { self.model.spec.hidden_size }
@@ -217,6 +218,7 @@ impl CpuSession {
 
     /// The next prompt holds an image at rows `start ..` (its ids from
     /// `image_token_ids`); its embeddings replace those rows' token embeddings.
+    /// Call once per image, in prompt order.
     pub fn set_image(&mut self, start: usize, e: crate::vision::ImageEmbeds) -> Result<()> {
         if !self.model.supports_images() {
             return Err(infernix_core::InfernixError::InvalidRequest(
@@ -227,7 +229,7 @@ impl CpuSession {
                 "image embeddings are {} wide, the model's hidden size is {} (mmproj for another model?)",
                 e.data.len() / (e.rows * e.cols).max(1), self.model.spec.hidden_size)));
         }
-        self.image = Some((start, e));
+        self.images.push((start, e));
         Ok(())
     }
 
@@ -310,8 +312,8 @@ impl CpuSession {
                      else { self.history.iter().zip(ids).take_while(|(a, b)| a == b).count() };
         let mut reuse = common.min(ids.len() - 1);
         // An image is computed whole: a prefix ending inside it stops before it.
-        let img = self.image.take();
-        if let Some((st, e)) = img.as_ref() {
+        let imgs = std::mem::take(&mut self.images);
+        for (st, e) in &imgs {
             if reuse > *st && reuse < st + e.rows * e.cols { reuse = *st; }
         }
         let recurrent = self.model.is_recurrent();
@@ -328,8 +330,8 @@ impl CpuSession {
         self.ckpts.retain(|(n, _)| *n <= reuse);
         self.img_shifts.retain(|(e, _)| *e <= reuse);
         self.model.set_rope_off(self.img_shifts.iter().map(|s| s.1).sum());
-        // The image rows still to compute.
-        let img = img.filter(|(st, _)| *st >= reuse);
+        // The images still to compute.
+        let imgs: Vec<_> = imgs.into_iter().filter(|(st, _)| *st >= reuse).collect();
         let boundary = match self.boundary.take() {
             Some(b) if recurrent && b > reuse && b < ids.len() => Some(b),
             _ => None,
@@ -344,10 +346,10 @@ impl CpuSession {
             // An image is one chunk of its own (its rows carry their own
             // positions and shift the text after them).
             let mut img_rows = None;
-            if let Some((st, e)) = img.as_ref() {
+            for (st, e) in &imgs {
                 let n_img = e.rows * e.cols;
-                if pos < *st { end = end.min(*st); }
-                else if pos == *st { end = st + n_img; img_rows = Some(e); }
+                if pos < *st { end = end.min(*st); break; }
+                if pos == *st { end = st + n_img; img_rows = Some(e); break; }
             }
             let chunk = &ids[pos..end];
             let p0 = pos;
