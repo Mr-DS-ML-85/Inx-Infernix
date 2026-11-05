@@ -55,6 +55,7 @@ pub mod ngram_spec;
 pub mod json_pda;
 pub mod grammar;
 pub mod gbnf;
+pub mod tensor_override;
 pub mod json_schema;
 pub mod radix_cache;
 pub mod spec_decode;

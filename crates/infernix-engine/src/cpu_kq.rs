@@ -31,9 +31,21 @@ pub const MR: usize = 8;
 /// Whether `q` has a native K-quant kernel here.
 pub fn supported_k(q: QFmt) -> bool { matches!(q, QFmt::Q2_K | QFmt::Q3_K | QFmt::Q5_K) }
 
-/// Whether `q` has a native 32-weight-block kernel here.
+/// Whether `q` has a native 32-weight-block kernel here. The codebook
+/// formats (IQ1..IQ4, what Unsloth's dynamic quants mix per tensor) run as
+/// stored through their integer codes (`dot_iq_mr`) instead of widening to
+/// Q8_0, which would cost 3-4x their RAM and bandwidth.
 pub fn supported_32(q: QFmt) -> bool {
     matches!(q, QFmt::Q4_0 | QFmt::Q4_1 | QFmt::Q5_0 | QFmt::Q5_1) || (q == QFmt::IQ4_NL && iq4nl_native())
+        || (infernix_tensor::ggml_quant::has_i8_codes(q) && q != QFmt::IQ4_NL && !iq_widen())
+}
+
+/// `INX_IQ_WIDEN=1`: widen IQ1-IQ4 weights to Q8_0 at load instead. Uses
+/// 2-4x the RAM; per token 1.1-2.8x faster on a Zen 4 desktop
+/// (`iq_vs_q8_bench`, one 16384x4096 layer), where it fits.
+fn iq_widen() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| infernix_core::env_on("INX_IQ_WIDEN"))
 }
 
 /// IQ4_NL's 16 non-linear values (ggml `kvalues_iq4nl`).
@@ -315,6 +327,9 @@ unsafe fn isum32_avx2(u: &[u8; 32], a: &[u8]) -> (i32, i32) {
 
 /// `out[r] = <row, act row r>` for a 32-block format over `nb` blocks.
 pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    if q != QFmt::IQ4_NL && infernix_tensor::ggml_quant::has_i8_codes(q) {
+        return dot_iq_mr(q, nb, w, ys, out);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 && has_f16c() {
@@ -358,6 +373,192 @@ pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
         }
     }
     out[..m].copy_from_slice(&acc[..m]);
+}
+
+/// Codebook formats: each 32 weights decoded once to int8 codes and two
+/// scales (`decode32_i8`), then dotted with every activation row.
+pub fn dot_iq_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
+            // SAFETY: AVX2 checked; slices sized by the caller.
+            unsafe { dot_iq_mr_avx2(q, nb, w, ys, out) };
+            return;
+        }
+    }
+    use crate::cpu_q8::A_BLOCK;
+    let m = ys.len();
+    let mut acc = [0f32; MR];
+    let mut c = [0i8; 32];
+    for i in 0..nb {
+        let sc = infernix_tensor::ggml_quant::decode32_i8(q, w, 32 * i, &mut c);
+        for r in 0..m {
+            let ab = &ys[r][i * A_BLOCK..(i + 1) * A_BLOCK];
+            let da = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
+            let (mut s0, mut s1) = (0i32, 0i32);
+            for j in 0..16 {
+                s0 += c[j] as i32 * ab[4 + j] as i8 as i32;
+                s1 += c[16 + j] as i32 * ab[20 + j] as i8 as i32;
+            }
+            acc[r] += da * (sc[0] * s0 as f32 + sc[1] * s1 as f32);
+        }
+    }
+    out[..m].copy_from_slice(&acc[..m]);
+}
+
+/// Byte `j` of entry `m` is -1 where bit `j` of `m` is set, else +1: an
+/// 8-bit sign mask as `_mm256_sign_epi8` operands.
+#[cfg(target_arch = "x86_64")]
+fn sign_bytes() -> &'static [u64; 256] {
+    static T: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|m| (0..8).fold(0u64, |a, j| a | ((if (m >> j) & 1 != 0 { 0xFFu64 } else { 1 }) << (8 * j)))))
+}
+
+/// The 32 codes `decode32_i8` produces, built in one register: four grid
+/// rows gathered as u64 lanes and their signs applied with `sign_epi8`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn iq_codes_avx2(q: QFmt, row: &[u8], k0: usize) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    use infernix_tensor::ggml_grids::*;
+    let sb = sign_bytes();
+    let bw = q.block_weights();
+    let b = &row[(k0 / bw) * q.block_bytes()..];
+    let sub = (k0 % bw) / 32;
+    let rd16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let rd32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+    let g4 = |a: u64, c: u64, d: u64, e: u64| _mm256_setr_epi64x(a as i64, c as i64, d as i64, e as i64);
+    let signed = |g: __m256i, s: [usize; 4]| _mm256_sign_epi8(g, g4(sb[s[0]], sb[s[1]], sb[s[2]], sb[s[3]]));
+    let pair = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+    match q {
+        QFmt::IQ2_XXS => {
+            let o = 2 + 8 * sub;
+            let a = rd32(o + 4);
+            let ks = |l: usize| KSIGNS_IQ2XS[(a >> (7 * l)) & 127] as usize;
+            signed(g4(IQ2XXS_GRID[b[o] as usize], IQ2XXS_GRID[b[o + 1] as usize], IQ2XXS_GRID[b[o + 2] as usize], IQ2XXS_GRID[b[o + 3] as usize]),
+                   [ks(0), ks(1), ks(2), ks(3)])
+        }
+        QFmt::IQ2_XS => {
+            let w = |l: usize| rd16(2 + 2 * (4 * sub + l));
+            let (w0, w1, w2, w3) = (w(0), w(1), w(2), w(3));
+            signed(g4(IQ2XS_GRID[w0 & 511], IQ2XS_GRID[w1 & 511], IQ2XS_GRID[w2 & 511], IQ2XS_GRID[w3 & 511]),
+                   [KSIGNS_IQ2XS[w0 >> 9] as usize, KSIGNS_IQ2XS[w1 >> 9] as usize, KSIGNS_IQ2XS[w2 >> 9] as usize, KSIGNS_IQ2XS[w3 >> 9] as usize])
+        }
+        QFmt::IQ2_S => {
+            let (qs, sg, qh) = (&b[2 + 4 * sub..], &b[34 + 4 * sub..], b[66 + sub] as usize);
+            let gi = |l: usize| IQ2S_GRID[qs[l] as usize | ((qh << (8 - 2 * l)) & 0x300)];
+            signed(g4(gi(0), gi(1), gi(2), gi(3)), [sg[0] as usize, sg[1] as usize, sg[2] as usize, sg[3] as usize])
+        }
+        QFmt::IQ3_XXS => {
+            let qs = &b[2 + 8 * sub..];
+            let a = rd32(66 + 4 * sub);
+            let gi = |l: usize| pair(IQ3XXS_GRID[qs[2 * l] as usize], IQ3XXS_GRID[qs[2 * l + 1] as usize]);
+            let ks = |l: usize| KSIGNS_IQ2XS[(a >> (7 * l)) & 127] as usize;
+            signed(g4(gi(0), gi(1), gi(2), gi(3)), [ks(0), ks(1), ks(2), ks(3)])
+        }
+        QFmt::IQ3_S => {
+            let qs = &b[2 + 8 * sub..];
+            let qh = b[66 + sub] as usize;
+            let sg = &b[74 + 4 * sub..];
+            let gi = |l: usize| pair(IQ3S_GRID[qs[2 * l] as usize | ((qh << (8 - 2 * l)) & 256)],
+                                     IQ3S_GRID[qs[2 * l + 1] as usize | ((qh << (7 - 2 * l)) & 256)]);
+            signed(g4(gi(0), gi(1), gi(2), gi(3)), [sg[0] as usize, sg[1] as usize, sg[2] as usize, sg[3] as usize])
+        }
+        QFmt::IQ1_S | QFmt::IQ1_M => {
+            // 8 * grid + delta sign, per 8 codes.
+            let (g, ds): ([u64; 4], [bool; 4]) = if q == QFmt::IQ1_S {
+                let qh = rd16(34 + 2 * sub);
+                (std::array::from_fn(|l| IQ1S_GRID[b[2 + 4 * sub + l] as usize | (((qh >> (3 * l)) & 7) << 8)]), [qh & 0x8000 != 0; 4])
+            } else {
+                let qs = &b[4 * sub..];
+                let (h0, h1) = (b[32 + 2 * sub] as usize, b[33 + 2 * sub] as usize);
+                ([IQ1S_GRID[qs[0] as usize | ((h0 << 8) & 0x700)], IQ1S_GRID[qs[1] as usize | ((h0 << 4) & 0x700)],
+                  IQ1S_GRID[qs[2] as usize | ((h1 << 8) & 0x700)], IQ1S_GRID[qs[3] as usize | ((h1 << 4) & 0x700)]],
+                 [h0 & 0x08 != 0, h0 & 0x80 != 0, h1 & 0x08 != 0, h1 & 0x80 != 0])
+            };
+            let v = g4(g[0], g[1], g[2], g[3]);
+            let v2 = _mm256_add_epi8(v, v);
+            let v4 = _mm256_add_epi8(v2, v2);
+            let v8 = _mm256_add_epi8(v4, v4);
+            let d = |n: bool| if n { -1i64 } else { 0x0101_0101_0101_0101 };
+            _mm256_add_epi8(v8, _mm256_setr_epi64x(d(ds[0]), d(ds[1]), d(ds[2]), d(ds[3])))
+        }
+        QFmt::IQ4_XS | QFmt::IQ4_NL => {
+            let qs = if q == QFmt::IQ4_NL { &b[2..18] } else { &b[8 + 16 * sub..] };
+            let x = _mm_loadu_si128(qs.as_ptr() as *const __m128i);
+            let m = _mm_set1_epi8(0x0F);
+            let kv = _mm_loadu_si128(infernix_tensor::ggml_quant::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let lo = _mm_shuffle_epi8(kv, _mm_and_si128(x, m));
+            let hi = _mm_shuffle_epi8(kv, _mm_and_si128(_mm_srli_epi16(x, 4), m));
+            _mm256_set_m128i(hi, lo)
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot_iq_mr_avx2(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    // One instantiation per format: the decode's `match` folds away and the
+    // grid / scale code inlines into the loop.
+    macro_rules! go { ($($f:ident),*) => { match q {
+        $(QFmt::$f => dot_iq_mr_avx2_f::<{ QFmt::$f as u8 }>(nb, w, ys, out),)*
+        _ => unreachable!(),
+    } } }
+    go!(IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq_mr_avx2_f<const F: u8>(nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    use crate::cpu_q8::A_BLOCK;
+    let q = qfmt_of(F);
+    let m = ys.len();
+    let mut acc = [_mm256_setzero_ps(); MR];
+    let ones = _mm256_set1_epi16(1);
+    for i in 0..nb {
+        let cv = iq_codes_avx2(q, w, 32 * i);
+        let sc = infernix_tensor::ggml_quant::iq_scales(q, w, 32 * i);
+        let ca = _mm256_sign_epi8(cv, cv); // |codes|
+        // Lanes 0-3 sum weights 0-15, lanes 4-7 weights 16-31.
+        let scv = _mm256_setr_ps(sc[0], sc[0], sc[0], sc[0], sc[1], sc[1], sc[1], sc[1]);
+        for r in 0..m {
+            let ab = ys[r].as_ptr().add(i * A_BLOCK);
+            let da = (ab as *const f32).read_unaligned();
+            let a = _mm256_loadu_si256(ab.add(4) as *const __m256i);
+            // sign(a, codes) * |codes| = a * codes, without unsigned overflow.
+            let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ca, _mm256_sign_epi8(a, cv)), ones);
+            acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_mul_ps(scv, _mm256_set1_ps(da)), acc[r]);
+        }
+    }
+    for r in 0..m {
+        let v = acc[r];
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        out[r] = _mm_cvtss_f32(s);
+    }
+}
+
+/// `QFmt` from its discriminant (const-generic instantiation above).
+#[inline(always)]
+fn qfmt_of(f: u8) -> QFmt {
+    infernix_tensor::ggml_quant::ALL.into_iter().find(|&q| q as u8 == f).unwrap()
+}
+
+/// `<codes of weights k0..k0+32, a>` per 16 (two i32), AVX2 decode; for the
+/// expert path's Q8_K activations.
+#[cfg(target_arch = "x86_64")]
+pub fn iq_dot32_avx2(q: QFmt, row: &[u8], k0: usize, a: &[u8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    // SAFETY: callers check AVX2; `a` has 32 bytes.
+    unsafe {
+        let cv = iq_codes_avx2(q, row, k0);
+        let av = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
+        let p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(cv, cv), _mm256_sign_epi8(av, cv)), _mm256_set1_epi16(1));
+        let h = |v: __m128i| { let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10)); _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01))) };
+        (h(_mm256_castsi256_si128(p)), h(_mm256_extracti128_si256(p, 1)))
+    }
 }
 
 /// AVX2: codes unpacked in registers (nibble masks; the Q5 high bits expanded
@@ -470,7 +671,8 @@ mod tests {
     #[test]
     fn native_kernels_match_reference_decode() {
         let mut seed = 0x1357_9bdfu32;
-        for q in [QFmt::Q2_K, QFmt::Q3_K, QFmt::Q5_K, QFmt::Q4_0, QFmt::Q4_1, QFmt::Q5_0, QFmt::Q5_1, QFmt::IQ4_NL] {
+        for q in [QFmt::Q2_K, QFmt::Q3_K, QFmt::Q5_K, QFmt::Q4_0, QFmt::Q4_1, QFmt::Q5_0, QFmt::Q5_1, QFmt::IQ4_NL,
+                  QFmt::IQ1_S, QFmt::IQ1_M, QFmt::IQ2_XXS, QFmt::IQ2_XS, QFmt::IQ2_S, QFmt::IQ3_XXS, QFmt::IQ3_S, QFmt::IQ4_XS] {
             let cols = 512usize;
             let bb = q.block_bytes();
             let nblk = cols / q.block_weights();
@@ -483,6 +685,10 @@ mod tests {
                     QFmt::Q3_K => set(blk, 108, 0.01),
                     QFmt::Q5_K => { set(blk, 0, 0.01); set(blk, 2, 0.004); }
                     QFmt::Q4_1 | QFmt::Q5_1 => { set(blk, 0, 0.02); set(blk, 2, -0.1); }
+                    // IQ1_M spreads its f16 scale over the top nibbles of 4 words.
+                    QFmt::IQ1_M => { let bits = half::f16::from_f32(0.002).to_bits();
+                                     for i in 0..4 { blk[49 + 2 * i] = (blk[49 + 2 * i] & 0x0F) | ((((bits >> (4 * i)) & 0xF) as u8) << 4); } }
+                    QFmt::IQ1_S | QFmt::IQ2_XXS | QFmt::IQ2_XS | QFmt::IQ2_S | QFmt::IQ3_XXS | QFmt::IQ3_S | QFmt::IQ4_XS => set(blk, 0, 0.002),
                     _ => set(blk, 0, 0.02),
                 }
             }
@@ -518,10 +724,24 @@ mod tests {
                     (a, e)
                 };
                 let refs: Vec<&[u8]> = acts.iter().map(|v| v.as_slice()).collect();
-                if supported_k(q) { dot_k_mr(q, cols, &w, &refs, &mut out); } else { dot_32_mr(q, nblk, &w, &refs, &mut out); }
+                if supported_k(q) { dot_k_mr(q, cols, &w, &refs, &mut out); } else { dot_32_mr(q, cols / 32, &w, &refs, &mut out); }
                 for r in 0..m {
                     assert!((out[r] - exp[r]).abs() <= 1e-3 * exp[r].abs().max(1.0), "{q:?} m={m} r={r}: {} vs {}", out[r], exp[r]);
                 }
+            }
+            // The expert path (Q8_K activations, `dot_product`) for the codebook formats.
+            if infernix_tensor::ggml_quant::has_i8_codes(q) {
+                let x: Vec<f32> = rnd_bytes(cols, &mut seed).iter().map(|&b| (b as f32 - 128.0) / 128.0).collect();
+                let mut a = vec![0u8; cols / QK_K * Q8_K_BYTES];
+                crate::cpu_moe::quantize_row_q8_k(&x, &mut a);
+                let mut e = 0f32;
+                for b in 0..cols / QK_K {
+                    let blk = &a[b * Q8_K_BYTES..];
+                    let d = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+                    for j in 0..QK_K { e += wf[b * QK_K + j] * d * (blk[4 + j] as i8) as f32; }
+                }
+                let got = crate::cpu_moe::dot_product(crate::cpu_moe::CpuQuantFormat::Gq(q), cols, &w, &a);
+                assert!((got - e).abs() <= 1e-3 * e.abs().max(1.0), "{q:?} expert path: {got} vs {e}");
             }
         }
     }

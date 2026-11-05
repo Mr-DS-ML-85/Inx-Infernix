@@ -615,6 +615,8 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "dist-token" => dist_token = "INX_DIST_TOKEN" : String => "Shared secret for distributed nodes (--peers, --discover, --expert-peers, inx worker). Prefer the INX_DIST_TOKEN env var to keep it out of `ps`.";
     "dist-timeout-s" => dist_timeout_s = "INX_DIST_TIMEOUT_S" : u64 => "Seconds the head waits for a distributed worker's reply before treating it as lost (reconnect + replay). Default 180; 0 = wait forever. A phone that sleeps or leaves Wi-Fi otherwise stalls generation indefinitely.";
     "dist-mem-gb" => dist_mem_gb = "INX_DIST_MEM_GB" : f64 => "Memory (GB) this node offers to a distributed ring (default: MemAvailable on Linux/Android, total RAM on macOS/Windows).";
+    "override-tensor" => override_tensor = "INX_OVERRIDE_TENSOR" : String => "llama.cpp -ot: `<regex>=<buffer>[,...]`, e.g. `\\.ffn_.*_exps\\.=CPU` keeps every routed-expert slab in host RAM (Unsloth's recommended MoE setup), `blk\\.[0-9]\\.ffn_.*_exps=CPU` only layers 0-9; `=CUDA0` keeps matches in VRAM. inx places routed experts per tensor; other tensors follow -ngl.";
+    "mtp-model" => mtp_model = "INX_MTP_MODEL" : String => "Separate GGUF holding the MTP / NextN layer (Unsloth's `MTP/mtp-<model>-Q4_0.gguf` for quants that ship without it); merged into the model at load. Found automatically in `MTP/` beside the model when --spec-type draft-mtp is on and the model lacks the layer.";
     "mtp-expert-mb" => mtp_expert_mb = "INX_MTP_EXPERT_MB" : usize => "VRAM budget (MB) for the MTP drafter's own expert pool, kept separate so drafting never evicts the trunk's hot experts.";
     "prefill-cpu-share" => prefill_cpu_share = "INFERNIX_PREFILL_CPU_SHARE" : String => "Routed-MoE prompt chunks up to 1024 tokens: the host computes, from RAM and alongside the GPU, the non-resident experts few tokens route to (no PCIe copy). auto (default) balances both sides per layer; 0 = off; or a fixed fraction of the (token, expert) pairs.";
     "parallel" => parallel = "INFERNIX_PARALLEL" : usize => "serve: concurrent requests (llama-server -np), 2..8, or up to 64 on models whose batch step runs on the tensor-core GEMM (qwen35 family). Each gets its own paged KV slot and all active ones advance together through one batched decode step per token. Needs f16 paged KV (--paged-kv) and the generic layer stack; otherwise serve stays one request at a time.";
@@ -1436,6 +1438,7 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
         ("-ctxcp", "--ctx-checkpoints"),
         ("-cms", "--checkpoint-min-step"),
         ("-cram", "--cache-ram"),
+        ("-ot", "--override-tensor"),
         ("-fa", "--flash-attn"),
         ("-lm", "--load-mode"),
     ];
@@ -1477,7 +1480,37 @@ fn rewrite_llamacpp_argv(args: Vec<String>) -> Vec<String> {
             }
             a
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .pipe_join_repeated("--override-tensor")
+}
+
+/// llama.cpp lets `-ot` repeat; inx takes one comma-separated list, so join
+/// repeated `--override-tensor V` / `--override-tensor=V` into the first.
+trait JoinRepeated { fn pipe_join_repeated(self, flag: &str) -> Vec<String>; }
+impl JoinRepeated for Vec<String> {
+    fn pipe_join_repeated(self, flag: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.len());
+        let mut vals: Vec<String> = Vec::new();
+        let mut at: Option<usize> = None;
+        let mut it = self.into_iter();
+        let eq = format!("{flag}=");
+        while let Some(a) = it.next() {
+            let v = if a == flag { it.next() } else { a.strip_prefix(&eq).map(str::to_string) };
+            match v {
+                Some(v) => {
+                    vals.push(v);
+                    if at.is_none() { at = Some(out.len()); out.push(String::new()); out.push(String::new()); }
+                }
+                None if a == flag => {}
+                None => out.push(a),
+            }
+        }
+        if let Some(i) = at {
+            out[i] = flag.to_string();
+            out[i + 1] = vals.join(",");
+        }
+        out
+    }
 }
 
 /// Android: Termux runs binaries through bionic's `linker64`, which refuses an
@@ -1625,6 +1658,10 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+
+            if let Some(p) = &model_path {
+                export_sampling_env(&with_gguf_sampling(&sampling, std::path::Path::new(p)));
+            }
 
             // Tokenizer: explicit --tokenizer (resolved if relative), else sibling
             // tokenizer.json next to the model. If neither exists the backend
@@ -1816,6 +1853,7 @@ async fn main() -> Result<()> {
         } => {
             let model = pick_model("run", model, model_pos)?
                 .ok_or_else(|| anyhow::anyhow!("inx run: no model given (inx run <MODEL> or -m <MODEL>)"))?;
+            let sampling = with_gguf_sampling(&sampling, &resolve_model_path(&model));
             export_speculative_env(&speculative);
             // Distributed pipeline: CPU stages everywhere, so no CUDA needed on
             // the head either (a Mac, a Windows box or a phone can drive the ring).
@@ -3876,6 +3914,38 @@ fn argmax(v: &[f32]) -> u32 {
 /// `inx run` on the CPU backend: one-shot with -p/-f, else a chat REPL. The
 /// session keeps its KV cache between turns, so each turn only prefills what
 /// the template added since the last one.
+/// The model's recommended sampling (`general.sampling.*`, shipped by e.g.
+/// Unsloth and Qwen GGUFs) for every knob the command line left at its
+/// default -- llama.cpp's precedence: explicit flag > model metadata > built-in.
+fn with_gguf_sampling(s: &SamplingArgs, path: &std::path::Path) -> SamplingArgs {
+    let mut s = s.clone();
+    let Ok(g) = infernix_model::GgufReader::open(path) else { return s };
+    let args: Vec<String> = std::env::args().collect();
+    let given = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))));
+    let mut used = Vec::new();
+    macro_rules! take {
+        ($key:literal, $flags:expr, $field:ident, $conv:expr) => {
+            if !given($flags) {
+                let k = concat!("general.sampling.", $key);
+                if let Some(v) = g.get_f32(k).or_else(|| g.get_usize(k).map(|u| u as f32)) {
+                    s.$field = $conv(v);
+                    used.push(format!("{} {}", $key, s.$field));
+                }
+            }
+        };
+    }
+    take!("temp", &["--temp", "--temperature"], temperature, |v: f32| v);
+    take!("top_k", &["--top-k"], top_k, |v: f32| v as i32);
+    take!("top_p", &["--top-p"], top_p, |v: f32| v);
+    take!("min_p", &["--min-p"], min_p, |v: f32| v);
+    take!("penalty_last_n", &["--repeat-last-n"], repeat_last_n, |v: f32| v as i32);
+    take!("penalty_repeat", &["--repeat-penalty", "--repetition-penalty"], repeat_penalty, |v: f32| v);
+    if !used.is_empty() {
+        eprintln!("[sampling] model defaults (general.sampling.*): {}", used.join(", "));
+    }
+    s
+}
+
 /// The constrained-decoding request from the CLI, with server.grammar_spec's
 /// (vLLM's) precedence: grammar > grammar-file > guided-json / -j > regex.
 fn cli_grammar_spec(runtime: &RuntimeArgs, sampling: &SamplingArgs) -> Option<infernix_core::GrammarSpec> {

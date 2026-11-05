@@ -28,3 +28,4 @@ memmap2 = "0.9"
 async-trait = "0.1"
 async-stream = { workspace = true }
 tokio-stream = { workspace = true }
+regex = "1"

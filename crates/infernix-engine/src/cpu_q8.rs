@@ -359,4 +359,36 @@ mod bench {
             }
         }
     }
+
+    /// Codebook formats as stored vs widened to Q8_0 (what the CPU loader did
+    /// before they had a kernel), one 4096x4096 layer.
+    /// `cargo test --release -p infernix-engine --lib iq_vs_q8_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn iq_vs_q8_bench() {
+        use infernix_tensor::ggml_quant::QFmt;
+        // 16384 x 4096: the Q8_0 copy (71 MB) does not fit a desktop L3, so both
+        // sides stream from RAM as in a real decode.
+        let (rows, cols) = (16384usize, 4096usize);
+        let mut st = 0x2468_ace1u32;
+        let mut rnd = || { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st as u8 };
+        let time = |f: &dyn Fn()| { for _ in 0..5 { f(); } let n = 40; let t = std::time::Instant::now(); for _ in 0..n { f(); } t.elapsed().as_secs_f64() * 1e6 / n as f64 };
+        for q in [QFmt::IQ1_S, QFmt::IQ1_M, QFmt::IQ2_XXS, QFmt::IQ2_XS, QFmt::IQ2_S, QFmt::IQ3_XXS, QFmt::IQ3_S, QFmt::IQ4_XS] {
+            let rb = q.row_bytes(cols);
+            let mut data: Vec<u8> = (0..rows * rb).map(|_| rnd()).collect();
+            let bb = q.block_bytes();
+            for blk in data.chunks_mut(bb) {
+                if q == QFmt::IQ1_M { for i in 0..4 { blk[49 + 2 * i] &= 0x0F; } blk[55] |= 0x10; } else { blk[1] = 0x14; }
+            }
+            let wf = infernix_tensor::ggml_quant::decode(q, &data, rows * cols);
+            let q8 = super::quantize_weights(&wf);
+            for m in [1usize, 8] {
+                let a: Vec<f32> = (0..m * cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+                let ti = time(&|| { std::hint::black_box(super::matmul_b32(q, &data, &a, m, cols, rows)); });
+                let t8 = time(&|| { std::hint::black_box(super::matmul(&q8, &a, m, cols, rows)); });
+                eprintln!("{q:?} m={m}: native {ti:.0} us ({:.1} MB) | as Q8_0 {t8:.0} us ({:.1} MB) | {:.2}x",
+                          data.len() as f64 / 1e6, q8.len() as f64 / 1e6, t8 / ti);
+            }
+        }
+    }
 }
