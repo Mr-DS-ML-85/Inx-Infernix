@@ -22395,15 +22395,14 @@ impl LlamaGpuModel {
             let d = MQ_BM * sb * 9 + MQ_BN * sb * 2;
             MQ_BM * ld + MQ_BN * ld + MQ_BN * sb * 4 + MQ_BM * 8 + if g > d { g } else { d }
         };
-        // Two pipeline stages: over the 48 KB default for the big tile, so
-        // each function opts in to the larger limit once.
-        static OPTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        static OPTED_S: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        (if small { &OPTED_S } else { &OPTED }).get_or_init(|| {
-            let _ = func.set_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                (2 * MQ_STAGE_BYTES) as i32);
-        });
+        // Two pipeline stages: over the 48 KB default for the big tile, so the
+        // function opts in to the larger limit. On every call: a function
+        // handle belongs to one loaded module, and `serve --multiple-model`
+        // loads a fresh module per model (a once-per-process opt-in left the
+        // second model's kernel at 48 KB: CUDA_ERROR_INVALID_VALUE).
+        let _ = func.set_attribute(
+            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            (2 * MQ_STAGE_BYTES) as i32);
         let tiles = rows.div_ceil(MQ_BM as usize) * n.div_ceil(MQ_BN as usize);
         let ksteps = cols / 128;
         let sms = self.sm_count();

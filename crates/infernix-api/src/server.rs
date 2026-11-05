@@ -19,7 +19,8 @@ use infernix_engine::InfernixEngine;
 
 #[derive(Clone)]
 struct AppState {
-    engine: Arc<InfernixEngine>,
+    hub: Arc<crate::hub::Hub>,
+    started: std::time::Instant,
 }
 
 // ── Request / Response Models ────────────────────────────────────────────
@@ -603,7 +604,25 @@ async fn chat_completions(
             ).into_response();
         }
     };
-    if req.model.is_empty() { req.model = state.engine.served_model_name(); }
+    // The model this request names (`--multiple-model`: loaded on demand;
+    // single-model serve answers every name with its one model).
+    let Some(model_idx) = state.hub.resolve(&req.model) else {
+        let names: Vec<&str> = state.hub.models.iter().map(|m| m.id.as_str()).collect();
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": {
+            "message": format!("model '{}' not found; available: {}", req.model, names.join(", ")),
+            "type": "invalid_request_error", "code": "model_not_found", "param": "model"}}))).into_response();
+    };
+    let t_req = std::time::Instant::now();
+    let lease = match state.hub.acquire(model_idx).await {
+        Ok(l) => l,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": {
+            "message": e.to_string(), "type": "service_unavailable", "code": "model_load_failed", "param": "model"}}))).into_response(),
+    };
+    let engine = lease.engine.clone();
+    if req.model.is_empty() || state.hub.models.len() > 1 {
+        req.model = if state.hub.models.len() > 1 { lease.model_id.clone() } else { engine.served_model_name() };
+    }
+    let wait_ms = t_req.elapsed().as_millis();
     // OpenAI requires at least one message. Accepting an empty array and
     // generating from nothing produced a 200 with an invented reply, which is
     // worse than an error: the caller believes their (dropped) messages were
@@ -619,7 +638,7 @@ async fn chat_completions(
             }})),
         ).into_response();
     }
-    if !state.engine.is_loaded() {
+    if !engine.is_loaded() {
         // OpenAI-spec error: { "error": { "message", "type", "code", "param" } }.
         // Plain `{ "error": "..." }` (string body) trips strict OpenAI clients,
         // which surfaces upstream as JSONDecodeError (WP-08).
@@ -648,7 +667,7 @@ async fn chat_completions(
     //
     // `render_messages` implements both steps and never panics — it always
     // returns a non-empty prompt so the backend never sees zero prefill.
-    let arch = state.engine.loaded_model_arch().unwrap_or("qwen2").to_string();
+    let arch = engine.loaded_model_arch().unwrap_or("qwen2").to_string();
 
     // Output-parsing toggles, resolved once per request:
     //   do_tools     — the request carries a usable `tools` array (and
@@ -680,11 +699,11 @@ async fn chat_completions(
         // generic contract is injected. Same call for both renders below.
         let tools: &[serde_json::Value] = if do_tools { req.tools.as_deref().unwrap_or(&[]) } else { &[] };
         let full = infernix_model::chat_template::render_chat(
-            state.engine.loaded_chat_template(), &arch, &req.messages, tools, true);
+            engine.loaded_chat_template(), &arch, &req.messages, tools, true);
         // The same messages without the generation tail: where the next turn
         // of the conversation is guaranteed to agree with this one.
         let stable = infernix_model::chat_template::render_chat(
-            state.engine.loaded_chat_template(), &arch, &req.messages, tools, false);
+            engine.loaded_chat_template(), &arch, &req.messages, tools, false);
         let stable_len = (stable.len() < full.len() && full.starts_with(&stable)).then_some(stable.len());
         if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") && stable_len.is_none() {
             let common = full.bytes().zip(stable.bytes()).take_while(|(a, b)| a == b).count();
@@ -728,9 +747,13 @@ async fn chat_completions(
         ..Default::default()
     };
 
+    // One line per request in the server log: what came in, how long it
+    // waited for its model, and (at the end) how it went.
+    eprintln!("[req] {} model={} stream={} messages={} tools={} prompt={}B waited={}ms",
+              request.request_id, req.model, req.stream, request.messages.len(),
+              req.tools.as_ref().map_or(0, |t| t.len()), request.prompt.len(), wait_ms);
     if req.stream {
         // SSE streaming — true token-by-token delivery
-        let engine = state.engine.clone();
         let model = req.model.clone();
         let request_id = request.request_id.clone();
         let max_tokens = request.max_tokens;
@@ -739,6 +762,9 @@ async fn chat_completions(
         let opens_in_reasoning = request.prompt.trim_end().ends_with(crate::parsers::THINK_OPEN);
 
         let stream = async_stream::stream! {
+            // Held until the stream ends, so the model is not switched away mid-reply.
+            let _lease = lease;
+            let t0 = std::time::Instant::now();
             // Role delta first (OpenAI opens with a chunk that only sets
             // `role: "assistant"`).
             yield Ok::<_, Infallible>(Event::default().data(stream_chunk_json(
@@ -866,6 +892,8 @@ async fn chat_completions(
                 }
             }
 
+            eprintln!("[req] {request_id} done: {n_tokens} tokens in {:.1}s{}", t0.elapsed().as_secs_f64(),
+                      if had_error { " (error)" } else { "" });
             // Final done marker — always sent, even after an error frame, so
             // every SSE consumer sees the terminator and can close cleanly
             // (mitigates WP-09 retry loops on dangling connections).
@@ -876,7 +904,14 @@ async fn chat_completions(
     } else {
         // Non-streaming
         let opens_in_reasoning = request.prompt.trim_end().ends_with(crate::parsers::THINK_OPEN);
-        let result = state.engine.generate(&request).await;
+        let t0 = std::time::Instant::now();
+        let result = engine.generate(&request).await;
+        drop(lease);
+        match &result {
+            Ok(g) => eprintln!("[req] {} done: prompt {} + {} tokens in {:.1}s (first token {:.0} ms)", request.request_id,
+                               g.prompt_tokens, g.completion_tokens, t0.elapsed().as_secs_f64(), g.time_to_first_token_ms),
+            Err(e) => eprintln!("[req] {} failed: {e}", request.request_id),
+        }
         match result {
             Ok(gen) => {
                 // Split the raw output into reasoning / content / tool_calls.
@@ -958,17 +993,31 @@ async fn chat_completions(
 }
 
 async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
-    let data = if state.engine.is_loaded() {
-        vec![ModelInfo {
-            id: state.engine.served_model_name(),
-            object: "model".into(),
-            created: state.engine.loaded_model_created(),
-            owned_by: "infernix".into(),
-            arch: state.engine.loaded_model_arch().map(|s| s.to_string()),
-            path: state.engine.loaded_model_path().map(|s| s.to_string()),
-        }]
+    let data = if state.hub.models.len() > 1 {
+        // Every servable model; the resident one carries its arch.
+        let cur = state.hub.current();
+        state.hub.models.iter().map(|m| {
+            let e = cur.as_ref().filter(|(id, _)| *id == m.id).map(|(_, e)| e.clone());
+            ModelInfo {
+                id: m.id.clone(), object: "model".into(),
+                created: e.as_ref().map_or(0, |e| e.loaded_model_created()),
+                owned_by: "infernix".into(),
+                arch: e.as_ref().and_then(|e| e.loaded_model_arch().map(|s| s.to_string())),
+                path: Some(m.path.clone()),
+            }
+        }).collect()
     } else {
-        Vec::new()
+        match state.hub.current() {
+            Some((_, e)) if e.is_loaded() => vec![ModelInfo {
+                id: e.served_model_name(),
+                object: "model".into(),
+                created: e.loaded_model_created(),
+                owned_by: "infernix".into(),
+                arch: e.loaded_model_arch().map(|s| s.to_string()),
+                path: e.loaded_model_path().map(|s| s.to_string()),
+            }],
+            _ => Vec::new(),
+        }
     };
 
     Json(ModelsResponse {
@@ -978,7 +1027,8 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
-    let spec_decode = state.engine.spec_decode_stats().map(|(acc, draft, steps)| {
+    let cur = state.hub.current().map(|(_, e)| e);
+    let spec_decode = cur.as_ref().and_then(|e| e.spec_decode_stats()).map(|(acc, draft, steps)| {
         let rate = if draft > 0 { acc as f64 / draft as f64 } else { 0.0 };
         let per_step = if steps > 0 { acc as f64 / steps as f64 } else { 0.0 };
         SpecDecodeStats {
@@ -991,9 +1041,9 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     });
     Json(HealthResponse {
         status: "ok".into(),
-        uptime_seconds: state.engine.uptime().as_secs_f64(),
-        model_loaded: state.engine.is_loaded(),
-        backend: state.engine.backend_name().to_string(),
+        uptime_seconds: state.started.elapsed().as_secs_f64(),
+        model_loaded: cur.as_ref().is_some_and(|e| e.is_loaded()),
+        backend: cur.as_ref().map_or("none".to_string(), |e| e.backend_name().to_string()),
         spec_decode,
     })
 }
@@ -1030,11 +1080,8 @@ fn take_images(raw: &mut serde_json::Value) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-pub async fn run(engine: Arc<InfernixEngine>) -> Result<(), anyhow::Error> {
-    let host = engine.config.server.host.clone();
-    let port = engine.config.server.port;
-
-    let state = AppState { engine };
+pub async fn run(hub: Arc<crate::hub::Hub>, host: String, port: u16) -> Result<(), anyhow::Error> {
+    let state = AppState { hub, started: std::time::Instant::now() };
 
     // Route aliases matter more than they look. A client configured with a base
     // URL of `http://host:port` (rather than `.../v1`) hits `/chat/completions`
