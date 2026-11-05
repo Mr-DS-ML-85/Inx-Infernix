@@ -1,3 +1,21 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="inx — pure-Rust LLM inference engine" width="100%">
+</p>
+
+<p align="center">
+  <b>One binary. Every GGUF. GPU, CPU, ARM, phones and a LAN of them.</b><br>
+  A drop-in for <code>llama.cpp</code> and <code>vLLM</code> — written in Rust, with its own CUDA kernels.
+</p>
+
+<p align="center">
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-whats-new">What's new</a> ·
+  <a href="#-feature-matrix-inx-vs-llamacpp-vs-vllm">Feature matrix</a> ·
+  <a href="#-live-performance--rtx-4060-8gb">Benchmarks</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="#-roadmap">Roadmap</a>
+</p>
+
 # inx — Reference Implementation of UAIA
 
 > **UAIA** (Unified AI Inference Architecture) is to AI inference what CUDA is
@@ -80,11 +98,54 @@ useful.
 [![Arches](https://img.shields.io/badge/architectures-Llama%20%7C%20Qwen%20%7C%20Mistral%20%7C%20OLMoE%20%7C%20Mamba2-purple)](#supported-architectures)
 [![Quants](https://img.shields.io/badge/quants-all%2025%20GGML%20weight%20types-yellow)](#quantization-support)
 
+## ✨ What's new
+
+Full list: [CHANGELOG.md](CHANGELOG.md).
+
+- 🖼️ **Images** — `--mmproj` + `--image` for Qwen3.5 / 3.6 / 3.8-family vision (Unsloth, Qwen and
+  Ornith `mmproj` GGUFs), text model on GPU or CPU. Ornith-35B on an 8 GB card reads a scanned
+  newspaper: prompt 2.4 s, decode 39 tok/s.
+- 🦥 **Unsloth GGUFs, all of them** — Dynamic (UD) quants that mix 15 weight types per tensor,
+  split files, the separate `MTP/` head, `general.sampling.*` defaults, `-ot` expert placement,
+  and IQ1–IQ4 run natively on the CPU (no 4× widening).
+- 🧩 **Structured output** — GBNF, full JSON Schema (`$ref`, `anyOf`, patterns, formats) and
+  regex, on GPU and CPU, including batched serving.
+- ⚡ **Serving** — `serve --parallel` up to 64 streams (Qwen3.5-0.8B: 2,453 tok/s vs
+  llama-server 1,108), CPU continuous batching, a host-RAM prompt cache (6.7 s → 28 ms on a
+  returning 2.3k-token prompt), enforced `--api-key`.
+- 🚀 **Speculation** — MTP and five n-gram drafters (`ngram-simple`, `-map-k`, `-map-k4v`,
+  `-mod`, `-cache`) on GPU and CPU.
+- 🧠 **Long context on small machines** — `--context-shift`, OpusEdge KV eviction with an int4
+  ghost tier (90 % of the KV evicted at +8 % perplexity), quantized KV everywhere.
+
+## 🧭 Feature matrix: inx vs llama.cpp vs vLLM
+
+✅ = available · 🟡 = partial · ❌ = not yet
+
+| Feature | inx GPU | inx CPU | llama.cpp | vLLM |
+|---|:---:|:---:|:---:|:---:|
+| Every GGML weight type incl. IQ1–IQ4, MXFP4 | ✅ | ✅ | ✅ | 🟡 |
+| Split GGUF, separate MTP GGUF, `-ot` | ✅ | ✅ | ✅ | ❌ |
+| Images (`--mmproj`, Qwen-VL family) | ✅ | ✅ | ✅ | ✅ |
+| GBNF / JSON Schema / regex | ✅ | ✅ | ✅ | ✅ |
+| Continuous batching (`--parallel`) | ✅ | ✅ | ✅ | ✅ |
+| Prefix cache across requests | ✅ radix (VRAM) | ✅ host RAM | ✅ | ✅ |
+| MTP / n-gram speculation | ✅ | ✅ | ✅ | ✅ |
+| EAGLE-3 / DFlash drafters | ❌ | ❌ | ✅ | ✅ |
+| Context shift | ❌ | ✅ | ✅ | ❌ |
+| Quantized KV (int8 / k8v4 / int4 KIVI) | ✅ | ✅ | ✅ | 🟡 |
+| KV eviction (OpusEdge + ghost tier) | ✅ | ✅ | ❌ | ❌ |
+| MoE experts across RAM / VRAM / network | ✅ | ✅ | 🟡 | ❌ |
+| Distributed pipeline over LAN (any OS, phones) | ✅ | ✅ | 🟡 RPC | 🟡 |
+| LoRA, embeddings endpoint, `/metrics` | ❌ | ❌ | ✅ | ✅ |
+| Multi-GPU tensor parallel | ❌ | — | 🟡 | ✅ |
+| Language / runtime deps | Rust only | Rust only | C++ | Python + C++ |
+
 ---
 
 ## 📦 Install
 
-Prebuilt binaries for **v0.2.1** are on the
+Prebuilt binaries for **v0.2.3** are on the
 [releases page](https://git.furylogic.com/Mr-DS-ML-85/Infernix/releases) (with `SHA256SUMS`):
 
 | Binary | Runs on | Backend |
@@ -293,8 +354,9 @@ inx bench qwen3.5-2b.gguf -ngl 0 -p 256 -n 64                # llama-bench style
   message (serve reports it in `cached_tokens`).
 - Weights stay quantized and are used straight from the memory-mapped GGUF (no second
   copy in RAM). Native SIMD kernels for Q4_K, Q6_K, Q8_0, Q2_K, Q3_K, Q5_K, Q4_0, Q4_1,
-  Q5_0 and Q5_1, all used as stored; only the rest (IQ*, F16 / BF16, odd widths) are
-  converted to Q8_0 at load. Attention and the DeltaNet recurrence run on all cores.
+  Q5_0, Q5_1 and every IQ type (IQ1_S … IQ4_XS, exact int8 codes), all used as stored;
+  only F16 / BF16 and odd widths are converted to Q8_0 at load (`INX_IQ_WIDEN=1` also
+  widens IQ types: 2–4× the RAM, up to 2× faster where it fits). Attention and the DeltaNet recurrence run on all cores.
   Qwen3.5-0.8B generation (tok/s): Q4_0 53.0, Q5_0 53.0, Q3_K_M 50.0, Q5_K_M 49.5,
   Q8_0 47.2.
 
@@ -495,7 +557,7 @@ infernix-py        ←  optional Python bindings (feature-gated)
 [![Gemma2](https://img.shields.io/badge/Gemma2-✓_(Gemma1_routed,_Gemma3_pending)-success)](#)
 [![DeepSeek-V2/V3](https://img.shields.io/badge/DeepSeek--V2%2FV3-Phase_9-lightgrey)](#)
 [![Mamba1/RWKV](https://img.shields.io/badge/Mamba1%2FRWKV%2FJamba-Phase_9-lightgrey)](#)
-[![Vision/Multimodal](https://img.shields.io/badge/Vision%2FMultimodal-Phase_10-lightgrey)](#)
+[![Vision](https://img.shields.io/badge/Vision-Qwen--VL_mmproj_✓-success)](#)
 
 **Coverage report:** [`docs/arch_coverage.md`](docs/arch_coverage.md) — every
 text-generation and embedding architecture in [`model_arches.json`](model_arches.json)
@@ -547,16 +609,21 @@ The CPU decoder and both GPU paths are checked against gguf-py for all 25 types
 MoE experts run in any of these formats without requantization to Q4_K:
 - on the GPU (`gemv_dq8_id_f32_<fmt>`), VRAM-resident or through the
   `--gpu-expert` pool;
-- on the host (`--cpu-moe` / `--n-cpu-moe`). Q4_K/Q6_K use SIMD kernels there;
-  other formats use a generic decoder that is correct but slow (OLMoE with all
-  16 MoE layers on the host: IQ4_NL ~9 tok/s vs Q4_K 67).
+- on the host (`--cpu-moe` / `--n-cpu-moe` / `-ot exps=CPU`). Q4_K/Q6_K and the K-quants
+  use SIMD kernels there, IQ types their int8-code kernels; the remaining formats use a
+  generic decoder that is correct but slower.
 
 Prompts in every one of these formats take the batched prefill path (`gemv_dq8` per
 column for chunks of up to 8, the f16 tensor-core GEMM above that). The dense CPU
 backend (`-ngl 0`, workers) runs Q4_K / Q6_K / Q8_0 / Q2_K / Q3_K / Q5_K / Q4_0 / Q4_1 /
-Q5_0 / Q5_1 natively (unpack once per block, int8 dot, up to 8 token rows per weight
-read; host MoE experts in the K-quants use the same kernels) and converts the rest to
-Q8_0 at load.
+Q5_0 / Q5_1 and IQ1–IQ4 natively (unpack once per block, int8 dot, up to 8 token rows per
+weight read; host MoE experts use the same kernels) and converts F16 / BF16 to Q8_0 at load.
+
+**Unsloth Dynamic (UD) GGUFs.** UD quants pick a type per tensor and per layer (a
+Qwen3.8-27B UD-Q2_K_XL mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS,
+Q2_K…Q8_0); each tensor runs in its own format on both backends. Split files open from any
+shard, the separate `MTP/mtp-*.gguf` head is merged at load (`--mtp-model` or automatic with
+`--spec-type draft-mtp`), and `general.sampling.*` supplies default sampling.
 
 OLMoE experts re-encoded (PPL / decode tok/s): Q4_K 28.95 / 251, IQ4_NL 29.07 /
 178, Q5_1 29.41 / 158, MXFP4 30.83 / 178.
@@ -638,8 +705,9 @@ Each row is a port from upstream into this repo:
 | `src/models/deepseek2.cpp` (MLA) | clean Phase-9 reject | ⏳ |
 | `ggml/src/ggml-cuda/fattn-mma-f16.cuh` (2-stage cp.async, ldmatrix) | `cuda.rs` `prefill_fa2_f16_*` / `prefill_fa2_q_*` (prefill) | ✅ prefill; decode 🟡 |
 | `common/sampling.cpp` (top-k/p, min-p, repeat, typical) | `api/src/main.rs` `SamplingArgs` | ✅ basics |
-| `common/grammar.cpp` (GBNF) | — | ⏳ |
-| `common/arg.cpp` (409 CLI flags) | CLI clap structs (~30 of 409 flags) | 🟡 |
+| `common/grammar.cpp` (GBNF) + `json-schema-to-grammar` | `engine/src/gbnf.rs`, `engine/src/json_schema.rs` | ✅ |
+| `tools/mtmd` (Qwen3-VL projector, M-RoPE image positions) | `engine/src/vision.rs` | ✅ qwen3vl_merger |
+| `common/arg.cpp` (llama.cpp CLI flags) | clap structs, every flag audited by `scripts/flag_audit.py` | 🟡 |
 
 ### vLLM
 
@@ -684,6 +752,22 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 
 ## 🧪 Roadmap
 
+### Done since v0.2.3
+- [x] Image input: `--mmproj` / `--image`, Qwen3-VL merger, M-RoPE image positions (GPU + CPU)
+- [x] Unsloth GGUFs: split files, MTP sidecar, `general.sampling.*`, `-ot`, native IQ1–IQ4 on CPU
+- [x] GBNF, full JSON Schema and regex constrained decoding (GPU + CPU)
+- [x] CPU `serve --parallel`, host-RAM prompt cache (`--cache-ram`), `--context-shift` / `--keep`
+- [x] CPU speculation (MTP, n-gram) and the four new n-gram drafters
+- [x] OpusEdge ghost tier / EB-AR / CAL on the CPU; stream perplexity with a KV policy
+- [x] `--api-key` enforced; flag audit harness; ~70 boolean flags fixed
+
+### Next
+- [ ] EAGLE-3 drafter (sidecar GGUF), DFlash / DFlash2, DSpark, EAGLE-4 (from the paper)
+- [ ] TurboQuant KV cache
+- [ ] GPU context shift and GPU host-RAM prompt cache
+- [ ] Vision tower on the GPU; images in `serve` (OpenAI `image_url`)
+- [ ] LoRA adapters, embeddings endpoint, `/metrics`, logprobs
+
 ### Phase 1 — mmvq port (✅ COMPLETE)
 - [x] P1.1 Q8_1 activation pre-quant kernel
 - [x] P1.2 Q4_K mmvq (nwarps=2)
@@ -717,7 +801,7 @@ All kernels are Rust string constants compiled at runtime via NVRTC:
 - [ ] Mamba1 / RWKV6/7 / Jamba (Phase 9)
 
 ### Phase 5 — Beyond 800 tok/s
-- [ ] EAGLE-3 speculative
+- [ ] EAGLE-3 speculative (see Next)
 - [x] MTP (NextN drafter, `--spec-type draft-mtp` / `--mtp-shared`) — correct; gated off where it does not pay
 - [x] Continuous batching + chunked prefill (`serve --parallel N`, generic layer stack)
 - [ ] Multi-GPU tensor parallel

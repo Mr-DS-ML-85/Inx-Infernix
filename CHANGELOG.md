@@ -1,0 +1,84 @@
+# Changelog
+
+All notable changes to `inx`. Release notes for tagged versions live in
+[`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
+(DDR5) unless stated otherwise.
+
+## [Unreleased] — since v0.2.3
+
+### Added
+
+**Image input (multimodal)**
+- `--mmproj <projector.gguf>` + `--image <file>`: Qwen3-VL / Qwen3.5 / 3.6 / 3.8 vision
+  towers (`clip.projector_type = qwen3vl_merger`, the `mmproj-*.gguf` that Unsloth, Qwen and
+  Ornith ship). Smart resize, 2-D RoPE ViT, 2x2 merger; image tokens take Qwen-VL (t, h, w)
+  M-RoPE positions in the text model. Text model on the CPU or the GPU; the vision tower on
+  the CPU. Multi-turn keeps the image's KV (prefix cache keyed by the image).
+  Ornith-1.5-35B reads the llama.cpp test newspaper correctly ("MEN WALK ON MOON").
+
+**Unsloth / GGUF format features**
+- Split GGUFs (`model-00001-of-00003.gguf`) open from any shard, all shards mapped.
+- `--mtp-model` and automatic `MTP/mtp-*.gguf` sidecars (Unsloth's small quants ship the
+  NextN layer separately); `general.alignment` honoured.
+- `general.sampling.*` model defaults (temp / top_k / top_p / min_p / penalties) used for
+  flags the command line does not set (llama.cpp precedence).
+- `-ot` / `--override-tensor <regex>=CPU|CUDA0` (repeatable) for routed-expert placement.
+- Native CPU kernels for IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS /
+  IQ4_NL (exact int8 codes, AVX2 decode), dense and host-expert paths: 1/4–1/2 the RAM of the
+  old widen-to-Q8_0 load (`INX_IQ_WIDEN=1` keeps that).
+
+**Constrained decoding**
+- GBNF grammars (`--grammar`, `--grammar-file`, `guided_grammar`, llama-server `grammar`).
+- Full JSON Schema (`-j`, `--guided-json`, `response_format`, `json_schema`): properties,
+  required, enum/const, `$ref` incl. recursion, anyOf/oneOf/allOf, arrays, string
+  pattern/format/length — compiled to GBNF.
+- Regex (`--guided-regex`, `guided_regex`) compiled to GBNF. All on GPU and CPU, incl.
+  CPU `serve --parallel`.
+
+**Speculative decoding**
+- `--spec-type ngram-map-k | ngram-map-k4v | ngram-mod | ngram-cache` drafters (CPU + GPU).
+- CPU speculation: `--spec-type draft-mtp / ngram-simple`, `--mtp-depth`,
+  `--spec-draft-n-max`.
+
+**CPU backend**
+- `serve --parallel N` with batched decode across requests (dense, DeltaNet hybrids, MoE).
+- Host-RAM prompt cache `--cache-ram N` (default 8192 MiB, llama.cpp `-cram`): a prompt that
+  returns after unrelated requests reuses its KV (2.3k-token prompt 6.7 s -> 28 ms), also
+  under `--parallel`.
+- `-c` enforced; `--context-shift` + `--keep` (re-rotated keys, exact against a fresh
+  prefill at layer 0).
+- OpusEdge ghost tier (per-channel int4 keys), EB-AR, CAL on the CPU; stream perplexity with
+  a KV policy. PPL at 90 % eviction: evict 42.1 -> heavy+ghost 28.5 (full 26.4).
+- Qwen3.5-MoE (Ornith-35B) on the CPU; quantized KV (`-ctk/-ctv`); `--inx-prof` timing.
+
+**Serving**
+- `--api-key` enforced (`Authorization: Bearer` / `x-api-key`; `/health` open).
+- `model` optional in requests, as llama-server.
+
+**Tooling**
+- `scripts/flag_audit.py`: runs every `run/bench/serve` flag on GPU and CPU against a no-flag
+  baseline (catches flags that do nothing).
+- `scripts/gguf_testfiles.py`: split / MTP-sidecar / metadata variants of any GGUF for tests.
+
+### Changed
+- GPU prefill: int8 tensor-core GEMM for every format (D4 epilogues, split-K), FA2 attention
+  for head_dim 64/128, Gated-DeltaNet WY chunk scan on 3xBF16; MoE prefill in 4096-token
+  chunks (Ornith 6.9k-token prompt 3.2 s vs llama.cpp 3.9 s).
+- GPU decode: direct-load dp4a GEMV for word-decodable formats (up to 16 columns), GQA decode
+  attention, shared-expert overlap with host experts.
+- `serve --parallel` batched decode for every model stack, up to 64 streams on hybrids
+  (Qwen3.5-0.8B: 2,453 tok/s at 64 streams vs llama-server 1,108).
+
+### Fixed
+- Bool flags: `--flag=false` turned switches on (presence checks) across ~70 readers.
+- `--no-bias`, `--rope-interleaved`, `--rope-scale` / `--rope-freq-scale` (models without a
+  scaling type) did nothing.
+- GPU greedy decoding ignored `--repeat-penalty` / presence / frequency penalties.
+- CPU ignored `--kv-q4/--kv-q8`, `--template`, `--in-prefix/--in-suffix`; CPU perplexity
+  never applied a KV policy.
+- `--paged-shuffle=true` never matched.
+
+## Older releases
+
+- [v0.2.3](docs/releases/v0.2.3.md) · [v0.2.2](docs/releases/v0.2.2.md) ·
+  [v0.2.1](docs/releases/v0.2.1.md) · [v0.2.0](docs/releases/v0.2.0.md)
