@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="inx — pure-Rust LLM inference engine">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#141b3a"/>
+      <stop offset="1" stop-color="#2a1035"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff7a18"/>
+      <stop offset="0.5" stop-color="#ffb347"/>
+      <stop offset="1" stop-color="#76b900"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff7a18" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#76b900" stop-opacity="0.9"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="360" fill="url(#bg)"/>
+  <rect width="1280" height="360" fill="url(#grid)"/>
+  <!-- token stream -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#9fb3ff" fill-opacity="0.45">
+    <text x="760" y="80">▸ prefill 6.9k tok · 2.7 s</text>
+    <text x="790" y="112">▸ decode · CUDA graphs · int8 MMA</text>
+    <text x="770" y="144">▸ GBNF · JSON Schema · regex</text>
+    <text x="800" y="176">▸ MTP · n-gram · speculative</text>
+    <text x="780" y="208">▸ IQ1…Q8 · split GGUF · mmproj</text>
+    <text x="810" y="240">▸ CPU · GPU · ARM · distributed</text>
+  </g>
+  <!-- wordmark -->
+  <text x="80" y="200" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="150" font-weight="800" fill="url(#word)" letter-spacing="-4">inx</text>
+  <text x="84" y="250" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="28" font-weight="600" fill="#e8ecff">Pure-Rust LLM inference engine</text>
+  <text x="84" y="286" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" fill="#aab4d6">llama.cpp + vLLM drop-in · custom CUDA kernels · no C++ · no Python</text>
+  <rect x="84" y="306" width="420" height="4" rx="2" fill="url(#bar)"/>
+</svg>
