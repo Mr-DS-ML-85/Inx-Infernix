@@ -15,6 +15,8 @@ All notable changes to `inx`. Release notes for tagged versions live in
   M-RoPE positions in the text model. Text model on the CPU or the GPU; the vision tower on
   the CPU. Multi-turn keeps the image's KV (prefix cache keyed by the image).
   Ornith-1.5-35B reads the llama.cpp test newspaper correctly ("MEN WALK ON MOON").
+- Images in `serve`: OpenAI `image_url` content parts (base64 data URIs, several per request),
+  GPU and CPU backends; image requests bypass the batched step.
 
 **Unsloth / GGUF format features**
 - Split GGUFs (`model-00001-of-00003.gguf`) open from any shard, all shards mapped.
@@ -61,6 +63,9 @@ All notable changes to `inx`. Release notes for tagged versions live in
 - `scripts/gguf_testfiles.py`: split / MTP-sidecar / metadata variants of any GGUF for tests.
 
 ### Changed
+- README rewritten around why / where inx is faster (machine, models, llama.cpp build) and how
+  to make inference faster; long sections moved to `docs/` (PERFORMANCE, CPU_BACKEND,
+  SERVING, DISTRIBUTED, QUANTIZATION, ARCHITECTURES, PORTING, UAIA, FASTER_INFERENCE).
 - GPU prefill: int8 tensor-core GEMM for every format (D4 epilogues, split-K), FA2 attention
   for head_dim 64/128, Gated-DeltaNet WY chunk scan on 3xBF16; MoE prefill in 4096-token
   chunks (Ornith 6.9k-token prompt 3.2 s vs llama.cpp 3.9 s).
