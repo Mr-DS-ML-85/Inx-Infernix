@@ -5662,6 +5662,9 @@ impl LlamaGpuModel {
     /// A/B against the contiguous path "passed" because both sides were running
     /// the same contiguous code.
     pub fn from_gguf(gguf: &GgufReader, device_ordinal: usize) -> Result<Self> {
+        if infernix_core::env_on("INX_CONTEXT_SHIFT") {
+            eprintln!("[ctx] --context-shift runs on the CPU backend; the GPU backend stops at -c");
+        }
         let mut m = Self::from_gguf_inner(gguf, device_ordinal).map_err(|e| {
             let msg = e.to_string();
             if !msg.contains("OUT_OF_MEMORY") { return e; }

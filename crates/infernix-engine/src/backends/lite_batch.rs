@@ -124,6 +124,24 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
                 Err(e) => { let a = active.remove(i); let _ = a.tx.blocking_send(Err(e)); }
             }
         }
+        // A sequence whose context is full shifts (--context-shift) or ends.
+        let mut full = Vec::new();
+        if let Ok(mut g) = session.lock() {
+            if let Some(s) = g.as_mut() {
+                let n_ctx = s.n_ctx();
+                for (i, a) in active.iter_mut().enumerate() {
+                    if a.filled < a.prompt.len() || a.pos < n_ctx { continue; }
+                    s.model.swap_seq_kv(&mut a.kv);
+                    let shifted = s.shift_now();
+                    s.model.swap_seq_kv(&mut a.kv);
+                    match shifted {
+                        Some((_, d)) => { a.pos -= d; a.ckpts.clear(); }
+                        None => full.push(i),
+                    }
+                }
+            }
+        }
+        for i in full.into_iter().rev() { retire(&session, active.remove(i)); }
         let dec: Vec<usize> = (0..active.len()).filter(|&i| active[i].filled == active[i].prompt.len()).collect();
         if dec.is_empty() { continue; }
 
@@ -166,8 +184,10 @@ fn worker(session: Arc<Mutex<Option<CpuSession>>>, tok: Arc<TokenizerWrapper>, s
 fn retire(session: &Mutex<Option<CpuSession>>, a: Active) {
     if let Ok(mut g) = session.lock() {
         if let Some(s) = g.as_mut() {
+            // The KV holds `seen` minus at most the last drawn token, unless
+            // a context shift dropped some (then it is not a prefix of it).
             let n = a.kv.len();
-            if n <= a.seen.len() { s.park(a.kv, a.seen[..n].to_vec(), a.ckpts); }
+            if n <= a.seen.len() && n + 1 >= a.seen.len() { s.park(a.kv, a.seen[..n].to_vec(), a.ckpts); }
         }
     }
 }
@@ -194,6 +214,14 @@ fn admit<'t>(session: &Mutex<Option<CpuSession>>, tok: &'t TokenizerWrapper, job
                  else { infernix_model::chat_template::render_generic(&req.messages) };
     let ids = tok.encode(&prompt, true)?;
     if ids.is_empty() { return Err(InfernixError::InvalidRequest("empty prompt".into())); }
+    {
+        let g = session.lock().map_err(|_| InfernixError::BackendError("CPU session poisoned".into()))?;
+        let n_ctx = g.as_ref().map_or(usize::MAX, |s| s.n_ctx());
+        if ids.len() >= n_ctx {
+            return Err(InfernixError::InvalidRequest(format!(
+                "the prompt is {} tokens, the context (-c) holds {n_ctx}", ids.len())));
+        }
+    }
     let grammar = match req.grammar.as_ref() {
         Some(spec) => Some(crate::grammar::compile(spec, tok.vocab_map()).map_err(InfernixError::InvalidRequest)?),
         None => None,

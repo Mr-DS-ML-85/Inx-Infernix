@@ -92,6 +92,9 @@ impl KvStore {
         if self.fmt == KvFmt::F32 { self.f32s.len() / self.row.max(1) } else { self.bytes.len() / self.row_bytes.max(1) }
     }
 
+    /// Values per token row.
+    pub fn row_len(&self) -> usize { self.row }
+
     /// Bytes held (for memory reports).
     pub fn bytes_len(&self) -> usize { self.f32s.len() * 4 + self.bytes.len() }
 
@@ -115,6 +118,15 @@ impl KvStore {
         }
         self.truncate(w);
         if unit == 1 { self.f32s.shrink_to(self.f32s.len().max(64)); } else { self.bytes.shrink_to(self.bytes.len().max(64)); }
+    }
+
+    /// Overwrite token row `j` with `x` (one whole row).
+    pub fn write(&mut self, j: usize, x: &[f32]) {
+        debug_assert_eq!(x.len(), self.row);
+        if self.fmt == KvFmt::F32 { self.f32s[j * self.row..(j + 1) * self.row].copy_from_slice(x); return; }
+        let (bv, bb) = self.fmt.block();
+        let out = &mut self.bytes[j * self.row_bytes..(j + 1) * self.row_bytes];
+        for (blk, o) in x.chunks(bv).zip(out.chunks_mut(bb)) { quantize_block(self.fmt, blk, o); }
     }
 
     /// Append whole token rows (`x.len()` a multiple of the row width).
