@@ -108,6 +108,16 @@ fn dot_body(a: &[f32], b: &[f32]) -> f32 {
 /// across threads and the partial results merged by log-sum-exp.
 pub(crate) fn attend(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore,
                      n: usize, nh: usize, nkv: usize, hd: usize, pos0: usize) -> Vec<f32> {
+    attend_lse(q, ck, cv, n, nh, nkv, hd, pos0, None)
+}
+
+/// `attend`, also writing each (row, head)'s log-sum-exp of the scaled
+/// scores to `lse` (`n * nh`), so other keys can be merged in afterwards.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_lse(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_store::KvStore,
+                         n: usize, nh: usize, nkv: usize, hd: usize, pos0: usize,
+                         mut lse: Option<&mut [f32]>) -> Vec<f32> {
+    let lp = lse.as_deref_mut().map_or(0usize, |l| l.as_mut_ptr() as usize);
     let qb_rows: usize = std::env::var("INX_ATTN_QB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
     #[allow(non_snake_case)] let QB = qb_rows;
     const KT: usize = 32;
@@ -160,6 +170,8 @@ pub(crate) fn attend(q: &[f32], ck: &crate::kv_store::KvStore, cv: &crate::kv_st
                 }
                 let inv = 1.0 / lsum;
                 for a in o.iter_mut() { *a *= inv; }
+                // SAFETY: one (t, hh) entry per task, like `o`.
+                if lp != 0 { unsafe { *(lp as *mut f32).add(t * nh + hh) = mx + lsum.ln(); } }
             }
         }
     });
@@ -1032,7 +1044,13 @@ impl LlamaModel {
             // these as (batch = seq_len, seq_q = total, seq_k = seq_len), which
             // indexed past Q for any prompt longer than one token.
             let _ = total_len;
-            let attn_out = attend(&q_data, &cache.k, &cache.v, seq_len, num_heads, num_kv_heads, head_dim, r0);
+            let ghost = self.oe.as_ref().is_some_and(|o| o.has_ghost(layer_idx));
+            let mut lse = if ghost { vec![0f32; seq_len * num_heads] } else { Vec::new() };
+            let mut attn_out = attend_lse(&q_data, &cache.k, &cache.v, seq_len, num_heads, num_kv_heads, head_dim, r0,
+                                          ghost.then_some(lse.as_mut_slice()));
+            if ghost {
+                self.oe.as_ref().unwrap().ghost_attend(layer_idx, &q_data, &mut attn_out, &lse, seq_len, num_heads, num_kv_heads, head_dim);
+            }
             if let Some(o) = self.oe.as_mut() {
                 if o.wants_mass(layer_idx) {
                     let sc = 1.0 / (head_dim as f32).sqrt();
@@ -1044,7 +1062,10 @@ impl LlamaModel {
                     };
                     o.add_mass(layer_idx, &m);
                 }
-                if let Some(keep) = o.evict(layer_idx) { crate::cpu_oe::retain(&mut cache.k, &mut cache.v, &keep); }
+                if let Some(keep) = o.evict(layer_idx) {
+                    o.demote(layer_idx, &cache.k, &cache.v, &keep, head_dim);
+                    crate::cpu_oe::retain(&mut cache.k, &mut cache.v, &keep);
+                }
             }
 
             // Output projection
@@ -1144,6 +1165,23 @@ impl LlamaModel {
     /// Whether `run_layers_multi` serves this model (any stack without KV
     /// eviction: OpusEdge keeps one retained-row map per model).
     pub fn supports_multi(&self) -> bool { self.oe.is_none() }
+
+    /// OpusEdge CAL: classify the request text into an integrity tier.
+    pub fn oe_set_prompt(&mut self, prompt: &str) {
+        if let Some(o) = self.oe.as_mut() { o.set_prompt(prompt); }
+    }
+
+    /// OpusEdge EB-AR: the step that drew `id` from `logits`.
+    pub fn oe_after_pick(&mut self, logits: &[f32], id: u32) {
+        if let Some(o) = self.oe.as_mut() {
+            if o.oe.wants_entropy() {
+                o.oe.observe_entropy(crate::opusedge::OpusEdge::token_entropy_term(logits, id as usize));
+            }
+        }
+    }
+
+    /// OpusEdge eviction summary, when the cache is on.
+    pub fn oe_report(&self) -> Option<String> { self.oe.as_ref().map(|o| o.report()) }
 
     /// One decode step for several sequences: row `i` of `h` is sequence i's
     /// next token at position `pos[i]`, attending over `seqs[i]`. Every
@@ -1716,7 +1754,7 @@ mod q35 {
                    eps: f32) -> Vec<f32> {
             let d = self.hidden;
             let mut x = vec![0f32; n * d];
-            let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok();
+            let prof = std::env::var("INFERNIX_DBG_Q35_PROF").is_ok() || infernix_core::env_on("INX_PROF");
             let t_run = std::time::Instant::now();
             let (mut t_mix, mut t_ffn) = (0f64, 0f64);
             let (mut t_attn, mut t_rec, mut t_conv) = (0f64, 0f64, 0f64);
@@ -1766,7 +1804,10 @@ mod q35 {
                         c.k.push(&k); c.v.push(&v);
                         if let Some(o) = oe.as_deref_mut() { o.appended(li, pos0, n); }
                         let ta = std::time::Instant::now();
-                        let mut att = super::attend(&q, &c.k, &c.v, n, nh, nkv, hd, r0);
+                        let ghost = oe.as_deref().is_some_and(|o| o.has_ghost(li));
+                        let mut lse = if ghost { vec![0f32; n * nh] } else { Vec::new() };
+                        let mut att = super::attend_lse(&q, &c.k, &c.v, n, nh, nkv, hd, r0, ghost.then_some(lse.as_mut_slice()));
+                        if ghost { oe.as_deref().unwrap().ghost_attend(li, &q, &mut att, &lse, n, nh, nkv, hd); }
                         if let Some(o) = oe.as_deref_mut() {
                             if o.wants_mass(li) {
                                 let sc = 1.0 / (hd as f32).sqrt();
@@ -1777,7 +1818,10 @@ mod q35 {
                                 };
                                 o.add_mass(li, &m);
                             }
-                            if let Some(keep) = o.evict(li) { crate::cpu_oe::retain(&mut c.k, &mut c.v, &keep); }
+                            if let Some(keep) = o.evict(li) {
+                                o.demote(li, &c.k, &c.v, &keep, hd);
+                                crate::cpu_oe::retain(&mut c.k, &mut c.v, &keep);
+                            }
                         }
                         t_attn += ta.elapsed().as_secs_f64();
                         for (a, g) in att.iter_mut().zip(&gate) { *a *= sigmoid(*g); }
