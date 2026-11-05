@@ -21,6 +21,7 @@ use infernix_engine::InfernixEngine;
 
 mod parsers;
 mod server;
+mod hub;
 #[cfg(any(target_env = "musl", test))]
 mod musl_alloc;
 
@@ -1161,6 +1162,16 @@ enum Commands {
         #[arg(long = "served-model-name")]
         served_model_name: Option<String>,
 
+        /// Serve several models from one server, one resident at a time: a
+        /// request's `model` picks it, loading it (and unloading the previous
+        /// one) when needed. `all` = every GGUF under the models directory;
+        /// `a.gguf,qwen3.5:0.8b,...` = those; `models.json` = a list of paths
+        /// or {"id": ..., "path": ...} entries (or an id -> path map).
+        /// Requests for the resident model run concurrently; switches happen
+        /// in arrival order once its requests finish. [llama-swap / Ollama]
+        #[arg(long = "multiple-model", visible_aliases = ["models"])]
+        multiple_model: Option<String>,
+
         /// Serve from a ring of `inx worker` nodes (`--peers` / `--discover`).
         #[command(flatten)]
         dist: DistArgs,
@@ -1601,6 +1612,7 @@ async fn main() -> Result<()> {
             backend,
             api_key,
             served_model_name,
+            multiple_model,
             sampling,
             template,
             load,
@@ -1645,8 +1657,7 @@ async fn main() -> Result<()> {
             config.backend.default = resolve_backend(&backend);
             let model = pick_model("serve", model, model_pos)?;
 
-            let mut engine = InfernixEngine::new(config);
-
+            let (host_s, port_n) = (config.server.host.clone(), config.server.port);
             // Resolve the model source: explicit --model path, or download --hf.
             // Apply the SAME resolution `run` uses (registry / models_dir / abs path),
             // so a relative `qwen2.5-0.5b/X.gguf` resolves under ~/.infernix/models/.
@@ -1695,56 +1706,54 @@ async fn main() -> Result<()> {
                     })
                 });
 
-            if let Some(m) = &model_path {
-                // Empty tokenizer path → backend builds it from GGUF metadata.
-                let t = tok_path.clone().unwrap_or_default();
-                engine.load_model(m, &t).await?;
-                // The model's own chat template (GGUF / --chat-template-file /
-                // --chat-template), resolved exactly as `run` does. Without it
-                // every request fell back to a generic built-in format: the
-                // model never saw its native tool-call contract or thinking
-                // markers.
-                match infernix_model::GgufReader::open(m) {
-                    Ok(gguf) => {
-                        let tmpl = resolve_chat_template(&gguf, &template);
-                        eprintln!("[serve] chat template: {}",
-                                  if tmpl.is_some() { "model's own (Jinja)" } else { "none in GGUF - built-in format" });
-                        engine.set_loaded_chat_template(tmpl);
-                    }
-                    Err(e) => eprintln!("[serve] chat template: GGUF unreadable ({e}) - built-in format"),
+            // One loader for every model the server holds: engine, chat
+            // template, the model's sampling defaults, warm-up.
+            let loader: hub::Loader = {
+                let (config, template, sampling) = (config.clone(), template.clone(), sampling.clone());
+                std::sync::Arc::new(move |e: hub::ModelEntry| {
+                    let (config, template, sampling) = (config.clone(), template.clone(), sampling.clone());
+                    Box::pin(async move {
+                        let sib = std::path::Path::new(&e.path).parent().unwrap_or(std::path::Path::new(".")).join("tokenizer.json");
+                        let tok = if sib.exists() { sib.to_string_lossy().to_string() } else { String::new() };
+                        load_serve_engine(config, &e.path, &tok, &template, &sampling).await
+                    })
+                })
+            };
+            let hub = match &multiple_model {
+                Some(spec) => {
+                    let dirs = models_dirs();
+                    let models = hub::catalog(spec, &dirs, &|m: &str| {
+                        let r = resolve_model_path(m);
+                        if r.exists() { Ok(r.to_string_lossy().to_string()) }
+                        else { resolve_or_pull(m, None, None).map(|p| p.to_string_lossy().to_string()) }
+                    })?;
+                    eprintln!("[models] {} models, loaded on demand: {}", models.len(),
+                              models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "));
+                    // The positional / -m model, if given, is loaded at start.
+                    let pre = match &model_path {
+                        Some(p) => {
+                            let idx = models.iter().position(|m| m.path == *p);
+                            match idx {
+                                Some(i) => Some((i, loader(models[i].clone()).await?)),
+                                None => { eprintln!("[models] {p} is not in --multiple-model; not preloaded"); None }
+                            }
+                        }
+                        None => None,
+                    };
+                    hub::Hub::multi(models, loader, pre)
                 }
-
-                // Warm up BEFORE listening.
-                //
-                // CUDA-graph capture is lazy: it happens inside the decode loop
-                // the first time `pos >= 2`. `serve` used to go straight from
-                // load_model to accepting connections, so that one-time cost —
-                // measured at 50-120 s on the 35B — was paid by the FIRST PAYING
-                // REQUEST. The CLI never showed it because an interactive
-                // session warms up while the user is still typing.
-                //
-                // The work is identical, it just moves to startup where it
-                // belongs: health checks, autoscalers and load tests all treat a
-                // 60 s first response as a hang. Failure is non-fatal — a model
-                // that cannot warm up can still serve, just slowly on request
-                // one, and refusing to start would be worse.
-                let t0 = std::time::Instant::now();
-                eprintln!("[warmup] priming decode path (CUDA graph capture)...");
-                match engine.warmup().await {
-                    Ok(()) => eprintln!(
-                        "[warmup] ready in {:.1}s — first request will not pay \
-                                         graph-capture cost",
-                        t0.elapsed().as_secs_f64()
-                    ),
-                    Err(e) => eprintln!(
-                        "[warmup] skipped ({e}); the first request will pay \
-                                         the one-time capture cost instead"
-                    ),
+                None => {
+                    let Some(m) = model_path.clone() else {
+                        anyhow::bail!("inx serve: no model given (inx serve <MODEL>, -m, --hf or --multiple-model)");
+                    };
+                    let t = tok_path.clone().unwrap_or_default();
+                    let mut eng = load_serve_engine(config.clone(), &m, &t, &template, &sampling).await?;
+                    let _ = &mut eng;
+                    let id = eng.served_model_name();
+                    hub::Hub::single(std::sync::Arc::new(eng), hub::ModelEntry { id, path: m, mmproj: None })
                 }
-            }
-
-            let engine = Arc::new(engine);
-            server::run(engine).await?;
+            };
+            server::run(hub, host_s, port_n).await?;
         }
 
         Commands::Init => {
@@ -3963,6 +3972,39 @@ fn with_gguf_sampling(s: &SamplingArgs, path: &std::path::Path) -> SamplingArgs 
     s
 }
 
+/// Load one model for `serve`: engine, the model's own chat template, its
+/// `general.sampling.*` defaults, and a warm-up before requests arrive.
+async fn load_serve_engine(config: infernix_core::config::InfernixConfig, path: &str, tokenizer: &str,
+                           template: &TemplateArgs, sampling: &SamplingArgs) -> anyhow::Result<InfernixEngine> {
+    let mut engine = InfernixEngine::new(config);
+    export_sampling_env(&with_gguf_sampling(sampling, std::path::Path::new(path)));
+    engine.load_model(path, tokenizer).await?;
+    // The model's own chat template (GGUF / --chat-template-file /
+    // --chat-template), resolved exactly as `run` does: without it every
+    // request fell back to a generic format and the model never saw its
+    // native tool-call contract or thinking markers.
+    match infernix_model::GgufReader::open(path) {
+        Ok(gguf) => {
+            let tmpl = resolve_chat_template(&gguf, template);
+            eprintln!("[serve] chat template: {}",
+                      if tmpl.is_some() { "model's own (Jinja)" } else { "none in GGUF - built-in format" });
+            engine.set_loaded_chat_template(tmpl);
+        }
+        Err(e) => eprintln!("[serve] chat template: GGUF unreadable ({e}) - built-in format"),
+    }
+    // Warm up before requests: CUDA-graph capture is lazy, and on a 35B it
+    // took 50-120 s the first time, which clients read as a hang. Failure is
+    // not fatal: the first request pays the cost instead.
+    let t0 = std::time::Instant::now();
+    eprintln!("[warmup] priming decode path (CUDA graph capture)...");
+    match engine.warmup().await {
+        Ok(()) => eprintln!("[warmup] ready in {:.1}s — first request will not pay graph-capture cost",
+                            t0.elapsed().as_secs_f64()),
+        Err(e) => eprintln!("[warmup] skipped ({e}); the first request will pay the one-time capture cost instead"),
+    }
+    Ok(engine)
+}
+
 /// The constrained-decoding request from the CLI, with server.grammar_spec's
 /// (vLLM's) precedence: grammar > grammar-file > guided-json / -j > regex.
 fn cli_grammar_spec(runtime: &RuntimeArgs, sampling: &SamplingArgs) -> Option<infernix_core::GrammarSpec> {
@@ -5481,6 +5523,9 @@ fn dirs() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".infernix")
 }
+
+/// Where `--multiple-model all` looks for GGUFs.
+fn models_dirs() -> Vec<std::path::PathBuf> { vec![dirs().join("models")] }
 
 fn resolve_model_path(model: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(model);
