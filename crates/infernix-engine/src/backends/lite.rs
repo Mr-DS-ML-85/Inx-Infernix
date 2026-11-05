@@ -64,6 +64,7 @@ fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper
         .filter(|p| !p.is_empty() && p.len() < ids.len() && ids.starts_with(p))
         .map(|p| p.len());
     sess.set_boundary(boundary);
+    sess.model.oe_set_prompt(&prompt);
     let mut grammar = match request.grammar.as_ref() {
         Some(spec) => Some(crate::grammar::compile(spec, tokenizer.vocab_map()).map_err(InfernixError::InvalidRequest)?),
         None => None,
@@ -78,6 +79,7 @@ fn run_request(session: &Mutex<Option<CpuSession>>, tokenizer: &TokenizerWrapper
         let keep = emit(TokenOutput { token_id: t, text: piece, finished: false, finish_reason: None, logprob: 0.0 });
         keep && !stop_hit
     });
+    if let Some(r) = sess.model.oe_report() { tracing::info!("{r}"); }
     crate::LAST_PROMPT_TOKENS.store(stats.prompt_tokens, std::sync::atomic::Ordering::Relaxed);
     crate::LAST_PROMPT_CACHED.store(stats.cached_tokens, std::sync::atomic::Ordering::Relaxed);
     Ok(stats)

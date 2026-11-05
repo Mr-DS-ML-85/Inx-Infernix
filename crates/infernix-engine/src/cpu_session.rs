@@ -87,6 +87,8 @@ pub struct CpuSession {
     captured: Vec<f32>,
     /// Speculation counters: (drafted, accepted, rounds).
     pub spec_stats: (u64, u64, u64),
+    /// `--inx-prof`: decode seconds in (layers, output head, sampling).
+    prof: [f64; 3],
 }
 
 /// Vocabulary rows a host draft scores (`INX_MTP_DRAFT_VOCAB`, default 65536):
@@ -164,7 +166,7 @@ impl CpuSession {
         Ok(CpuSession { model, stash: Vec::new(), stash_budget, history: Vec::new(), ckpts: Vec::new(), boundary: None,
                         ckpt_max: env("INX_CTX_CKPTS", 32), ckpt_step: env("INX_CKPT_MIN_STEP", 8192),
                         mtp, lookup: crate::mtp::lookup_requested(), capture_rows: 0,
-                        captured: Vec::new(), spec_stats: (0, 0, 0) })
+                        captured: Vec::new(), spec_stats: (0, 0, 0), prof: [0.0; 3] })
     }
 
     pub fn hidden_size(&self) -> usize { self.model.spec.hidden_size }
@@ -345,10 +347,16 @@ impl CpuSession {
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
         let pos = self.history.len();
         let m = &mut self.model;
+        let prof = &mut self.prof;
         let logits = crate::cpu_moe::in_pool(|| {
+            let t0 = std::time::Instant::now();
             let h = m.embed(&[tok]);
             let h = m.run_layers(h, pos, 1);
-            m.head_logits(&h, 1)
+            let t1 = std::time::Instant::now();
+            let lg = m.head_logits(&h, 1);
+            prof[0] += (t1 - t0).as_secs_f64();
+            prof[1] += t1.elapsed().as_secs_f64();
+            lg
         });
         self.history.push(tok);
         logits
@@ -383,17 +391,27 @@ impl CpuSession {
         let mut seen: Vec<u32> = ids.to_vec();
         let mut out = Vec::new();
         let mut finish = "length";
+        self.prof = [0.0; 3];
         for i in 0..max_new {
+            let ts = std::time::Instant::now();
             let t = sampler.sample_constrained(&mut logits, &seen,
                 grammar.as_deref_mut().map(|g| g as &mut dyn crate::grammar::GrammarBackend)) as u32;
             if eos.contains(&t) { finish = "stop"; break; }
             if let Some(g) = grammar.as_deref_mut() { g.accept_token_id(t); }
+            self.model.oe_after_pick(&logits, t);
+            self.prof[2] += ts.elapsed().as_secs_f64();
             out.push(t);
             seen.push(t);
             if !on_token(t) { finish = "stop"; break; }
             if i + 1 == max_new { break; }
             if !self.make_room() { break; }
             logits = self.step(t);
+        }
+        if infernix_core::env_on("INX_PROF") && !out.is_empty() {
+            let n = out.len() as f64;
+            let [l, h, sm] = self.prof;
+            eprintln!("[prof] cpu decode {} tokens: layers {:.2} ms/tok | head {:.2} ms/tok | sampling {:.2} ms/tok | prefill {} tokens {:.1} ms",
+                      out.len(), l * 1e3 / n, h * 1e3 / n, sm * 1e3 / n, ids.len() - cached, prefill_secs * 1e3);
         }
         GenStats { prompt_tokens: ids.len(), cached_tokens: cached, generated: out,
                    prefill_secs, decode_secs: t1.elapsed().as_secs_f64(), finish_reason: finish }

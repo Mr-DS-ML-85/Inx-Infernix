@@ -3950,6 +3950,7 @@ fn run_cpu(
             _ => user,
         };
         let ids = tokenizer.encode(&text, true)?;
+        sess.model.oe_set_prompt(&text);
         // Conversation part without the generation tail: where a recurrent
         // model snapshots its state for the next turn.
         if chat_tmpl.is_some() && legacy.is_none() {
@@ -3981,6 +3982,7 @@ fn run_cpu(
         if rd > 0 {
             eprintln!("  [spec] rounds={rd} drafted={dr} accepted={ac} accepted/round={:.2}", ac as f64 / rd as f64);
         }
+        if let Some(r) = sess.model.oe_report() { eprintln!("  {r}"); }
         msgs.push(msg("assistant", out));
         Ok(())
     };
@@ -4167,6 +4169,23 @@ fn bench_cpu_backend(path: &std::path::Path, n_prompt: usize, n_gen: usize, reps
 /// 0 (which resets recurrent state), then the LM head in row batches.
 fn ppl_nll_cpu(model: &mut infernix_engine::llama::LlamaModel, toks: &[u32], from: usize) -> Vec<f64> {
     let n = toks.len();
+    if model.oe_report().is_some() {
+        // A KV policy acts between forward calls: decode token by token so
+        // every prediction sees the cache the policy left (the stream protocol).
+        let vocab = model.spec.vocab_size;
+        let mut out = Vec::with_capacity(n - 1 - from);
+        for t in 0..n - 1 {
+            let h = infernix_engine::cpu_moe::in_pool(|| { let e = model.embed(&toks[t..t + 1]); model.run_layers(e, t, 1) });
+            if t < from { continue; }
+            let row = model.head_logits(&h, 1);
+            let row = &row[..vocab];
+            let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = mx + row.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+            out.push(lse - row[toks[t + 1] as usize] as f64);
+        }
+        if let Some(r) = model.oe_report() { eprintln!("{r}"); }
+        return out;
+    }
     let h = infernix_engine::cpu_moe::in_pool(|| { let h = model.embed(toks); model.run_layers(h, 0, n) });
     let vocab = model.spec.vocab_size;
     let mut out = Vec::with_capacity(n - 1 - from);
