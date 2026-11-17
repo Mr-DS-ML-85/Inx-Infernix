@@ -197,7 +197,7 @@ Full list: [CHANGELOG.md](CHANGELOG.md).
 
 ## 📦 Install
 
-Prebuilt binaries for **v0.2.3** are on the
+Prebuilt binaries for **v0.2.4** are on the
 [releases page](https://git.furylogic.com/Mr-DS-ML-85/Infernix/releases) (with `SHA256SUMS`):
 
 | Binary | Runs on | Backend |
@@ -245,7 +245,7 @@ compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes
 
 ## 🧪 Roadmap
 
-### ✅ Done since v0.2.3
+### ✅ New in v0.2.4
 - [x] Image input: `--mmproj` / `--image` and `serve` `image_url`, Qwen3-VL merger, M-RoPE image positions (GPU + CPU)
 - [x] Unsloth GGUFs: split files, MTP sidecar, `general.sampling.*`, `-ot`, native IQ1–IQ4 on CPU
 - [x] GBNF, full JSON Schema and regex constrained decoding (GPU + CPU)
