@@ -4,7 +4,7 @@ All notable changes to `inx`. Release notes for tagged versions live in
 [`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
 (DDR5) unless stated otherwise.
 
-## [Unreleased] — since v0.2.3
+## [0.2.4] — 2026-11-17
 
 ### Added
 
@@ -85,5 +85,5 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## Older releases
 
-- [v0.2.3](docs/releases/v0.2.3.md) · [v0.2.2](docs/releases/v0.2.2.md) ·
+- [v0.2.4](docs/releases/v0.2.4.md) · [v0.2.3](docs/releases/v0.2.3.md) · [v0.2.2](docs/releases/v0.2.2.md) ·
   [v0.2.1](docs/releases/v0.2.1.md) · [v0.2.0](docs/releases/v0.2.0.md)
