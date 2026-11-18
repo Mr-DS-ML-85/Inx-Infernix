@@ -49,6 +49,18 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 
 ### Added
+- **`docs/HGCEC_PHASE1.md`** — Phase-1 measurement for the Hamiltonian-Guided
+  Conditional Entropy Coding proposal, done in the order the paper demands (no
+  model trained before the dependencies are measured). Field-aware unary entropy,
+  bias-corrected mutual information for the cross-expert / cross-layer / local
+  interactions, and the §8.1 arithmetic on whether a Hamiltonian pays for itself.
+  Headline: unary floor **1.023x** (IQ4_NL) and **1.018x** (IQ2_S), interaction
+  terms **+0.005 … +0.029 bits/symbol** (0.06-0.57 % of the streams they touch),
+  and per-expert Hamiltonian tables are 180x larger than what they save. A first
+  pass "found" 2.32 bits of cross-expert MI — pure plug-in bias of a 1024x1024
+  histogram on 200k samples; the correction is documented because it is the
+  easiest way to fool yourself in this area.
+
 - **IQ2_XXS encoder, CPU + CUDA, byte-identical.** `quantize_row_iq2_xxs`
   (`ggml_quant`) and `quantize_iq2_xxs_f32` (`requant_iq2xxs.cu`) map 256-wide
   rows onto the 256-entry E8 lattice at **2.0625 bpw**. The sign field is 7 bits
