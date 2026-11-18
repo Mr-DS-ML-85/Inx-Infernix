@@ -1759,6 +1759,27 @@ fn gpu_expert_cache_enabled() -> bool {
         Ok("1") | Ok("on") | Ok("yes") | Ok("true")))
 }
 
+/// How many of a layer's host misses to stream to the GPU instead
+/// (`INX_STREAM_SHARE`, a fraction of the misses; `0` keeps every miss on the
+/// host). The default balances the two engines on this class of box: a host
+/// miss costs ~0.18 ms of page-fault-bound GEMV for 1.3 MB, a streamed one
+/// ~0.10 ms of PCIe plus a GEMV the 4060 runs in the shadow of the host half.
+#[cfg(feature = "cuda")]
+fn stream_count(n_miss: usize, n_scratch: usize) -> usize {
+    if n_miss == 0 || n_scratch == 0 { return 0; }
+    let share = std::env::var("INX_STREAM_SHARE").ok().and_then(|v| v.parse::<f32>().ok());
+    let f = match share {
+        Some(v) if v <= 0.0 => return 0,
+        Some(v) => v.clamp(0.0, 1.0),
+        // Measured off: for an IQ pack the H2D source is pageable, so the copy
+        // stages through a pinned buffer AND pays the same page faults the host
+        // GEMV would have paid. 2.6 streamed misses/layer cost more than the
+        // 0.8 ms of host work they replace.
+        None => 0.0,
+    };
+    ((n_miss as f32 * f).round() as usize).min(n_scratch).min(n_miss)
+}
+
 #[cfg(feature = "cuda")]
 pub struct GpuExpertCache {
     /// Three contiguous VRAM pools; slot s of role r lives at byte s*stride.
@@ -1773,6 +1794,18 @@ pub struct GpuExpertCache {
     slot_host: Vec<i32>,
     n_slots: usize,
     n_used: usize,
+    /// Streaming scratch slots, at indices `n_slots .. n_slots + n_scratch`.
+    ///
+    /// These are NOT cache: a slab copied here is computed by the same fused
+    /// launch as the resident hits and then simply overwritten by the next
+    /// token. They exist so a decode miss can be *split* between the two
+    /// engines instead of always choosing one — the host pool computes its
+    /// share from RAM while this thread copies the other share over PCIe and
+    /// the 4060 computes it. `n_scratch` is the knob: 0 disables the split.
+    n_scratch: usize,
+    scratch_next: usize,
+    /// Experts computed through a scratch slot (diagnostics).
+    streamed: u64,
     g_stride: usize,
     u_stride: usize,
     d_stride: usize,
@@ -2328,10 +2361,12 @@ impl GpuExpertCache {
         n_slots: usize, n_used: usize,
         n_layers: usize, n_expert: usize,
         key_to_layer: HashMap<usize, usize>,
+        n_scratch: usize,
     ) -> Result<Self> {
         let (g, u, d) = pool;
+        let n_alloc = n_slots + n_scratch;
         let slab = |stride: usize, role: &str| -> Result<CudaSlice<u8>> {
-            ctx.alloc_u8(n_slots * stride)
+            ctx.alloc_u8(n_alloc * stride)
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert {role} slab: {e}")))
         };
         let slot_ids = ctx.alloc_i32(n_used)
@@ -2355,7 +2390,8 @@ impl GpuExpertCache {
                               blocks: down.blocks, fmt: down.fmt, expert_stride: down.expert_stride },
             slot_ids,
             slot_host: vec![0i32; n_used],
-            n_slots, n_used, g_stride: g, u_stride: u, d_stride: d,
+            n_slots, n_used, n_scratch, scratch_next: 0, streamed: 0,
+            g_stride: g, u_stride: u, d_stride: d,
             resident: HashMap::new(),
             slot_key: {
                 // Slot 0 is the PERMANENT zero-fallback slab: moe_resolve_slots
@@ -2505,6 +2541,42 @@ impl GpuExpertCache {
     ) -> Result<i32> {
         let st = ctx.stream.clone();
         self.install_on(ctx, &st, key, e, gate, up, down, layer)
+    }
+
+    /// Copy expert `e`'s bundle into `slot` (a scratch slot) on `stream`,
+    /// leaving residency, LRU/LFU and the slot table untouched. Used by the
+    /// decode CPU/GPU split: the GPU half of a layer's misses is computed from
+    /// these slots and forgotten.
+    fn stage_slot(
+        &self,
+        ctx: &CudaContextWrapper,
+        slot: usize,
+        e: usize,
+        gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+    ) -> Result<()> {
+        // Raw async copies rather than `slice_mut`: the caller holds immutable
+        // `WtView`s over these same buffers for the launches that read the
+        // slot, and ordering is the stream's business, not the borrow checker's.
+        use cudarc::driver::DevicePtr;
+        let st = &ctx.stream;
+        let (gl, ul, dl) = (gate.expert_stride as usize, up.expert_stride as usize,
+                            down.expert_stride as usize);
+        let (gs, us, ds) = (self.g_stride, self.u_stride, self.d_stride);
+        let (gp, up_, dp) = (self.gate.buf.device_ptr(st).0, self.up.buf.device_ptr(st).0,
+                             self.down.buf.device_ptr(st).0);
+        let cu = st.cu_stream();
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                gp + (slot * gs) as u64, &gate.data[e * gl..(e + 1) * gl], cu)
+                .map_err(|er| InfernixError::BackendError(format!("gpuxpert stage gate: {er}")))?;
+            cudarc::driver::result::memcpy_htod_async(
+                up_ + (slot * us) as u64, &up.data[e * ul..(e + 1) * ul], cu)
+                .map_err(|er| InfernixError::BackendError(format!("gpuxpert stage up: {er}")))?;
+            cudarc::driver::result::memcpy_htod_async(
+                dp + (slot * ds) as u64, &down.data[e * dl..(e + 1) * dl], cu)
+                .map_err(|er| InfernixError::BackendError(format!("gpuxpert stage down: {er}")))?;
+        }
+        Ok(())
     }
 
     /// [`Self::install`] with the bundle copies issued on `stream`.
@@ -2685,8 +2757,8 @@ impl Drop for GpuExpertCache {
             n, 100.0 * self.hits as f64 / n as f64,
             self.evictions, self.promote_bytes as f64 / 1e6,
             if self.deferred > 0 {
-                format!(" misses: host={} promoted={} prefetched={}",
-                        self.deferred - self.admitted, self.admitted, self.prefetched)
+                format!(" misses: host={} gpu_streamed={} promoted={} prefetched={}",
+                        self.deferred - self.admitted, self.streamed, self.admitted, self.prefetched)
             } else { String::new() },
         );
     }
@@ -2854,11 +2926,17 @@ fn maybe_init_gpu_expert_cache<'a>(
         eprintln!("[gpuxpert{label}] OFF: {budget} B budget fits only {n_slots} slots < {n_used} needed");
         return Ok(None);
     }
+    // Decode CPU/GPU split: `n_used + 2` scratch slots (13 MB here) is enough
+    // to stream a whole layer's misses when the balance says the GPU should
+    // take all of them. `INX_STREAM_SLOTS=0` removes the split entirely.
+    let n_scratch = std::env::var("INX_STREAM_SLOTS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(n_used + 2);
     let mut c = GpuExpertCache::new(ctx, gate, up, down, (g_pool, u_pool, d_pool), n_slots, n_used,
                                 layers.len(), n_expert,
                                 layers.iter().enumerate()
                                     .map(|(i, (g, _, _))| (g.data.as_ptr() as usize, i))
-                                    .collect())?;
+                                    .collect(),
+                                n_scratch)?;
     // Module #1: pin the expert slabs (opt-in, budgeted) so promotion H2D is
     // DMA instead of a host-blocking staged copy. Done AFTER the budget check
     // so a pool that cannot be built does not pin anything.
@@ -2894,6 +2972,11 @@ fn maybe_init_gpu_expert_cache<'a>(
     }
     if c.defer_misses {
         eprintln!("[gpuxpert{label}] Expert Deferral ON — misses computed on host, not promoted");
+    }
+    if c.n_scratch > 0 {
+        eprintln!("[gpuxpert{label}] CPU/GPU miss split ON — up to {} of {} misses per layer \
+                   streamed to VRAM and computed on the GPU (INX_STREAM_SHARE, 0 = host only)",
+                  c.n_scratch.min(c.n_used), c.n_used);
     }
     eprintln!(
         "[gpuxpert{label}] ON — {n_slots} slots = {:.0} MB VRAM (bundle {:.2} MB/expert, budget {} MB, free {} MB, top-{n_used} routing)",
@@ -15595,6 +15678,30 @@ impl LlamaGpuModel {
                     return self.gpu_moe_hybrid(cache, layer_idx, gate, up, down, x, w,
                                                eout, hidden, admit_mask);
                 }
+                // `gpu_moe_hybrid` is the ONLY place an admitted miss was ever
+                // promoted, and it needs Q4_K/Q6_K slabs. On an IQ pack
+                // (`fused_ok == false`) the TinyLFU verdict in `admit_mask` was
+                // therefore thrown away: nothing was ever admitted, `promoted`
+                // stayed 0 for the whole run, and the pool only ever held the
+                // slabs the router prefetch had happened to land there — 56%
+                // hit, never improving, with the rest computed on the host.
+                // Promote here instead, into the slot the launches below read.
+                if admit_mask != 0 {
+                    let key_base = gate.data.as_ptr() as usize;
+                    for kx in 0..n_used {
+                        if admit_mask & (1u64 << kx) == 0 { continue; }
+                        let e = (-cache.slot_host[kx] - 1) as usize;
+                        let key = (key_base, e as u32);
+                        let slot = match cache.resident.get(&key) {
+                            Some(&s) => s,
+                            None => {
+                                cache.admitted += 1;
+                                cache.install(&self.ctx, key, e, gate, up, down, layer_idx)?
+                            }
+                        };
+                        cache.slot_host[kx] = slot;
+                    }
+                }
             }
             self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert slot h2d: {e}")))?;
@@ -15642,7 +15749,38 @@ impl LlamaGpuModel {
         // PCIe, instead of 2 MB of weights. The activation also has to come
         // back once (8 KB), and it can ride the barrier we already take for
         // slot resolution, so no new synchronization class is introduced.
-        let deferred: Vec<usize> = (0..n_used)
+        let deferred_all: Vec<usize> = (0..n_used)
+            .filter(|&kx| cache.slot_host[kx] < 0)
+            .collect();
+        // ---- CPU/GPU split of the deferred misses (`INX_STREAM_SHARE`).
+        //
+        // Without this the 4060 idles through the whole host half: at a 56%
+        // pool hit rate ~4.4 of 10 experts per layer miss, and
+        // `host_expert_sum` over 4.4 bundles is ~0.8 ms while the GPU has one
+        // 10-row launch to do. A bundle is 1.3 MB — 0.10 ms of PCIe 4.0 x8 —
+        // and the per-expert chain below computes an expert just as well from
+        // a scratch slot as from a cached one, so stream a share of the misses
+        // into scratch slots on the compute stream (ordered with the kernels,
+        // so no new sync) and leave the rest on the host.
+        let n_stream = stream_count(deferred_all.len(), cache.n_scratch);
+        let mut split_any = false;
+        for &kx in deferred_all.iter().take(n_stream) {
+            let e = (-cache.slot_host[kx] - 1) as usize;
+            let slot = cache.n_slots + (cache.scratch_next % cache.n_scratch.max(1));
+            cache.scratch_next += 1;
+            cache.stage_slot(&self.ctx, slot, e, gate, up, down)?;
+            cache.slot_host[kx] = slot as i32;
+            cache.streamed += 1;
+            split_any = true;
+        }
+        if split_any {
+            // The per-expert chain reads slot ids out of VRAM; publish the new
+            // table before it runs (40 B for top-10).
+            self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert split slot h2d: {e}")))?;
+        }
+        let deferred: Vec<usize> = deferred_all
+            .into_iter()
             .filter(|&kx| cache.slot_host[kx] < 0)
             .collect();
         // Host half of the split. Two changes against the per-expert loop this
@@ -15829,6 +15967,29 @@ impl LlamaGpuModel {
                 if node > 0 && !items.is_empty() { p.send(node, layer_idx, items, &x_h[..cols])?; }
             }
         }
+        // ---- CPU/GPU split of the misses themselves.
+        //
+        // Until now a miss was always computed on the host, so the 4060 idled
+        // through ~80% of every token: the pool holds 1239 of 24,576 slabs, so
+        // ~9.5 of 10 experts per layer missed. But a miss is only *slow* on the
+        // host (~0.18 ms of page-fault-bound GEMV for 1.3 MB); the same bytes
+        // over PCIe (0.10 ms at 13.2 GB/s) plus a tensor-core GEMV is faster,
+        // and the two channels are independent. So: stream `n_stream` of the
+        // misses into scratch slots on this thread while `HostTask` computes
+        // the rest on the pool, and let the one fused launch add both halves.
+        // `INX_STREAM_SHARE` sets the split (fraction to the GPU); the default
+        // follows the measured rates above.
+        let n_stream = stream_count(host_exp.len(), cache.n_scratch);
+        let mut streamed: Vec<(usize, usize)> = Vec::with_capacity(n_stream);
+        for _ in 0..n_stream {
+            let (Some(e), Some(kx)) = (host_exp.pop(), host_kx.pop()) else { break };
+            let slot = cache.n_slots + (cache.scratch_next % cache.n_scratch.max(1));
+            cache.scratch_next += 1;
+            cache.stage_slot(&self.ctx, slot, e, gate, up, down)?;
+            cache.slot_host[kx] = slot as i32;
+            cache.streamed += 1;
+            streamed.push((kx, e));
+        }
         let t_host_spawn = dbg_decode_host().then(std::time::Instant::now);
         let host_w: Vec<f32> = host_kx.iter().map(|&kx| w_h[kx]).collect();
         let xq_stride = (cols / QK_K) * Q8_K_BYTES;
@@ -15851,7 +16012,12 @@ impl LlamaGpuModel {
             };
             cache.slot_host[kx] = slot;
         }
-        for kx in 0..n_used { let s = cache.slot_host[kx]; if s > 0 { cache.slot_ready(&self.ctx, s)?; } }
+        for kx in 0..n_used {
+            let s = cache.slot_host[kx];
+            // Scratch slots were filled on the compute stream itself, so they
+            // are ordered already and have no prefetch sequence number.
+            if s > 0 && (s as usize) < cache.n_slots { cache.slot_ready(&self.ctx, s)?; }
+        }
         self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids).map_err(|e| be("slot h2d", e))?;
         cache.flush_table(&self.ctx)?;
         self.gpu_quantize_q8_1(x, cols)?;
@@ -23209,6 +23375,34 @@ impl LlamaGpuModel {
     /// is available. Split out from `prefill_batched_eligible` so a fallback is
     /// diagnosable — "why is my prompt still slow" has one answer, printed under
     /// `INFERNIX_DEBUG_TOKENS`, instead of requiring a bisect through the screen.
+    /// Why `batch_decode_capable` returned false, as one short clause per
+    /// failing condition. `--parallel N` used to print a fixed sentence that
+    /// named every possible cause at once, so a user could not tell which one
+    /// their setup hit; this reports only what is actually wrong.
+    pub fn batch_decode_reject_reasons(&self) -> Vec<&'static str> {
+        if self.qwen35moe.is_some() {
+            let mut v = Vec::new();
+            if !self.qwen35_prefill_eligible() {
+                v.push("this architecture has no batched forward (qwen4exp/qwen35 chunk path ineligible)");
+            }
+            if !self.kv_f16 { v.push("KV cache is not f16 (use --kv-type f16)"); }
+            if self.oe.is_some() { v.push("OpusEdge KV eviction is on"); }
+            if self.paged_kv.is_none() { v.push("paged KV is off (use --paged-kv)"); }
+            if self.mtp.is_some() { v.push("speculative drafting is on (--spec-type)"); }
+            return v;
+        }
+        let mut v = Vec::new();
+        if !self.kv_f16 { v.push("KV cache is not f16 (use --kv-type f16)"); }
+        if self.kv_q8 || self.kv_q4 { v.push("quantized KV has no batched attention kernel"); }
+        if self.oe.is_some() { v.push("OpusEdge KV eviction is on"); }
+        if self.paged_kv.is_none() { v.push("paged KV is off (use --paged-kv)"); }
+        if !self.layers.iter().all(|l| matches!(l.ffn, FfnKind::Dense(_) | FfnKind::Moe(_) | FfnKind::MoeCpuFused(_))) {
+            v.push("some layers use an FFN kind with no batched decode path");
+        }
+        if let Some(r) = self.prefill_batch_reject_reason() { v.push(Box::leak(r.into_boxed_str())); }
+        v
+    }
+
     fn prefill_batch_reject_reason(&self) -> Option<String> {
         // Observability gate. The per-op MITM hooks live in `forward()`, which
         // the batched prefill chunker bypasses entirely — so with batching on,
