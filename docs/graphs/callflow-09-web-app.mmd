@@ -1,0 +1,170 @@
+flowchart LR
+  n0["web/app"]
+  n14[/"http"/]
+  n15["click"]
+  n16["keydown"]
+  n17["input"]
+  n18["change"]
+  n19["resize"]
+  n41[("failed")]
+  subgraph web_app_js["web/app.js"]
+    n1["readJson"]
+    n2["init"]
+    n3["wireEvents"]
+    n4["renderSidebar"]
+    n5["renderThread"]
+    n6["updateRegenerateState"]
+    n7["updateInputState"]
+    n8["updateSearchToggle"]
+    n9["$"]
+    n10["base"]
+    n11["refreshModelPicker"]
+    n12["refreshStatus"]
+    n13["pollStatus"]
+    n20["closeSidebar"]
+    n21["openSidebar"]
+    n22["deleteChat"]
+    n23["selectChat"]
+    n24["resizeInput"]
+    n25["updateComposerMeta"]
+    n26["handleSend"]
+    n27["webSearchMode"]
+    n28["toast"]
+    n29["activeConv"]
+    n30["copyText"]
+    n31["editUserMessage"]
+    n32["continueGeneration"]
+    n33["regenerate"]
+    n34["updateModelBadge"]
+    n35["saveSettings"]
+    n36["closeSettings"]
+    n37["populateModelDatalist"]
+    n38["saveState"]
+    n39["newChat"]
+    n40["openSettings"]
+    n42["esc"]
+    n43["messageHtml"]
+    n44["updateAssistantBubble"]
+    n45["scrollThread"]
+    n46["canRegenerate"]
+    n47["loggedIn"]
+    n48["nebBase"]
+    n49["fetchModels"]
+    n50["addOpt"]
+    n51["checkHealth"]
+    n52["apiPortCollidesWithPage"]
+    n53["doSubmit"]
+    n54["closeAuth"]
+    n55["openAuth"]
+    n56["shareConversation"]
+    n57["saveSettingsForm"]
+    n58["estimateTokens"]
+    n59["uid"]
+  end
+  n0 -->|calls| n1
+  n0 -->|calls| n2
+  n2 -->|calls| n3
+  n2 -->|calls| n4
+  n2 -->|calls| n5
+  n2 -->|calls| n6
+  n2 -->|calls| n7
+  n2 -->|calls| n8
+  n2 -->|calls| n9
+  n2 -->|calls| n10
+  n2 -->|calls| n11
+  n2 -->|calls| n12
+  n2 -->|calls| n13
+  n3 -.->|reads| n14
+  n3 -->|consumes| n15
+  n3 -->|consumes| n16
+  n3 -->|consumes| n17
+  n3 -->|consumes| n18
+  n3 -->|consumes| n19
+  n3 -->|calls| n9
+  n3 -->|calls| n20
+  n3 -->|calls| n21
+  n3 -->|calls| n22
+  n3 -->|calls| n23
+  n3 -->|calls| n24
+  n3 -->|calls| n7
+  n3 -->|calls| n25
+  n3 -->|calls| n26
+  n3 -->|calls| n27
+  n3 -->|calls| n8
+  n3 -->|calls| n28
+  n3 -->|calls| n29
+  n3 -->|calls| n30
+  n3 -->|calls| n31
+  n3 -->|calls| n32
+  n3 -->|calls| n33
+  n3 -->|calls| n34
+  n3 -->|calls| n35
+  n3 -->|calls| n36
+  n3 -->|calls| n37
+  n3 -->|calls| n38
+  n3 -->|calls| n4
+  n3 -->|calls| n5
+  n3 -->|calls| n6
+  n3 -->|calls| n39
+  n3 -->|calls| n40
+  n3 -->|writes| n41
+  n4 -->|calls| n9
+  n4 -->|calls| n42
+  n5 -->|calls| n29
+  n5 -->|calls| n9
+  n5 -->|calls| n43
+  n5 -->|calls| n44
+  n5 -->|calls| n45
+  n6 -->|calls| n9
+  n6 -->|calls| n46
+  n7 -->|calls| n9
+  n8 -->|calls| n27
+  n8 -->|calls| n9
+  n10 -->|calls| n47
+  n10 -->|calls| n48
+  n11 -->|calls| n9
+  n11 -->|calls| n49
+  n11 -->|calls| n50
+  n11 -->|calls| n10
+  n11 -->|calls| n34
+  n12 -->|calls| n9
+  n12 -->|calls| n51
+  n12 -->|calls| n10
+  n12 -->|calls| n42
+  n12 -->|calls| n52
+  n13 -->|calls| n12
+  n15 -.->|invokes| n53
+  n15 -.->|invokes| n54
+  n15 -.->|invokes| n39
+  n15 -.->|invokes| n55
+  n15 -.->|invokes| n20
+  n15 -.->|invokes| n26
+  n15 -.->|invokes| n33
+  n15 -.->|invokes| n56
+  n15 -.->|invokes| n40
+  n15 -.->|invokes| n36
+  n15 -.->|invokes| n57
+  n17 -.->|invokes| n4
+  n20 -->|calls| n9
+  n21 -->|calls| n9
+  n22 -->|calls| n38
+  n22 -->|calls| n4
+  n22 -->|calls| n5
+  n22 -->|calls| n6
+  n22 -->|calls| n28
+  n23 -->|calls| n38
+  n23 -->|calls| n4
+  n23 -->|calls| n5
+  n23 -->|calls| n6
+  n23 -->|calls| n20
+  n24 -->|calls| n9
+  n25 -->|calls| n9
+  n25 -->|calls| n58
+  n26 -->|calls| n9
+  n26 -->|calls| n24
+  n26 -->|calls| n7
+  n26 -->|calls| n25
+  n26 -->|calls| n29
+  n26 -->|calls| n39
+  n26 -->|calls| n59
+  style n0 stroke-width:3px

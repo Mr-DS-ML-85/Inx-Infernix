@@ -1,0 +1,166 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>infernix-rs call flow</title>
+<style>:root{--bg:#f6f5f1;--fg:#1d1c1a;--muted:#6c685f;--line:#dcd7cb}
+@media (prefers-color-scheme:dark){:root{--bg:#121211;--fg:#ece8df;--muted:#a19b8e;--line:#33312c}}
+body{margin:0;padding:16px 20px;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:18px}h2{font-size:14px;color:var(--muted);font-family:ui-monospace,monospace}
+section{border-top:1px solid var(--line);padding:12px 0;overflow-x:auto}</style></head><body>
+<h1>infernix-rs call flow</h1><p style="color:var(--muted)">Solid arrows are observed (parsed, declared or traced);
+dashed arrows are inferred. Mermaid sources are next to this file.</p>
+<section><h2>crates/infernix-api/src/main:main</h2><pre class="mermaid">flowchart LR
+  subgraph crates_infernix_api_src_main_rs[&quot;crates/infernix-api/src/main.rs&quot;]
+    n0[&quot;main&quot;]
+    n1[&quot;rewrite_llamacpp_argv&quot;]
+    n2[&quot;export_speculative_env&quot;]
+    n3[&quot;export_server_extra_env&quot;]
+    n4[&quot;export_runtime_env&quot;]
+    n5[&quot;print_runtime_acceptance_report&quot;]
+    n6[&quot;export_sampling_env&quot;]
+    n7[&quot;export_template_env&quot;]
+    n8[&quot;export_env&quot;]
+    n9[&quot;print_acceptance_report&quot;]
+    n13[&quot;resolve_backend&quot;]
+    n14[&quot;pick_model&quot;]
+    n16[&quot;resolve_model_path&quot;]
+    n17[&quot;ensure_hf_model&quot;]
+    n20[&quot;dirs&quot;]
+    n21[&quot;find_gguf&quot;]
+    n23[&quot;resolve_or_pull&quot;]
+    n25[&quot;resolve_chat_template&quot;]
+    n26[&quot;to_params&quot;]
+    n28[&quot;max_tokens&quot;]
+    n35[&quot;repl_input_pending&quot;]
+    n39[&quot;pick_next&quot;]
+    n40[&quot;argmax&quot;]
+    n42[&quot;registry_lookup&quot;]
+    n44[&quot;measure_effective_dram_bw&quot;]
+    n45[&quot;bench_gpu&quot;]
+    n46[&quot;bench_cpu&quot;]
+    n47[&quot;BenchResult&quot;]
+    n48[&quot;LatencyStats&quot;]
+    n49[&quot;effective_kv_type&quot;]
+    n50[&quot;bench_external_openai_endpoint&quot;]
+    n58[&quot;tps&quot;]
+    n59[&quot;cache_type_to_kv&quot;]
+  end
+  subgraph crates_infernix_core_src_config_rs[&quot;crates/infernix-core/src/config.rs&quot;]
+    n10[&quot;load&quot;]
+    n11[&quot;default&quot;]
+    n19[&quot;write_default&quot;]
+  end
+  subgraph crates_infernix_model_src_gguf_rs[&quot;crates/infernix-model/src/gguf.rs&quot;]
+    n12[&quot;as_str&quot;]
+    n22[&quot;open&quot;]
+    n43[&quot;get_usize&quot;]
+    n54[&quot;architecture&quot;]
+  end
+  subgraph crates_infernix_engine_src_engine_rs[&quot;crates/infernix-engine/src/engine.rs&quot;]
+    n15[&quot;new&quot;]
+    n18[&quot;warmup&quot;]
+  end
+  subgraph crates_infernix_model_src_tokenizer_rs[&quot;crates/infernix-model/src/tokenizer.rs&quot;]
+    n24[&quot;load_auto&quot;]
+    n30[&quot;vocab_map&quot;]
+    n32[&quot;stream_decoder&quot;]
+    n33[&quot;flush&quot;]
+    n38[&quot;partial_cmp&quot;]
+    n55[&quot;eos_token_id&quot;]
+    n57[&quot;vocab_size&quot;]
+  end
+  subgraph crates_infernix_engine_src_sampler_rs[&quot;crates/infernix-engine/src/sampler.rs&quot;]
+    n27[&quot;from_params&quot;]
+  end
+  subgraph crates_infernix_model_src_jinja_rs[&quot;crates/infernix-model/src/jinja.rs&quot;]
+    n29[&quot;compile&quot;]
+  end
+  subgraph crates_infernix_api_src_parsers_rs[&quot;crates/infernix-api/src/parsers.rs&quot;]
+    n31[&quot;new&quot;]
+    n36[&quot;for_turn&quot;]
+    n41[&quot;drain&quot;]
+  end
+  subgraph crates_infernix_model_src_hf_rs[&quot;crates/infernix-model/src/hf.rs&quot;]
+    n34[&quot;read_line&quot;]
+  end
+  subgraph crates_infernix_engine_src_llama_rs[&quot;crates/infernix-engine/src/llama.rs&quot;]
+    n37[&quot;from_gguf&quot;]
+  end
+  subgraph web_server_nebula_server_config_py[&quot;web/server/nebula_server/config.py&quot;]
+    n51[&quot;env&quot;]
+  end
+  subgraph crates_infernix_tensor_src_cuda_rs[&quot;crates/infernix-tensor/src/cuda.rs&quot;]
+    n52[&quot;is_empty&quot;]
+  end
+  subgraph crates_infernix_model_src_chat_template_rs[&quot;crates/infernix-model/src/chat_template.rs&quot;]
+    n53[&quot;from_gguf&quot;]
+  end
+  subgraph crates_infernix_engine_src_radix_cache_rs[&quot;crates/infernix-engine/src/radix_cache.rs&quot;]
+    n56[&quot;insert&quot;]
+  end
+  n0 --&gt;|calls| n1
+  n0 --&gt;|calls| n2
+  n0 --&gt;|calls| n3
+  n0 --&gt;|calls| n4
+  n0 --&gt;|calls| n5
+  n0 --&gt;|calls| n6
+  n0 --&gt;|calls| n7
+  n0 -.-&gt;|calls| n8
+  n0 -.-&gt;|calls| n9
+  n0 -.-&gt;|calls| n10
+  n0 -.-&gt;|calls| n11
+  n0 -.-&gt;|calls| n12
+  n0 --&gt;|calls| n13
+  n0 --&gt;|calls| n14
+  n0 -.-&gt;|calls| n15
+  n0 --&gt;|calls| n16
+  n0 --&gt;|calls| n17
+  n0 -.-&gt;|calls| n18
+  n0 -.-&gt;|calls| n19
+  n0 --&gt;|calls| n20
+  n0 -.-&gt;|calls| n21
+  n0 -.-&gt;|calls| n22
+  n0 --&gt;|calls| n23
+  n0 -.-&gt;|calls| n24
+  n0 --&gt;|calls| n25
+  n0 -.-&gt;|calls| n26
+  n0 -.-&gt;|calls| n27
+  n0 -.-&gt;|calls| n28
+  n0 -.-&gt;|calls| n29
+  n0 -.-&gt;|calls| n30
+  n0 -.-&gt;|calls| n31
+  n0 -.-&gt;|calls| n32
+  n0 -.-&gt;|calls| n33
+  n0 -.-&gt;|calls| n34
+  n0 --&gt;|calls| n35
+  n0 -.-&gt;|calls| n36
+  n0 -.-&gt;|calls| n37
+  n0 -.-&gt;|calls| n38
+  n0 --&gt;|calls| n39
+  n0 --&gt;|calls| n40
+  n0 -.-&gt;|calls| n41
+  n0 --&gt;|calls| n42
+  n0 -.-&gt;|calls| n43
+  n0 --&gt;|calls| n44
+  n0 --&gt;|calls| n45
+  n0 --&gt;|calls| n46
+  n0 --&gt;|instantiates| n47
+  n0 --&gt;|instantiates| n48
+  n0 -.-&gt;|calls| n49
+  n0 --&gt;|calls| n50
+  n0 -.-&gt;|calls| n51
+  n0 -.-&gt;|calls| n52
+  n0 -.-&gt;|calls| n53
+  n0 -.-&gt;|calls| n54
+  n0 -.-&gt;|calls| n55
+  n0 -.-&gt;|calls| n56
+  n0 -.-&gt;|calls| n57
+  n0 -.-&gt;|calls| n58
+  n1 -.-&gt;|calls| n12
+  n2 -.-&gt;|calls| n52
+  n5 -.-&gt;|calls| n52
+  n6 -.-&gt;|calls| n28
+  n8 --&gt;|calls| n49
+  n8 --&gt;|calls| n59
+  style n0 stroke-width:3px</pre></section>
+<script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
+mermaid.initialize({startOnLoad:true,securityLevel:"strict",theme:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"default"});</script>
+</body></html>

@@ -1,0 +1,154 @@
+flowchart LR
+  subgraph crates_infernix_api_src_main_rs["crates/infernix-api/src/main.rs"]
+    n0["main"]
+    n1["rewrite_llamacpp_argv"]
+    n2["export_speculative_env"]
+    n3["export_server_extra_env"]
+    n4["export_runtime_env"]
+    n5["print_runtime_acceptance_report"]
+    n6["export_sampling_env"]
+    n7["export_template_env"]
+    n8["export_env"]
+    n9["print_acceptance_report"]
+    n13["resolve_backend"]
+    n14["pick_model"]
+    n16["resolve_model_path"]
+    n17["ensure_hf_model"]
+    n20["dirs"]
+    n21["find_gguf"]
+    n23["resolve_or_pull"]
+    n25["resolve_chat_template"]
+    n26["to_params"]
+    n28["max_tokens"]
+    n35["repl_input_pending"]
+    n39["pick_next"]
+    n40["argmax"]
+    n42["registry_lookup"]
+    n44["measure_effective_dram_bw"]
+    n45["bench_gpu"]
+    n46["bench_cpu"]
+    n47["BenchResult"]
+    n48["LatencyStats"]
+    n49["effective_kv_type"]
+    n50["bench_external_openai_endpoint"]
+    n58["tps"]
+    n59["cache_type_to_kv"]
+  end
+  subgraph crates_infernix_core_src_config_rs["crates/infernix-core/src/config.rs"]
+    n10["load"]
+    n11["default"]
+    n19["write_default"]
+  end
+  subgraph crates_infernix_model_src_gguf_rs["crates/infernix-model/src/gguf.rs"]
+    n12["as_str"]
+    n22["open"]
+    n43["get_usize"]
+    n54["architecture"]
+  end
+  subgraph crates_infernix_engine_src_engine_rs["crates/infernix-engine/src/engine.rs"]
+    n15["new"]
+    n18["warmup"]
+  end
+  subgraph crates_infernix_model_src_tokenizer_rs["crates/infernix-model/src/tokenizer.rs"]
+    n24["load_auto"]
+    n30["vocab_map"]
+    n32["stream_decoder"]
+    n33["flush"]
+    n38["partial_cmp"]
+    n55["eos_token_id"]
+    n57["vocab_size"]
+  end
+  subgraph crates_infernix_engine_src_sampler_rs["crates/infernix-engine/src/sampler.rs"]
+    n27["from_params"]
+  end
+  subgraph crates_infernix_model_src_jinja_rs["crates/infernix-model/src/jinja.rs"]
+    n29["compile"]
+  end
+  subgraph crates_infernix_api_src_parsers_rs["crates/infernix-api/src/parsers.rs"]
+    n31["new"]
+    n36["for_turn"]
+    n41["drain"]
+  end
+  subgraph crates_infernix_model_src_hf_rs["crates/infernix-model/src/hf.rs"]
+    n34["read_line"]
+  end
+  subgraph crates_infernix_engine_src_llama_rs["crates/infernix-engine/src/llama.rs"]
+    n37["from_gguf"]
+  end
+  subgraph web_server_nebula_server_config_py["web/server/nebula_server/config.py"]
+    n51["env"]
+  end
+  subgraph crates_infernix_tensor_src_cuda_rs["crates/infernix-tensor/src/cuda.rs"]
+    n52["is_empty"]
+  end
+  subgraph crates_infernix_model_src_chat_template_rs["crates/infernix-model/src/chat_template.rs"]
+    n53["from_gguf"]
+  end
+  subgraph crates_infernix_engine_src_radix_cache_rs["crates/infernix-engine/src/radix_cache.rs"]
+    n56["insert"]
+  end
+  n0 -->|calls| n1
+  n0 -->|calls| n2
+  n0 -->|calls| n3
+  n0 -->|calls| n4
+  n0 -->|calls| n5
+  n0 -->|calls| n6
+  n0 -->|calls| n7
+  n0 -.->|calls| n8
+  n0 -.->|calls| n9
+  n0 -.->|calls| n10
+  n0 -.->|calls| n11
+  n0 -.->|calls| n12
+  n0 -->|calls| n13
+  n0 -->|calls| n14
+  n0 -.->|calls| n15
+  n0 -->|calls| n16
+  n0 -->|calls| n17
+  n0 -.->|calls| n18
+  n0 -.->|calls| n19
+  n0 -->|calls| n20
+  n0 -.->|calls| n21
+  n0 -.->|calls| n22
+  n0 -->|calls| n23
+  n0 -.->|calls| n24
+  n0 -->|calls| n25
+  n0 -.->|calls| n26
+  n0 -.->|calls| n27
+  n0 -.->|calls| n28
+  n0 -.->|calls| n29
+  n0 -.->|calls| n30
+  n0 -.->|calls| n31
+  n0 -.->|calls| n32
+  n0 -.->|calls| n33
+  n0 -.->|calls| n34
+  n0 -->|calls| n35
+  n0 -.->|calls| n36
+  n0 -.->|calls| n37
+  n0 -.->|calls| n38
+  n0 -->|calls| n39
+  n0 -->|calls| n40
+  n0 -.->|calls| n41
+  n0 -->|calls| n42
+  n0 -.->|calls| n43
+  n0 -->|calls| n44
+  n0 -->|calls| n45
+  n0 -->|calls| n46
+  n0 -->|instantiates| n47
+  n0 -->|instantiates| n48
+  n0 -.->|calls| n49
+  n0 -->|calls| n50
+  n0 -.->|calls| n51
+  n0 -.->|calls| n52
+  n0 -.->|calls| n53
+  n0 -.->|calls| n54
+  n0 -.->|calls| n55
+  n0 -.->|calls| n56
+  n0 -.->|calls| n57
+  n0 -.->|calls| n58
+  n1 -.->|calls| n12
+  n2 -.->|calls| n52
+  n5 -.->|calls| n52
+  n6 -.->|calls| n28
+  n8 -->|calls| n49
+  n8 -->|calls| n59
+  style n0 stroke-width:3px

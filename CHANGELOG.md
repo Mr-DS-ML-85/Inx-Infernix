@@ -4,6 +4,24 @@ All notable changes to `inx`. Release notes for tagged versions live in
 [`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
 (DDR5) unless stated otherwise.
 
+## [Unreleased]
+
+### Added
+- **`infernix-maq` — 7z-MAQ (model-aware quantized archive)**, Phases I-III of the
+  research proposal: a lossless container for already-quantized weights where every
+  block is independently compressed, CRC32-checked and 4096-byte aligned, so a single
+  MoE expert slab is one read plus one decompress. Codecs RAW/LZ4/LZMA are chosen per
+  tensor by measuring `decode_time + bytes/disk` on that tensor's own data, never by
+  assumption. `maq convert|verify|extract|info|bench`. Measured on Flash-Next: the
+  42 GB routed-expert set is at the entropy bound (LZ4 1.000, LZMA 1.000 for IQ2_XXS,
+  0.996/1.011 for IQ4_NL), while routers compress 1.53-2.17x and the 10.95 MB GGUF
+  header region 2.98x. Byte-exact reconstruction verified tensor by tensor.
+  See `docs/7Z_MAQ_RESULTS.md`.
+- `--odirect-mb` (`INX_ODIRECT_MB`): `O_DIRECT` expert-slab cache with aligned
+  buffers and LRU eviction. The reads are 3.4-5.0 GB/s against 0.77 GB/s for mmap
+  page faults, but the deferred path still copies slabs into a contiguous staging
+  buffer, which costs more than it saves: 4.0-4.5 tok/s against 8.2-11.8. Opt-in.
+
 ## [0.2.5-beta.1] — 2026-11-18
 
 ### Added
