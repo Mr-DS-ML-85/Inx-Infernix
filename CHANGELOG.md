@@ -6,6 +6,14 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Fixed a crash in the Qwen3.8-Flash-Next host MoE path**: the Q8_K row stride
+  was computed as `inter / QK_K` (truncating), which gives 2 blocks for the
+  model's 640-wide expert intermediate that needs 3 — every token panicked with
+  `range end index 876 out of range for slice of length 584`. Four sites fixed
+  (`q8k_row_bytes` everywhere). The model decodes correctly again.
+
+
+
 - **MAQ v2 format**: a superblock is one compressed stream with its own
   dictionary, restart point and CRC, ordered by execution (embedding, `blk.N`,
   output) and carrying `layer_id`; microblocks record `decoded_off`, `raw_len`,
