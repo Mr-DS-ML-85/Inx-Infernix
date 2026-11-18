@@ -153,6 +153,13 @@ pub struct GgufReader {
     /// Further files whose tensors belong to this model: the other shards of
     /// a split GGUF (`-00002-of-00003.gguf` ...) and merged sidecars.
     extra: Vec<Shard>,
+    /// Set when the model is a 7z-MAQ archive: tensor payloads come from the
+    /// archive's per-block selective decoder instead of this mapping.
+    maq: Option<std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>>,
+    /// Decoded payloads for MAQ models, append-only so the returned `&[u8]`
+    /// borrows stay valid for the reader's lifetime.
+    maq_store: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>>,
+    maq_index: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 /// One more file backing some of a model's tensors.
@@ -208,6 +215,12 @@ impl GgufReader {
                 .map_err(|e| InfernixError::GgufParseError(format!("mmap failed: {e}")))?),
         };
 
+        Self::from_mmap(path, mmap)
+    }
+
+    /// Parse a GGUF out of an already-mapped prefix. Split out of `open_single`
+    /// so a MAQ archive's stored header region can be parsed by the same code.
+    fn from_mmap(path: &Path, mmap: Arc<Mmap>) -> Result<Self> {
         let mut reader = std::io::Cursor::new(&mmap[..]);
 
         // Read header
@@ -325,16 +338,86 @@ impl GgufReader {
             mmap,
             data_offset,
             extra: Vec::new(),
+            maq: None,
+            maq_store: std::sync::Mutex::new(Vec::new()),
+            maq_index: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
+
 
     /// Open a GGUF. A split model (`split.count` > 1, llama.cpp gguf-split)
     /// is opened from any of its shards: all shards are mapped and their
     /// tensors merged; metadata comes from the first shard.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if p.extension().and_then(|e| e.to_str()) == Some("maq") {
+            return Self::open_maq(p);
+        }
         let mut g = Self::open_split(path.as_ref())?;
         g.attach_mtp_sidecar()?;
         Ok(g)
+    }
+
+    /// Open a **7z-MAQ archive as the model file**.
+    ///
+    /// The archive stores the source GGUF's header region verbatim, so the
+    /// metadata, tensor directory and quantization layout parse exactly as they
+    /// do from a GGUF — but the weights are blocks in the archive, decoded only
+    /// when a layer asks for them. The archive is read with `O_DIRECT` and its
+    /// decoded-block cache is the model's RAM tier (`INX_MAQ_CACHE_MB`).
+    pub fn open_maq(path: &Path) -> Result<Self> {
+        let cache_mb = std::env::var("INX_MAQ_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let archive = infernix_maq::MaqArchive::open_direct(&path.to_string_lossy(), cache_mb)
+            .map_err(|e| InfernixError::GgufParseError(format!("MAQ open {}: {e}", path.display())))?;
+        let header = archive.model_header()
+            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header: {e}")))?;
+        // The header region is a plain GGUF prefix, so build an anonymous
+        // read-only mapping of it and let the normal parser read it.
+        let mut anon = memmap2::MmapMut::map_anon(header.len().max(1))
+            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
+        anon[..header.len()].copy_from_slice(&header);
+        let map = anon.make_read_only()
+            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
+        let mut g = Self::from_mmap(path, std::sync::Arc::new(map))?;
+        g.path = path.to_string_lossy().to_string();
+        g.maq = Some(std::sync::Arc::new(archive));
+        Ok(g)
+    }
+
+    /// Is this model backed by a MAQ archive?
+    pub fn is_maq(&self) -> bool {
+        self.maq.is_some()
+    }
+
+    /// The archive, for callers that want to read individual blocks (one expert,
+    /// one slab) instead of whole tensors.
+    pub fn maq_archive(&self) -> Option<&std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>> {
+        self.maq.as_ref()
+    }
+
+    /// Decode a whole tensor from the archive (all its blocks) and pin it.
+    fn maq_tensor_bytes(&self, name: &str) -> Option<&[u8]> {
+        let a = self.maq.as_ref()?;
+        let idx = {
+            let mut index = self.maq_index.lock().unwrap();
+            match index.get(name) {
+                Some(&i) => i,
+                None => {
+                    let bytes = a.read_tensor(name).ok()?;
+                    let mut store = self.maq_store.lock().unwrap();
+                    store.push(std::sync::Arc::new(bytes));
+                    let i = store.len() - 1;
+                    index.insert(name.to_string(), i);
+                    i
+                }
+            }
+        };
+        // SAFETY: `maq_store` is append-only for the reader's lifetime, so the
+        // `Vec<u8>` behind this Arc is never moved or dropped while `self` is
+        // alive; cloning the Arc first keeps the allocation reachable even if
+        // the store's Vec reallocates.
+        let arc = self.maq_store.lock().unwrap()[idx].clone();
+        Some(unsafe { std::slice::from_raw_parts(arc.as_ptr(), arc.len()) })
     }
 
     /// Separate MTP head (Unsloth ships the NextN layer of its smaller quants
@@ -482,6 +565,10 @@ impl GgufReader {
 
     /// Get raw tensor bytes (mmap'd, zero-copy).
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        if self.maq.is_some() {
+            return self.maq_tensor_bytes(name)
+                .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found in MAQ archive: {name}")));
+        }
         let info = self.tensors.get(name)
             .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
         let (map, off, _) = self.file(info.file);
@@ -535,6 +622,11 @@ impl GgufReader {
     /// The mapping holding a tensor (shared handle, keeps it alive after the
     /// reader is dropped) and its byte range in that mapping.
     pub fn tensor_map(&self, name: &str) -> Result<(Arc<Mmap>, usize, usize)> {
+        if self.maq.is_some() {
+            return Err(InfernixError::GgufParseError(format!(
+                "{name}: a MAQ model has no tensor mapping; read blocks via maq_archive()"
+            )));
+        }
         let info = self.tensors.get(name)
             .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
         let (map, off, _) = self.file(info.file);

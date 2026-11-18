@@ -93,25 +93,25 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
         let mut hb = [0u8; HEADER_LEN];
         file.read_exact(&mut hb)?;
         let header = FileHeader::decode(&hb)?;
-        if header.tensor_dir_off as u64 != HEADER_LEN as u64 {
+        // The trailer offset is explicit in the header (the payload is written
+        // first so the converter can stream), and it is checked against the file
+        // length before any read.
+        let hdr_end = HEADER_LEN as u64 + header.model_header_stored;
+        if header.index_off < hdr_end || header.index_off > file_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "unsupported layout: tensor directory is not where this reader expects it",
+                format!("index offset {} outside the file (header ends {hdr_end}, file {file_len})",
+                        header.index_off),
             ));
         }
-        // The directory and indexes follow the header region. Their offsets are
-        // implicit (sections are written back to back) and re-derived here, then
-        // checked against the file length, so a truncated or foreign file is
-        // rejected before any payload read.
-        let hdr_end = HEADER_LEN as u64 + header.model_header_stored;
-        file.seek(std::io::SeekFrom::Start(hdr_end))?;
+        file.seek(std::io::SeekFrom::Start(header.index_off))?;
 
         let mut tensors = Vec::with_capacity(header.n_tensors as usize);
         for _ in 0..header.n_tensors {
             let t = TensorEntry::read(&mut file)?;
             tensors.push(t);
         }
-        let superblock_off = hdr_end + tensors.iter().map(|t| t.encoded_len()).sum::<u64>();
+        let superblock_off = header.index_off + tensors.iter().map(|t| t.encoded_len()).sum::<u64>();
         file.seek(std::io::SeekFrom::Start(superblock_off))?;
         let mut superblocks = Vec::with_capacity(header.n_superblocks as usize);
         let mut sb = [0u8; SUPERBLOCK_ENTRY];
@@ -359,7 +359,8 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
 }
 
 impl TensorEntry {
-    fn encoded_len(&self) -> u64 {
+    /// Serialized size, needed to place the sections after the directory.
+    pub fn encoded_len(&self) -> u64 {
         2 + self.name.len() as u64 + 4 + 1 + 4 * 8 + 8 + 8 + 4 + 4 + 1 + 4
     }
 }

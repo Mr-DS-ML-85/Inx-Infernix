@@ -13303,6 +13303,31 @@ impl LlamaGpuModel {
         }
         let blocks = cols / bw;
         let expert_stride = (rows * blocks * block_bytes) as u64;
+        // A MAQ model has no mapping: the slabs live in the archive as blocks,
+        // one per expert, and the host path reads them selectively. `data` stays
+        // empty on purpose — anything that reads it directly must be gated.
+        if gguf.is_maq() {
+            let archive = gguf.maq_archive().expect("is_maq").clone();
+            let t = archive.tensor(name).ok_or_else(|| InfernixError::ModelLoadError(
+                format!("{name}: not in the MAQ archive")))?;
+            if t.n_blocks as usize != n_expert {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{name}: archive has {} blocks for {n_expert} experts — reconvert with the MAQ converter (it writes one block per expert)",
+                    t.n_blocks)));
+            }
+            let maq = std::sync::Arc::new(MaqSrc {
+                archive,
+                first_block: t.first_block,
+                n_blocks: t.n_blocks,
+                name: name.to_string(),
+            });
+            return Ok(HostQWeight3D {
+                data: HostBytes::owned(Vec::new()),
+                rows, cols, blocks, fmt, expert_stride,
+                pinned: false, repacked: false, x8: None, src: None,
+                maq: Some(maq),
+            });
+        }
         let (map, start, end) = gguf.tensor_map(name)?;
         let src = if cpu_moe_mmap_enabled() {
             Some(std::sync::Arc::new(SlabSrc {

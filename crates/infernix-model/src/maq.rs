@@ -6,9 +6,9 @@
 //! exact at the file level, not just at the tensor level: there is nothing left
 //! for the converter to interpret, so it cannot get the quantization wrong.
 
-use crate::reader::MaqArchive;
-use crate::writer::{self, TensorIn, WriteOptions};
-use infernix_model::GgufReader;
+use infernix_maq::reader::MaqArchive;
+use infernix_maq::writer::{self, TensorIn, WriteOptions};
+use crate::GgufReader;
 
 /// Everything in `reader` that precedes the first tensor payload.
 pub fn header_region(reader: &GgufReader) -> Vec<u8> {
@@ -43,7 +43,10 @@ pub fn convert_filtered(
     only: Option<&str>,
 ) -> std::io::Result<ConvertStats> {
     let header = header_region(reader);
-    let mut tensors = Vec::with_capacity(reader.tensors.len());
+    // Streamed: one tensor resident at a time. Holding them all cost ~46 GB of
+    // RAM on a real model and OOM-killed a 29 GB box (see writer.rs).
+    let mut w = writer::MaqWriter::begin(out, &header, opt)?;
+    let mut n = 0usize;
     for (name, info) in &reader.tensors {
         if let Some(pat) = only {
             // Comma-separated patterns match any: one archive per layer range.
@@ -51,8 +54,13 @@ pub fn convert_filtered(
                 continue;
             }
         }
-        let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
-        let bytes = map[start..end].to_vec();
+        // One tensor at a time, and for a MAQ source only its blocks.
+        let bytes = if reader.is_maq() {
+            reader.tensor_bytes(name).map_err(std::io::Error::other)?.to_vec()
+        } else {
+            let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
+            map[start..end].to_vec()
+        };
         // A 3-D MoE slab gets one block per expert: then expert `e` of the layer
         // is block `first_block + e`, aligned, which is what the runtime's
         // selective path indexes. Everything else uses the global block size.
@@ -61,7 +69,7 @@ pub fn convert_filtered(
         } else {
             None
         };
-        tensors.push(TensorIn {
+        let t = TensorIn {
             name: name.clone(),
             dims: info.shape.iter().map(|d| *d as u64).collect(),
             dtype: info.dtype as u32,
@@ -69,10 +77,13 @@ pub fn convert_filtered(
             bytes,
             codec: None,
             block,
-        });
+        };
+        let dtype = t.dtype;
+        let _ = dtype;
+        w.add_tensor(t)?;
+        n += 1;
     }
-    let n = tensors.len();
-    let stats = writer::write(out, &header, tensors, opt)?;
+    let stats = w.finish()?;
     Ok(ConvertStats { stats, n_tensors: n })
 }
 
