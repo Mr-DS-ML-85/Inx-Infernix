@@ -8,6 +8,7 @@ members = [
     "crates/infernix-tensor",
     "crates/infernix-model",
     "crates/infernix-maq",
+    "crates/infernix-hgcec",
     "crates/infernix-engine",
     "crates/infernix-api",
     "crates/infernix-py",
