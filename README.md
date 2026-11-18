@@ -29,6 +29,20 @@
 
 ---
 
+---
+
+> ### 🧪 Experimental branch: Qwen3.8-Flash-Next
+>
+> [Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (GGUF `arch = qwen4exp`,
+> 125B MoE, 512 experts top-10, Qwen Sparse Attention + Gated DeltaNet, 51B n-gram embedding table)
+> **runs today on branch [`qwen3.8_flash_exp`](https://git.furylogic.com/Mr-DS-ML-85/Infernix/src/branch/qwen3.8_flash_exp)**
+> on an 8 GB card with 29 GB of RAM: **~10 tok/s decode** (best 11.8), **~5 s** to first token at a
+> 57-token prompt, and **262,144 tokens of context** with an int4 KV cache. Beta: slower than the
+> 20–30 tok/s a 16 GB card reaches, the chunked prefill path still refuses this model, and the flags
+> differ from this README. Everything below describes `master`.
+
+---
+
 ## 💡 Why inx
 
 - **Faster where it counts.** Up to **2.2× llama-server** throughput serving many users, faster
@@ -154,6 +168,9 @@ inx serve Qwen3.8-27B-UD-Q2_K_XL.gguf --mmproj mmproj-F16.gguf
 
 Full list: [CHANGELOG.md](CHANGELOG.md).
 
+- 🧪 **Qwen3.8-Flash-Next (beta branch)** — the 125B `qwen4exp` MoE on an 8 GB card:
+  ~10 tok/s decode, 262k context, up from 6.5 tok/s and a 32768 clamp. Work continues on
+  [`qwen3.8_flash_exp`](https://git.furylogic.com/Mr-DS-ML-85/Infernix/src/branch/qwen3.8_flash_exp).
 - 🖼️ **Images** — `--mmproj` + `--image` for Qwen3.5 / 3.6 / 3.8-family vision (Unsloth, Qwen and
   Ornith `mmproj` GGUFs), text model on GPU or CPU, in `run` and in `serve` (OpenAI `image_url`). Ornith-35B on an 8 GB
   card reads a scanned newspaper: prompt 2.4 s, decode 39 tok/s.
