@@ -31,17 +31,14 @@
 
 ---
 
-> ### 🧪 Experimental branch: Qwen3.8-Flash-Next
+> ### ⚠️ YOU ARE ON THE EXPERIMENTAL BRANCH
 >
-> [Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (GGUF `arch = qwen4exp`,
-> 125B MoE, 512 experts top-10, Qwen Sparse Attention + Gated DeltaNet, 51B n-gram embedding table)
-> **runs today on branch [`qwen3.8_flash_exp`](https://git.furylogic.com/Mr-DS-ML-85/Infernix/src/branch/qwen3.8_flash_exp)**
-> on an 8 GB card with 29 GB of RAM: **~10 tok/s decode** (best 11.8), **~5 s** to first token at a
-> 57-token prompt, and **262,144 tokens of context** with an int4 KV cache. Beta: slower than the
-> 20–30 tok/s a 16 GB card reaches, the chunked prefill path still refuses this model, and the flags
-> differ from this README. Everything below describes `master`.
-
----
+> **This branch is Qwen3.8-Flash-Next.** It is a **beta / pre-release** (`v0.2.5-beta.1`): the
+> 125B `qwen4exp` MoE runs on an 8 GB card, but it is slower than a 16 GB card manages and the
+> batched (tensor-core) prompt path still excludes this model. Expect the numbers and flags below
+> to drift as the work continues. For the stable feature set use the default branch (`master`).
+>
+> ---
 
 ## 💡 Why inx
 
@@ -97,6 +94,49 @@ work items.
   checkpoints for hybrids) and speculative decoding (MTP + five n-gram drafters).
 
 Full tables, per-format numbers and the KV-cache study: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## 🧪 Qwen3.8-Flash-Next (experimental)
+
+**Architecture:** GGUF `arch = qwen4exp`. 48 trunk layers (36 Gated DeltaNet + 12 Qwen Sparse
+Attention), 512 routed experts, top-10 + 1 shared, expert intermediate **640**, output embedding
+from a 51B-parameter n-gram table (`ple_layer_ids = [2]`) kept in host memory, vocab 248,320,
+native 262,144-token context. This is the architecture that Qwen3.8-Flash-Next publishes ahead of
+the production Qwen4 line.
+
+**Measured on this machine** (RTX 4060 8 GB, Ryzen 7 7700, 29 GB DDR5, `UD-IQ2_XS`, 57-token
+prompt, greedy, 40 tokens out):
+
+| config | decode tok/s | TTFT |
+|---|---|---|
+| v0.2.4 defaults (`--pin-experts-mb 20000`, prefetch off, pinned workers) | 6.5–7.6 | ~12.9 s |
+| this branch defaults | 8.2–11.8 (mean ~9.8) | 4.7–5.7 s |
+
+`run` invocation:
+
+```
+inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
+    --gpu-expert --pin-experts-mb 0 --defer-misses --expert-q4k --kv-type int4 \
+    --temp 0 -p "The capital of France is" -n 40
+```
+
+**262,144-token context:** `-c 262144 --kv-type int4 --n-hot-expert 900` (KV 1.91 GB int4). The
+default expert-pool reservation used to force a 32768 clamp; a 900 MB pool frees the 1.91 GB.
+
+**What was done to get here, and why the flags are non-obvious:**
+- `--pin-experts-mb` locked the first N expert slabs by layer order; the locked cold pages evicted
+  the hot ones from the page cache. With a 42 GB expert set over 29 GB of RAM that cost the whole
+  gap between 6.5 and 9.5 tok/s — keep it **0** unless the set fits RAM.
+- Router look-ahead prefetch is **on by default** here (`INX_PF=0` off): 9.5 → 10.6 tok/s,
+  TTFT 8.95 → 4.81 s. It is off on `master` because the layer-order lock above gave it nowhere to land.
+- Worker core pinning is **off by default** (`INX_PIN=1` to enable): the pinned workers starve the
+  thread that feeds CUDA (10.6 vs 11.8 tok/s).
+- Host experts still read ~850 MB/token from RAM at ~7 GB/s. The next step is requantizing the
+  IQ4_NL down projection to IQ2_XXS so the 42 GB set fits RAM, plus a tensor-core prefill for this
+  model (the `qwen4exp` hyper-connection path is still per-token).
+
+Also ported to pure Rust from the Strata / PolyStrata / XeStrata pull (`prefill_q36.rs`): their
+128-vs-64-row expert-tile pick, the expert grouping tables, and a scale-during-SwiGLU, all tested
+against their published picks.
 
 ## ⚡ Make your inference faster
 

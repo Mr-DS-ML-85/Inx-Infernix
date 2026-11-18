@@ -4,6 +4,38 @@ All notable changes to `inx`. Release notes for tagged versions live in
 [`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
 (DDR5) unless stated otherwise.
 
+## [0.2.5-beta.1] — 2026-11-18
+
+### Added
+
+**Qwen3.8-Flash-Next (`arch = qwen4exp`) — beta / pre-release.**
+- The 125B hybrid MoE runs: 48 trunk layers (36 Gated DeltaNet + 12 Qwen Sparse Attention), 512
+  routed experts top-10 + 1 shared, expert intermediate 640, the 51B n-gram embedding table served
+  from host memory, `--gpu-expert` staging, expert deferral.
+- Measured here (RTX 4060 8 GB, 29 GB DDR5, UD-IQ2_XS, 57-token prompt, greedy):
+  **8.2–11.8 tok/s decode** (mean ~9.8), 4.7–5.7 s TTFT, **262,144-token context** with an int4 KV
+  cache (`-c 262144 --kv-type int4 --n-hot-expert 900`).
+- Pure-Rust ports from the Strata / PolyStrata / XeStrata pull (commit `c77572806`): `prefill_q36.rs`
+  with their 128-vs-64-row expert-tile pick, expert grouping tables and scale-during-SwiGLU, plus
+  `iq2xxs`/`iq4nl` multi-token row dots and a `qwen4exp_expert_nt` batch kernel (2.30× per token in
+  the isolated bench, not yet wired into prefill).
+
+### Changed
+
+- `--pin-experts-mb` no longer helps when the routed experts exceed RAM. Locking the first N slabs by
+  layer order evicts the hot ones from the page cache; on Flash-Next's 42 GB of experts over 29 GB of
+  RAM that was 6.5 tok/s against 9.5 with the lock off. The flag's help text now says so.
+- Router look-ahead prefetch (`MADV_WILLNEED` on the next layer's predicted experts) is **on by
+  default** on this branch; `INX_PF=0` turns it off. 9.5 → 10.6 tok/s, TTFT 8.95 → 4.81 s.
+- Worker core pinning is **opt-in** (`INX_PIN=1`). The placement rule still wins in the isolated
+  bench (19.28 vs 17.7 GB/s) but starves the thread that feeds CUDA in the decoder (10.6 vs 11.8 tok/s).
+
+### Known gaps to 20–30 tok/s
+
+- ~850 MB/token of expert bytes read from RAM at ~7 GB/s (42 GB set vs 29 GB RAM). Next: requantize
+  the IQ4_NL down projection to IQ2_XXS so the set fits RAM.
+- The chunked (tensor-core) prefill path still refuses `hc > 0`; prompts run per-token.
+
 ## [Unreleased]
 
 ### Added
