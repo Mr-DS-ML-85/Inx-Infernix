@@ -34,6 +34,7 @@ fn main() {
     let mut target = "q2_0".to_string();
     let mut limit: Option<usize> = None;
     let mut cpu_only = false;
+    let mut list = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-m" | "--model" => model = args.next(),
@@ -43,11 +44,14 @@ fn main() {
             "--to" => target = args.next().unwrap_or_else(|| "q2_0".into()),
             "--limit" => limit = args.next().and_then(|v| v.parse().ok()),
             "--cpu" => cpu_only = true,
+            "--list" => { list = true; }
             "--help" | "-h" => usage(),
             other => { eprintln!("unknown argument {other}"); usage(); }
         }
     }
-    let (Some(model), Some(out)) = (model, out) else { usage() };
+    let model = model.unwrap_or_else(|| usage());
+    if list { return list_candidates(&model, &only, 64); }
+    let Some(out) = out else { usage() };
     let target = match target.as_str() {
         "q2_0" => (GGML_TYPE_Q2_0, 64usize, 18usize),
         "q2_k" => (GGML_TYPE_Q2_K, 256usize, 84usize),
@@ -56,6 +60,39 @@ fn main() {
     if let Err(e) = run(&model, &out, &only, target, limit, cpu_only) {
         eprintln!("requant: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Print what a conversion would touch: dtype mix and per-tensor sizes.
+fn list_candidates(model: &str, only: &[String], block_w: usize) {
+    let g = infernix_model::GgufReader::open(model).expect("open");
+    let mut total_in = 0usize;
+    let mut total_out = 0usize;
+    let mut n = 0usize;
+    let mut by_dtype: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    let mut names: Vec<&str> = g.tensor_names();
+    names.sort();
+    for name in names {
+        let Some(info) = g.tensors.get(name) else { continue };
+        let nb = info.n_elements / block_w * 18;
+        let e = by_dtype.entry(format!("{:?}", info.dtype)).or_default();
+        e.0 += 1; e.1 += info.n_bytes;
+        if info.dtype != infernix_core::DType::IQ4_NL { continue; }
+        if !only.is_empty() && !only.iter().any(|p| name.contains(p.as_str())) { continue; }
+        let inner = info.shape.first().copied().unwrap_or(0);
+        if inner % block_w != 0 || info.n_elements % block_w != 0 {
+            println!("  SKIP {name}: {:?} {:.2} GB (ne0 {inner} % {block_w} != 0)",
+                info.shape, info.n_bytes as f64 / 1e9);
+            continue;
+        }
+        total_in += info.n_bytes; total_out += nb; n += 1;
+        if n <= 12 { println!("  {name}: {:?} {:?} {:.1} MB -> {:.1} MB",
+            info.dtype, info.shape, info.n_bytes as f64 / 1e6, nb as f64 / 1e6); }
+    }
+    println!("candidates: {n} tensors, {:.2} GB -> {:.2} GB ({:.3}x)",
+        total_in as f64 / 1e9, total_out as f64 / 1e9, total_in as f64 / total_out as f64);
+    for (d, (c, b)) in by_dtype {
+        println!("  {d:12} {c:5} tensors {:7.2} GB", b as f64 / 1e9);
     }
 }
 
