@@ -6,6 +6,28 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **MAQ v2 format**: a superblock is one compressed stream with its own
+  dictionary, restart point and CRC, ordered by execution (embedding, `blk.N`,
+  output) and carrying `layer_id`; microblocks record `decoded_off`, `raw_len`,
+  `crc32`, `layer_id`, `expert_id`. Microblocks inside a solid superblock are not
+  independently decodable - that is the documented ratio/access trade-off.
+- MAQ `--solid none|tensor|layer|hybrid` picks the restart granularity (measured
+  1.012x / 1.018x / 1.017x on the same 972 MB layer) and `--solid-max-mb` bounds a
+  group so writer peak RAM is a constant (577 MB for 12 layers).
+- MAQ codec set completed with **Zstandard**, plus `--codec-mode latency|size`,
+  `--disk-mbps` and `--codec` to reproduce the paper's baselines.
+- **`.maq` is a first-class model file**: `inx run -m model.maq` runs a 0.8B BF16
+  model at 71.8 tok/s with output identical to the GGUF.
+- Measured on `q35-0.8b-BF16` (1.558 GB): MAQ+zstd **1.302x** in 37 s, MAQ+lzma
+  1.388x in 217 s, whole-file `zstd -19` 1.324x; zstd decode 623 MB/s; `verify`
+  byte-exact in 2.5 s; `extract` rebuilds the GGUF byte-identically.
+- Fixed: LZ4/zstd output caps (32/256 MB) silently failed on large solid
+  superblocks; `maq verify --only` compared zero tensors and still printed OK; the
+  engine MAQ branch had a borrow error that left releases unable to open `.maq`;
+  the writer no longer holds all tensors at once (the OOM that crashed the box).
+
+
+
 ### Added
 - **`infernix-maq` — 7z-MAQ (model-aware quantized archive)**, Phases I-III of the
   research proposal: a lossless container for already-quantized weights where every
