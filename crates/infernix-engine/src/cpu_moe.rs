@@ -65,17 +65,27 @@ fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Quantize an `f32` row of length `n` (multiple of `QK_K`) into Q8_K format.
-/// `out` must be at least `(n / QK_K) * Q8_K_BYTES` bytes.
+/// Bytes of Q8_K activation for `n` values, counting a partial tail block.
+///
+/// The tail block is ZERO PADDED by [`quantize_row_q8_k`], so a consumer may
+/// read the full block: the extra weights it multiplies are zero.
+pub fn q8k_row_bytes(n: usize) -> usize { n.div_ceil(QK_K) * Q8_K_BYTES }
+
+/// `out` must be at least [`q8k_row_bytes`]`(n)` bytes.
 ///
 /// Mirrors `quantize_row_q8_K_ref` from `llama.cpp/ggml-quants.c:2696`.
 pub fn quantize_row_q8_k(x: &[f32], out: &mut [u8]) {
-    assert!(x.len() % QK_K == 0, "quantize_row_q8_k: len {} not multiple of {QK_K}", x.len());
-    let nb = x.len() / QK_K;
+    // A partial tail block is quantized with its missing values as zero; size
+    // `out` with `q8k_row_bytes(x.len())`.
+    let n = x.len();
+    let nb = n.div_ceil(QK_K);
     assert!(out.len() >= nb * Q8_K_BYTES, "quantize_row_q8_k: out buffer too small");
 
     for i in 0..nb {
-        let xi = &x[i * QK_K..(i + 1) * QK_K];
         let block = &mut out[i * Q8_K_BYTES..(i + 1) * Q8_K_BYTES];
+        let start = i * QK_K;
+        let end = (start + QK_K).min(n);
+        let xi = &x[start..end];
 
         // Find amax + signed-max (the value at the index of amax).
         let (mut amax, mut max) = (0.0f32, 0.0f32);
@@ -95,10 +105,13 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [u8]) {
 
         // Split-borrow: qs[0..QK_K] writable, bsums[QK_K..QK_K+32] writable.
         let (qs, bsums) = block[4..].split_at_mut(QK_K);
-        for j in 0..QK_K {
+        for j in 0..end - start {
             let v = (iscale * xi[j]).round().clamp(-128.0, 127.0) as i32;
             qs[j] = v as i8 as u8;
         }
+        // Zero pad the tail so the block is a legal full Q8_K block (all-zero
+        // weights contribute nothing to a dot product).
+        qs[end - start..].fill(0);
         // bsums[j] = sum of qs[16j..16j+16] as i16, 16 sums total.
         for j in 0..QK_K / 16 {
             let mut s: i32 = 0;
@@ -1081,8 +1094,8 @@ pub fn dot_product_mr(fmt: CpuQuantFormat, n: usize, weights: &[u8], ys: &[&[u8]
 /// applied to all `m` activation rows, MR_MAX at a time.
 pub fn cpu_gemm_rows(fmt: CpuQuantFormat, weights: &[u8], xq: &[u8], m: usize,
                      cols: usize, rows: usize, y: &mut [f32]) {
-    let row_bytes = (cols / QK_K) * fmt.bytes_per_qk();
-    let xrow = (cols / QK_K) * Q8_K_BYTES;
+    let row_bytes = fmt.row_bytes(cols);
+    let xrow = q8k_row_bytes(cols);
     debug_assert!(weights.len() >= rows * row_bytes && xq.len() >= m * xrow && y.len() >= m * rows);
     let xs: Vec<&[u8]> = (0..m).map(|t| &xq[t * xrow..(t + 1) * xrow]).collect();
     let nthreads = worker_threads();
@@ -1197,6 +1210,30 @@ pub enum CpuQuantFormat {
 
 impl CpuQuantFormat {
     /// Bytes of one QK_K (256-weight) span of a row.
+    /// Values in one physical block of this format: 256 for the K-quants and
+    /// the i-quants, 32 for IQ4_NL/Q4_0/Q8_0, 64 for Q2_0/NVFP4.
+    pub fn block_elems(self) -> usize {
+        match self {
+            CpuQuantFormat::Q4K | CpuQuantFormat::Q6K => QK_K,
+            CpuQuantFormat::Gq(q) => q.block_weights(),
+        }
+    }
+
+    /// Bytes in one `cols`-wide weight row.
+    ///
+    /// **Must round UP to whole blocks, and this is not a detail.** A width
+    /// that is not a multiple of the format's block — qwen4exp's expert
+    /// intermediate is 640, which is 20 blocks of IQ4_NL but only 2.5 blocks
+    /// of a 256-value format — used to be written as `(cols / QK_K) * bqk`,
+    /// which for 640 gives 288 bytes for a row that is really 360. Every row
+    /// after the first then starts 72 bytes early: the down projection read
+    /// the wrong weights, quietly, with no panic and perfectly finite output.
+    pub fn row_bytes(self, cols: usize) -> usize {
+        let be = self.block_elems();
+        let bb = self.bytes_per_qk() * be / QK_K;
+        cols.div_ceil(be) * bb
+    }
+
     pub fn bytes_per_qk(self) -> usize {
         match self {
             CpuQuantFormat::Q4K => Q4_K_BYTES,
@@ -1230,7 +1267,44 @@ fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: 
 /// Codebook formats (IQ1..IQ4) against Q8_K activations: integer codes per
 /// 32 weights (`decode32_i8`) dotted with the int8 activations, two scales
 /// per 32, instead of widening every weight to f32.
+/// Whether the 512-bit IQ2_XXS row kernel is used.
+///
+/// Measured on this box with a clean machine (Ryzen 7 7700, 16 threads, the
+/// 480-expert-token benchmark in `host_bw_bench`): 11.5-12.0 GB/s for the 32-wide
+/// AVX2 row kernel against 16.9-17.7 GB/s for the 64-wide AVX-512 one, and
+/// single-thread gate rows 2.5 -> 5.2 GB/s. `INX_IQ512=0` falls back to AVX2.
+///
+/// Measure with nothing else loaded: a stale `inx serve` holding 25 GB of RAM
+/// pushed the expert slabs out of page cache and made these numbers swing by 2x.
+fn iq512_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let forced = std::env::var("INX_IQ512").ok();
+        match forced.as_deref() {
+            Some("0") => false,
+            Some(_) => crate::cpu_kq::iq512_ok(),
+            None => crate::cpu_kq::iq512_ok(),
+        }
+    })
+}
+
 fn vec_dot_codes_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx2 = cpu_isa() >= CpuIsa::Avx2;
+        if avx2 && crate::cpu_kq::supported_row(q) {
+            // IQ2_XXS is 2/3 of this model's expert bytes (gate/up); it has the
+            // 64-wide AVX-512 loop, everything else the 32-wide AVX2 one.
+            if q == infernix_tensor::ggml_quant::QFmt::IQ2_XXS && n % QK_K == 0
+                && iq512_enabled() {
+                // SAFETY: features checked by `iq512_ok`; sizes as documented.
+                return unsafe { crate::cpu_kq::iq2xxs_row_dot_avx512(n, w, x) };
+            }
+            // SAFETY: AVX2 checked above; `w`/`x` sized by the caller as
+            // `cpu_gemv` documents.
+            return unsafe { crate::cpu_kq::iq_row_dot(q, n, w, x) };
+        }
+    }
     let mut c = [0i8; 32];
     #[cfg(target_arch = "x86_64")]
     let avx2 = cpu_isa() >= CpuIsa::Avx2;
@@ -1243,7 +1317,8 @@ fn vec_dot_codes_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], 
             let k0 = b * QK_K + g * 32;
             let qs = &xb[4 + g * 32..4 + g * 32 + 32];
             #[cfg(target_arch = "x86_64")]
-            let (s0, s1) = if avx2 { crate::cpu_kq::iq_dot32_avx2(q, w, k0, qs) }
+            // SAFETY: `iq_dot32_avx2` requires AVX2, which `avx2` above checked.
+            let (s0, s1) = if avx2 { unsafe { crate::cpu_kq::iq_dot32_avx2(q, w, k0, qs) } }
                            else { infernix_tensor::ggml_quant::decode32_i8(q, w, k0, &mut c); i8_dot16x2(&c, qs) };
             #[cfg(not(target_arch = "x86_64"))]
             let (s0, s1) = { infernix_tensor::ggml_quant::decode32_i8(q, w, k0, &mut c); i8_dot16x2(&c, qs) };
@@ -1346,8 +1421,7 @@ pub fn cpu_gemv(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = fmt.bytes_per_qk();
-    let row_bytes = (cols / QK_K) * block_bytes;
+    let row_bytes = fmt.row_bytes(cols);
     debug_assert!(weights.len() >= rows * row_bytes);
     debug_assert!(y.len() >= rows);
 
@@ -1395,8 +1469,7 @@ pub fn cpu_gemv_multi(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = fmt.bytes_per_qk();
-    let row_bytes = (cols / QK_K) * block_bytes;
+    let row_bytes = fmt.row_bytes(cols);
     debug_assert_eq!(y.len(), experts.len() * rows);
 
     use rayon::prelude::*;
@@ -1457,7 +1530,7 @@ pub fn cpu_gate_up_multi(
     cols: usize, rows: usize,
     gate_y: &mut [f32], up_y: &mut [f32],
 ) {
-    let rb = |f: CpuQuantFormat| (cols / QK_K) * f.bytes_per_qk();
+    let rb = |f: CpuQuantFormat| f.row_bytes(cols);
     let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
     let total = experts.len() * rows;
     debug_assert!(gate_y.len() >= total && up_y.len() >= total);
@@ -1478,8 +1551,14 @@ pub fn cpu_gate_up_multi(
         for flat in ti * CHUNK..end {
             let (kx, r) = (flat / rows, flat % rows);
             let base = experts[kx] * stride + r * rbytes;
-            let a = if act_stride == 0 { act }
-                    else { &act[act_idx[kx] * act_stride..(act_idx[kx] + 1) * act_stride] };
+            let a = if act_stride == 0 { act } else {
+                let c = act_idx[kx];
+                if (c + 1) * act_stride > act.len() {
+                    panic!("cpu_gate_up_multi: act_idx[{kx}]={c} stride={act_stride} act.len()={}                             act_idx.len()={} experts.len()={} rows={rows} total={total} flat={flat}",
+                           act.len(), act_idx.len(), experts.len());
+                }
+                &act[c * act_stride..(c + 1) * act_stride]
+            };
             let v = dot_product(fmt, cols, &data[base..base + rbytes], a);
             // SAFETY: every `flat` belongs to exactly one tile → disjoint writes.
             unsafe { *out.add(flat) = v; }
@@ -2072,8 +2151,7 @@ pub fn cpu_gemv_grouped(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = fmt.bytes_per_qk();
-    let row_bytes = (cols / QK_K) * block_bytes;
+    let row_bytes = fmt.row_bytes(cols);
     debug_assert_eq!(offsets.len(), experts.len() + 1);
     debug_assert_eq!(y.len(), act_idx.len() * rows);
     debug_assert!(act_stride > 0);
@@ -2385,8 +2463,70 @@ pub fn par_for<F: Fn(usize) + Sync + Send>(n: usize, f: F) {
         moe_pool().dispatch(n, f);
     } else {
         use rayon::prelude::*;
-        (0..n).into_par_iter().for_each(f);
+        expert_pool().install(|| (0..n).into_par_iter().for_each(&f));
     }
+}
+
+/// The pool the host expert kernels actually run in: **one worker per PHYSICAL
+/// core, each pinned to its own logical CPU**, instead of rayon's default of
+/// one worker per logical CPU (so two siblings per core on this machine, both
+/// fighting for the same decode ports and the same memory pipe).
+///
+/// This is Strata's `ExpertPool` placement rule (`pool_cores.hpp`): their
+/// ledger measures 42.55 GB/s on 6 physical cores and 26.9 GB/s once the
+/// unpinned host loop shares those cores — a 1.35x loss for the same kernels.
+/// Ours showed the same signature: 16 rayon threads reach 17.7 GB/s on the
+/// expert bench while a single thread already reaches 5.2, i.e. 3.4x out of 16.
+///
+/// Falls back to rayon's global pool when the topology is unknown or the user
+/// sets `INX_PIN=0` (which is what an A/B against the old placement needs).
+fn expert_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let use_pin = crate::cpu_affinity::pinning_enabled();
+        let cores: Vec<usize> = if use_pin {
+            crate::cpu_affinity::pool_cores(1).to_vec()
+        } else {
+            Vec::new()
+        };
+        let nthreads = if cores.is_empty() {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+        } else {
+            cores.len()
+        };
+        if std::env::var_os("INX_POOL_DBG").is_some() {
+            eprintln!("[expert-pool] {nthreads} workers, pinned cores {cores:?} \
+                       (physical cores {:?})", crate::cpu_affinity::physical_cores(0));
+        }
+        let builder = rayon::ThreadPoolBuilder::new()
+            .num_threads(nthreads)
+            .thread_name(|i| format!("inx-expert-{i}"));
+        // `spawn_handler` changes the builder's TYPE, so the pinned and
+        // unpinned cases are two builds rather than one reassigned binding.
+        let built = if cores.is_empty() {
+            builder.build()
+        } else {
+            let cores = cores.clone();
+            builder
+                .spawn_handler(move |t| {
+                    let cpu = cores[t.index() % cores.len()];
+                    // The handle is detached on purpose: rayon's `run()` owns
+                    // the thread's lifetime and returns at pool shutdown.
+                    std::thread::Builder::new()
+                        .name(format!("inx-expert{}", t.index()))
+                        .spawn(move || {
+                            crate::cpu_affinity::pin_current_thread(cpu);
+                            t.run();
+                        })?;
+                    Ok(())
+                })
+                .build()
+        };
+        built.unwrap_or_else(|e| {
+            eprintln!("[expert-pool] falling back to rayon default: {e}");
+            rayon::ThreadPoolBuilder::new().build().expect("rayon pool")
+        })
+    })
 }
 
 /// Whether the persistent spin pool is enabled (`INX_SPINPOOL=1`). Cached.
@@ -2410,8 +2550,7 @@ pub fn cpu_gemv_multi_pool(
     rows: usize,
     y: &mut [f32],
 ) {
-    let block_bytes = fmt.bytes_per_qk();
-    let row_bytes = (cols / QK_K) * block_bytes;
+    let row_bytes = fmt.row_bytes(cols);
     debug_assert_eq!(y.len(), experts.len() * rows);
     const CHUNK: usize = 32;
     let total = experts.len() * rows;
@@ -2465,7 +2604,7 @@ pub fn cpu_gate_up_swiglu_q8k(
     cols: usize, inter: usize, out: &mut [u8], out_stride: usize,
 ) {
     debug_assert!(inter % QK_K == 0);
-    let rb = |f: CpuQuantFormat| (cols / QK_K) * f.bytes_per_qk();
+    let rb = |f: CpuQuantFormat| f.row_bytes(cols);
     let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
     let nb = inter / QK_K;
     debug_assert!(out.len() >= experts.len() * out_stride);
@@ -2578,8 +2717,7 @@ pub fn cpu_expert_chain(
 ) {
     let mut gate_out = vec![0f32; inter];
     let mut up_out   = vec![0f32; inter];
-    let nb_g = inter / QK_K;
-    let mut g_q8k = vec![0u8; nb_g * Q8_K_BYTES];
+    let mut g_q8k = vec![0u8; q8k_row_bytes(inter)];
 
     cpu_gemv(fmt_gate, gate_slab, x_q8k, cols,  inter, &mut gate_out);
     cpu_gemv(fmt_up,   up_slab,   x_q8k, cols,  inter, &mut up_out);
@@ -2588,6 +2726,97 @@ pub fn cpu_expert_chain(
     fused_swiglu_quantize_q8_k(&mut gate_out, &up_out, &mut g_q8k);
 
     cpu_gemv(fmt_down, down_slab, &g_q8k, inter, hidden_dim, down_out);
+}
+
+/// One complete routed-expert FFN layer of **qwen4exp (Qwen3.8-Flash-Next)**
+/// on the host, in ONE function and TWO pool dispatches.
+///
+/// This is the specialised form of Strata's `ExpertPool` batch (`iq_avx512.cpp`
+/// `gu_rows` + `dot_rows`, driven by `pool.cpp`): every expert of the layer is
+/// one flat batch of (expert, row) jobs against a SHARED activation, so the
+/// pool is dispatched twice per layer instead of once per kernel per expert,
+/// and no intermediate f32 gate/up vectors are ever materialised — the SwiGLU
+/// product of a row is written straight into the layer's `ff` row and quantized
+/// from there.
+///
+/// Geometry it is written for (all checkable from the caller): gate/up are
+/// `ffn x cols` i-quant rows against one Q8_K activation, down is
+/// `hidden x ffn` IQ4_NL, `ffn` need not be a multiple of `QK_K` (640 is 2.5
+/// Q8_K blocks), and the router weight is applied by this function.
+///
+/// `acc` is the layer's residual contribution, already sized `hidden`; it is
+/// indexed by `acol[i]` so a batched caller can keep several token slots.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4exp_moe_layer(
+    fmt_gate: CpuQuantFormat, gate: &[u8], gate_stride: usize,
+    fmt_up: CpuQuantFormat, up: &[u8], up_stride: usize,
+    fmt_down: CpuQuantFormat, down: &[u8], down_stride: usize,
+    experts: &[usize], acol: &[usize], wts: &[f32],
+    xq: &[u8], xq_stride: usize,
+    cols: usize, ffn: usize, hidden: usize,
+    acc: &mut [f32],
+) {
+    let nd = experts.len();
+    if nd == 0 { return; }
+    debug_assert_eq!(acol.len(), nd);
+    debug_assert_eq!(wts.len(), nd);
+    let q8k = q8k_row_bytes(ffn);
+    let mut ff = vec![0f32; nd * ffn];
+    let mut gq = vec![0u8; nd * q8k];
+
+    // ---- dispatch 1: gate, up and SwiGLU for every row of every expert.
+    // Rows are independent, so this is the whole layer's gate/up work in one
+    // batch: `nd * ffn` row jobs, chunked so a worker's rows are contiguous
+    // (a row's two weight rows are 660 B apart in DRAM, which is why the
+    // per-row prefetch distance below is a few rows, not one cache line).
+    let rows_per_job = 16usize;
+    let ffn_jobs = (nd * ffn).div_ceil(rows_per_job);
+    let ffp = ff.as_mut_ptr() as usize;
+    par_for(ffn_jobs, |j| {
+        for flat in j * rows_per_job..((j + 1) * rows_per_job).min(nd * ffn) {
+            let (e, r) = (flat / ffn, flat % ffn);
+            let g_row = &gate[experts[e] * gate_stride + r * fmt_gate.row_bytes(cols)..];
+            let u_row = &up[experts[e] * up_stride + r * fmt_up.row_bytes(cols)..];
+            // `xq_stride == 0`: every expert of the layer shares ONE
+            // activation — the whole point of batching them (Strata's
+            // `ExpertJob`: "act is SHARED and read-only across the batch").
+            let act = if xq_stride == 0 { xq } else { &xq[e * xq_stride..(e + 1) * xq_stride] };
+            let g = dot_product(fmt_gate, cols, g_row, act);
+            let u = dot_product(fmt_up, cols, u_row, act);
+            let v = g * (1.0f32 / (1.0f32 + (-g).exp())) * u;
+            // Same NaN/Inf guard as `fused_swiglu_quantize_q8_k` (which this
+            // replaces on the row path): a non-finite value becomes 0 and a
+            // finite one is clamped to +-64, so the batched kernel and the
+            // chained one quantize identical numbers.
+            let v = if !v.is_finite() { 0.0 } else { v.clamp(-64.0, 64.0) };
+            // SAFETY: `flat` is claimed by exactly one chunk; `ff` outlives the call.
+            unsafe { *((ffp as *mut f32).add(e * ffn + r)) = v };
+        }
+    });
+
+    // ---- between the dispatches: 640 values per expert become 3 zero-padded
+    // Q8_K blocks. Ten of these is 6,400 values, far below the cost of a
+    // dispatch, so it stays on the caller's thread.
+    for e in 0..nd {
+        quantize_row_q8_k(&ff[e * ffn..(e + 1) * ffn],
+                          &mut gq[e * q8k..(e + 1) * q8k]);
+    }
+
+    // ---- dispatch 2: the down projection. Same flat batch, but through
+    // `cpu_gemv_multi`, which chunks 64 rows per job and prefetches the row it
+    // is about to read: a hand-rolled 16-row loop here was 2.4x SLOWER in situ,
+    // because the IQ4_NL row is only 360 B and short chunks destroy the
+    // hardware prefetcher's stride.
+    let mut dout = vec![0f32; nd * hidden];
+    cpu_gemv_multi(fmt_down, down, down_stride, experts, &gq, q8k, ffn, hidden, &mut dout);
+    for e in 0..nd {
+        let c = acol[e];
+        let wk = wts[e];
+        for (a, &v) in acc[c * hidden..(c + 1) * hidden].iter_mut()
+            .zip(&dout[e * hidden..(e + 1) * hidden]) {
+            *a += wk * v;
+        }
+    }
 }
 
 /// Fused SwiGLU + NaN clamp + Q8_K block quantization in a single pass per
@@ -2602,19 +2831,22 @@ pub fn cpu_expert_chain(
 #[inline]
 pub fn fused_swiglu_quantize_q8_k(gate: &mut [f32], up: &[f32], out: &mut [u8]) {
     debug_assert_eq!(gate.len(), up.len());
-    debug_assert!(gate.len() % QK_K == 0);
-    let nb = gate.len() / QK_K;
-    debug_assert!(out.len() >= nb * Q8_K_BYTES);
+    let n = gate.len();
+    let nb = n.div_ceil(QK_K);
+    debug_assert!(out.len() >= nb * Q8_K_BYTES, "swiglu q8k: {} < {} for n={n}",
+                  out.len(), nb * Q8_K_BYTES);
 
     for blk in 0..nb {
-        let g_blk = &mut gate[blk * QK_K..(blk + 1) * QK_K];
-        let u_blk = &up[blk * QK_K..(blk + 1) * QK_K];
+        let s0 = blk * QK_K;
+        let e0 = (s0 + QK_K).min(n);
+        let g_blk = &mut gate[s0..e0];
+        let u_blk = &up[s0..e0];
         let block = &mut out[blk * Q8_K_BYTES..(blk + 1) * Q8_K_BYTES];
 
         // PASS 1: silu * up + clamp + track amax (signed max-magnitude value).
         let mut amax = 0.0f32;
         let mut max_signed = 0.0f32;
-        for i in 0..QK_K {
+        for i in 0..g_blk.len() {
             let g = g_blk[i];
             // SiLU: g * sigmoid(g). For numerical safety:
             //   - large positive g → sigmoid → 1 → silu ≈ g
@@ -2633,7 +2865,6 @@ pub fn fused_swiglu_quantize_q8_k(gate: &mut [f32], up: &[f32], out: &mut [u8]) 
             let a = v.abs();
             if a > amax { amax = a; max_signed = v; }
         }
-
         // Q8_K block header: f32 d + 256 i8 qs + 16 i16 bsums.
         if amax == 0.0 {
             block[..4].copy_from_slice(&0.0f32.to_le_bytes());
@@ -2651,7 +2882,9 @@ pub fn fused_swiglu_quantize_q8_k(gate: &mut [f32], up: &[f32], out: &mut [u8]) 
             let base = group * 16;
             let mut group_sum: i32 = 0;
             for ii in 0..16 {
-                let v_i32 = (iscale * g_blk[base + ii]).round() as i32;
+                let idx = base + ii;
+                // Tail values past `n` were zeroed above (silu*up of nothing).
+                let v_i32 = (iscale * if idx < g_blk.len() { g_blk[idx] } else { 0.0 }).round() as i32;
                 let q = v_i32.min(127).max(-128);
                 qs[base + ii] = q as i8 as u8;
                 group_sum += q;
@@ -3785,6 +4018,328 @@ mod tests {
 mod gq_tests {
     use super::*;
 
+
+    /// What the multi-token pattern is worth on this box (XeStrata's P6 claim,
+    /// re-measured): one expert, NT tokens, GB of weight bytes per layer.
+    #[test]
+    #[ignore]
+    fn nt_expert_bench() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let (cols, ffn, hidden) = (2560usize, 640usize, 2560usize);
+        let (fg, fu, fd) = (CpuQuantFormat::Gq(QFmt::IQ2_XXS), CpuQuantFormat::Gq(QFmt::IQ2_XXS),
+                            CpuQuantFormat::Gq(QFmt::IQ4_NL));
+        let mut seed = 9u64;
+        let mut rnd = move || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+        let mut gate = vec![0u8; ffn * fg.row_bytes(cols)];
+        for b in (0..gate.len()).step_by(66) {
+            let d = half::f16::from_f32(0.004 * (1 + rnd() % 20) as f32);
+            gate[b..b + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for k in 2..66 { gate[b + k] = (rnd() & 0xFF) as u8; }
+        }
+        let up = gate.clone();
+        let mut down = vec![0u8; hidden * fd.row_bytes(ffn)];
+        for b in (0..down.len()).step_by(18) {
+            let d = half::f16::from_f32(0.002 * (1 + rnd() % 20) as f32);
+            down[b..b + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for k in 2..18 { down[b + k] = (rnd() & 0xFF) as u8; }
+        }
+        let expert_bytes = gate.len() + up.len() + down.len();
+        let xrow = q8k_row_bytes(cols);
+        let mut xqs: Vec<Vec<u8>> = (0..8).map(|_| {
+            let x: Vec<f32> = (0..cols).map(|_| (rnd() % 1000) as f32 / 250.0 - 2.0).collect();
+            let mut q = vec![0u8; xrow];
+            quantize_row_q8_k(&x, &mut q);
+            q
+        }).collect();
+        let reps = 12;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            for q in xqs.iter().take(4) {
+                let mut outs: Vec<Vec<f32>> = vec![vec![0f32; hidden]];
+                let xs: [&[u8]; 1] = [q];
+                let mut o: Vec<&mut [f32]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                qwen4exp_expert_nt::<1>(fg, &gate, fu, &up, fd, &down, cols, ffn, hidden, &xs, &mut o);
+            }
+        }
+        let single = t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            let xs: [&[u8]; 4] = [&xqs[0], &xqs[1], &xqs[2], &xqs[3]];
+            let mut outs: Vec<Vec<f32>> = (0..4).map(|_| vec![0f32; hidden]).collect();
+            let mut o: Vec<&mut [f32]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            qwen4exp_expert_nt::<4>(fg, &gate, fu, &up, fd, &down, cols, ffn, hidden, &xs, &mut o);
+        }
+        let quad = t1.elapsed().as_secs_f64();
+        let toks = (reps * 4) as f64;
+        let eb = expert_bytes as f64;
+        eprintln!("[nt] 4 tokens, one at a time: {:.1} us/token | {:.2} GB/s of weight bytes",
+                  single * 1e6 / toks, eb * toks / single / 1e9);
+        eprintln!("[nt] 4 tokens, NT=4 batch   : {:.1} us/token | {:.2} GB/s of weight bytes",
+                  quad * 1e6 / toks, eb * (reps as f64) / quad / 1e9);
+        eprintln!("[nt] speed-up for prefill   : {:.2}x", single / quad);
+    }
+
+    /// Strata's multi-token pattern must produce what NT single-token calls
+    /// produce (their `row_dot<TY,NT>` is checked bit-for-bit against the
+    /// single-token kernels with `STRATA_Q36_VERIFY=1`; this is the same check).
+    #[test]
+    fn multi_token_matches_single_token() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let (cols, ffn, hidden, nt) = (2560usize, 640usize, 2560usize, 4usize);
+        let (fg, fu, fd) = (CpuQuantFormat::Gq(QFmt::IQ2_XXS), CpuQuantFormat::Gq(QFmt::IQ2_XXS),
+                            CpuQuantFormat::Gq(QFmt::IQ4_NL));
+        let mut seed = 5u64;
+        let mut rnd = move || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+        // IQ2_XXS rows with a sane f16 scale: 66 bytes per 256 values.
+        let mk = |bytes: usize, rb: usize, rnd: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let mut v = vec![0u8; bytes];
+            for blk in (0..bytes).step_by(66) {
+                let d = half::f16::from_f32(0.004 * (1 + rnd() % 20) as f32);
+                v[blk..blk + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+                for k in 2..66 { v[blk + k] = (rnd() & 0xFF) as u8; }
+            }
+            let _ = rb;
+            v
+        };
+        let gate = mk(ffn * fg.row_bytes(cols), 0, &mut rnd);
+        let up = gate.clone();
+        let mut down = vec![0u8; hidden * fd.row_bytes(ffn)];
+        for b in (0..down.len()).step_by(18) {
+            let d = half::f16::from_f32(0.002 * (1 + rnd() % 20) as f32);
+            down[b..b + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for k in 2..18 { down[b + k] = (rnd() & 0xFF) as u8; }
+        }
+        let xrow = q8k_row_bytes(cols);
+        let mut xqs: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..nt {
+            let x: Vec<f32> = (0..cols).map(|_| (rnd() % 1000) as f32 / 250.0 - 2.0).collect();
+            let mut q = vec![0u8; xrow];
+            quantize_row_q8_k(&x, &mut q);
+            xqs.push(q);
+        }
+        // Reference: one token at a time through the same row dots.
+        let mut want = vec![vec![0f32; hidden]; nt];
+        for t in 0..nt {
+            let mut g = vec![0f32; ffn];
+            let mut u = vec![0f32; ffn];
+            for r in 0..ffn {
+                g[r] = dot_product(fg, cols, &gate[r * fg.row_bytes(cols)..], &xqs[t]);
+                u[r] = dot_product(fu, cols, &up[r * fu.row_bytes(cols)..], &xqs[t]);
+            }
+            let mut gq = vec![0u8; q8k_row_bytes(ffn)];
+            fused_swiglu_quantize_q8_k(&mut g, &u, &mut gq);
+            for r in 0..hidden {
+                want[t][r] = dot_product(fd, ffn, &down[r * fd.row_bytes(ffn)..], &gq);
+            }
+        }
+        let xs: [&[u8]; 4] = [&xqs[0], &xqs[1], &xqs[2], &xqs[3]];
+        let mut got: Vec<Vec<f32>> = vec![vec![0f32; hidden]; nt];
+        {
+            let mut outs: Vec<&mut [f32]> = got.iter_mut().map(|v| v.as_mut_slice()).collect();
+            qwen4exp_expert_nt::<4>(fg, &gate, fu, &up, fd, &down, cols, ffn, hidden, &xs, &mut outs);
+        }
+        for t in 0..nt {
+            let num = got[t].iter().zip(&want[t]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+            let den = want[t].iter().map(|b| b * b).sum::<f32>().sqrt().max(1e-6);
+            assert!(num / den < 2e-3, "token {t}: rel err {} (batched vs single)", num / den);
+            assert!(want[t].iter().any(|v| v.abs() > 1e-2), "token {t}: reference is zero");
+        }
+    }
+
+    /// The specialised qwen4exp layer kernel must agree with the generic
+    /// chain it replaces (gate/up GEMV into buffers, SwiGLU+quantize, down
+    /// GEMV, weighted sum), bit for bit up to float summation order.
+    #[test]
+    fn qwen4exp_layer_matches_generic_chain() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let (cols, ffn, hidden, nd) = (2560usize, 640usize, 2560usize, 10usize);
+        // IQ4_NL for all three: it can be filled with sane values by hand
+        // (a small f16 scale + random nibbles), so the reference is not NaN.
+        let (fg, fu, fd) = (CpuQuantFormat::Gq(QFmt::IQ4_NL), CpuQuantFormat::Gq(QFmt::IQ4_NL),
+                            CpuQuantFormat::Gq(QFmt::IQ4_NL));
+        let mut seed = 21u64;
+        let mut rnd = move || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+        let g_rb = fg.row_bytes(cols);
+        let d_rb = fd.row_bytes(ffn);
+        // One expert per slot, plus a small "hole" so stride arithmetic is used.
+        let e_stride_g = g_rb * ffn + 64;
+        let e_stride_d = d_rb * hidden + 64;
+        let nexp = 12usize;
+        // One IQ4_NL row block layout: [f16 d][16 packed nibbles] per 32 values.
+        let fill = |bytes: usize, rb: usize, rnd: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let mut v = vec![0u8; bytes];
+            for row in 0..bytes / rb {
+                for b in (row * rb..(row + 1) * rb).step_by(18) {
+                    let d = half::f16::from_f32(0.002 * (1 + rnd() % 30) as f32);
+                    v[b..b + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+                    for k in 2..18 { v[b + k] = (rnd() & 0xFF) as u8; }
+                }
+            }
+            v
+        };
+        let gate = fill(nexp * e_stride_g, g_rb, &mut rnd);
+        let up = gate.clone();
+        let down = fill(nexp * e_stride_d, d_rb, &mut rnd);
+        let xrow = q8k_row_bytes(cols);
+        let x: Vec<f32> = (0..cols).map(|_| (rnd() % 2000) as f32 / 500.0 - 2.0).collect();
+        let mut xq = vec![0u8; xrow];
+        quantize_row_q8_k(&x, &mut xq);
+
+        let experts: Vec<usize> = (0..nd).map(|i| (i * 5 + 1) % nexp).collect();
+        let wts: Vec<f32> = (0..nd).map(|i| 0.3 / (1 + i) as f32).collect();
+        let acol = vec![0usize; nd];
+
+        // Reference: exactly what `host_expert_sum` did before.
+        let mut g = vec![0f32; nd * ffn];
+        let mut u = vec![0f32; nd * ffn];
+        for (e, &ex) in experts.iter().enumerate() {
+            for r in 0..ffn {
+                g[e * ffn + r] = dot_product(fg, cols, &gate[ex * e_stride_g + r * g_rb..], &xq);
+                u[e * ffn + r] = dot_product(fu, cols, &up[ex * e_stride_g + r * g_rb..], &xq);
+            }
+        }
+        let mut gq = vec![0u8; nd * q8k_row_bytes(ffn)];
+        for e in 0..nd {
+            fused_swiglu_quantize_q8_k(&mut g[e * ffn..(e + 1) * ffn], &u[e * ffn..(e + 1) * ffn],
+                                       &mut gq[e * q8k_row_bytes(ffn)..(e + 1) * q8k_row_bytes(ffn)]);
+        }
+        let mut ref_acc = vec![0f32; hidden];
+        for e in 0..nd {
+            for r in 0..hidden {
+                let v = dot_product(fd, ffn, &down[experts[e] * e_stride_d + r * d_rb..],
+                                    &gq[e * q8k_row_bytes(ffn)..(e + 1) * q8k_row_bytes(ffn)]);
+                ref_acc[r] += wts[e] * v;
+            }
+        }
+
+        let mut acc = vec![0f32; hidden];
+        qwen4exp_moe_layer(fg, &gate, e_stride_g, fu, &up, e_stride_g, fd, &down, e_stride_d,
+                           &experts, &acol, &wts, &xq, 0, cols, ffn, hidden, &mut acc);
+
+        // The fixture is random nibbles, so individual values can be huge and
+        // the sums can overflow; what is being checked is that the batched
+        // kernel REPRODUCES the reference path, not that either is small.
+        for (i, (a, b)) in acc.iter().zip(&ref_acc).enumerate() {
+            let same = (a.is_nan() && b.is_nan())
+                || (a - b).abs() <= 2e-3 * b.abs().max(1.0)
+                || (a.abs() > 1e30 && b.abs() > 1e30 && a.signum() == b.signum());
+            assert!(same, "row {i}: batched {a} vs chained {b}");
+        }
+    }
+
+    /// A width that is not a multiple of `QK_K` is the qwen4exp expert
+    /// intermediate: 640 columns = 20 IQ4_NL blocks but only 2.5 Q8_K blocks.
+    /// Sizing either side with a truncating `(n / QK_K)` dropped the last 128
+    /// columns and shifted every weight row after the first, silently.
+    #[test]
+    fn partial_q8k_block_is_not_dropped() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let cols = 640usize;                     // 2.5 Q8_K blocks
+        assert_eq!(q8k_row_bytes(cols), 3 * Q8_K_BYTES);
+        assert_eq!(CpuQuantFormat::Gq(QFmt::IQ4_NL).row_bytes(cols), 20 * 18);
+        let mut seed = 7u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+
+        // Activation: the last 128 values are LARGE and distinct, so dropping
+        // them cannot pass by accident.
+        let x: Vec<f32> = (0..cols).map(|_| (rnd() % 2001) as f32 / 100.0 - 10.0).collect();
+        let mut xq = vec![0u8; q8k_row_bytes(cols)];
+        quantize_row_q8_k(&x, &mut xq);
+
+        // One IQ4_NL row of random nibbles, dequantized here as the reference.
+        let rb = CpuQuantFormat::Gq(QFmt::IQ4_NL).row_bytes(cols);
+        let mut w = vec![0u8; rb];
+        for b in (0..rb).step_by(18) {
+            w[b..b + 2].copy_from_slice(&half::f16::from_f32(0.001 * (1 + rnd() % 40) as f32).to_bits().to_le_bytes());
+            for k in 2..18 { w[b + k] = (rnd() & 0xFF) as u8; }
+        }
+        let wf: Vec<f32> = (0..cols).map(|i| {
+            let b = (i / 32) * 18;
+            let d = half::f16::from_bits(u16::from_le_bytes([w[b], w[b + 1]])).to_f32();
+            // IQ4_NL order (as `decode32_i8` and the kernel do it): weights
+            // 0..15 are the LOW nibbles of bytes 0..15, 16..31 the HIGH ones.
+            let k = i % 32;
+            let byte = w[b + 2 + (k % 16)];
+            let nib = if k < 16 { byte & 0x0F } else { byte >> 4 };
+            d * infernix_tensor::ggml_quant::KVALUES_IQ4NL[nib as usize] as f32
+        }).collect();
+        // Reference: the Q8_K activation dequantized, dotted in f32.
+        let xd: Vec<f32> = (0..cols).map(|i| {
+            let blk = &xq[(i / QK_K) * Q8_K_BYTES..][..Q8_K_BYTES];
+            let d = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+            d * blk[4 + i % QK_K] as i8 as f32
+        }).collect();
+        let expect: f32 = wf.iter().zip(&xd).map(|(a, b)| a * b).sum();
+        let got = dot_product(CpuQuantFormat::Gq(QFmt::IQ4_NL), cols, &w, &xq);
+        assert!((got - expect).abs() <= 0.02 * expect.abs().max(1.0),
+                "640-wide IQ4_NL dot: got {got}, expected {expect} (the last 128 columns are the ones a\n\
+                 truncating (n/256) stride loses)");
+
+        // SwiGLU tail: the second half of a 640-wide vector must reach the
+        // quantized block, not be cut at 512.
+        let g0: Vec<f32> = (0..cols).map(|_| (rnd() % 400) as f32 / 100.0 - 2.0).collect();
+        let u: Vec<f32> = (0..cols).map(|_| (rnd() % 400) as f32 / 100.0 - 2.0).collect();
+        let real: Vec<f32> = (0..cols).map(|i| {
+            let gi = g0[i];
+            gi * (1.0 / (1.0 + (-gi).exp())) * u[i]
+        }).collect();
+        let mut g = g0.clone();
+        let mut gq = vec![0u8; q8k_row_bytes(cols)];
+        fused_swiglu_quantize_q8_k(&mut g, &u, &mut gq);
+        assert_eq!(g, real, "swiglu pass must write silu(g)*u back");
+        let tail_amax = real[512..].iter().fold(0f32, |a, &v| a.max(v.abs()));
+        assert!(tail_amax > 0.05, "test vector has no signal in the tail: {tail_amax}");
+        let blk2 = &gq[2 * Q8_K_BYTES..3 * Q8_K_BYTES];
+        // Q8_K's `d` carries the sign of the block's signed max (ggml's
+        // `iscale = -127/max`), so test it for being non-zero, not positive.
+        let d2 = f32::from_le_bytes([blk2[0], blk2[1], blk2[2], blk2[3]]);
+        assert_ne!(d2, 0.0, "third Q8_K block of a 640-wide row is empty (d = 0): the tail was dropped");
+        let recovered: Vec<f32> = (0..128).map(|i| d2 * blk2[4 + i] as i8 as f32).collect();
+        for (i, (r, q)) in real[512..].iter().zip(&recovered).enumerate() {
+            assert!((r - q).abs() <= 0.08 * r.abs().max(0.5),
+                    "swiglu tail value {i} (col {}) lost in quantization: {r} vs {q}", 512 + i);
+        }
+    }
+
+    /// The row-level IQ2_XXS / IQ4_NL kernels must agree with the generic
+    /// per-32 path they replace.
+    #[test]
+    fn row_kernel_matches_generic() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let n = 4 * QK_K;
+        let mut seed = 11u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as u32 };
+        for q in [QFmt::IQ2_XXS, QFmt::IQ4_NL] {
+            let row_bytes = (n / QK_K) * CpuQuantFormat::Gq(q).bytes_per_qk();
+            let mut w: Vec<u8> = (0..row_bytes).map(|_| rnd() as u8).collect();
+            let bb = q.block_bytes();
+            for blk in w.chunks_mut(bb) {
+                blk[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_bits().to_le_bytes());
+            }
+            let x: Vec<f32> = (0..n).map(|_| ((rnd() % 200) as f32) / 100.0 - 1.0).collect();
+            let mut xq = vec![0u8; (n / QK_K) * Q8_K_BYTES];
+            quantize_row_q8_k(&x, &mut xq);
+            // generic: the explicit per-32 loop
+            let mut c = [0i8; 32];
+            let mut want = 0f32;
+            for b in 0..n / QK_K {
+                let xb = &xq[b * Q8_K_BYTES..];
+                let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let mut acc = 0f32;
+                for g in 0..QK_K / 32 {
+                    let k0 = b * QK_K + g * 32;
+                    let qs = &xb[4 + g * 32..4 + g * 32 + 32];
+                    infernix_tensor::ggml_quant::decode32_i8(q, &w, k0, &mut c);
+                    let (s0, s1) = i8_dot16x2(&c, qs);
+                    let sc = infernix_tensor::ggml_quant::iq_scales(q, &w, k0);
+                    acc += sc[0] * s0 as f32 + sc[1] * s1 as f32;
+                }
+                want += acc * d;
+            }
+            let got = vec_dot_codes_q8_k(q, n, &w, &xq);
+            assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{q:?}: row {got} vs generic {want}");
+        }
+    }
     /// The generic host decoder must agree with the dedicated Q4_K kernel on
     /// the same bytes (it is the path every other expert format takes).
     #[test]
@@ -3803,5 +4358,192 @@ mod gq_tests {
         let r = vec_dot_q4_k_q8_k_scalar(n, &w, &xq);
         let g = dot_product(CpuQuantFormat::Gq(infernix_tensor::ggml_quant::QFmt::Q4_K), n, &w, &xq);
         assert!((r - g).abs() <= 1e-3 * r.abs().max(1.0), "generic {g} vs q4k {r}");
+    }
+}
+
+#[cfg(test)]
+mod host_bw_bench {
+    use super::*;
+    use infernix_tensor::ggml_quant::QFmt;
+
+    /// Per-token host expert cost for the `qwen4exp` IQ2 pack: 10 experts of
+    /// gate/up (IQ2_XXS 640x2560) + down (IQ4_NL 2560x640). Warm buffer, 40
+    /// experts (70 MB) so the reads come from DRAM and not from L3.
+    /// `cargo test --release -p infernix-engine host_expert_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn host_expert_bench() {
+        let (h, ff, n_exp, iters) = (2560usize, 640usize, 40usize, 20usize);
+        let fill = |q: QFmt, n_rows: usize, cols: usize, seed: u64| -> Vec<u8> {
+            let row_bytes = CpuQuantFormat::Gq(q).row_bytes(cols);
+            let mut s = seed;
+            let mut v: Vec<u8> = (0..n_rows * row_bytes).map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (s >> 33) as u8
+            }).collect();
+            // tame the f16 scales so nothing overflows
+            let bb = q.block_bytes();
+            for blk in v.chunks_mut(bb) {
+                blk[0..2].copy_from_slice(&half::f16::from_f32(0.004).to_bits().to_le_bytes());
+                if blk.len() > 2 { blk[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_bits().to_le_bytes()); }
+            }
+            v
+        };
+        let gu = fill(QFmt::IQ2_XXS, ff, h, 1);
+        let dn = fill(QFmt::IQ4_NL, h, ff, 2);
+        let per_exp = gu.len() * 2 + dn.len();
+        let (fgu, fdn) = (CpuQuantFormat::Gq(QFmt::IQ2_XXS), CpuQuantFormat::Gq(QFmt::IQ4_NL));
+        let x: Vec<f32> = (0..h).map(|i| ((i * 37 % 199) as f32) / 100.0 - 1.0).collect();
+        let mut xq = vec![0u8; q8k_row_bytes(h)];
+        quantize_row_q8_k(&x, &mut xq);
+        let mut out_g = vec![0f32; ff];
+        let mut out_d = vec![0f32; h];
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            for _e in 0..n_exp {
+                cpu_gemv(fgu, &gu, &xq, h, ff, &mut out_g);
+                cpu_gemv(fgu, &gu, &xq, h, ff, &mut out_g);
+                cpu_gemv(fdn, &dn, &xq, ff, h, &mut out_d);
+            }
+        }
+
+
+        let rb = CpuQuantFormat::Gq(QFmt::IQ2_XXS).row_bytes(h);
+        println!("cpu_isa = {:?}, avx2 dispatch = {}", cpu_isa(), cpu_isa() >= CpuIsa::Avx2);
+        // (b) the iq kernel alone, no scale lookup, no Q8_K split
+        let t2 = std::time::Instant::now();
+        let n_groups = (h / 32) * ff * iters;
+        let mut sink = 0i32;
+        for _ in 0..iters {
+            for r in 0..ff {
+                let row = &gu[r * rb..(r + 1) * rb];
+                for g in 0..h / 32 {
+                    let a = &xq[4..36];
+                    let (a0, a1) = unsafe { crate::cpu_kq::iq_dot32_avx2(QFmt::IQ2_XXS, row, g * 32, a) };
+                    sink = sink.wrapping_add(a0 ^ a1);
+                }
+            }
+        }
+        let s2 = t2.elapsed().as_secs_f64();
+        println!("iq_dot32 kernel alone: {:.2} GB/s (sink {})",
+                 (ff * rb * iters) as f64 / s2 / 1e9, sink);
+        // (c) the scale lookup alone
+        let t3 = std::time::Instant::now();
+        let mut sacc = 0f32;
+        for _ in 0..iters {
+            for r in 0..ff {
+                let row = &gu[r * rb..(r + 1) * rb];
+                for g in 0..h / 32 {
+                    sacc += infernix_tensor::ggml_quant::iq_scales(QFmt::IQ2_XXS, row, g * 32)[0];
+                }
+            }
+        }
+        println!("iq_scales alone: {:.1} G groups/s ({:.2} ns/group, sink {:.1})",
+                 n_groups as f64 / t3.elapsed().as_secs_f64() / 1e9,
+                 t3.elapsed().as_secs_f64() / n_groups as f64 * 1e9, sacc);
+        // (a) single-threaded: the same rows, no rayon, to separate "slow kernel"
+        // from "kernel not being parallelised".
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            for r in 0..ff {
+                let row = &gu[r * rb..(r + 1) * rb];
+                out_g[r] = dot_product(fgu, h, row, &xq);
+            }
+        }
+        let s1 = t1.elapsed().as_secs_f64();
+        println!("single-thread gate GEMV: {:.2} GB/s ({} core threads available)",
+                 (ff * rb * iters) as f64 / s1 / 1e9, rayon::current_num_threads());
+        let s = t.elapsed().as_secs_f64();
+        let bytes = (n_exp * per_exp * iters) as f64;
+        let per_token = per_exp as f64 * 480.0;   // 10 experts x 48 layers
+        println!("host expert kernels: {:.2} GB/s | {:.2} ms per 480-expert token | ceiling {:.1} tok/s | {:.3} ms/expert",
+                 bytes / s / 1e9, per_token / (bytes / s) * 1e3,
+                 1e3 / (per_token / (bytes / s) * 1e3), per_exp as f64 / (bytes / s) * 1e3);
+    }
+}
+
+/// [`dot_product`] for `NT` activations sharing one weight row.
+///
+/// XeStrata's `row_dot<TY,NT>` dispatch (`iq_avx512.cpp`): a format with a
+/// multi-token kernel does the weight decode once for all `NT` tokens, the rest
+/// fall back to `NT` single-token dots so callers need not specialise.
+#[allow(clippy::too_many_arguments)]
+pub fn dot_product_nt<const NT: usize>(fmt: CpuQuantFormat, n: usize, w: &[u8],
+                                       xs: &[&[u8]; NT], out: &mut [f32; NT]) {
+    use infernix_tensor::ggml_quant::QFmt;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let CpuQuantFormat::Gq(q) = fmt {
+            if cpu_isa() >= CpuIsa::Avx2 {
+                match q {
+                    QFmt::IQ4_NL => {
+                        // SAFETY: AVX2 checked; sizes as `iq4nl_row_dot_avx2_nt` documents.
+                        return unsafe { crate::cpu_kq::iq4nl_row_dot_avx2_nt(n, w, xs, out) };
+                    }
+                    QFmt::IQ2_XXS if n % QK_K == 0 && crate::cpu_kq::iq512_ok() => {
+                        // SAFETY: features checked; n % 256 as required.
+                        return unsafe { crate::cpu_kq::iq2xxs_row_dot_avx512_nt(n, w, xs, out) };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for t in 0..NT { out[t] = dot_product(fmt, n, w, xs[t]); }
+}
+
+/// One qwen4exp expert for **`NT` tokens at once** — Strata's `gu_rows<NT>`,
+/// `dot_rows<NT>` and the quantization between them, specialised to this
+/// model's geometry (gate/up IQ2_XXS `ffn x cols`, down IQ4_NL `hidden x ffn`,
+/// `ffn` need not be a multiple of `QK_K`).
+///
+/// This is the prefill kernel. A prompt token reads 10 experts per layer, so a
+/// 100-token prompt reads ~1,010 slabs where the layer only *has* ~512 distinct
+/// ones; here every expert is read once and applied to the `NT` tokens routed to
+/// it, and the weight decode (grid gathers, sign masks, scales) is hoisted out
+/// of the token loop, exactly as `iq_avx512.cpp` does it.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4exp_expert_nt<const NT: usize>(
+    fmt_gate: CpuQuantFormat, gate: &[u8],
+    fmt_up: CpuQuantFormat, up: &[u8],
+    fmt_down: CpuQuantFormat, down: &[u8],
+    cols: usize, ffn: usize, hidden: usize,
+    xs: &[&[u8]; NT],          // one Q8_K activation per token, `q8k_row_bytes(cols)` each
+    outs: &mut [&mut [f32]],   // one `hidden`-long output per token
+) {
+    assert!(outs.len() >= NT, "one output slot per token");
+    let g_rb = fmt_gate.row_bytes(cols);
+    let u_rb = fmt_up.row_bytes(cols);
+    let d_rb = fmt_down.row_bytes(ffn);
+    let q8k = q8k_row_bytes(ffn);
+
+    // gate/up + SwiGLU for every intermediate row, `NT` tokens per weight read.
+    let mut ff = vec![0f32; NT * ffn];
+    for r in 0..ffn {
+        let mut g = [0f32; NT];
+        let mut u = [0f32; NT];
+        dot_product_nt(fmt_gate, cols, &gate[r * g_rb..], xs, &mut g);
+        dot_product_nt(fmt_up, cols, &up[r * u_rb..], xs, &mut u);
+        for t in 0..NT {
+            let v = g[t] * (1.0f32 / (1.0f32 + (-g[t]).exp())) * u[t];
+            ff[t * ffn + r] = if v.is_finite() { v.clamp(-64.0, 64.0) } else { 0.0 };
+        }
+    }
+
+    // Per token: 640 values -> 3 zero-padded Q8_K blocks.
+    let mut gq = vec![0u8; NT * q8k];
+    for t in 0..NT {
+        quantize_row_q8_k(&ff[t * ffn..(t + 1) * ffn], &mut gq[t * q8k..(t + 1) * q8k]);
+    }
+    let acts: Vec<&[u8]> = (0..NT).map(|t| &gq[t * q8k..(t + 1) * q8k]).collect();
+    let acts: &[&[u8]; NT] = acts.as_slice().try_into().expect("NT activations");
+
+    // down: again one weight row for all tokens.
+    for r in 0..hidden {
+        let mut o = [0f32; NT];
+        dot_product_nt(fmt_down, ffn, &down[r * d_rb..], acts, &mut o);
+        for t in 0..NT {
+            outs[t][r] = o[t];
+        }
     }
 }

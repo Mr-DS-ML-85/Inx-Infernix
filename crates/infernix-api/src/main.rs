@@ -614,7 +614,7 @@ engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
 });
 
 engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
-    "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM.";
+    "pin-experts-mb" => pin_experts_mb = "INX_PIN_EXPERTS_MB" : usize => "Page-lock routed-expert slabs so promotion H2D is DMA instead of a host-blocking staged copy. Budget in MB;0=off. Costs physical RAM. Keep 0 when the routed experts do not fit: the lock is taken by layer order, and locked cold slabs evict the hot ones from the page cache (Flash-Next, 42 GB of experts on 29 GB of RAM: 6.5 tok/s at 20000 against 9.5 at 0).";
     "validate-moe-batch" => validate_moe_batch = "INX_VALIDATE_MOE_BATCH" : usize => "Self-check the batched MoE forward: run one routed layer as N single-token calls vs one batched call, report divergence and speedup. Needs --gpu-expert.";
     "expert-peers" => expert_peers = "INX_EXPERT_PEERS" : String => "Expert parallelism over the network: comma-separated `inx worker` addresses that each hold a memory-weighted share of every MoE layer's routed experts. A miss on a remote expert sends its 8 KB activation and gets the weighted result back; the GPU trunk and hot-expert cache are unchanged. Implies --defer-misses. Needs --dist-token.";
     "dist-token" => dist_token = "INX_DIST_TOKEN" : String => "Shared secret for distributed nodes (--peers, --discover, --expert-peers, inx worker). Prefer the INX_DIST_TOKEN env var to keep it out of `ps`.";
@@ -1666,7 +1666,14 @@ async fn main() -> Result<()> {
                 if resolved.exists() {
                     Some(resolved.to_string_lossy().to_string())
                 } else {
-                    Some(m)
+                    // Nothing local: fall through to the same resolution `run`
+                    // uses (registry / `owner/repo[:QUANT]`, downloading on
+                    // first use) instead of handing a bare name to the loader.
+                    match resolve_or_pull(&m, load.hf_repo.as_deref(), load.hf_file.as_deref()) {
+                        Ok(p) => Some(p.to_string_lossy().to_string()),
+                        Err(e) => return Err(e.context(format!(
+                            "serve: model '{m}' is neither a local file nor a known repo"))),
+                    }
                 }
             } else if let Some(repo) = &load.hf_repo {
                 let (gguf, _tok) = ensure_hf_model(repo, load.hf_file.as_deref())?;
@@ -5530,9 +5537,44 @@ fn models_dirs() -> Vec<std::path::PathBuf> { vec![dirs().join("models")] }
 fn resolve_model_path(model: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(model);
     if p.exists() {
-        return p.to_path_buf();
+        return first_shard(p);
     }
-    dirs().join("models").join(model)
+    let base = dirs().join("models");
+    let direct = base.join(model);
+    if direct.exists() {
+        return first_shard(&direct);
+    }
+    // `owner/name` is an HF repo id, and `inx pull` stores it as `owner__name`.
+    // Without this the raw id reached the GGUF loader, which reported
+    // "Cannot open owner/name: No such file" from `serve`/`bench` while `run`
+    // quietly went on to download.
+    if model.contains('/') && !std::path::Path::new(model).is_absolute() {
+        let flat = base.join(model.replace('/', "__"));
+        if flat.exists() {
+            return first_shard(&flat);
+        }
+    }
+    direct
+}
+
+/// A model directory (what `inx pull` creates, and what a bare HF repo name
+/// resolves to) must be narrowed to its first shard: the GGUF reader takes a
+/// file, and handing it the directory fails with `mmap: ENODEV`.
+fn first_shard(path: &std::path::Path) -> std::path::PathBuf {
+    if !path.is_dir() {
+        return path.to_path_buf();
+    }
+    let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
+        .collect();
+    shards.sort();
+    // Split models name `...-00001-of-00003.gguf`, so the sort already puts the
+    // first shard first; any single-file model has exactly one entry.
+    shards.into_iter().next().unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Curated short-name registry (Ollama-style `family:size`). Maps to a verified

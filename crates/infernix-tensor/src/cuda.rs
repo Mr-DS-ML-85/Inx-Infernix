@@ -9264,6 +9264,179 @@ extern "C" __global__ void qwen35_split_qg_n_f32(
 }
 "#;
 
+/// **Qwen3.8-Flash-Next (arch `qwen4exp`) operator kernels.**
+///
+/// This arch replaces every layer norm with a *hyper-connection*: the residual
+/// stream is a stack of `hc` (=4) parallel `n_embd`-wide streams, and each
+/// sub-block reads a mean of gated stream norms and scatters its output back
+/// with a per-stream weight. Source: `llama.cpp/src/models/qwen4exp.cpp`
+/// `build_hc_mix` (348-414) and `build_hc_combine` (417-447).
+///
+/// Also here: the per-token-layer-embedding (PLE) gate and its dilated causal
+/// convolution (`build_ple`, 1472-1560).
+#[cfg(feature = "cuda")]
+pub const QWEN4EXP_OPS_KERNEL: &str = r#"
+// Grouped RMSNorm with a per-stream gamma: one CUDA block per stream.
+//   dst[c*n_embd + i] = src[c*n_embd + i] / sqrt(mean(src[c]^2) + eps) * gamma[c*n_embd + i]
+// llama.cpp folds the `(1 + w)` into the gamma at conversion time, so `gamma`
+// is used as-is. ggml normalises over ne0 only, i.e. within one stream.
+extern "C" __global__ void hc_norm_gamma_f32(
+    const float* __restrict__ src,
+    const float* __restrict__ gamma,
+    float* __restrict__ dst,
+    int n_embd, int hc, float eps
+) {
+    const int c = blockIdx.x;
+    if (c >= hc) return;
+    __shared__ float red[256];
+    const long long base = (long long)c * n_embd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = src[base + i];
+        acc += v * v;
+    }
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / (float)n_embd + eps);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        dst[base + i] = src[base + i] * scale * gamma[base + i];
+    }
+}
+
+// Collapse the hc gated streams into the sub-block's input, in one pass:
+//   out[i] = (1/hc) * sum_c xn[c*n_embd+i] * sigmoid(gate[c*n_embd+i])
+// build_hc_mix: `ggml_mul(xn, sigmoid(gate))` then the mean over the streams.
+extern "C" __global__ void hc_mix_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n_embd, int hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const long long o = (long long)c * n_embd + i;
+        s += xn[o] * (1.0f / (1.0f + expf(-gate[o])));
+    }
+    out[i] = s / (float)hc;
+}
+
+// Scatter one sub-block output back into every residual stream:
+//   res[c*n_embd+i] += blk[i] * 2*sigmoid(inject[c] / hc)
+// The 2x centres the weight on 1, so a zero injection is a plain residual add.
+// The `/hc` is part of the reference (`build_hc_combine` scales the injection
+// by `1/hc` BEFORE the sigmoid and by 2 after); without it every block output
+// enters the residual up to `hc` times too strongly.
+extern "C" __global__ void hc_combine_f32(
+    float* __restrict__ res,
+    const float* __restrict__ blk,
+    const float* __restrict__ inject,
+    int n_embd, int hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    for (int c = 0; c < hc; ++c) {
+        const float w = 2.0f / (1.0f + expf(-inject[c] / (float) hc));
+        res[(long long)c * n_embd + i] += blk[i] * w;
+    }
+}
+
+// buf[i] *= s
+extern "C" __global__ void scale_inplace_f32(float* __restrict__ buf, float s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    buf[i] *= s;
+}
+
+// PLE per-stream gate. One block per stream:
+//   s = <key_c, query_c> / sqrt(n_embd)
+//   gate_c = sigmoid( sgn(s) * sqrt(max(|s|, 1e-6)) )
+// build_ple: the signed square root is what the reference applies before the
+// sigmoid, and ggml_sgn(0) == 0, so an exactly-zero dot maps to sigmoid(0)=0.5.
+extern "C" __global__ void ple_gate_f32(
+    const float* __restrict__ key,
+    const float* __restrict__ query,
+    float* __restrict__ out,
+    int n_embd, int hc, float inv_sqrt_embd
+) {
+    const int c = blockIdx.x;
+    if (c >= hc) return;
+    __shared__ float red[256];
+    const long long base = (long long)c * n_embd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        acc += key[base + i] * query[base + i];
+    }
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float s = red[0] * inv_sqrt_embd;
+        const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        const float sg = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        out[c] = 1.0f / (1.0f + expf(-sg * mag));
+    }
+}
+
+// Broadcast the PLE value across the streams, scaled by each stream's gate:
+//   out[c*n_embd+i] = value[i] * gate[c]
+extern "C" __global__ void ple_vgate_f32(
+    const float* __restrict__ value,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n_embd, int hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const float v = value[i];
+    for (int c = 0; c < hc; ++c) out[(long long)c * n_embd + i] = v * gate[c];
+}
+
+// PLE dilated causal depthwise conv, one thread per channel, single token.
+//   out[c] = silu( sum_k w[k*hc_dim + c] * in[t - (kern-1-k)*dilation] )
+// `hist` holds the `(kern-1)*dilation` frames BEFORE the current token, one
+// frame per token, oldest first; the frame at delay 0 is the current input.
+// Every tap therefore reads a distinct token: delays are 0, dilation,
+// 2*dilation, ... up to (kern-1)*dilation, exactly the reference's
+// `ggml_view_3d(..., hist - (kern-1-k)*dil)`. The window then advances by ONE
+// frame, not by `dilation`, because each decode step consumes one token.
+// ggml_conv_1d_dw is unreliable for this reversed, dilated tap order, which is
+// why llama.cpp writes it as a sum of shifted copies; at one token per step the
+// sum is the whole kernel.
+extern "C" __global__ void ple_conv_step_f32(
+    float* __restrict__ out,
+    float* __restrict__ hist,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    int hc_dim, int kern, int dilation
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    const int hist_len = (kern - 1) * dilation;
+    float sum = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        const int d = (kern - 1 - k) * dilation;
+        const float v = (d == 0) ? x[c] : hist[(long long)(hist_len - d) * hc_dim + c];
+        sum += w[(long long)k * hc_dim + c] * v;
+    }
+    out[c] = sum / (1.0f + expf(-sum));
+    for (int j = 0; j + 1 < hist_len; ++j) {
+        hist[(long long)j * hc_dim + c] = hist[(long long)(j + 1) * hc_dim + c];
+    }
+    if (hist_len > 0) {
+        hist[(long long)(hist_len - 1) * hc_dim + c] = x[c];
+    }
+}
+"#;
+
 /// **Fused Sigmoid+Mul** — single kernel: `output = up * sigmoid(gate)`.
 /// Used by Qwen 3.5 standard-attn layers (qwen35moe.cpp:348-351):
 ///   `attn = attn * ggml_sigmoid(gate)`
