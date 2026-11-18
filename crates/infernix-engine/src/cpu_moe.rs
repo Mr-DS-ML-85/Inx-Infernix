@@ -2684,7 +2684,7 @@ pub fn cpu_gate_up_swiglu_q8k(
     debug_assert!(inter % QK_K == 0);
     let rb = |f: CpuQuantFormat| f.row_bytes(cols);
     let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
-    let nb = inter / QK_K;
+    let nb = inter.div_ceil(QK_K); // 640 = 2.5 blocks: truncation loses the tail
     debug_assert!(out.len() >= experts.len() * out_stride);
     // Sub-block tasks of SUB rows keep every thread busy at decode sizes (8
     // experts x 2 blocks would be one task per thread, so one slow core
@@ -4053,7 +4053,7 @@ mod tests {
             else if *v >  64.0 { *v =  64.0; }
             else if *v < -64.0 { *v = -64.0; }
         }
-        let nb = inter / QK_K;
+        let nb = inter.div_ceil(QK_K);
         let mut q8k_a = vec![0u8; nb * Q8_K_BYTES];
         quantize_row_q8_k(&gate_a, &mut q8k_a);
 

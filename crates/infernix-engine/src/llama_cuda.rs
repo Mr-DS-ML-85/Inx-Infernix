@@ -17066,8 +17066,9 @@ impl LlamaGpuModel {
         // The spin pool keeps worker threads HOT across the ~160 dispatches per
         // token (vs rayon parking between each), matching llama.cpp's threadpool.
         let use_pool = crate::cpu_moe::spinpool_enabled();
-        let nb_g = inter / crate::cpu_moe::QK_K;
-        let g_q8k_stride = nb_g * crate::cpu_moe::Q8_K_BYTES;
+        // Rounds UP: qwen4exp's expert intermediate is 640 = 2.5 Q8_K blocks, and
+        // truncating here allocated 2 blocks for a 3-block row (index panic).
+        let g_q8k_stride = crate::cpu_moe::q8k_row_bytes(inter);
         let mut g_q8k_all = vec![0u8; n_used * g_q8k_stride];
         let mut down_all = vec![0f32; n_used * hidden_dim];
         // Kernel choice (repacked 8-row vs per-row, spin pool vs rayon) lives in
@@ -17225,8 +17226,7 @@ impl LlamaGpuModel {
                                     &gs.x_q8k, x_stride, &mut gs.up_all)?;
 
         // ── [4] SwiGLU + re-quantize, per pair ──
-        let nb_g = inter / crate::cpu_moe::QK_K;
-        let g_stride = nb_g * crate::cpu_moe::Q8_K_BYTES;
+        let g_stride = crate::cpu_moe::q8k_row_bytes(inter);
         gs.g_q8k.clear(); gs.g_q8k.resize(p * g_stride, 0u8);
         gs.gate_all.par_chunks_mut(inter)
             .zip(gs.up_all.par_chunks(inter))
