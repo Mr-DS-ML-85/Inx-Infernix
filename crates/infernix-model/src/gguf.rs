@@ -355,6 +355,7 @@ impl GgufReader {
         }
         let mut g = Self::open_split(path.as_ref())?;
         g.attach_mtp_sidecar()?;
+        g.attach_overlay()?;
         Ok(g)
     }
 
@@ -496,6 +497,46 @@ impl GgufReader {
                 path.as_ref().display(), other.architecture(), self.architecture())));
         }
         Ok(self.add_file(other, false))
+    }
+
+    /// Merge a GGUF overlay (`INX_OVERLAY`) whose tensors **replace** the
+    /// model's own. Used by `requant`, which re-encodes expert slabs at a lower
+    /// bit width: the original pack stays untouched and only the requantized
+    /// tensors live in the overlay, so the lossy step is one file you can
+    /// delete to get the exact original model back.
+    fn attach_overlay(&mut self) -> Result<()> {
+        let Ok(path) = std::env::var("INX_OVERLAY") else { return Ok(()) };
+        if path.is_empty() {
+            return Ok(());
+        }
+        let n = self.merge_sidecar_override(&path)?;
+        eprintln!("[overlay] {path}: {n} tensors replaced");
+        Ok(())
+    }
+
+    /// Like [`Self::merge_sidecar`], but a tensor already present in this
+    /// reader is *replaced* (its dtype and payload may differ) instead of
+    /// skipped. Returns how many tensors were replaced.
+    pub fn merge_sidecar_override(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        let other = Self::open_split(path.as_ref())?;
+        if other.architecture() != self.architecture() {
+            return Err(InfernixError::GgufParseError(format!(
+                "{}: architecture {} does not match the model's {}",
+                path.as_ref().display(), other.architecture(), self.architecture())));
+        }
+        let base = self.extra.len() + 1;
+        let GgufReader { path, mmap, data_offset, tensors, extra, .. } = other;
+        self.extra.push(Shard { path, mmap, data_offset });
+        self.extra.extend(extra);
+        let mut replaced = 0;
+        for (name, mut info) in tensors {
+            info.file += base;
+            if self.tensors.insert(name, info).is_some() {
+                replaced += 1;
+            }
+        }
+        self.n_tensors = self.tensors.len() as u64;
+        Ok(replaced)
     }
 
     /// Take `other`'s tensors (and, for a sidecar, metadata keys this file

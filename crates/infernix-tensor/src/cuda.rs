@@ -13090,3 +13090,117 @@ mod tests {
         );
     }
 }
+
+/// Requantization kernels: IQ4_NL -> f32 -> Q2_K, both on the device.
+/// See the header of the `.cu` for why this is a lossy conversion and not a
+/// MAQ operation (paper section 7.1 vs 7.2).
+pub const REQUANT_Q2K_KERNEL: &str = include_str!("cuda/kernels/requant_q2k.cu");
+
+impl CudaContextWrapper {
+    /// Requantize `n_weights` IQ4_NL weights into Q2_0 (`n/64*18` bytes).
+    ///
+    /// Q2_0 is the one 2-bit format whose block (64 values) divides the
+    /// 640-wide expert rows of Qwen3.8-Flash-Next; Q2_K would need 256.
+    pub fn iq4nl_to_q2_0(
+        &self,
+        src: &CudaSlice<u8>,
+        dst: &mut CudaSlice<u8>,
+        n_weights: usize,
+    ) -> Result<(), String> {
+        if n_weights % 64 != 0 {
+            return Err(format!("iq4nl_to_q2_0: need a multiple of 64 weights, got {n_weights}"));
+        }
+        let nb32 = n_weights / 32;
+        let nb64 = n_weights / 64;
+        if src.len() < nb32 * 18 || dst.len() < nb64 * 18 {
+            return Err("iq4nl_to_q2_0: buffer too small".into());
+        }
+        let mod_name = self.try_load_kernel("dequant_iq4_nl_f32",
+            &[("requant_q2k", REQUANT_Q2K_KERNEL)])?;
+        let module = self.get_module(&mod_name)
+            .ok_or_else(|| format!("{mod_name} vanished after load"))?;
+        let deq = module.load_function("dequant_iq4_nl_f32")
+            .map_err(|e| format!("dequant_iq4_nl_f32: {e}"))?;
+        let quant = module.load_function("quantize_q2_0_f32")
+            .map_err(|e| format!("quantize_q2_0_f32: {e}"))?;
+        use cudarc::driver::safe::PushKernelArg as _;
+        let mut f32_buf = self.alloc_f32(n_weights)?;
+        let threads = 256u32;
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb32 as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&deq)
+                .arg(src).arg(&mut f32_buf).arg(&(nb32 as i32))
+                .launch(cfg).map_err(|e| format!("dequant launch: {e}"))?;
+        }
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb64 as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&quant)
+                .arg(&f32_buf).arg(dst).arg(&(nb64 as i32))
+                .launch(cfg).map_err(|e| format!("quantize_q2_0 launch: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Requantize `n_weights` IQ4_NL weights (`src`, `n/32*18` bytes) into Q2_K
+    /// (`dst`, `n/256*84` bytes). The intermediate f32 never leaves VRAM.
+    pub fn iq4nl_to_q2_k(
+        &self,
+        src: &CudaSlice<u8>,
+        dst: &mut CudaSlice<u8>,
+        n_weights: usize,
+    ) -> Result<(), String> {
+        if n_weights % 256 != 0 {
+            return Err(format!("iq4nl_to_q2_k: need a multiple of 256 weights, got {n_weights}"));
+        }
+        let nb32 = n_weights / 32;
+        let nb256 = n_weights / 256;
+        if src.len() < nb32 * 18 {
+            return Err(format!("iq4nl_to_q2_k: src has {} bytes, need {}", src.len(), nb32 * 18));
+        }
+        if dst.len() < nb256 * 84 {
+            return Err(format!("iq4nl_to_q2_k: dst has {} bytes, need {}", dst.len(), nb256 * 84));
+        }
+        let mod_name = self.try_load_kernel("dequant_iq4_nl_f32",
+            &[("requant_q2k", REQUANT_Q2K_KERNEL)])?;
+        let module = self.get_module(&mod_name)
+            .ok_or_else(|| format!("{mod_name} vanished after load"))?;
+        let deq = module.load_function("dequant_iq4_nl_f32")
+            .map_err(|e| format!("dequant_iq4_nl_f32: {e}"))?;
+        let quant = module.load_function("quantize_q2_k_f32")
+            .map_err(|e| format!("quantize_q2_k_f32: {e}"))?;
+        use cudarc::driver::safe::PushKernelArg as _;
+        let mut f32_buf = self.alloc_f32(n_weights)?;
+        // 256 threads: `for_num_elems` asks for 1024, which the Q2_K kernel's
+        // `__launch_bounds__(256)` rejects with CUDA_ERROR_INVALID_VALUE.
+        let threads = 256u32;
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb32 as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&deq)
+                .arg(src).arg(&mut f32_buf).arg(&(nb32 as i32))
+                .launch(cfg)
+                .map_err(|e| format!("dequant_iq4_nl_f32 launch: {e}"))?;
+        }
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb256 as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&quant)
+                .arg(&f32_buf).arg(dst).arg(&(nb256 as i32))
+                .launch(cfg)
+                .map_err(|e| format!("quantize_q2_k_f32 launch: {e}"))?;
+        }
+        Ok(())
+    }
+}
