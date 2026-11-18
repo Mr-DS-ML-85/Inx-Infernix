@@ -503,6 +503,16 @@ impl GgufReader {
         self.tensor_map(name).map(|(_, s, e)| (s, e))
     }
 
+    /// The GGUF file holding a tensor (its shard path). The payload starts at
+    /// `start` from [`Self::tensor_map`]; `(path, start)` is enough to re-open
+    /// the file and `O_DIRECT`-read a slab in it.
+    pub fn tensor_file_path(&self, name: &str) -> Result<String> {
+        let info = self.tensors.get(name)
+            .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
+        let (_, _, path) = self.file(info.file);
+        Ok(path.to_string())
+    }
+
     /// The mapping holding a tensor (shared handle, keeps it alive after the
     /// reader is dropped) and its byte range in that mapping.
     pub fn tensor_map(&self, name: &str) -> Result<(Arc<Mmap>, usize, usize)> {
