@@ -1,0 +1,15 @@
+[package]
+name = "infernix-hgcec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infernix-maq = { path = "../infernix-maq" }
+infernix-model = { path = "../infernix-model" }
+crc32fast = "1.4"
+half = "2"
+
+[[bin]]
+name = "hgcec"
+path = "src/bin/hgcec.rs"

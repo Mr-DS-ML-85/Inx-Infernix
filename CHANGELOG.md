@@ -49,6 +49,20 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 
 ### Added
+- **`infernix-hgcec` — the HGCEC paper implemented end to end** (`hgcec bench`):
+  field-aware symbolization (§3.2), interaction graph with measured reference
+  selection (§6.3), unary + pairwise Hamiltonian energies (§4), deterministic
+  integer frequency tables (§5.2), byte-wise rANS (§5.3), tiled container with
+  per-stream CRC (§9), byte-exact rebuild (§7.2). Measured: IQ4_NL `ffn_down_exps`
+  **1.0523x** (zstd 1.0206x, **+3.01 %**), IQ2_S `ffn_gate_exps` **1.0310x**
+  (zstd 1.0000x, +3.01 %), both byte-exact. The 3 % comes entirely from splitting
+  the f16 scale bytes (high byte entropy 1.99–3.63 bits of 8), *not* from the
+  Hamiltonian: the pairwise terms gain 0.006 bits/symbol against a 131 KB table,
+  i.e. net zero. Decode is 89 MB/s, 191x below the 17 GB/s row kernel, so it is a
+  storage layer, not an inference one. See `docs/HGCEC_RESULTS.md`; two bugs that
+  would have faked the result (joint-vs-conditional entropy, block alignment) are
+  written up there.
+
 - **`docs/HGCEC_PHASE1.md`** — Phase-1 measurement for the Hamiltonian-Guided
   Conditional Entropy Coding proposal, done in the order the paper demands (no
   model trained before the dependencies are measured). Field-aware unary entropy,
