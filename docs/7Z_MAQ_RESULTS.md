@@ -109,3 +109,52 @@ path is 1.000 — but the *layout* is what the decoder needs:
    likelier home for a real ratio win.
 4. Re-run §1 on a BF16/F16 model (e.g. the Q8_0 or F16 pack of the same model) to
    quantify how much of the archive win the quantized pack already spent.
+
+## 6. Runtime integration (Phase IV) — measured, and it is a decode regression
+
+Implemented: `--expert-maq <path>` (`INX_EXPERT_MAQ`), `--maq-cache-mb` (`INX_MAQ_CACHE_MB`).
+The converter now puts **one block per expert** for any 3-D MoE tensor
+(`block = n_bytes / shape[2]`), `MaqArchive::open_direct` reads blocks with
+`O_DIRECT` from a shared fd (`pread` needs no lock, so all 3·nd reads are in
+flight at once), and `host_expert_sum` has a dedicated MAQ path that calls new
+`cpu_gate_up_multi_slices` / `cpu_gemv_multi_slices` kernels — one decoded slab per
+expert, **no staging copy** (the thing that made the first `O_DIRECT` attempt lose).
+
+Test archive: 12 layers of `blk.N.ffn_*`, 96 tensors, **18 516 blocks**, 10.3 GB,
+all RAW. Output stays correct (`"Paris"`).
+
+| layer state | fetch (8-10 experts) | layer total | cache |
+|---|---|---|---|
+| cold (block not in archive cache) | 6.6 ms → 3.8-4.9 ms with parallel reads | 5.6-7.5 ms | 0 hits / 30 misses |
+| warm (all blocks cached) | **0.06-0.11 ms** | 0.62-1.47 ms | 12 057 hits / 6 759 misses, 3.77 GB read |
+
+End to end, with 12 of 48 layers served by MAQ:
+
+| config | decode | TTFT |
+|---|---|---|
+| mmap page cache (default) | **8.2-11.8 tok/s** | 4.7-5.7 s |
+| 12 layers MAQ + `O_DIRECT`, 12 GB cache | 5.8-6.7 tok/s | 7.5-13.8 s |
+| `--spec-type ngram-cache` on the mmap baseline | 7.5 tok/s | 6.7 s |
+
+**Verdict: the container and the selective reader work; as a decode path on this
+box MAQ is a regression, and the reason is not the format.** The hot set was
+already resident in the page cache — 29 GB of RAM holding a 42 GB expert set with
+top-10 routing — so mmap serves most expert slabs as a memory copy at ~19 GB/s,
+while MAQ must either hit its own cache (parity: 0.06 ms fetch against 1.5 ms
+layer time) or read the block from disk (~1.2 GB/s serialised, 3-4 GB/s with
+depth). MAQ only wins once its cache is as warm as the page cache, and warming it
+for 12 layers already costs 10.3 GB of reads.
+
+Where the format does pay, and what to build next:
+
+* **Cold start / tight RAM**: the page cache is not a policy — it is whatever the
+  kernel had left. MAQ's `INX_MAQ_CACHE_MB` is. When the routed set exceeds RAM,
+  mmap thrashes under the kernel's LRU while MAQ evicts by expert with CRC-checked
+  blocks, which is the regime the proposal targets and this 29 GB box does not
+  have (42 GB routed set, `--pin-experts-mb 0` already keeps decode stable).
+* **One block per expert + 4096-alignment is the reusable part**: any future
+  expert cache (VRAM slots, RAM tiers, remote nodes) can address an expert by
+  block id and read it `O_DIRECT` without inferring geometry.
+* **MAQ-KV** remains the unbuilt extension, and it is the one with real headroom:
+  KV data is generated at runtime, is not quantized by the pack, and is the only
+  large buffer whose entropy has not already been spent.

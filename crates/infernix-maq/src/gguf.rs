@@ -46,12 +46,21 @@ pub fn convert_filtered(
     let mut tensors = Vec::with_capacity(reader.tensors.len());
     for (name, info) in &reader.tensors {
         if let Some(pat) = only {
-            if !name.contains(pat) {
+            // Comma-separated patterns match any: one archive per layer range.
+            if !pat.split(',').any(|p| name.contains(p.trim())) {
                 continue;
             }
         }
         let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
         let bytes = map[start..end].to_vec();
+        // A 3-D MoE slab gets one block per expert: then expert `e` of the layer
+        // is block `first_block + e`, aligned, which is what the runtime's
+        // selective path indexes. Everything else uses the global block size.
+        let block = if info.shape.len() == 3 && info.shape[2] > 0 {
+            Some((bytes.len() / info.shape[2]).max(1))
+        } else {
+            None
+        };
         tensors.push(TensorIn {
             name: name.clone(),
             dims: info.shape.iter().map(|d| *d as u64).collect(),
@@ -59,6 +68,7 @@ pub fn convert_filtered(
             offset: info.offset as u64,
             bytes,
             codec: None,
+            block,
         });
     }
     let n = tensors.len();

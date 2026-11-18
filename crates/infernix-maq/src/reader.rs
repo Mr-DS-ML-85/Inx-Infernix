@@ -37,6 +37,15 @@ pub struct MaqArchive<F: std::io::Read + std::io::Seek + Send + Sync + 'static> 
     hits: AtomicU64,
     misses: AtomicU64,
     decode_bytes: AtomicU64,
+    /// Set by [`MaqArchive::open_direct`]: block reads bypass the page cache.
+    /// Blocks are 4096-aligned in the archive, so the read needs no widening and
+    /// no staging copy — the compressed bytes go straight into the decoder.
+    /// Shared without a lock on purpose: `pread` never touches the file offset,
+    /// so several expert slabs can be in flight at once. Serialising them was
+    /// measured at 1.2 GB/s against 3.4-5.0 for the same reads with depth.
+    direct: Option<std::sync::Arc<crate::direct::DirectFile>>,
+    /// Expert slab reads (one block = one expert) that came from disk.
+    disk_reads: AtomicU64,
 }
 
 impl MaqArchive<std::fs::File> {
@@ -45,6 +54,37 @@ impl MaqArchive<std::fs::File> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         Self::from_reader(file, len)
+    }
+
+    /// Open with `O_DIRECT` block reads (falls back to buffered silently when
+    /// the filesystem refuses the flag). Also budgets the decoded-block cache.
+    pub fn open_direct(path: &str, cache_mb: usize) -> std::io::Result<MaqArchive<std::fs::File>> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut a = Self::from_reader(file, len)?;
+        match crate::direct::DirectFile::open(path) {
+            Ok((f, fallback)) => {
+                if !fallback {
+                    a.direct = Some(std::sync::Arc::new(f));
+                }
+            }
+            Err(e) => eprintln!("[maq] O_DIRECT unavailable for {path}: {e}"),
+        }
+        let mb = if cache_mb == 0 {
+            std::env::var("INX_MAQ_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        } else {
+            cache_mb
+        };
+        a.cache_budget = mb as u64 * 1024 * 1024;
+        Ok(a)
+    }
+
+    /// Is this archive reading blocks with `O_DIRECT`?
+    pub fn direct_enabled(&self) -> bool {
+        self.direct.is_some()
+    }
+    pub fn disk_reads(&self) -> u64 {
+        self.disk_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -113,6 +153,8 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             decode_bytes: AtomicU64::new(0),
+            direct: None,
+            disk_reads: AtomicU64::new(0),
         })
     }
 
@@ -142,6 +184,9 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
     pub fn set_cache_budget(&mut self, bytes: u64) {
         self.cache_budget = bytes;
     }
+    pub fn cache_budget_mb(&self) -> u64 {
+        self.cache_budget / (1024 * 1024)
+    }
     pub fn cache_stats(&self) -> (u64, u64) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -169,17 +214,39 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
 
-        // 2. One slice read + one decompress.
+        // 2. One slice read + one decompress. With O_DIRECT the compressed bytes
+        //    land in an aligned buffer and are decoded straight out of it: no
+        //    copy, no page cache, one 4096-aligned pread.
         let e = *self.block(id);
-        let mut raw = vec![0u8; e.comp_len as usize];
-        {
-            let mut f = self.file.lock().unwrap();
-            f.seek(std::io::SeekFrom::Start(e.comp_off))?;
-            f.read_exact(&mut raw)?;
-        }
         let mut out = Vec::with_capacity(e.raw_len as usize);
-        codec::decompress(e.codec, &raw, &mut out)
-            .map_err(std::io::Error::other)?;
+        if let Some(df) = self.direct.as_ref() {
+            let need = crate::direct::DirectFile::aligned_len(e.comp_off, e.comp_len as usize)
+                .max(e.comp_len as usize);
+            let mut buf = crate::direct::Aligned::new(need);
+            let n = {
+                let (delta, n) = df.read_at(e.comp_off, e.comp_len as usize, &mut buf)?;
+                if n != e.comp_len as usize {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("block {id}: O_DIRECT read got {n} of {} bytes", e.comp_len),
+                    ));
+                }
+                self.disk_reads.fetch_add(n as u64, Ordering::Relaxed);
+                delta + n
+            };
+            let (delta, _) = (n - e.comp_len as usize, n);
+            codec::decompress(e.codec, &buf.as_slice()[delta..n], &mut out)
+                .map_err(std::io::Error::other)?;
+        } else {
+            let mut raw = vec![0u8; e.comp_len as usize];
+            {
+                let mut f = self.file.lock().unwrap();
+                f.seek(std::io::SeekFrom::Start(e.comp_off))?;
+                f.read_exact(&mut raw)?;
+            }
+            codec::decompress(e.codec, &raw, &mut out)
+                .map_err(std::io::Error::other)?;
+        }
         if out.len() != e.raw_len as usize {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -351,15 +418,18 @@ mod tests {
                 offset: 0,
                 bytes: bursts(1, 64 * 1024, 256, 2),
                 codec: None,
+                block: None,
             },
             TensorIn {
                 name: "blk.0.ffn_gate_exps.weight".into(),
                 dims: vec![640, 2560, 512],
                 dtype: 22,
                 offset: 64 * 1024,
-                // Three expert slabs of 1.8 MiB each.
-                bytes: expert_bytes,
+                // Three expert slabs of 1.8 MiB each; one block per expert, the
+                // way the converter lays out a 3-D MoE tensor.
+                bytes: expert_bytes.clone(),
                 codec: None,
+                block: Some(expert_bytes.len() / 3),
             },
         ];
         let header: &[u8] = b"GGUF fake header with metadata\0padding\0\0";
@@ -402,6 +472,7 @@ mod tests {
             offset: 0x1_0000, // inter-tensor padding the source cannot have
             bytes: bursts(9, 48 * 1024, 128, 6),
             codec: None,
+            block: None,
         };
         let header = b"GGUF\0\0\0\0fake metadata region sized 48 bytes exact____";
         writer::write(&mut f, header, vec![t], &WriteOptions::default()).unwrap();

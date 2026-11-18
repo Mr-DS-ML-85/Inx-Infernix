@@ -1512,6 +1512,81 @@ pub fn cpu_gemv_multi(
     }
 }
 
+/// [`cpu_gemv_multi`] with one already-materialised slice per expert.
+///
+/// This is what the MAQ path needs: the archive hands back one decompressed (or
+/// memory-mapped raw) slab per routed expert, so there is no shared `data` +
+/// `stride` view to index into and no staging copy to build one. Everything else
+/// is identical, including the coarse chunking that keeps the cores busy.
+pub fn cpu_gemv_multi_slices(
+    fmt: CpuQuantFormat,
+    mats: &[&[u8]],
+    act: &[u8],
+    act_stride: usize,
+    cols: usize,
+    rows: usize,
+    y: &mut [f32],
+) {
+    let row_bytes = fmt.row_bytes(cols);
+    debug_assert_eq!(y.len(), mats.len() * rows);
+    use rayon::prelude::*;
+    let total = mats.len() * rows;
+    let nthreads = rayon::current_num_threads().max(1);
+    let chunk = ((total + nthreads * 2 - 1) / (nthreads * 2)).max(1);
+    y.par_chunks_mut(chunk).enumerate().for_each(|(ci, y_chunk)| {
+        let flat_start = ci * chunk;
+        for (j, y_slot) in y_chunk.iter_mut().enumerate() {
+            let flat = flat_start + j;
+            let kx = flat / rows;
+            let r = flat % rows;
+            let slab = mats[kx];
+            let row = &slab[r * row_bytes..(r + 1) * row_bytes];
+            let a: &[u8] = if act_stride == 0 { act } else { &act[kx * act_stride..(kx + 1) * act_stride] };
+            *y_slot = dot_product(fmt, cols, row, a);
+        }
+    });
+}
+
+/// [`cpu_gate_up_multi`] with one slice per expert for each matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_gate_up_multi_slices(
+    fmt_gate: CpuQuantFormat, gate: &[&[u8]],
+    fmt_up: CpuQuantFormat, up: &[&[u8]],
+    act: &[u8], act_stride: usize, act_idx: &[usize],
+    cols: usize, rows: usize,
+    gate_y: &mut [f32], up_y: &mut [f32],
+) {
+    let rb = |f: CpuQuantFormat| f.row_bytes(cols);
+    let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
+    let n_exp = gate.len();
+    let total = n_exp * rows;
+    debug_assert_eq!(up.len(), n_exp);
+    debug_assert!(gate_y.len() >= total && up_y.len() >= total);
+    use rayon::prelude::*;
+    let (ga, ua) = (gate_y.as_mut_ptr() as usize, up_y.as_mut_ptr() as usize);
+    (0..2 * n_exp).into_par_iter().for_each(|t| {
+        let is_up = t >= n_exp;
+        let kx = if is_up { t - n_exp } else { t };
+        let (fmt, slab, rbytes, out) = if is_up {
+            (fmt_up, up[kx], rbu, ua as *mut f32)
+        } else {
+            (fmt_gate, gate[kx], rbg, ga as *mut f32)
+        };
+        let a: &[u8] = if act_stride == 0 {
+            act
+        } else {
+            let c = act_idx[kx];
+            &act[c * act_stride..(c + 1) * act_stride]
+        };
+        // SAFETY: each `(matrix, expert)` owns a disjoint `rows` block of `out`.
+        let dst = unsafe { out.add(kx * rows) };
+        for r in 0..rows {
+            let v = dot_product(fmt, cols, &slab[r * rbytes..(r + 1) * rbytes], a);
+            unsafe { *dst.add(r) = v };
+        }
+    });
+}
+
 /// Gate and up projections of several experts in ONE parallel pass.
 ///
 /// `gate_y[kx*rows + r] = <G_e[r,:], a_kx>` and the same for `up_y`, for

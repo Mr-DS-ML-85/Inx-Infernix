@@ -1519,6 +1519,9 @@ pub(crate) struct HostQWeight3D {
     /// than `O_DIRECT` for scattered 1.8 MB windows on this box). `None` once
     /// the bytes are owned (requantized, repacked, or the staging recursion).
     src: Option<std::sync::Arc<SlabSrc>>,
+    /// Set when the expert slabs live in a MAQ archive; the host path then reads
+    /// blocks instead of indexing the GGUF mapping.
+    maq: Option<std::sync::Arc<MaqSrc>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2994,6 +2997,143 @@ unsafe fn warm_pages(_p: *const u8, _len: usize) {}
 /// several columns is streamed from RAM once and re-read from cache.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
+/// An expert tensor's home in a MAQ archive: block `first_block + e` is expert
+/// `e`, 4096-aligned, so it is one `O_DIRECT` pread plus one decompress — and a
+/// cache hit is an `Arc` clone with no copy at all.
+pub(crate) struct MaqSrc {
+    pub archive: std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>,
+    pub first_block: u32,
+    pub n_blocks: u32,
+    pub name: String,
+}
+
+/// `--expert-maq <path>` (`INX_EXPERT_MAQ`): read routed expert slabs from a
+/// 7z-MAQ archive instead of the GGUF mapping.
+///
+/// This is the point of the archive: its blocks are the experts, 4096-aligned,
+/// so the deferred path stops inferring slab geometry from dtype+shape and stops
+/// copying. `INX_MAQ_CACHE_MB` budgets the archive's decoded-block cache (the
+/// archive's own RAM tier, in place of the page cache that `O_DIRECT` bypasses).
+fn maq_archive() -> Option<&'static std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>> {
+    static A: std::sync::OnceLock<Option<std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let path = std::env::var("INX_EXPERT_MAQ").ok().filter(|p| !p.is_empty())?;
+        let cache_mb = std::env::var("INX_MAQ_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        match infernix_maq::MaqArchive::open_direct(&path, cache_mb) {
+            Ok(a) => {
+                let h = a.header();
+                eprintln!(
+                    "[maq] experts from {path}: {} blocks, {:.1} GB, O_DIRECT {}, cache {} MB",
+                    h.n_blocks,
+                    h.stored_bytes as f64 / 1e9,
+                    a.direct_enabled(),
+                    a.cache_budget_mb()
+                );
+                Some(std::sync::Arc::new(a))
+            }
+            Err(e) => {
+                eprintln!("[maq] cannot open {path}: {e} (falling back to GGUF mapping)");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// MAQ handle for a tensor, if the archive has one block per expert for it.
+fn maq_src_for(name: &str, expert_stride: u64, n_expert: usize) -> Option<std::sync::Arc<MaqSrc>> {
+    let a = maq_archive()?;
+    let t = a.tensor(name)?;
+    // One block per expert, and the block must be exactly one expert slab:
+    // otherwise indexing expert e as block first+e would silently read the wrong
+    // weights, so refuse instead.
+    if t.n_blocks as usize != n_expert {
+        return None;
+    }
+    let b0 = a.block(t.first_block);
+    if b0.raw_len as u64 != expert_stride {
+        eprintln!(
+            "[maq] {name}: block raw_len {} != expert stride {expert_stride}; convert with --block {expert_stride}",
+            b0.raw_len
+        );
+        return None;
+    }
+    Some(std::sync::Arc::new(MaqSrc {
+        archive: a.clone(),
+        first_block: t.first_block,
+        n_blocks: t.n_blocks,
+        name: name.to_string(),
+    }))
+}
+
+/// The whole MoE host path over MAQ blocks: fetch one slab per routed expert,
+/// then run the slice-based kernels on them directly. No gathering, no staging
+/// buffer, no re-derivation of expert geometry from dtype+shape.
+#[allow(clippy::too_many_arguments)]
+fn host_expert_sum_maq(
+    gm: &MaqSrc, um: &MaqSrc, dm: &MaqSrc,
+    exps: &[usize], acol: &[usize], wts: &[f32],
+    xq: &[u8], xq_stride: usize, acc: &mut [f32],
+    gf: crate::cpu_moe::CpuQuantFormat, uf: crate::cpu_moe::CpuQuantFormat,
+    df: crate::cpu_moe::CpuQuantFormat,
+    cols: usize, ffn: usize, hd: usize, nd: usize,
+) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    // Fetch: one block read per (tensor, expert). Cache hits are Arc clones.
+    let fetch = |src: &MaqSrc, e: usize| -> Result<std::sync::Arc<Vec<u8>>> {
+        let b = src.first_block + e as u32;
+        src.archive.read_block(b).map_err(|err| {
+            InfernixError::Other(format!("maq {}: expert {e} (block {b}): {err}", src.name))
+        })
+    };
+    // All 3*nd reads in flight at once, not one after another: `pread` on a
+    // shared O_DIRECT fd keeps the drive's queue busy (1.2 GB/s serialised vs
+    // 3.4-5.0 with depth on this box).
+    use rayon::prelude::*;
+    let fetch_all = |src: &MaqSrc| -> Result<Vec<std::sync::Arc<Vec<u8>>>> {
+        exps.par_iter().map(|&e| fetch(src, e)).collect()
+    };
+    let (gr, ur, dr) = (fetch_all(gm), fetch_all(um), fetch_all(dm));
+    let (g, u, d) = (gr?, ur?, dr?);
+    let t_fetch = t0.elapsed();
+
+    let gs: Vec<&[u8]> = g.iter().map(|a| a.as_slice()).collect();
+    let us: Vec<&[u8]> = u.iter().map(|a| a.as_slice()).collect();
+    let ds: Vec<&[u8]> = d.iter().map(|a| a.as_slice()).collect();
+
+    let gq_stride = crate::cpu_moe::q8k_row_bytes(ffn);
+    let mut gq = vec![0u8; nd * gq_stride];
+    let mut gbuf = vec![0f32; nd * ffn];
+    let mut ubuf = vec![0f32; nd * ffn];
+    crate::cpu_moe::cpu_gate_up_multi_slices(gf, &gs, uf, &us, xq, xq_stride, acol, cols, ffn,
+                                             &mut gbuf, &mut ubuf);
+    for i in 0..nd {
+        crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut gbuf[i * ffn..(i + 1) * ffn],
+                                                   &ubuf[i * ffn..(i + 1) * ffn],
+                                                   &mut gq[i * gq_stride..(i + 1) * gq_stride]);
+    }
+    let mut dout = vec![0f32; nd * hd];
+    // down: cols = ffn (input), rows = hd (output)
+    crate::cpu_moe::cpu_gemv_multi_slices(df, &ds, &gq, gq_stride, ffn, hd, &mut dout);
+    for i in 0..nd {
+        let (c, wk) = (acol[i], wts[i]);
+        for (a, &v) in acc[c * hd..(c + 1) * hd].iter_mut().zip(&dout[i * hd..(i + 1) * hd]) {
+            *a += wk * v;
+        }
+    }
+    if std::env::var_os("INX_STAGE").is_some() {
+        let n = STAGE_N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n % 64 == 0 {
+            let (h, m) = gm.archive.cache_stats();
+            eprintln!("[maq] nd={nd} fetch={:.2}ms total={:.2}ms cache h/m={h}/{m} disk={:.1} MB",
+                      t_fetch.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3,
+                      gm.archive.disk_reads() as f64 / 1e6);
+        }
+    }
+    Ok(())
+}
+
 /// Where an expert slab lives in a GGUF shard: enough to `O_DIRECT`-read it.
 pub(crate) struct SlabSrc {
     pub path: String,
@@ -3047,7 +3187,7 @@ fn stage_slabs(w: &HostQWeight3D, src: &SlabSrc, exps: &[usize],
         data: HostBytes::owned(out),
         rows: w.rows, cols: w.cols, blocks: w.blocks, fmt: w.fmt,
         expert_stride: w.expert_stride,
-        pinned: false, repacked: false, x8: None, src: None,
+        pinned: false, repacked: false, x8: None, src: None, maq: None,
     })
 }
 
@@ -3070,6 +3210,16 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
     }
     let t_gu = if std::env::var_os("INX_STAGE").is_some() { Some(std::time::Instant::now()) } else { None };
     let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
+    // MAQ path: one archive block per expert, read with O_DIRECT and decoded
+    // straight out of an aligned buffer — there is no staging copy here at all.
+    // (The earlier O_DIRECT attempt lost 2.5 ms a layer to copying slabs into a
+    // contiguous buffer because the kernels wanted `data + stride`; the `*_slices`
+    // kernels take one slice per expert instead, so the copy disappears.)
+    if let (Some(gm), Some(um), Some(dm)) = (gate.maq.as_ref(), up.maq.as_ref(), down.maq.as_ref()) {
+        if gm.archive.direct_enabled() || std::env::var_os("INX_MAQ_MMAP_OK").is_some() {
+            return host_expert_sum_maq(gm, um, dm, exps, acol, wts, xq, xq_stride, acc, gf, uf, df, cols, ffn, hd, nd);
+        }
+    }
     // Rounds UP: qwen4exp's expert intermediate is 640, i.e. 2.5 Q8_K blocks.
     let gq_stride = crate::cpu_moe::q8k_row_bytes(ffn);
     let mut gq = vec![0u8; nd * gq_stride];
@@ -13188,12 +13338,14 @@ impl LlamaGpuModel {
             x8_cache_for(gguf).and_then(|c| c.range(name)
                 .map(|(off, len)| HostBytes::mapped(c.map.clone(), off, len)))
         } else { None };
+        let maq = maq_src_for(name, expert_stride, n_expert);
         Ok(HostQWeight3D {
             data, rows, cols, blocks, fmt, expert_stride,
             pinned: false,   // Session K will page-lock these
             repacked: false,
             x8,
             src,
+            maq,
         })
     }
 
