@@ -4685,6 +4685,16 @@ pub fn dot_product_nt<const NT: usize>(fmt: CpuQuantFormat, n: usize, w: &[u8],
                         // SAFETY: AVX2 checked; sizes as `iq4nl_row_dot_avx2_nt` documents.
                         return unsafe { crate::cpu_kq::iq4nl_row_dot_avx2_nt(n, w, xs, out) };
                     }
+                    // 28 tensors of this pack are Q2_0 (every 640-wide
+                    // `ffn_down`), so this arm carries a large share of the
+                    // per-token expert bytes.
+                    QFmt::Q2_0 if n % 64 == 0 && crate::cpu_kq::iq512_vbmi_ok()
+                        && std::env::var("INX_Q20").map(|v| v != "0").unwrap_or(true) => {
+                        // SAFETY: AVX-512 VBMI checked; n % 64 as required.
+                        return unsafe {
+                            crate::cpu_kq::q2_0_row_dot_avx512_nt::<NT>(n, w, xs, out)
+                        };
+                    }
                     QFmt::IQ2_XXS if n % QK_K == 0 && crate::cpu_kq::iq512_ok() => {
                         // SAFETY: features checked; n % 256 as required.
                         return unsafe { crate::cpu_kq::iq2xxs_row_dot_avx512_nt(n, w, xs, out) };

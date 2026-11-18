@@ -49,6 +49,30 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 
 ### Added
+- **`q2_0_row_dot_avx512` + `q2_0_row_dot_avx512_nt`** — Q2_0 (64 weights in
+  18 B, 2.25 bpw) gets a real kernel for the first time. `vpermb` replicates each
+  code byte into the four lanes that consume its four bit pairs and
+  `vpmultishiftqb` extracts them, so a 64-weight block decodes in 3 instructions.
+  Measured **7.40 GB/s / 26.3 G weights/s** vs IQ4_NL's 5.42 GB/s / 9.6 G/s on the
+  same byte count, byte-exact against the scalar decoder (`tests/q2_0_kernel.rs`).
+  This matters because **28 tensors of this pack are already Q2_0** (every
+  640-wide `ffn_down`) and previously fell through to the generic decoder.
+  `INX_Q20=0` reverts. Layout verified against upstream ggml
+  (`quantize_row_q2_0_ref`: `byte_index = j/4`, `bit_offset = (j%4)*2`).
+- **Decode profile: the bottleneck is the working set, not the kernel.**
+  `INX_PROF=1` puts `cpu_experts` at **138–148 ms of 166 ms** per token, with only
+  **34 MB/token** of disk reads, i.e. the cold mmap path over a routed set of
+  **42.3 GB against 29 GB RAM** (~3 ms/layer vs 0.06–0.11 ms warm). That is why
+  the Q2_0 kernel moved decode only 5.9 → 6.1 tok/s: bytes per token is the lever.
+- **APEX H1 measured** (`examples/apex.rs`, `docs/APEX_H1_RESULTS.md`):
+  cosine similarity between the same expert in different layers is
+  **0.0004–0.0017** (indistinguishable from independent random matrices) and
+  `‖W_b − W_a‖/‖W_b‖ = 1.37–1.43`, with the residual singular spectrum flat
+  (r16/σ_max = 0.86–0.95, rank-16 captures only 9 % of the energy). §3.3's
+  `W = E_a + UVᵀ` needs a small correction; here the "shared" term explains none
+  of the target, so `ρ ≈ 0` and there is no post-hoc APEX conversion. Testing APEX
+  honestly needs its §7 training run, which produces a different model.
+
 - **QFUSE ablation (`hgcec bench --qfuse`)**: the paper's §4 reversible modular
   unmixing (cross-field, cross-block `deltaP`, cross-expert `deltaRef`) and §5.2
   bitplanes, chosen per field by measured cost and inverted before byte
