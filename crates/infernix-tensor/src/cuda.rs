@@ -13095,8 +13095,67 @@ mod tests {
 /// See the header of the `.cu` for why this is a lossy conversion and not a
 /// MAQ operation (paper section 7.1 vs 7.2).
 pub const REQUANT_Q2K_KERNEL: &str = include_str!("cuda/kernels/requant_q2k.cu");
+pub const REQUANT_IQ2XXS_KERNEL: &str = include_str!("cuda/kernels/requant_iq2xxs.cu");
 
 impl CudaContextWrapper {
+    /// Requantize `n_weights` IQ4_NL weights into **IQ2_XXS** (`n/256*66`
+    /// bytes), the one 2-bit format the runtime has an AVX-512 row kernel for.
+    ///
+    /// `src` holds `n/32` 18-byte IQ4_NL blocks; the weights are dequantized,
+    /// re-encoded on the E8 lattice and written back, all in VRAM.
+    pub fn iq4nl_to_iq2_xxs(
+        &self,
+        src: &CudaSlice<u8>,
+        dst: &mut CudaSlice<u8>,
+        n_weights: usize,
+    ) -> Result<(), String> {
+        if n_weights % 256 != 0 {
+            return Err(format!("iq4nl_to_iq2_xxs: need a multiple of 256 weights, got {n_weights}"));
+        }
+        let nb32 = n_weights / 32;
+        let nb = n_weights / 256;
+        if src.len() < nb32 * 18 || dst.len() < nb * 66 {
+            return Err("iq4nl_to_iq2_xxs: buffer too small".into());
+        }
+        // `try_load_kernel` resolves one entry point per source, so the two live
+        // in two modules: the IQ4_NL dequantizer is shared with the Q2_K path.
+        let deq_mod = self.try_load_kernel("dequant_iq4_nl_f32",
+            &[("requant_q2k", REQUANT_Q2K_KERNEL)])?;
+        let deq = self.get_module(&deq_mod)
+            .ok_or_else(|| format!("{deq_mod} vanished after load"))?
+            .load_function("dequant_iq4_nl_f32")
+            .map_err(|e| format!("dequant_iq4_nl_f32: {e}"))?;
+        let mod_name = self.try_load_kernel("quantize_iq2_xxs_f32",
+            &[("requant_iq2xxs", REQUANT_IQ2XXS_KERNEL)])?;
+        let quant = self.get_module(&mod_name)
+            .ok_or_else(|| format!("{mod_name} vanished after load"))?
+            .load_function("quantize_iq2_xxs_f32")
+            .map_err(|e| format!("quantize_iq2_xxs_f32: {e}"))?;
+        use cudarc::driver::safe::PushKernelArg as _;
+        let mut f32_buf = self.alloc_f32(n_weights)?;
+        let threads = 256u32;
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb32 as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&deq)
+                .arg(src).arg(&mut f32_buf).arg(&(nb32 as i32))
+                .launch(cfg).map_err(|e| format!("dequant launch: {e}"))?;
+        }
+        let cfg = cudarc::driver::safe::LaunchConfig {
+            grid_dim: ((nb as u32).div_ceil(threads), 1, 1),
+            block_dim: (threads, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.stream.launch_builder(&quant)
+                .arg(&f32_buf).arg(dst).arg(&(nb as i32))
+                .launch(cfg).map_err(|e| format!("quantize launch: {e}"))?;
+        }
+        self.stream.synchronize().map_err(|e| format!("iq2_xxs sync: {e}"))?;
+        Ok(())
+    }
+
     /// Requantize `n_weights` IQ4_NL weights into Q2_0 (`n/64*18` bytes).
     ///
     /// Q2_0 is the one 2-bit format whose block (64 values) divides the

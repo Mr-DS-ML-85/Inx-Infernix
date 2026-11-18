@@ -13307,7 +13307,9 @@ impl LlamaGpuModel {
         // one per expert, and the host path reads them selectively. `data` stays
         // empty on purpose — anything that reads it directly must be gated.
         if gguf.is_maq() {
-            let archive = gguf.maq_archive().expect("is_maq").clone();
+            // A shard-by-shard archive spreads tensors over several parts; ask
+            // for the part that actually holds this tensor.
+            let archive = gguf.maq_archive_for(name).expect("is_maq").clone();
             let (first_block, n_blocks) = {
                 let t = archive.tensor(name).ok_or_else(|| InfernixError::ModelLoadError(
                     format!("{name}: not in the MAQ archive")))?;

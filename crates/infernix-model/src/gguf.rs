@@ -156,6 +156,8 @@ pub struct GgufReader {
     /// Set when the model is a 7z-MAQ archive: tensor payloads come from the
     /// archive's per-block selective decoder instead of this mapping.
     maq: Option<std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>>,
+    /// Further `.maq` parts of a shard-by-shard archive (`maq convert --part`).
+    maq_parts: Vec<std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>>,
     /// Decoded payloads for MAQ models, append-only so the returned `&[u8]`
     /// borrows stay valid for the reader's lifetime.
     maq_store: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>>,
@@ -339,6 +341,7 @@ impl GgufReader {
             data_offset,
             extra: Vec::new(),
             maq: None,
+            maq_parts: Vec::new(),
             maq_store: std::sync::Mutex::new(Vec::new()),
             maq_index: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
@@ -359,6 +362,35 @@ impl GgufReader {
         Ok(g)
     }
 
+
+/// Sibling `.maq` parts of `path`, ordered. A shard-by-shard archive is named
+/// exactly like the GGUF shards it came from
+/// (`model-00001-of-00003.maq` ... `model-00003-of-00003.maq`), so the parts
+/// are discoverable from any one of them.
+    fn maq_part_paths(path: &Path) -> Vec<std::path::PathBuf> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let toks: Vec<&str> = stem.split('-').collect();
+    if let Some(pos) = toks.iter().position(|t| *t == "of") {
+        if pos > 0 && pos + 1 < toks.len() {
+            let n: usize = toks[pos + 1].parse().unwrap_or(0);
+            let idx = toks[pos - 1];
+            let five = idx.len() == 5 && idx.bytes().all(|b| b.is_ascii_digit());
+            if n > 1 && five {
+                let prefix = toks[..pos - 1].join("-");
+                let dir = path.parent().unwrap_or(Path::new("."));
+                let parts: Vec<std::path::PathBuf> = (1..=n)
+                    .map(|i| dir.join(format!("{prefix}-{i:05}-of-{n:05}.maq")))
+                    .filter(|p| p.exists())
+                    .collect();
+                if !parts.is_empty() {
+                    return parts;
+                }
+            }
+        }
+    }
+    vec![path.to_path_buf()]
+}
+
     /// Open a **7z-MAQ archive as the model file**.
     ///
     /// The archive stores the source GGUF's header region verbatim, so the
@@ -368,21 +400,57 @@ impl GgufReader {
     /// decoded-block cache is the model's RAM tier (`INX_MAQ_CACHE_MB`).
     pub fn open_maq(path: &Path) -> Result<Self> {
         let cache_mb = std::env::var("INX_MAQ_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let archive = infernix_maq::MaqArchive::open_direct(&path.to_string_lossy(), cache_mb)
-            .map_err(|e| InfernixError::GgufParseError(format!("MAQ open {}: {e}", path.display())))?;
-        let header = archive.model_header()
-            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header: {e}")))?;
-        // The header region is a plain GGUF prefix, so build an anonymous
-        // read-only mapping of it and let the normal parser read it.
-        let mut anon = memmap2::MmapMut::map_anon(header.len().max(1))
-            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
-        anon[..header.len()].copy_from_slice(&header);
-        let map = anon.make_read_only()
-            .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
-        let mut g = Self::from_mmap(path, std::sync::Arc::new(map))?;
-        g.path = path.to_string_lossy().to_string();
-        g.maq = Some(std::sync::Arc::new(archive));
+        // A model archived shard-by-shard (`maq convert --part`) is a set of
+        // sibling `.maq` parts. They are opened together and merged exactly the
+        // way GGUF shards are, so the model file is still "one model" to every
+        // caller — the parts only exist because the payload does not fit on one
+        // filesystem at once.
+        let parts = Self::maq_part_paths(path);
+        let mut g: Option<Self> = None;
+        let mut archives: Vec<std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>> = Vec::new();
+        for (idx, part) in parts.iter().enumerate() {
+            let archive = infernix_maq::MaqArchive::open_direct(&part.to_string_lossy(), cache_mb)
+                .map_err(|e| InfernixError::GgufParseError(format!("MAQ open {}: {e}", part.display())))?;
+            let header = archive.model_header()
+                .map_err(|e| InfernixError::GgufParseError(format!("MAQ header {}: {e}", part.display())))?;
+            // The header region is a plain GGUF prefix, so build an anonymous
+            // read-only mapping of it and let the normal parser read it.
+            let mut anon = memmap2::MmapMut::map_anon(header.len().max(1))
+                .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
+            anon[..header.len()].copy_from_slice(&header);
+            let map = anon.make_read_only()
+                .map_err(|e| InfernixError::GgufParseError(format!("MAQ header mmap: {e}")))?;
+            let mut r = Self::from_mmap(part, std::sync::Arc::new(map))?;
+            r.path = part.to_string_lossy().to_string();
+            archives.push(std::sync::Arc::new(archive));
+            match g.as_mut() {
+                None => g = Some(r),
+                Some(g0) => {
+                    // `file` indexes the part here: 0 is the primary archive,
+                    // `k` is `maq_parts[k - 1]`.
+                    for (name, mut info) in std::mem::take(&mut r.tensors) {
+                        info.file = idx;
+                        g0.tensors.insert(name, info);
+                    }
+                    g0.n_tensors = g0.tensors.len() as u64;
+                }
+            }
+        }
+        let mut g = g.ok_or_else(|| InfernixError::GgufParseError(format!(
+            "MAQ open {}: no parts found", path.display())))?;
+        g.maq = Some(archives[0].clone());
+        g.maq_parts = archives[1..].to_vec();
         Ok(g)
+    }
+
+    /// The archive that holds `name`, following the part list. A single-file
+    /// archive always answers with itself.
+    pub fn maq_archive_for(&self, name: &str) -> Option<&std::sync::Arc<infernix_maq::MaqArchive<std::fs::File>>> {
+        let primary = self.maq.as_ref()?;
+        if primary.tensor(name).is_some() {
+            return self.maq.as_ref();
+        }
+        self.maq_parts.iter().find(|a| a.tensor(name).is_some())
     }
 
     /// Is this model backed by a MAQ archive?
@@ -398,7 +466,7 @@ impl GgufReader {
 
     /// Decode a whole tensor from the archive (all its blocks) and pin it.
     fn maq_tensor_bytes(&self, name: &str) -> std::result::Result<&[u8], String> {
-        let a = self.maq.as_ref().ok_or("no archive")?;
+        let a = self.maq_archive_for(name).ok_or_else(|| format!("{name}: no archive holds it"))?;
         let idx = {
             let mut index = self.maq_index.lock().unwrap();
             match index.get(name) {
@@ -660,6 +728,34 @@ impl GgufReader {
         // Split packs can map a few bytes less than the data section start; GGUF
         // alignment padding is zeros, so pad rather than return a short region.
         v.resize(want, 0);
+        v
+    }
+
+    /// The raw header region of file `f` (0 = the opened file, `k` = shard
+    /// `k`), i.e. magic + metadata + that file's tensor infos + alignment. Used
+    /// to archive a split pack one shard at a time: each part keeps its own
+    /// header, so it declares exactly the tensors it holds.
+    pub fn file_header_region(&self, f: usize) -> Vec<u8> {
+        let (map, data_offset, _) = self.file(f);
+        let first = self.tensors.values().filter(|t| t.file == f)
+            .map(|t| t.offset as usize).min().unwrap_or(0);
+        let want = data_offset + first;
+        let have = map.len().min(want);
+        let mut v = map[..have].to_vec();
+        v.resize(want, 0);
+        v
+    }
+
+    /// How many physical files (the opened one plus shards) this model spans.
+    pub fn n_files(&self) -> usize { 1 + self.extra.len() }
+
+    /// Tensors held by file `f`, with their payload offsets.
+    pub fn tensors_of_file(&self, f: usize) -> Vec<(String, Vec<usize>, u64, u64)> {
+        let mut v: Vec<(String, Vec<usize>, u64, u64)> = self.tensors.iter()
+            .filter(|(_, t)| t.file == f)
+            .map(|(n, t)| (n.clone(), t.shape.clone(), t.offset as u64, t.n_bytes as u64))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 

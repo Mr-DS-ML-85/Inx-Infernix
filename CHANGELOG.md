@@ -49,6 +49,23 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 
 ### Added
+- **IQ2_XXS encoder, CPU + CUDA, byte-identical.** `quantize_row_iq2_xxs`
+  (`ggml_quant`) and `quantize_iq2_xxs_f32` (`requant_iq2xxs.cu`) map 256-wide
+  rows onto the 256-entry E8 lattice at **2.0625 bpw**. The sign field is 7 bits
+  because only even-parity patterns exist (`KSIGNS_IQ2XS[i] == i | 0x80` when
+  `popcount(i)` is odd), so the search enumerates the 8 single-bit flips when the
+  natural sign pattern is odd, scores grid words by `(v·g)²/|g|²`, then refines
+  twice — once against the projection scale and once against the *realised*
+  4-bit sub-scale `d·(0.5+s)/4` the decoder will use. Measured on Gaussian
+  weights: **rel rms 0.3347**, against 0.355 for Q2_K on the same input at
+  *more* bits (2.625), so the search is at the format's floor.
+  `CudaContextWrapper::iq4nl_to_iq2_xxs` chains IQ4_NL dequant → E8 encode in
+  VRAM; the test asserts the device bytes equal the CPU bytes over 1,081,344
+  bytes. This is the conversion that keeps the fast kernel: IQ2_XXS is the only
+  2-bit format with an AVX-512 row dot (`iq2xxs_row_dot_avx512`, 17 GB/s), so
+  4.5 bpw → 2.0625 bpw cuts 54% of an expert slab's bytes *without* falling back
+  to generic decode (the Q2_0 mistake, which was 27% slower at 2.00x).
+
 - **`infernix-maq` — 7z-MAQ (model-aware quantized archive)**, Phases I-III of the
   research proposal: a lossless container for already-quantized weights where every
   block is independently compressed, CRC32-checked and 4096-byte aligned, so a single

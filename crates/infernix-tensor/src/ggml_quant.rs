@@ -1291,3 +1291,155 @@ mod q2_0_encode_tests {
         assert!(rel < 0.36, "rel {rel}");
     }
 }
+
+/// Grid byte values of `IQ2XXS_GRID`, unpacked once: `IQ2G[j][i]` is coordinate
+/// `j` of grid word `i` as a positive magnitude.
+static IQ2XXS_G8: std::sync::OnceLock<[[u8; 8]; 256]> = std::sync::OnceLock::new();
+/// Squared norm of each grid word, for the least-squares projection.
+static IQ2XXS_G2: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+
+fn iq2xxs_tables() -> (&'static [[u8; 8]; 256], &'static [u32; 256]) {
+    let g8 = IQ2XXS_G8.get_or_init(|| {
+        let mut t = [[0u8; 8]; 256];
+        for (i, w) in IQ2XXS_GRID.iter().enumerate() {
+            for j in 0..8 { t[i][j] = ((w >> (8 * j)) & 0xFF) as u8; }
+        }
+        t
+    });
+    let g2 = IQ2XXS_G2.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, w) in IQ2XXS_GRID.iter().enumerate() {
+            let mut s = 0u32;
+            for j in 0..8 { let b = ((w >> (8 * j)) & 0xFF) as u32; s += b * b; }
+            t[i] = s;
+        }
+        t
+    });
+    (g8, g2)
+}
+
+/// Encode one 8-value group onto the IQ2_XXS lattice.
+///
+/// The format allows 128 sign patterns only — the ones with **even** popcount
+/// (`KSIGNS_IQ2XS[i] == i | (0x80 if popcount(i) is odd)`), because the eighth
+/// sign is redundant once the grid word's own signs are fixed. So the natural
+/// sign pattern of `v` is used when it is even, and when it is odd each
+/// single-bit flip is tried (8 candidates) and the one with the smallest
+/// least-squares residual wins. Grid selection maximises `(v·g)²/|g|²`, which is
+/// the projection criterion for a shared per-sub-block scale.
+fn iq2xxs_pick(v: &[f32; 8], db: f32) -> (u8, u8) {
+    let (g8, g2) = iq2xxs_tables();
+    let mut m0 = 0u32;
+    for j in 0..8 { if v[j] < 0.0 { m0 |= 1 << j; } }
+    let mut masks = [0u32; 8];
+    let nmask = if (m0.count_ones() & 1) == 0 {
+        masks[0] = m0; 1
+    } else {
+        for k in 0..8 { masks[k] = m0 ^ (1 << k); }
+        8
+    };
+    let vv: f32 = v.iter().map(|a| a * a).sum();
+    let mut best = (0u8, 0u8);
+    let mut best_err = f32::INFINITY;
+    for &m in &masks[..nmask] {
+        for i in 0..256usize {
+            let g = &g8[i];
+            let mut dot = 0f32;
+            let mut sq = 0f32;
+            for j in 0..8 {
+                let s = if (m >> j) & 1 != 0 { -1.0 } else { 1.0 };
+                dot += v[j] * s * g[j] as f32;
+                sq += (g[j] as f32) * (g[j] as f32);
+            }
+            if dot <= 0.0 { continue; }
+            // `db > 0` fixes the scale (refinement pass); otherwise score the
+            // residual of the best positive scaling of this grid direction.
+            let err = if db > 0.0 {
+                vv - 2.0 * db * dot + db * db * sq
+            } else {
+                vv - dot * dot / g2[i] as f32
+            };
+            if err < best_err {
+                best_err = err;
+                best = (i as u8, m as u8);
+            }
+        }
+    }
+    if best_err == f32::INFINITY {
+        // Every projection was negative (all-zero group): fall back to grid 0.
+        return (0, 0);
+    }
+    best
+}
+
+/// Encode 256-wide rows into 66-byte IQ2_XXS blocks.
+///
+/// Layout (matches the `QFmt::IQ2_XXS` arm of `decode32`): `d` as f16, then per
+/// 32-weight sub-block four grid bytes and one u32 holding four 7-bit sign
+/// indices in bits 0..=27 and the 4-bit sub-scale in bits 28..=31.
+pub fn quantize_row_iq2_xxs(x: &[f32], out: &mut [u8]) {
+    const QK: usize = 256;
+    let nb = x.len() / QK;
+    debug_assert_eq!(out.len(), nb * 66);
+    for b in 0..nb {
+        let src = &x[b * QK..(b + 1) * QK];
+        let blk = &mut out[b * 66..(b + 1) * 66];
+        // Pass 1: per-8 group grid + sign choice, then the shared per-sub scale
+        // by least squares over all 32 reconstructed values.
+        let mut grid = [[(0u8, 0u8); 4]; 8];
+        let mut db = [0f32; 8];
+        // Pass 1: projection search (no scale yet) -> a scale per sub-block.
+        for (pass, with_db) in [(0u8, false), (1u8, true)] {
+            let _ = pass;
+            for sub in 0..8 {
+                let mut num = 0f32;
+                let mut den = 0f32;
+                for l in 0..4 {
+                    let mut v = [0f32; 8];
+                    v.copy_from_slice(&src[32 * sub + 8 * l..32 * sub + 8 * l + 8]);
+                    let (gi, m) = iq2xxs_pick(&v, if with_db { db[sub] } else { 0.0 });
+                    grid[sub][l] = (gi, m);
+                    let g = &iq2xxs_tables().0[gi as usize];
+                    for j in 0..8 {
+                        let s = if (m >> j) & 1 != 0 { -1.0 } else { 1.0 };
+                        num += v[j] * s * g[j] as f32;
+                        den += (g[j] as f32) * (g[j] as f32);
+                    }
+                }
+                let new_db = if den > 0.0 { num / den } else { 0.0 };
+                if with_db { db[sub] = new_db; }
+                else { db[sub] = new_db; }
+            }
+        }
+        // A sub-scale of `s` reconstructs as d*(0.5+s)/4, so the largest needed
+        // scale fixes d and everything else lands in 0..=15.
+        let dmax = db.iter().cloned().fold(0f32, f32::max);
+        let d16 = half::f16::from_f32(dmax / 3.875);
+        let d = d16.to_f32();
+        blk[0..2].copy_from_slice(&d16.to_bits().to_le_bytes());
+        // Pass 2: the 4-bit sub-scale is coarse (0.25 steps of `(0.5+s)`), so the
+        // realised scale d*(0.5+s)/4 differs from the projection's `db`. Re-pick
+        // every grid against the scale the decoder will actually use.
+        let mut sc = [0u32; 8];
+        for sub in 0..8 {
+            sc[sub] = if d > 0.0 { ((4.0 * db[sub] / d - 0.5).round_ties_even()).clamp(0.0, 15.0) as u32 } else { 0 };
+            let dbr = d * (0.5 + sc[sub] as f32) * 0.25;
+            for l in 0..4 {
+                let mut v = [0f32; 8];
+                v.copy_from_slice(&src[32 * sub + 8 * l..32 * sub + 8 * l + 8]);
+                grid[sub][l] = iq2xxs_pick(&v, dbr.max(1e-30));
+            }
+        }
+        for sub in 0..8 {
+            let o = 2 + 8 * sub;
+            let s = sc[sub];
+            let mut aux = s << 28;
+            for l in 0..4 {
+                let (gi, m) = grid[sub][l];
+                blk[o + l] = gi;
+                aux |= ((m & 0x7F) as u32) << (7 * l);
+            }
+            blk[o + 4..o + 8].copy_from_slice(&aux.to_le_bytes());
+        }
+    }
+}
