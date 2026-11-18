@@ -11,6 +11,8 @@ lzma-rs = "0.3"
 infernix-model = { path = "../infernix-model" }
 infernix-core = { path = "../infernix-core" }
 
+libc = "0.2"
+
 [lib]
 name = "infernix_maq"
 path = "src/lib.rs"

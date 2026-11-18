@@ -23,6 +23,10 @@ pub struct TensorIn {
     pub bytes: Vec<u8>,
     /// Optional override; `None` = let the writer measure.
     pub codec: Option<u8>,
+    /// Bytes per block for this tensor. `None` = `WriteOptions::block_bytes`.
+    /// A converter that knows the shape sets this to exactly one expert slab for
+    /// MoE weights, so the archive's block *is* the expert.
+    pub block: Option<usize>,
 }
 
 pub struct WriteOptions {
@@ -120,7 +124,7 @@ pub fn write<W: Write + Seek>(
     }
     let mut planned: Vec<Planned> = Vec::with_capacity(tensors.len());
     for t in &tensors {
-        let block_bytes = opt.block_bytes.max(4096);
+        let block_bytes = t.block.unwrap_or(opt.block_bytes).max(4096);
         let mut blocks = Vec::new();
         let mut off = 0usize;
         while off < t.bytes.len() {

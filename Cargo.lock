@@ -1456,6 +1456,7 @@ dependencies = [
  "half",
  "image",
  "infernix-core",
+ "infernix-maq",
  "infernix-model",
  "infernix-tensor",
  "libc",
@@ -1479,6 +1480,7 @@ dependencies = [
  "crc32fast",
  "infernix-core",
  "infernix-model",
+ "libc",
  "lz4_flex",
  "lzma-rs",
 ]
