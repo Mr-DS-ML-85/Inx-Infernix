@@ -1514,6 +1514,11 @@ pub(crate) struct HostQWeight3D {
     /// Repacked view of the same slab from the `--repack` sidecar file
     /// (`x8_cache`), while `data` keeps GGUF order for the GPU expert cache.
     x8: Option<HostBytes>,
+    /// File and byte offset of the tensor payload, so the deferred host path
+    /// can `O_DIRECT`-read individual expert slabs (the page cache is 3x slower
+    /// than `O_DIRECT` for scattered 1.8 MB windows on this box). `None` once
+    /// the bytes are owned (requantized, repacked, or the staging recursion).
+    src: Option<std::sync::Arc<SlabSrc>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2989,11 +2994,80 @@ unsafe fn warm_pages(_p: *const u8, _len: usize) {}
 /// several columns is streamed from RAM once and re-read from cache.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
+/// Where an expert slab lives in a GGUF shard: enough to `O_DIRECT`-read it.
+pub(crate) struct SlabSrc {
+    pub path: String,
+    /// File offset of the tensor payload; expert `e` is at `off + e * stride`.
+    pub off: u64,
+}
+
+/// `--odirect-mb` (`INX_ODIRECT_MB`): budget of the `O_DIRECT` expert-slab
+/// cache. Unset or 0 = off (page cache as before). **OFF by default and a loss
+/// even when on** until the kernels can read the cache's per-expert slabs in
+/// place — see below.
+///
+/// The reads are genuinely 3x faster: buffered scattered 1.8 MB slabs run at
+/// 0.68-1.11 GB/s on this box, `O_DIRECT` at 3.40 (8.4 MB: 5.04). What does not
+/// work yet is the plumbing: `host_expert_sum` needs one contiguous `&[u8]` with
+/// a uniform stride, so each layer's slabs are copied out of the cache into a
+/// staging buffer first — ~31 MB of memcpy a layer, +2.5 ms against the ~1.7 ms
+/// the faster reads save. Measured end to end: 4.0-4.5 tok/s against 8.2-11.8
+/// without it, TTFT 11.5 s against 5.0. The fix is `*_slices` variants of
+/// `cpu_gate_up_multi` / the down GEMV that take one `&[u8]` per expert; the
+/// cache and the alignment handling here are already the right shape for it.
+fn odirect_cache() -> Option<&'static crate::odirect::SlabCache> {
+    static C: std::sync::OnceLock<Option<crate::odirect::SlabCache>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let mb = std::env::var("INX_ODIRECT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok())?;
+        if mb == 0 {
+            return None;
+        }
+        eprintln!("[odirect] expert slab cache {mb} MB — experts are read with O_DIRECT");
+        Some(crate::odirect::SlabCache::new(mb))
+    })
+    .as_ref()
+}
+
+/// Copy the slabs of `exps` out of the GGUF with `O_DIRECT` (through the cache)
+/// into one owned buffer, so the kernels see a normal contiguous `&[u8]` with
+/// `exps = 0..n` and the same stride.
+fn stage_slabs(w: &HostQWeight3D, src: &SlabSrc, exps: &[usize],
+               cache: &crate::odirect::SlabCache) -> Result<HostQWeight3D> {
+    let slab = w.expert_stride as usize;
+    let mut out = vec![0u8; slab * exps.len()];
+    use rayon::prelude::*;
+    // One task an expert: also puts several reads in flight, which is what
+    // turned 3.4 GB/s (one request at a time) into the drive's 4.7-5.0.
+    out.par_chunks_mut(slab).zip(exps.par_iter()).try_for_each(|(dst, &e)| -> Result<()> {
+        let c = cache.fetch(&src.path, src.off + (e * slab) as u64, slab)?;
+        dst.copy_from_slice(c.data());
+        Ok(())
+    })?;
+    Ok(HostQWeight3D {
+        data: HostBytes::owned(out),
+        rows: w.rows, cols: w.cols, blocks: w.blocks, fmt: w.fmt,
+        expert_stride: w.expert_stride,
+        pinned: false, repacked: false, x8: None, src: None,
+    })
+}
+
 fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
                    exps: &[usize], acol: &[usize], wts: &[f32],
                    xq: &[u8], xq_stride: usize, acc: &mut [f32]) -> Result<()> {
     use crate::cpu_moe::{QK_K, Q8_K_BYTES};
     let (cols, ffn, hd, nd) = (gate.cols, gate.rows, down.rows, exps.len());
+    // O_DIRECT staging: read this layer's slabs at drive speed into owned bytes,
+    // then run the unchanged kernels on them. The recursion cannot loop: the
+    // staged tensors carry `src: None`.
+    if let Some(cache) = odirect_cache() {
+        if let (Some(gs), Some(us), Some(ds)) = (gate.src.as_ref(), up.src.as_ref(), down.src.as_ref()) {
+            let g = stage_slabs(gate, gs, exps, cache)?;
+            let u = stage_slabs(up, us, exps, cache)?;
+            let d = stage_slabs(down, ds, exps, cache)?;
+            let idx: Vec<usize> = (0..nd).collect();
+            return host_expert_sum(&g, &u, &d, &idx, acol, wts, xq, xq_stride, acc);
+        }
+    }
     let t_gu = if std::env::var_os("INX_STAGE").is_some() { Some(std::time::Instant::now()) } else { None };
     let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
     // Rounds UP: qwen4exp's expert intermediate is 640, i.e. 2.5 Q8_K blocks.
@@ -13080,6 +13154,12 @@ impl LlamaGpuModel {
         let blocks = cols / bw;
         let expert_stride = (rows * blocks * block_bytes) as u64;
         let (map, start, end) = gguf.tensor_map(name)?;
+        let src = if cpu_moe_mmap_enabled() {
+            Some(std::sync::Arc::new(SlabSrc {
+                path: gguf.tensor_file_path(name)?,
+                off: start as u64,
+            }))
+        } else { None };
         let payload_len = end - start;
         if expert_stride * n_expert as u64 != payload_len as u64 {
             return Err(InfernixError::ModelLoadError(format!(
@@ -13113,6 +13193,7 @@ impl LlamaGpuModel {
             pinned: false,   // Session K will page-lock these
             repacked: false,
             x8,
+            src,
         })
     }
 
