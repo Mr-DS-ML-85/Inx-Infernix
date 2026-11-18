@@ -4082,6 +4082,45 @@ mod gq_tests {
         eprintln!("[nt] speed-up for prefill   : {:.2}x", single / quad);
     }
 
+    /// Aggregate speed of the gate/up deliverable in decode: 9 experts at once,
+    /// 640 rows x 2560 cols of IQ2_XXS, exactly what `host_expert_sum` asks for.
+    #[test]
+    #[ignore]
+    fn gate_up_multi_bench() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let (cols, ffn, nd) = (2560usize, 640usize, 9usize);
+        let f = CpuQuantFormat::Gq(QFmt::IQ2_XXS);
+        let stride = ffn * f.row_bytes(cols);
+        let mut seed = 31u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u32
+        };
+        let mut w = vec![0u8; stride * 64];
+        for b in (0..w.len()).step_by(66) {
+            let d = half::f16::from_f32(0.003 + (rnd() % 40) as f32 * 0.0005);
+            w[b..b + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for k in 2..66 {
+                w[b + k] = (rnd() & 0xFF) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..cols).map(|_| (rnd() % 1000) as f32 / 250.0 - 2.0).collect();
+        let mut xq = vec![0u8; q8k_row_bytes(cols)];
+        quantize_row_q8_k(&x, &mut xq);
+        let exps: Vec<usize> = (0..nd).collect();
+        let mut g = vec![0f32; nd * ffn];
+        let mut u = vec![0f32; nd * ffn];
+        let reps = 30;
+        cpu_gate_up_multi(f, &w, stride, f, &w, stride, &exps, &xq, 0, &exps, cols, ffn, &mut g, &mut u);
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            cpu_gate_up_multi(f, &w, stride, f, &w, stride, &exps, &xq, 0, &exps, cols, ffn, &mut g, &mut u);
+        }
+        let s = t0.elapsed().as_secs_f64() / reps as f64;
+        let bytes = (2 * nd * stride) as f64;
+        eprintln!("[gateup] {:.2} ms for {} experts | {:.2} GB/s", s * 1e3, nd, bytes / s / 1e9);
+    }
+
     /// One expert's down projection (2560 rows x 640 cols of IQ4_NL) at the
     /// single-thread speed the decoder actually gets, AVX-512 (`INX_IQ512=1`,
     /// default) against the 128-bit AVX2 arm (`INX_IQ512=0`).
