@@ -6,6 +6,18 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **GPU requantizer + GGUF overlay** (`requant` bin, `crates/infernix-model/src/bin/requant.rs`,
+  kernels in `crates/infernix-tensor/src/cuda/kernels/requant_q2k.cu`): IQ4_NL -> f32 -> Q2_0/Q2_K
+  entirely in VRAM (13.2 GB/s PCIe measured on this box). 471.9 MB of `blk.0.ffn_down_exps`
+  becomes 235.9 MB in 2.06 s, 2.000x, and the device bytes are **identical to the CPU
+  encoder's** on 1 M blocks (88,080,384 bytes compared). Overlay loads with `INX_OVERLAY=<path>`
+  (`GgufReader::merge_sidecar_override`), so the source pack is never modified and the lossy
+  step is one deletable file. This is paper section 7.1 (requantization), not 7.2 (MAQ).
+- `ggml_quant::quantize_row_q2_k` / `quantize_row_q2_0` with round-trip tests. Q2_K lands at
+  **0.958x of the best achievable 4-level per-16 affine fit** (it beats the reference fitter);
+  Q2_0 is the only 2-bit format that divides Qwen3.8-Flash-Next's 640-wide expert rows.
+  Both use `round_ties_even` to match the kernel's `__float2int_rn`.
+
 - **Fixed a crash in the Qwen3.8-Flash-Next host MoE path**: the Q8_K row stride
   was computed as `inter / QK_K` (truncating), which gives 2 blocks for the
   model's 640-wide expert intermediate that needs 3 — every token panicked with

@@ -1071,3 +1071,223 @@ mod tests {
         assert_eq!(checked, 25, "one record per GGML type");
     }
 }
+
+/// Encode `x` (length a multiple of `QK_K` = 256) into Q2_K blocks — the exact
+/// inverse of the `QFmt::Q2_K` arm of `decode32`, so the two must stay in sync.
+///
+/// Layout of one 84-byte block, as `decode32` reads it:
+///   `scales[0..16]`  one byte per 16 weights: low nibble = scale, high = min
+///   `qs[16..80]`     64 bytes, four 2-bit lanes per byte
+///   `d` at 80, `dmin` at 82
+/// and weight `l` of 16-block `g` is `d * (scales[g] & 0xF) * q - dmin * (scales[g] >> 4)`.
+///
+/// This is a *lossy* re-encoder (paper §7.1, not §7.2): it exists so a pack can
+/// be made smaller than its source, which is the only thing that reduces bytes
+/// per token. MAQ itself never calls it.
+pub fn quantize_row_q2_k(x: &[f32], out: &mut [u8]) {
+    const QK: usize = 256;
+    let nb = x.len() / QK;
+    debug_assert_eq!(out.len(), nb * 84);
+    let mut a = [0f32; 16];
+    let mut m = [0f32; 16];
+    for i in 0..nb {
+        let src = &x[i * QK..(i + 1) * QK];
+        let blk = &mut out[i * 84..(i + 1) * 84];
+        // Pass 1: per-16-group affine fit  value ~= a*q + off, q in 0..=3.
+        let mut max_a = 0f32;
+        let mut max_m = 0f32;
+        for g in 0..16 {
+            let v = &src[16 * g..16 * g + 16];
+            let (mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &t in v {
+                if t.is_finite() { vmin = vmin.min(t); vmax = vmax.max(t); }
+            }
+            if !vmin.is_finite() { vmin = 0.0; vmax = 0.0; }
+            // The offset the format can express is `-dmin*m` with m >= 0, i.e.
+            // only negative minima get a non-zero offset.
+            let off = vmin.min(0.0);
+            a[g] = (vmax - off) / 3.0;
+            m[g] = -off;
+            max_a = max_a.max(a[g]);
+            max_m = max_m.max(m[g]);
+        }
+        let d = max_a / 15.0;
+        let dmin = max_m / 15.0;
+        blk[80..82].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        blk[82..84].copy_from_slice(&half::f16::from_f32(dmin).to_bits().to_le_bytes());
+        let dr = half::f16::from_f32(d).to_f32();
+        let dminr = half::f16::from_f32(dmin).to_f32();
+        // Pass 2: quantize against the *stored* (f16-rounded) d/dmin so decode
+        // reproduces what we planned; pack scales and 2-bit lanes.
+        for b in blk[16..80].iter_mut() { *b = 0; }
+        for g in 0..16 {
+            // `round_ties_even` to match the CUDA kernel's `__float2int_rn`;
+            // Rust's `round` is ties-away-from-zero and diverges on exact .5.
+            let sc = if dr > 0.0 { (a[g] / dr).round_ties_even().clamp(0.0, 15.0) as u8 } else { 0 };
+            let mn = if dminr > 0.0 { (m[g] / dminr).round_ties_even().clamp(0.0, 15.0) as u8 } else { 0 };
+            // `decode32` reads the *low* nibble as the scale and the high as the
+            // min multiplier; writing them the other way round encodes a group
+            // with the wrong offset and the error is larger than the signal.
+            blk[g] = sc | (mn << 4);
+            let step = dr * sc as f32;
+            let off = -(dminr * mn as f32);
+            let n = g / 8;
+            let half_ = g % 2;
+            let shift = 2 * ((g % 8) / 2);
+            let v = &src[16 * g..16 * g + 16];
+            for l in 0..16 {
+                let q = if step > 0.0 {
+                    ((v[l] - off) / step).round_ties_even().clamp(0.0, 3.0) as u8
+                } else { 0 };
+                blk[16 + 32 * n + 16 * half_ + l] |= q << shift;
+            }
+        }
+    }
+}
+
+/// Encode `x` (length a multiple of 64) into Q2_0 blocks: 18 bytes each,
+/// `f16 d` followed by 16 bytes of 2-bit lanes, and the levels are
+/// `(q - 1) * d` for `q` in 0..=3 (i.e. {-d, 0, d, 2d}). Inverse of the
+/// `QFmt::Q2_0` arm of [`decode32`].
+///
+/// Q2_0 is the format that fits a 640-wide row: Q2_K needs a 256-value block
+/// and 640 is not a multiple of it, so the 4-bpw IQ4_NL experts of
+/// Qwen3.8-Flash-Next can only be re-encoded at 64- or 32-value blocks.
+///
+/// The levels are asymmetric, so `d` is chosen by scanning candidates and
+/// keeping the least-squares winner instead of a closed-form max/2.
+pub fn quantize_row_q2_0(x: &[f32], out: &mut [u8]) {
+    const QK: usize = 64;
+    let nb = x.len() / QK;
+    debug_assert_eq!(out.len(), nb * 18);
+    for i in 0..nb {
+        let v = &x[i * QK..(i + 1) * QK];
+        let blk = &mut out[i * 18..(i + 1) * 18];
+        let mut amax = 0f32;
+        for &t in v { if t.is_finite() { amax = amax.max(t.abs()); } }
+        if amax == 0.0 {
+            blk.fill(0);
+            continue;
+        }
+        // Level grid is {-1, 0, 1, 2} * d, so d spans roughly [amax/2, amax].
+        let mut best_d = amax * 0.5;
+        let mut best_err = f32::INFINITY;
+        for step in 0..=12 {
+            let d = amax * (0.40 + 0.05 * step as f32);
+            let mut err = 0f32;
+            for &t in v {
+                let q = (t / d).round_ties_even().clamp(-1.0, 2.0);
+                let e = q * d - t;
+                err += e * e;
+            }
+            if err < best_err { best_err = err; best_d = d; }
+        }
+        // Quantize against the stored f16 value so decode reproduces the plan.
+        let stored = half::f16::from_f32(best_d).to_f32();
+        blk[0..2].copy_from_slice(&half::f16::from_f32(best_d).to_bits().to_le_bytes());
+        for b in blk[2..18].iter_mut() { *b = 0; }
+        for (e, &t) in v.iter().enumerate() {
+            let q = ((t / stored).round_ties_even().clamp(-1.0, 2.0) + 1.0) as u8;
+            blk[2 + e / 4] |= q << (2 * (e % 4));
+        }
+    }
+}
+
+#[cfg(test)]
+mod q2k_encode_tests {
+    use super::*;
+    #[test]
+    fn q2k_roundtrip_is_close_and_matches_decode32() {
+        // Deterministic pseudo-random Gaussian-ish weights, the shape of a real
+        // row: mean 0, sigma 1, plus an outlier to exercise the scale nibble.
+        let mut s = 0x1234_5678u32;
+        let mut x = vec![0f32; 512];
+        for (i, v) in x.iter_mut().enumerate() {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            let u = (s as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            *v = u * 1.5 + if i % 97 == 0 { 9.0 } else { 0.0 };
+        }
+        let mut enc = vec![0u8; 84 * 2];
+        quantize_row_q2_k(&x, &mut enc);
+        let mut y = [0f32; 32];
+        let mut max_err = 0f32;
+        let mut energy = 0f32;
+        for k0 in (0..512).step_by(32) {
+            decode32(QFmt::Q2_K, &enc, k0, &mut y);
+            for (j, &w) in x[k0..k0 + 32].iter().enumerate() {
+                max_err = max_err.max((y[j] - w).abs());
+                energy += w * w;
+            }
+        }
+        let rmse = {
+            let mut e = 0f32;
+            for k0 in (0..512).step_by(32) {
+                decode32(QFmt::Q2_K, &enc, k0, &mut y);
+                for (j, &w) in x[k0..k0 + 32].iter().enumerate() { e += (y[j] - w) * (y[j] - w); }
+            }
+            (e / 512.0).sqrt()
+        };
+        // Reference: the best error a 4-level per-16 affine quantizer can reach
+        // on this data, found by alternating a least-squares scale fit with the
+        // nearest quant level. The encoder must be close to it, otherwise the
+        // loss is our bug rather than the format's 2 bits.
+        let mut e_ref = 0f32;
+        for g in 0..32 {
+            let v = &x[16 * g..16 * g + 16];
+            let (mut a, mut off) = (1f32, 0f32);
+            let mut q = [0f32; 16];
+            for _ in 0..24 {
+                for (j, &t) in v.iter().enumerate() {
+                    q[j] = ((t - off) / a).round().clamp(0.0, 3.0);
+                }
+                // least squares for value = a*q + off
+                let n = 16f32;
+                let (sq, s1, sqq, sv, sqv) = (
+                    q.iter().sum::<f32>(), n, q.iter().map(|t| t * t).sum::<f32>(),
+                    v.iter().sum::<f32>(), v.iter().zip(q.iter()).map(|(t, u)| t * u).sum::<f32>(),
+                );
+                let det = sqq * s1 - sq * sq;
+                if det.abs() < 1e-9 { break; }
+                a = (sqv * s1 - sv * sq) / det;
+                off = (sqq * sv - sq * sqv) / det;
+                if !a.is_finite() || a <= 0.0 { a = 1.0; }
+            }
+            for (j, &t) in v.iter().enumerate() { e_ref += (a * q[j] + off - t) * (a * q[j] + off - t); }
+        }
+        let ref_rmse = (e_ref / 512.0).sqrt();
+        println!("q2k: rmse {rmse:.4}, best possible {ref_rmse:.4}, ratio {:.3}", rmse / ref_rmse);
+        assert!(rmse < 1.15 * ref_rmse, "encoder {rmse} vs ideal {ref_rmse}");
+    }
+}
+
+#[cfg(test)]
+mod q2_0_encode_tests {
+    use super::*;
+    #[test]
+    fn q2_0_roundtrip_is_close_and_layout_matches_decode32() {
+        let mut s = 0x9E37_79B9u32;
+        let mut x = vec![0f32; 640];
+        for v in x.iter_mut() {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            *v = ((s as f32 / u32::MAX as f32) * 2.0 - 1.0) * 1.2;
+        }
+        let mut enc = vec![0u8; 18 * 10];
+        quantize_row_q2_0(&x, &mut enc);
+        let mut y = [0f32; 32];
+        let (mut e, mut p) = (0f64, 0f64);
+        for k0 in (0..640).step_by(32) {
+            decode32(QFmt::Q2_0, &enc, k0, &mut y);
+            for (j, &w) in x[k0..k0 + 32].iter().enumerate() {
+                e += ((y[j] - w) as f64).powi(2);
+                p += (w as f64).powi(2);
+            }
+        }
+        let rel = (e / p).sqrt();
+        println!("q2_0: relative rms {rel:.4}");
+        // Sanity: the block scale must be stored so decode32 sees it.
+        assert!(half::f16::from_bits(u16::from_le_bytes([enc[0], enc[1]])).to_f32() > 0.0);
+        // The level grid {-1,0,1,2}*d is asymmetric, so ~0.32 relative RMS is
+        // this format's floor on uniform data, not an encoder defect.
+        assert!(rel < 0.36, "rel {rel}");
+    }
+}
