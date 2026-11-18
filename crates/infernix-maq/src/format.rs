@@ -2,13 +2,19 @@
 //!
 //! Design rules taken straight from the proposal, and the reason each exists:
 //!
-//! 1. **No single solid archive.** The container is a list of independently
-//!    compressed *blocks*; a block is the unit of decompression and the unit of
-//!    selective access. Nobody ever has to decode bytes they did not ask for.
-//!    Blocks are grouped into *superblocks* (one tensor, or one expert group)
-//!    purely so the runtime can reason about a whole layer at once and so a
-//!    future solid/dictionary mode can restart at a known point — but decoding
-//!    never depends on a superblock being complete.
+//! 1. **No single solid archive, but solid *within* a superblock.** The model is
+//!    split into superblocks ordered by execution (embeddings, layer 0, layer 1,
+//!    ... output). A superblock is the guaranteed selective-access boundary: it
+//!    has one compressed stream with one dictionary and one restart point, so
+//!    decoding it needs nothing that precedes it in the file.
+//!    Inside a superblock the bytes are the concatenation of its *microblocks*
+//!    (a tensor, an expert slab, an attention projection) and those are NOT
+//!    independently decodable — that is the ratio/access trade-off the proposal
+//!    describes in §4.4 and §12. Decoding one microblock means decoding its
+//!    superblock once, after which every microblock in it is a slice of the
+//!    decoded buffer and the runtime caches the whole buffer.
+//!    `--solid none` switches to one independent stream per microblock when a
+//!    workload wants finer random access instead of the better ratio.
 //! 2. **No fixed codec.** Every block records its own codec id. The converter
 //!    picks per tensor from measurements on that tensor's own data
 //!    (see [`crate::codec::pick`]), because IQ2_XXS expert slabs and BF16
@@ -33,15 +39,19 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 8] = *b"MAQ1\0\0\0\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 80;
-pub const SUPERBLOCK_ENTRY: usize = 12;
-pub const BLOCK_ENTRY: usize = 32;
+pub const SUPERBLOCK_ENTRY: usize = 40;
+pub const BLOCK_ENTRY: usize = 48;
 
 pub mod codec_id {
     pub const RAW: u8 = 0;
     pub const LZ4: u8 = 1;
     pub const LZMA: u8 = 2;
+    /// Zstandard: LZMA-class ratio at hundreds of MB/s decode (§4.2).
+    pub const ZSTD: u8 = 3;
+    /// Superblock codec "each microblock carries its own stream" (no solidity).
+    pub const MIXED: u8 = 0xFF;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,7 +145,11 @@ impl FileHeader {
     }
 }
 
-/// One block: a contiguous, independently decompressible run of one tensor.
+/// One microblock: a logical record (tensor fragment, expert slab, projection).
+///
+/// In solid mode (`superblock` non-solid) `comp_off`/`comp_len` are zero and the
+/// record is `decoded_off .. decoded_off + raw_len` inside its superblock's
+/// decoded buffer. In independent mode they locate its own compressed stream.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockEntry {
     pub superblock: u32,
@@ -146,6 +160,10 @@ pub struct BlockEntry {
     pub raw_len: u32,
     pub crc32: u32,
     pub _pad2: u32,
+    /// Offset inside the superblock's decoded bytes (§4.4 "decoded size/offset").
+    pub decoded_off: u64,
+    pub expert_id: u32,
+    pub layer_id: u32,
 }
 
 impl BlockEntry {
@@ -157,6 +175,9 @@ impl BlockEntry {
         b[16..20].copy_from_slice(&self.comp_len.to_le_bytes());
         b[20..24].copy_from_slice(&self.raw_len.to_le_bytes());
         b[24..28].copy_from_slice(&self.crc32.to_le_bytes());
+        b[32..40].copy_from_slice(&self.decoded_off.to_le_bytes());
+        b[40..44].copy_from_slice(&self.expert_id.to_le_bytes());
+        b[44..48].copy_from_slice(&self.layer_id.to_le_bytes());
         b
     }
     pub fn decode(b: &[u8]) -> BlockEntry {
@@ -165,29 +186,47 @@ impl BlockEntry {
             a.copy_from_slice(&b[r]);
             u32::from_le_bytes(a)
         };
-        let mut o = [0u8; 8];
-        o.copy_from_slice(&b[8..16]);
+        let g = |r: std::ops::Range<usize>| -> u64 {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[r]);
+            u64::from_le_bytes(a)
+        };
         BlockEntry {
             superblock: u(0..4),
             codec: b[4],
-            comp_off: u64::from_le_bytes(o),
+            comp_off: g(8..16),
             comp_len: u(16..20),
             raw_len: u(20..24),
             crc32: u(24..28),
-            ..Default::default()
+            decoded_off: g(32..40),
+            expert_id: u(40..44),
+            layer_id: u(44..48),
+            _pad: [0; 3],
+            _pad2: 0,
         }
     }
 }
 
-/// A superblock is a *named execution group* of blocks: one tensor for dense
-/// weights, one expert group for MoE. It carries no decode dependency, only the
-/// span the runtime needs to plan ahead.
+/// An execution-ordered superblock (§4.3): one compressed stream, one
+/// dictionary, one restart point, one integrity checksum.
+///
+/// `comp_off`/`comp_len`/`codec` describe that stream. `codec == MIXED` means the
+/// superblock is not solid and each of its microblocks carries its own stream.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SuperblockEntry {
     pub first_block: u32,
     pub n_blocks: u32,
+    /// Model layer this region belongs to (`u32::MAX` = not layer-scoped).
+    pub layer_id: u32,
+    pub codec: u8,
     /// 0 = tensor weights, 1 = expert weights, 2 = embedding/output, 3 = other.
     pub kind: u8,
+    pub comp_off: u64,
+    pub comp_len: u32,
+    /// Total decoded bytes of the concatenated microblocks.
+    pub decoded_bytes: u32,
+    /// CRC32 over the whole decoded superblock buffer.
+    pub crc32: u32,
 }
 
 impl SuperblockEntry {
@@ -195,7 +234,13 @@ impl SuperblockEntry {
         let mut b = [0u8; SUPERBLOCK_ENTRY];
         b[0..4].copy_from_slice(&self.first_block.to_le_bytes());
         b[4..8].copy_from_slice(&self.n_blocks.to_le_bytes());
-        b[8] = self.kind;
+        b[8..12].copy_from_slice(&self.layer_id.to_le_bytes());
+        b[12] = self.codec;
+        b[13] = self.kind;
+        b[16..24].copy_from_slice(&self.comp_off.to_le_bytes());
+        b[24..28].copy_from_slice(&self.comp_len.to_le_bytes());
+        b[28..32].copy_from_slice(&self.decoded_bytes.to_le_bytes());
+        b[32..36].copy_from_slice(&self.crc32.to_le_bytes());
         b
     }
     pub fn decode(b: &[u8]) -> SuperblockEntry {
@@ -204,7 +249,22 @@ impl SuperblockEntry {
             a.copy_from_slice(&b[r]);
             u32::from_le_bytes(a)
         };
-        SuperblockEntry { first_block: u(0..4), n_blocks: u(4..8), kind: b[8] }
+        let mut o = [0u8; 8];
+        o.copy_from_slice(&b[16..24]);
+        SuperblockEntry {
+            first_block: u(0..4),
+            n_blocks: u(4..8),
+            layer_id: u(8..12),
+            codec: b[12],
+            kind: b[13],
+            comp_off: u64::from_le_bytes(o),
+            comp_len: u(24..28),
+            decoded_bytes: u(28..32),
+            crc32: u(32..36),
+        }
+    }
+    pub fn is_solid(&self) -> bool {
+        self.codec != codec_id::MIXED
     }
 }
 

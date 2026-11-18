@@ -158,3 +158,131 @@ Where the format does pay, and what to build next:
 * **MAQ-KV** remains the unbuilt extension, and it is the one with real headroom:
   KV data is generated at runtime, is not quantized by the pack, and is the only
   large buffer whose entropy has not already been spent.
+
+## 12. Format v2: execution-ordered superblocks (the proposal's §4.3/§4.4)
+
+v1 got the storage layout wrong: every microblock was compressed on its own, which
+is the *worst* end of the §12 trade-off (maximum random access, minimum dictionary
+reach) and made "superblock" a label with no meaning. v2 implements the paper:
+
+```
+superblock  = one compressed stream, one dictionary, one restart point, one CRC
+              (compressed in execution order: embedding, blk.0, blk.1, ... output)
+microblock  = a logical record inside it (tensor fragment, expert slab, projection)
+              decoded_off + raw_len + crc32 + layer_id + expert_id
+```
+
+A microblock inside a solid superblock is **not** independently decodable — that
+is the point: reaching it costs one decode of its superblock, after which every
+record in that superblock is a slice of the cached decoded buffer (§4.4, §5.2).
+`--solid none` keeps the old per-microblock streams for workloads that want
+finer random access.
+
+Granularity is a flag, because §12 says it must be measured:
+
+| `--solid` | restart unit | measured on `blk.0` (972 MB, IQ-quantized) |
+|---|---|---|
+| `none` | one per microblock (expert) | 1.012x, 1549 streams |
+| `tensor` (default) | one per tensor (512 experts share a dictionary) | **1.018x**, 5 streams |
+| `layer` | one per layer | 1.017x, 1 stream |
+| `hybrid` | dense tensors solid, experts per-microblock | used for the 12-layer test below |
+
+Solidity does buy ratio where there is redundancy to share: 1.012x → 1.018x on the
+same bytes purely from the dictionary spanning a whole tensor.
+
+## 13. Codec set completed: Zstandard added
+
+§4.2 lists LZMA2 / Zstandard / LZ4 / RAW. v2 implements all four
+(`--codec raw|lz4|zstd|lzma`, or measured per stream), plus `--codec-mode
+latency|size` so the §10.1 baselines are reproducible:
+
+* `latency` (default) minimises `decode_time + comp_bytes/disk_mbps`
+* `size` minimises stored bytes (tie-break: faster decode)
+
+On a real BF16 model (`q35-0.8b-BF16`, 1.558 GB) the codecs separate cleanly:
+
+| codec | ratio | decode | encode time |
+|---|---|---|---|
+| LZ4 | 1.005x | ~3000 MB/s | 4 s |
+| **Zstandard (lvl 12)** | **1.302x** | **623 MB/s** | 37 s |
+| LZMA | 1.388x | 24 MB/s | 217 s |
+| whole-file `zstd -19` (§10.1 #2) | 1.324x | — | — |
+
+MAQ+zstd is 1.302x with 322 independent restart units; whole-file zstd is 1.324x
+with one. That is the §12 trade-off in two lines, measured.
+
+## 14. Correctness (§7.2), measured end to end
+
+* `maq verify` — every one of 335 tensors byte-identical, 2.5 s (623 MB/s).
+* `maq extract` — rebuilds the GGUF, **byte-identical to the source file**
+  (`cmp` clean), 1.558 GB in 3.2 s.
+* **`.maq` as the model file**: `inx run -m bf16_zstd.maq` loads, runs at
+  71.8 tok/s (vs 77.8 from the GGUF), and produces the **identical 24-token
+  output** as the GGUF — §13 Phase IV success criterion.
+
+Bugs found and fixed while getting there (all silent before):
+
+* LZ4/zstd decoders had fixed output caps (32 MB / 256 MB), so any solid
+  superblock larger than that failed. The cap is now the index's decoded size.
+* `maq verify --only a,b` compared nothing and printed "OK" — patterns are now
+  comma-split and a zero-tensor comparison is a failure, not a pass.
+
+## 15. Does less data actually decode faster? (the arithmetic, with our numbers)
+
+`T_total = T_read + T_decompress + T_transfer + T_wait` (§3). For one byte of
+weights stored at ratio *R* and decoded at *dec* MB/s from a disk at *disk* MB/s,
+compression wins only when
+
+```
+(1 - 1/R) * dec > disk
+```
+
+Measured on this box (Ryzen 7 7700, NVMe at 4.7 GB/s raw / 5.0 GB/s O_DIRECT):
+
+| codec | R | dec | wins when disk < | this box (4.7 GB/s) |
+|---|---|---|---|---|
+| LZ4 | 1.005 | 3000 MB/s | 15 MB/s | loses |
+| Zstandard | 1.302 | 623 MB/s | **143 MB/s** | loses |
+| LZMA | 1.388 | 24 MB/s | 6.7 MB/s | loses |
+
+So the claim holds *in the regime the proposal targets* — network or HDD tiers
+(§5.2 Tier 2/3) and cold start — but not on NVMe, where the disk already outruns
+every lossless decoder we have. Decoding must also be parallel to help: our
+runtime already decompresses one superblock per expert group across cores.
+
+Two things would move the crossover: a decoder faster than 4.7 GB/s (threaded
+zstd gets to ~4-5 GB/s on 8 cores, which would make compression a wash on NVMe
+and a clear win on any slower tier), and more ratio per cycle than LZ-class
+dictionary matching can give on IQ-quantized codes — which is exactly what the
+Shannon-bound tile coding in §2.4 does and dictionary matching cannot.
+
+## 16. Where the bytes actually are (why this pack cannot shrink)
+
+Census of the Flash-Next pack (74.75 GB, 1224 tensors):
+
+| dtype | bytes | share |
+|---|---|---|
+| IQ4_NL | 40.16 GB | 53.7% |
+| IQ2_S | 21.50 GB | 28.8% |
+| Q2_0 | 5.43 GB | 7.3% |
+| IQ2_XXS | 3.46 GB | 4.6% |
+| IQ4_XS | 1.25 GB | 1.7% |
+| Q6_K | 1.11 GB | 1.5% |
+| Q8_0 | 0.69 GB | 0.9% |
+| F32/BF16 + rest | ~1.15 GB | 1.5% |
+
+89% is IQ-quantized. Independent confirmation that this is at the entropy bound:
+`xz -9` and `zstd -19 --long=27` reach **1.000x / 1.002x / 1.011x / 1.019x** on
+sampled weight regions, and solid `zstd -22 --long=27` over a whole 216 MB expert
+matrix reaches only **1.0079x** — the dictionary spanning all 512 experts finds
+0.8% and no more. The compressible part of the pack is the ~1.15 GB of f32/bf16
+and the metadata region (header region 2.98x in-container, routers/norms/conv1d
+**2.199x** over 277 tensors).
+
+Conclusion, stated the way §11 requires (hypothesis, then measurement):
+H1 is **true** for non-quantized and metadata tensors and **false** for the
+IQ-quantized expert weights of this pack; H2 is **true** (solid superblocks beat
+independent microblocks by 0.6% on identical bytes while staying seekable); H3 is
+**false on NVMe, true below ~143 MB/s**; H4/H5 hold structurally (selective fetch
+by expert id, decoded-superblock cache) but cannot speed this decoder because the
+hot set already lives in the page cache.

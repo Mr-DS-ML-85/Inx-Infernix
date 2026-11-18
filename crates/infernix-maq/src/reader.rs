@@ -12,6 +12,9 @@
 
 use crate::codec;
 use crate::format::*;
+
+/// Cache key offset that separates superblock entries from microblock entries.
+const SUPERBLOCK_KEY: u64 = 1u64 << 32;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,7 +34,8 @@ pub struct MaqArchive<F: std::io::Read + std::io::Seek + Send + Sync + 'static> 
     superblocks: Vec<SuperblockEntry>,
     blocks: Vec<BlockEntry>,
     /// Decoded-block cache, keyed by block id.
-    cache: std::sync::Mutex<HashMap<u32, Slot>>,
+    /// Keyed by u64: block id below 2^32, superblock id above (`SUPERBLOCK_KEY`).
+    cache: std::sync::Mutex<HashMap<u64, Slot>>,
     cache_budget: u64,
     cache_used: std::sync::Mutex<u64>,
     hits: AtomicU64,
@@ -197,14 +201,72 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
         self.decode_bytes.load(Ordering::Relaxed)
     }
 
-    /// Decode block `i` and return its bytes. The only read from the payload
-    /// is the one compressed slice; the CRC is checked against conversion time.
-    /// A cache hit copies nothing — the payload is shared.
-    pub fn read_block(&self, id: u32) -> std::io::Result<Arc<Vec<u8>>> {
-        // 1. Cache hit: an Arc clone, no decode, no copy.
+    /// Decode a compressed stream into `out`, honouring the O_DIRECT path when
+    /// it is enabled. One pread, one decompress, no staging copy.
+    fn decode_stream(
+        &self,
+        off: u64,
+        len: u32,
+        codec_id: u8,
+        expected: usize,
+        out: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        if let Some(df) = self.direct.as_ref() {
+            let need = crate::direct::DirectFile::aligned_len(off, len as usize).max(len as usize);
+            let mut buf = crate::direct::Aligned::new(need);
+            let (delta, n) = df.read_at(off, len as usize, &mut buf)?;
+            if n != len as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("stream at {off}: O_DIRECT read got {n} of {len} bytes"),
+                ));
+            }
+            self.disk_reads.fetch_add(n as u64, Ordering::Relaxed);
+            codec::decompress(codec_id, &buf.as_slice()[delta..delta + n], expected, out)
+                .map_err(std::io::Error::other)
+        } else {
+            let mut raw = vec![0u8; len as usize];
+            {
+                let mut f = self.file.lock().unwrap();
+                f.seek(std::io::SeekFrom::Start(off))?;
+                f.read_exact(&mut raw)?;
+            }
+            codec::decompress(codec_id, &raw, expected, out).map_err(std::io::Error::other)
+        }
+    }
+
+    /// Insert into the shared decoded-byte cache, evicting least recently used.
+    fn cache_insert(&self, key: u64, arc: Arc<Vec<u8>>) {
+        let mut c = self.cache.lock().unwrap();
+        let mut used = self.cache_used.lock().unwrap();
+        if self.cache_budget > 0 {
+            while *used + arc.len() as u64 > self.cache_budget && !c.is_empty() {
+                let victim = c.iter().min_by_key(|(_, s)| s.tick).map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        if let Some(v) = c.remove(&k) {
+                            *used -= v.buf.len() as u64;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if *used + arc.len() as u64 > self.cache_budget {
+                return;
+            }
+        }
+        *used += arc.len() as u64;
+        c.insert(key, Slot { buf: arc, tick: tick() });
+    }
+
+    /// Decode one whole superblock (its solid stream) and cache the decoded
+    /// buffer. This is the paper's restart unit: one read, one decompress, and
+    /// afterwards every microblock in it is a slice rather than a decompression.
+    pub fn read_superblock(&self, sb_id: u32) -> std::io::Result<Arc<Vec<u8>>> {
+        let key = SUPERBLOCK_KEY | sb_id as u64;
         {
             let mut c = self.cache.lock().unwrap();
-            if let Some(s) = c.get_mut(&id) {
+            if let Some(s) = c.get_mut(&key) {
                 s.tick = tick();
                 let buf = s.buf.clone();
                 drop(c);
@@ -212,41 +274,77 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
                 return Ok(buf);
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-
-        // 2. One slice read + one decompress. With O_DIRECT the compressed bytes
-        //    land in an aligned buffer and are decoded straight out of it: no
-        //    copy, no page cache, one 4096-aligned pread.
-        let e = *self.block(id);
-        let mut out = Vec::with_capacity(e.raw_len as usize);
-        if let Some(df) = self.direct.as_ref() {
-            let need = crate::direct::DirectFile::aligned_len(e.comp_off, e.comp_len as usize)
-                .max(e.comp_len as usize);
-            let mut buf = crate::direct::Aligned::new(need);
-            let n = {
-                let (delta, n) = df.read_at(e.comp_off, e.comp_len as usize, &mut buf)?;
-                if n != e.comp_len as usize {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("block {id}: O_DIRECT read got {n} of {} bytes", e.comp_len),
-                    ));
-                }
-                self.disk_reads.fetch_add(n as u64, Ordering::Relaxed);
-                delta + n
-            };
-            let (delta, _) = (n - e.comp_len as usize, n);
-            codec::decompress(e.codec, &buf.as_slice()[delta..n], &mut out)
-                .map_err(std::io::Error::other)?;
-        } else {
-            let mut raw = vec![0u8; e.comp_len as usize];
-            {
-                let mut f = self.file.lock().unwrap();
-                f.seek(std::io::SeekFrom::Start(e.comp_off))?;
-                f.read_exact(&mut raw)?;
-            }
-            codec::decompress(e.codec, &raw, &mut out)
-                .map_err(std::io::Error::other)?;
+        let sb = *self
+            .superblocks
+            .get(sb_id as usize)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no such superblock"))?;
+        if !sb.is_solid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("superblock {sb_id} is not solid; read its microblocks individually"),
+            ));
         }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mut out = Vec::with_capacity(sb.decoded_bytes as usize);
+        self.decode_stream(sb.comp_off, sb.comp_len, sb.codec, sb.decoded_bytes as usize, &mut out)?;
+        if out.len() != sb.decoded_bytes as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("superblock {sb_id}: decoded {} bytes, index says {}", out.len(), sb.decoded_bytes),
+            ));
+        }
+        self.decode_bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
+        let arc = Arc::new(out);
+        self.cache_insert(key, arc.clone());
+        Ok(arc)
+    }
+
+    /// Decode block `i` and return its bytes. For a solid superblock that means
+    /// decoding its stream once and returning a slice (CRC-verified) of the
+    /// cached decoded buffer.
+    pub fn read_block(&self, id: u32) -> std::io::Result<Arc<Vec<u8>>> {
+        // 1. Microblock with its own stream: cache hit is an Arc clone.
+        {
+            let mut c = self.cache.lock().unwrap();
+            let key = id as u64;
+            if let Some(s) = c.get_mut(&key) {
+                s.tick = tick();
+                let buf = s.buf.clone();
+                drop(c);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(buf);
+            }
+        }
+        let e = *self.block(id);
+        let sb = *self.superblocks.get(e.superblock as usize).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("block {id}: bad superblock"))
+        })?;
+
+        // 2. Solid superblock: decode the whole stream, then slice out this record.
+        if sb.is_solid() {
+            let whole = self.read_superblock(e.superblock)?;
+            let start = e.decoded_off as usize;
+            let end = start + e.raw_len as usize;
+            if end > whole.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("block {id}: slice {start}..{end} outside superblock of {}", whole.len()),
+                ));
+            }
+            let slice = whole[start..end].to_vec();
+            if crc(&slice) != e.crc32 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("block {id}: CRC mismatch after superblock decode"),
+                ));
+            }
+            return Ok(Arc::new(slice));
+        }
+
+        // 3. Independent microblock: one slice read + one decompress.
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mut out = Vec::with_capacity(e.raw_len as usize);
+        self.decode_stream(e.comp_off, e.comp_len, e.codec, e.raw_len as usize, &mut out)?;
         if out.len() != e.raw_len as usize {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -260,34 +358,43 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
             ));
         }
         self.decode_bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
-
-        // 3. Cache insert with LRU eviction under the budget.
         let arc = Arc::new(out);
-        if self.cache_budget > 0 {
-            let mut c = self.cache.lock().unwrap();
-            let mut used = self.cache_used.lock().unwrap();
-            while *used + arc.len() as u64 > self.cache_budget && !c.is_empty() {
-                let victim = c.iter().min_by_key(|(_, s)| s.tick).map(|(k, _)| *k);
-                match victim {
-                    Some(k) => {
-                        if let Some(v) = c.remove(&k) {
-                            *used -= v.buf.len() as u64;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            if *used + arc.len() as u64 <= self.cache_budget {
-                *used += arc.len() as u64;
-                c.insert(id, Slot { buf: arc.clone(), tick: tick() });
-            }
-        } else {
-            // Unbounded cache: the working set is assumed to fit in RAM.
-            let mut c = self.cache.lock().unwrap();
-            *self.cache_used.lock().unwrap() += arc.len() as u64;
-            c.insert(id, Slot { buf: arc.clone(), tick: tick() });
-        }
+        self.cache_insert(id as u64, arc.clone());
         Ok(arc)
+    }
+
+    /// Superblocks in execution order: `(superblock id, layer id, first block,
+    /// n blocks)` — what an execution-aware planner walks (§5).
+    pub fn execution_plan(&self) -> Vec<(u32, u32, u32, u32)> {
+        let mut p: Vec<(u32, u32, u32, u32)> = self
+            .superblocks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32, s.layer_id, s.first_block, s.n_blocks))
+            .collect();
+        p.sort_by_key(|(_, layer, fb, _)| (*layer, *fb));
+        p
+    }
+
+    /// Find the microblock for one expert of one layer, if the archive maps
+    /// experts to microblocks (§6: expert id -> block index).
+    pub fn expert_block(&self, layer_id: u32, expert_id: u32) -> Option<u32> {
+        self.blocks
+            .iter()
+            .position(|b| b.layer_id == layer_id && b.expert_id == expert_id)
+            .map(|i| i as u32)
+    }
+
+    /// Microblocks of one superblock: `(block id, decoded offset, decoded len)`.
+    pub fn microblocks_of(&self, sb_id: u32) -> Vec<(u32, u64, u32)> {
+        let Some(sb) = self.superblocks.get(sb_id as usize) else { return Vec::new() };
+        (0..sb.n_blocks)
+            .map(|i| {
+                let id = sb.first_block + i;
+                let b = self.blocks[id as usize];
+                (id, b.decoded_off, b.raw_len)
+            })
+            .collect()
     }
 
     /// Reconstruct one tensor's bytes by decoding its blocks in order.
@@ -312,7 +419,12 @@ impl<F: std::io::Read + std::io::Seek + Send + Sync + 'static> MaqArchive<F> {
             f.read_exact(&mut comp)?;
         }
         let mut out = Vec::with_capacity(self.header.model_header_len as usize);
-        codec::decompress(self.header.model_header_codec, &comp, &mut out)
+        codec::decompress(
+            self.header.model_header_codec,
+            &comp,
+            self.header.model_header_len as usize,
+            &mut out,
+        )
             .map_err(std::io::Error::other)?;
         if out.len() != self.header.model_header_len as usize {
             return Err(std::io::Error::new(
@@ -406,6 +518,118 @@ mod tests {
         v
     }
 
+    /// §4.3/§4.4: a solid superblock is the restart boundary. Reading one
+    /// microblock inside it decodes exactly one stream (not N microblock
+    /// streams), reconstruction stays byte-exact, and the second read is served
+    /// from the decoded-superblock cache.
+    #[test]
+    fn solid_superblock_is_the_restart_boundary() {
+        for solid in [crate::writer::Solid::Tensor, crate::writer::Solid::Layer] {
+            let (mut f, p) = tempfile();
+            let gate = bursts(3, 1_800_000, 4096, 3);
+            let down = bursts(4, 900_000, 4096, 3);
+            let (g, d) = (gate.clone(), down.clone());
+            let tensors = vec![
+                TensorIn {
+                    name: "blk.0.ffn_gate_exps.weight".into(),
+                    dims: vec![640, 2560, 512],
+                    dtype: 22,
+                    offset: 0,
+                    bytes: gate,
+                    codec: None,
+                    block: Some(600_000),
+                },
+                TensorIn {
+                    name: "blk.0.ffn_down_exps.weight".into(),
+                    dims: vec![2560, 640, 512],
+                    dtype: 23,
+                    offset: 1_800_000,
+                    bytes: down,
+                    codec: None,
+                    block: Some(300_000),
+                },
+            ];
+            let opt = WriteOptions { solid, ..Default::default() };
+            let stats = writer::write(&mut f, b"hdr", tensors, &opt).unwrap();
+            drop(f);
+
+            let mut a = MaqArchive::open(&p).unwrap();
+            // Layer grouping must produce one restart unit for the whole layer.
+            if solid == crate::writer::Solid::Layer {
+                assert_eq!(stats.n_superblocks, 1, "layer solid should be one superblock");
+                assert_eq!(a.superblocks()[0].layer_id, 0);
+            }
+            let sb_id = a.block(0).superblock;
+            assert!(a.superblocks()[sb_id as usize].is_solid());
+            // One microblock read decodes its superblock exactly once.
+            let b0 = a.read_block(0).unwrap();
+            let first_decode = a.decoded_bytes();
+            assert!(first_decode > 0);
+            let _ = a.read_block(1).unwrap(); // same superblock: cache hit
+            assert_eq!(a.decoded_bytes(), first_decode, "second microblock re-decoded the stream");
+
+            // Byte-exact for every tensor.
+            assert_eq!(a.read_tensor("blk.0.ffn_gate_exps.weight").unwrap(), g);
+            assert_eq!(a.read_tensor("blk.0.ffn_down_exps.weight").unwrap(), d);
+            assert_eq!(b0.len(), a.block(0).raw_len as usize);
+            std::fs::remove_file(&p).ok();
+        }
+    }
+
+    /// §4.3 "superblocks are arranged according to model execution order".
+    /// `--solid none` keeps the finest granularity: one stream per microblock,
+    /// so a single-block read decodes only that block.
+    #[test]
+    fn independent_microblocks_decode_only_themselves() {
+        let (mut f, p) = tempfile();
+        let big = bursts(9, 4 * 1_000_000, 4096, 3);
+        writer::write(
+            &mut f,
+            b"hdr",
+            vec![TensorIn {
+                name: "blk.1.ffn_gate_exps.weight".into(),
+                dims: vec![640, 2560, 512],
+                dtype: 22,
+                offset: 0,
+                bytes: big,
+                codec: None,
+                block: Some(1_000_000),
+            }],
+            &WriteOptions { solid: crate::writer::Solid::None, ..Default::default() },
+        )
+        .unwrap();
+        drop(f);
+        let a = MaqArchive::open(&p).unwrap();
+        let sb = a.superblocks()[0];
+        assert!(!sb.is_solid(), "solid::None must not mark superblocks solid");
+        let one = a.read_block(1).unwrap();
+        assert_eq!(a.decoded_bytes(), one.len() as u64, "independent read decoded more than its block");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn execution_plan_is_ordered_by_layer() {
+        let (mut f, p) = tempfile();
+        let mut tensors = Vec::new();
+        for layer in [3u32, 0, 7] {
+            tensors.push(TensorIn {
+                name: format!("blk.{layer}.attn_q.weight"),
+                dims: vec![8, 8],
+                dtype: 0,
+                offset: layer as u64,
+                bytes: bursts(layer as u64 + 1, 50_000, 512, 2),
+                codec: None,
+                block: None,
+            });
+        }
+        writer::write(&mut f, b"hdr", tensors, &WriteOptions { solid: crate::writer::Solid::Tensor, ..Default::default() }).unwrap();
+        drop(f);
+        let a = MaqArchive::open(&p).unwrap();
+        let plan: Vec<u32> = a.execution_plan().iter().map(|(_, layer, _, _)| *layer).collect();
+        assert_eq!(plan, vec![0, 3, 7]);
+        std::fs::remove_file(&p).ok();
+    }
+
     #[test]
     fn roundtrip_is_byte_exact_and_selective() {
         let (mut f, p) = tempfile();
@@ -435,7 +659,9 @@ mod tests {
         ];
         let header: &[u8] = b"GGUF fake header with metadata\0padding\0\0";
         let stats = writer::write(&mut f, header, tensors, &WriteOptions::default()).unwrap();
-        assert_eq!(stats.by_codec.iter().sum::<u32>(), stats.n_blocks);
+        // `by_codec` counts compressed *streams*: one per superblock in solid
+        // mode, one per microblock in independent mode.
+        assert_eq!(stats.by_codec.iter().sum::<u32>(), stats.n_superblocks);
         drop(f);
 
         let mut a = MaqArchive::open(&p).unwrap();
@@ -444,8 +670,15 @@ mod tests {
         let id = nb / 2;
         let blk = a.read_block(id).unwrap();
         assert_eq!(blk.len() as u32, a.block(id).raw_len);
-        // The only decoded bytes are the header + this block.
-        assert_eq!(a.decoded_bytes() as usize, blk.len(), "selective read decoded more than one block");
+        // Selective access stops at the restart boundary. With the default
+        // solid-per-tensor layout that boundary is the tensor's superblock, so
+        // exactly one stream is decoded here — never the whole archive.
+        let sb = a.superblocks()[a.block(id).superblock as usize];
+        assert!(sb.is_solid());
+        assert_eq!(
+            a.decoded_bytes() as u32, sb.decoded_bytes,
+            "selective read decoded something other than its superblock"
+        );
 
         // Byte-exact tensor reconstruction.
         let name = "blk.0.ffn_gate_exps.weight";
