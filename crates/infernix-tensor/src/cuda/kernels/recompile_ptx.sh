@@ -29,7 +29,9 @@ for cu in *.cu; do
     # Only (re)compile a .cu that already has a .ptx sibling, OR is in the
     # must-load list (so a missing critical .ptx still gets built).
     is_loaded=0
-    for m in "${LOADED_FROM_PTX[@]}"; do [ "$m" = "$base" ] && is_loaded=1; done
+    for m in "${LOADED_FROM_PTX[@]}"; do
+        if [ "$m" = "$base" ]; then is_loaded=1; break; fi
+    done
     if [ ! -f "$ptx" ] && [ "$is_loaded" -eq 0 ]; then continue; fi
 
     if [ "$MODE" = "--stale" ] && [ -f "$ptx" ] && [ "$cu" -ot "$ptx" ]; then
@@ -40,7 +42,14 @@ for cu in *.cu; do
     # --pre-include cuda_fp16.h: the runtime NVRTC path injects fp16 support
     # automatically; offline nvcc does not, so kernels that use __half (e.g.
     # elementwise embed_lookup) need it force-included to match NVRTC behavior.
-    nvcc -ptx -arch="$ARCH" --pre-include cuda_fp16.h "$cu" -o "$ptx"
+    tmp_ptx="${ptx}.tmp.$$"
+    if nvcc -ptx -arch="$ARCH" --pre-include cuda_fp16.h "$cu" -o "$tmp_ptx"; then
+        mv -f "$tmp_ptx" "$ptx"
+    else
+        rm -f "$tmp_ptx"
+        echo "ERROR: nvcc failed for $cu" >&2
+        exit 1
+    fi
     recompiled=$((recompiled + 1))
 done
 echo "done: $recompiled kernel(s) recompiled for $ARCH"

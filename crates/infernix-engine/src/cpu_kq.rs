@@ -417,7 +417,8 @@ fn sign_bytes() -> &'static [u64; 256] {
 /// The 32 codes `decode32_i8` produces, built in one register: four grid
 /// rows gathered as u64 lanes and their signs applied with `sign_epi8`.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx2")]
 unsafe fn iq_codes_avx2(q: QFmt, row: &[u8], k0: usize) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     use infernix_tensor::ggml_grids::*;
@@ -548,10 +549,19 @@ fn qfmt_of(f: u8) -> QFmt {
 
 /// `<codes of weights k0..k0+32, a>` per 16 (two i32), AVX2 decode; for the
 /// expert path's Q8_K activations.
+///
+/// **`#[target_feature]` is the whole performance of this function.** Without it
+/// every `_mm256_*` intrinsic is an out-of-line call to a std shim and nothing
+/// around it vectorises: measured on the Ryzen 7 7700, IQ2_XXS rows came out at
+/// **0.21 GB/s** single-threaded (39 ns per 32 weights) instead of ~2.5 GB/s,
+/// which is why host-offloaded experts ran at 3.4 tok/s. Callers must have
+/// checked `cpu_isa() >= CpuIsa::Avx2`.
 #[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
 pub fn iq_dot32_avx2(q: QFmt, row: &[u8], k0: usize, a: &[u8]) -> (i32, i32) {
     use std::arch::x86_64::*;
-    // SAFETY: callers check AVX2; `a` has 32 bytes.
+    // SAFETY: the attribute above guarantees AVX2; `a` has 32 bytes.
     unsafe {
         let cv = iq_codes_avx2(q, row, k0);
         let av = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
@@ -746,3 +756,400 @@ mod tests {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Row-level codebook dot: the whole row in ONE `#[target_feature]` function.
+//
+// `vec_dot_codes_q8_k` walks 32 weights at a time through
+// `iq_dot32_avx2` + `iq_scales`, and each of those is a separate call with its
+// own slice bounds arithmetic. On the Ryzen 7 7700 that overhead was most of
+// the work: the experts of an IQ2 pack ran at 5.9 GB/s against a ~40 GB/s DRAM
+// ceiling, i.e. the host half of the MoE was compute-bound while the bytes came
+// from RAM for free.
+//
+// So the two formats Qwen3.8-Flash-Next actually ships (IQ2_XXS for gate/up,
+// IQ4_NL for down) get their own loop here, with the scale read inline and no
+// call in the middle. Everything else keeps the generic path.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Whether [`iq_row_dot`] has a fast path for `q`.
+pub fn supported_row(q: QFmt) -> bool { matches!(q, QFmt::IQ2_XXS | QFmt::IQ4_NL) }
+
+/// `<row of W, x>` for a codebook row, `x` being `n/256` Q8_K blocks. Falls back
+/// to the generic per-32 path for the formats without a loop here.
+///
+/// SAFETY: caller checked AVX2 (`cpu_isa() >= CpuIsa::Avx2`); `w` holds
+/// `n/block_weights * block_bytes` and `x` `n/256 * Q8_K_BYTES`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn iq_row_dot(q: QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn hsum_i32_128(v: __m128i) -> i32 {
+        unsafe {
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+            _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01)))
+        }
+    }
+    #[inline]
+    unsafe fn hsum_pair(p: __m256i) -> (i32, i32) {
+        unsafe {
+            let lo = _mm256_castsi256_si128(p);
+            let hi = _mm256_extracti128_si256(p, 1);
+            let h = |v: __m128i| {
+                let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+                _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01)))
+            };
+            (h(lo), h(hi))
+        }
+    }
+    let mut total = 0f32;
+    match q {
+        // 256 weights per block (66 B): [f16 d][8 x (4 grid idx + 4 sign/scale bytes)]
+        QFmt::IQ2_XXS => {
+            use infernix_tensor::ggml_grids::{IQ2XXS_GRID, KSIGNS_IQ2XS};
+            let sb = sign_bytes();
+            let g4 = |a: usize, b: usize, c: usize, d: usize| {
+                _mm256_setr_epi64x(IQ2XXS_GRID[a] as i64, IQ2XXS_GRID[b] as i64,
+                                   IQ2XXS_GRID[c] as i64, IQ2XXS_GRID[d] as i64)
+            };
+            let sg = |s: [usize; 4]| {
+                _mm256_setr_epi64x(sb[s[0]] as i64, sb[s[1]] as i64, sb[s[2]] as i64, sb[s[3]] as i64)
+            };
+            for b in 0..n / QK_K {
+                let xb = &x[b * Q8_K_BYTES..];
+                let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let wb = &w[b * 66..];
+                let wd = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+                let mut acc = 0f32;
+                for sub in 0..8 {
+                    let o = 2 + 8 * sub;
+                    let a = u32::from_le_bytes([wb[o + 4], wb[o + 5], wb[o + 6], wb[o + 7]]);
+                    let ks = [
+                        KSIGNS_IQ2XS[((a >> 0) & 127) as usize] as usize,
+                        KSIGNS_IQ2XS[((a >> 7) & 127) as usize] as usize,
+                        KSIGNS_IQ2XS[((a >> 14) & 127) as usize] as usize,
+                        KSIGNS_IQ2XS[((a >> 21) & 127) as usize] as usize,
+                    ];
+                    let cv = _mm256_sign_epi8(
+                        g4(wb[o] as usize, wb[o + 1] as usize, wb[o + 2] as usize, wb[o + 3] as usize),
+                        sg(ks));
+                    let av = _mm256_loadu_si256(xb.as_ptr().add(4 + 32 * sub) as *const __m256i);
+                    let p = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(_mm256_sign_epi8(cv, cv), _mm256_sign_epi8(av, cv)),
+                        _mm256_set1_epi16(1));
+                    let (s0, s1) = hsum_pair(p);
+                    // iq_scales(IQ2_XXS): db = wd * (0.5 + top-nibble) * 0.25, where
+                    // `wd` is the WEIGHT block's f16 scale (`d` above is the
+                    // activation's, applied once per block at the end).
+                    let db = wd * (0.5 + ((a >> 28) as f32)) * 0.25;
+                    acc += db * (s0 + s1) as f32;
+                }
+                total += acc * d;
+            }
+        }
+        // 32 weights per block (18 B): [f16 d][16 packed nibbles], non-linear
+        // values. Weights 0..15 are the LOW nibbles of the packed bytes and
+        // 16..31 the high ones, which is exactly `decode32_i8`'s order.
+        QFmt::IQ4_NL => {
+            let kv = _mm_loadu_si128(KV_IQ4NL.as_ptr() as *const __m128i);
+            let mask = _mm_set1_epi8(0x0F);
+            let ones = _mm_set1_epi16(1);
+            // IQ4_NL blocks are 32 values, so a width like 640 (20 blocks) is
+            // legal even though it is not a multiple of the 256-value Q8_K
+            // super-block; iterate 32-value sub-blocks to the very end and
+            // pull each activation sub-block from its Q8_K block (which the
+            // quantizer zero-pads past n).
+            for sb in 0..n / 32 {
+                let b = sb / 8;
+                let sub = sb % 8;
+                let xb = &x[b * Q8_K_BYTES..];
+                let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let mut acc = 0f32;
+                {
+                    let wb = &w[sb * 18..];
+                    let db = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+                    let packed = _mm_loadu_si128(wb.as_ptr().add(2) as *const __m128i);
+                    let c_lo = _mm_shuffle_epi8(kv, _mm_and_si128(packed, mask));
+                    let c_hi = _mm_shuffle_epi8(kv, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+                    let ap = xb.as_ptr().add(4 + 32 * sub);
+                    let a_lo = _mm_loadu_si128(ap as *const __m128i);
+                    let a_hi = _mm_loadu_si128(ap.add(16) as *const __m128i);
+                    // `maddubs` wants unsigned x signed: |c| x (a * sign(c)) = c * a
+                    let p_lo = _mm_madd_epi16(
+                        _mm_maddubs_epi16(_mm_sign_epi8(c_lo, c_lo), _mm_sign_epi8(a_lo, c_lo)), ones);
+                    let p_hi = _mm_madd_epi16(
+                        _mm_maddubs_epi16(_mm_sign_epi8(c_hi, c_hi), _mm_sign_epi8(a_hi, c_hi)), ones);
+                    let s = hsum_i32_128(_mm_add_epi32(p_lo, p_hi));
+                    acc += db * s as f32;
+                }
+                total += acc * d;
+            }
+        }
+        _ => {
+            // no loop here for this format
+            let mut c = [0i8; 32];
+            for b in 0..n / QK_K {
+                let xb = &x[b * Q8_K_BYTES..];
+                let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let mut acc = 0f32;
+                for g in 0..QK_K / 32 {
+                    let k0 = b * QK_K + g * 32;
+                    let qs = &xb[4 + g * 32..4 + g * 32 + 32];
+                    let (s0, s1) = iq_dot32_avx2(q, w, k0, qs);
+                    let sc = infernix_tensor::ggml_quant::iq_scales(q, w, k0);
+                    acc += sc[0] * s0 as f32 + sc[1] * s1 as f32;
+                }
+                total += acc * d;
+            }
+        }
+    }
+    total
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AVX-512 IQ2_XXS expert rows.
+//
+// The AVX2 row loop above moves 32 weights per instruction; Strata's
+// `iq_avx512.cpp` shows the 64-wide form, and the difference is not the lane
+// width alone — it is that three per-group costs disappear:
+//
+//   * the signs become ONE `__mmask64` built from the 7-bit indices with
+//     `popcnt` parity (`ksigns_iq2xs[i] = i | parity(i) << 7`), so no 128-entry
+//     table load and no `sign_epi8` per group: the activation is negated with
+//     `mask_sub_epi8`;
+//   * the per-sub-block scale moves INTO the integer MAC
+//     (`dpwssd(acc, maddubs(grid, act), scales)`) instead of eight f32 mul-adds;
+//   * four grid rows come from one `_mm512_set_epi64` chain (Zen 4 gathers are
+//     microcoded, so this is the faster form — measured by Strata as 3-5% ahead
+//     of `i32gather` on Zen 4).
+//
+// Their number for this shape (Zen 5, 16 threads, DRAM-sized rows):
+// "one-token IQ2_XXS rows 33 -> 45-50 GB/s".
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Whether [`iq2xxs_row_dot_avx512`] can run here.
+#[cfg(target_arch = "x86_64")]
+pub fn iq512_ok() -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("avx512vpopcntdq")
+    })
+}
+
+/// `<row of W, x>` for an IQ2_XXS row: 64 weights per `__m512i`, `x` being
+/// `n/256` Q8_K blocks. Same maths as [`iq_row_dot`]'s IQ2_XXS arm, different
+/// summation order (per-block f32 accumulate, then `0.125 * hsum`).
+///
+/// SAFETY: caller checked [`iq512_ok`]; `w` holds `n/256 * 66` bytes, `x`
+/// `n/256 * Q8_K_BYTES`, and `n % 256 == 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx512vpopcntdq,avx2,fma,f16c")]
+pub unsafe fn iq2xxs_row_dot_avx512(n: usize, w: &[u8], x: &[u8]) -> f32 {
+    use infernix_tensor::ggml_grids::IQ2XXS_GRID;
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (i16 lanes, so 16
+    // values per scale: two 32-value sub-blocks per 64-value chunk).
+    let idx16 = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2,
+                                 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut accf = _mm512_setzero_ps();
+    for b in 0..n / QK_K {
+        let wb = w.as_ptr().add(b * 66);
+        let xb = x.as_ptr().add(b * Q8_K_BYTES);
+        let dx = f32::from_le_bytes([*xb, *xb.add(1), *xb.add(2), *xb.add(3)]);
+        let dw = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+        let mut acci = _mm512_setzero_si512();
+        for j in 0..4usize {
+            let q = wb.add(2 + 16 * j);
+            let rd = |off: usize| u32::from_le_bytes([
+                *q.add(off), *q.add(off + 1), *q.add(off + 2), *q.add(off + 3)]);
+            let (a0, a1, b0, b1) = (rd(0), rd(4), rd(8), rd(12));
+            let g = _mm512_set_epi64(
+                IQ2XXS_GRID[(b0 >> 24) as usize] as i64, IQ2XXS_GRID[((b0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[((b0 >> 8) & 255) as usize] as i64, IQ2XXS_GRID[(b0 & 255) as usize] as i64,
+                IQ2XXS_GRID[(a0 >> 24) as usize] as i64, IQ2XXS_GRID[((a0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[((a0 >> 8) & 255) as usize] as i64, IQ2XXS_GRID[(a0 & 255) as usize] as i64);
+            // the eight sign indices (four 7-bit fields of each word) and their
+            // parity bit, as a 64-bit mask: one byte per 8 weights.
+            let si = {
+                let wv = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi32(a1 as i32)), _mm_set1_epi32(b1 as i32), 1);
+                _mm256_and_si256(_mm256_srlv_epi32(wv, _mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21)),
+                                 _mm256_set1_epi32(127))
+            };
+            let par = _mm256_slli_epi32(
+                _mm256_and_si256(_mm256_popcnt_epi32(si), _mm256_set1_epi32(1)), 7);
+            let m = _cvtu64_mask64(_mm_cvtsi128_si64(
+                _mm256_cvtepi32_epi8(_mm256_or_si256(si, par))) as u64);
+            let sa = 2 * ((a1 >> 28) as i32) + 1;
+            let sb = 2 * ((b1 >> 28) as i32) + 1;
+            let packed = (sa as u16 as u64) | ((sa as u16 as u64) << 16)
+                | ((sb as u16 as u64) << 32) | ((sb as u16 as u64) << 48);
+            let sc = _mm512_permutexvar_epi16(idx16, _mm512_set1_epi64(packed as i64));
+            let yv = _mm512_loadu_si512(xb.add(4 + 64 * j) as *const __m512i);
+            let ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+            acci = _mm512_dpwssd_epi32(acci, _mm512_maddubs_epi16(g, ys), sc);
+        }
+        accf = _mm512_fmadd_ps(_mm512_set1_ps(dw * dx), _mm512_cvtepi32_ps(acci), accf);
+    }
+    let h = _mm256_add_ps(_mm512_castps512_ps256(accf), _mm512_extractf32x8_ps(accf, 1));
+    let h = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    let h = _mm_add_ss(h, _mm_movehdup_ps(h));
+    0.125 * _mm_cvtss_f32(h)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-token (verify-window / prefill) row dots.
+//
+// Ported from XeStrata `src/kernels/cpu/iq_avx512.cpp` `row_dot<TY,NT>` and
+// `gu_rows<TY,NT>` (plan v0.3 P6). The point of the pattern, in their words:
+// "64 values are decoded once ... and every token applies them with a masked
+// subtract, a maddubs and a madd". The weight decode, the grid gathers and the
+// scales are hoisted OUT of the token loop, so NT tokens cost one weight read
+// and NT cheap integer passes instead of NT full decodes.
+//
+// This is what prefill needs: a 100-token prompt has ~512 distinct experts per
+// layer but reads 10 per token, i.e. 1.36 GB/layer instead of 0.69 GB, and the
+// reads are scattered 4 KB faults. Batching the layer's tokens per expert both
+// halves the bytes and makes each one a single sequential slab read.
+// ---------------------------------------------------------------------------
+
+/// [`iq2xxs_row_dot_avx512`] for `NT` activations at once (Strata's
+/// `row_dot<IQ2_XXS, NT>`). `out[t]` receives token `t`'s dot product; the
+/// values are bit-identical to running the single-token kernel NT times except
+/// for the order of the float additions.
+///
+/// SAFETY: [`iq512_ok`], `n % QK_K == 0`, `w` holds `n/256 * 66` bytes and each
+/// `xs[t]` holds `n/256 * Q8_K_BYTES`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn iq2xxs_row_dot_avx512_nt<const NT: usize>(
+    n: usize, w: &[u8], xs: &[&[u8]; NT], out: &mut [f32; NT],
+) {
+    use infernix_tensor::ggml_grids::IQ2XXS_GRID;
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    let idx16 = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2,
+                                 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut accf: [__m512; NT] = core::array::from_fn(|_| _mm512_setzero_ps());
+    for b in 0..n / QK_K {
+        let wb = w.as_ptr().add(b * 66);
+        let dw = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+        let mut acci: [__m512i; NT] = core::array::from_fn(|_| _mm512_setzero_si512());
+        for j in 0..4usize {
+            let q = wb.add(2 + 16 * j);
+            let rd = |off: usize| u32::from_le_bytes([
+                *q.add(off), *q.add(off + 1), *q.add(off + 2), *q.add(off + 3)]);
+            let (a0, a1, b0, b1) = (rd(0), rd(4), rd(8), rd(12));
+            let g = _mm512_set_epi64(
+                IQ2XXS_GRID[(b0 >> 24) as usize] as i64, IQ2XXS_GRID[((b0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[((b0 >> 8) & 255) as usize] as i64, IQ2XXS_GRID[(b0 & 255) as usize] as i64,
+                IQ2XXS_GRID[(a0 >> 24) as usize] as i64, IQ2XXS_GRID[((a0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[((a0 >> 8) & 255) as usize] as i64, IQ2XXS_GRID[(a0 & 255) as usize] as i64);
+            // Strata assembles the 64-bit sign mask from the 7-bit sign indices
+            // (`ksigns_iq2xs`); the packed-parity trick below produces the same
+            // mask with one vector op, no 128-byte table lookup.
+            let si = {
+                let wv = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi32(a1 as i32)), _mm_set1_epi32(b1 as i32), 1);
+                _mm256_and_si256(_mm256_srlv_epi32(wv, _mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21)),
+                                 _mm256_set1_epi32(127))
+            };
+            let par = _mm256_slli_epi32(
+                _mm256_and_si256(_mm256_popcnt_epi32(si), _mm256_set1_epi32(1)), 7);
+            let m = _cvtu64_mask64(_mm_cvtsi128_si64(
+                _mm256_cvtepi32_epi8(_mm256_or_si256(si, par))) as u64);
+            let sa = 2 * ((a1 >> 28) as i32) + 1;
+            let sb = 2 * ((b1 >> 28) as i32) + 1;
+            let packed = (sa as u16 as u64) | ((sa as u16 as u64) << 16)
+                | ((sb as u16 as u64) << 32) | ((sb as u16 as u64) << 48);
+            let sc = _mm512_permutexvar_epi16(idx16, _mm512_set1_epi64(packed as i64));
+            for t in 0..NT {
+                let xb = xs[t].as_ptr().add(b * Q8_K_BYTES);
+                let yv = _mm512_loadu_si512(xb.add(4 + 64 * j) as *const __m512i);
+                let ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+                acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
+            }
+        }
+        for t in 0..NT {
+            let xb = xs[t].as_ptr().add(b * Q8_K_BYTES);
+            let dx = f32::from_le_bytes([*xb, *xb.add(1), *xb.add(2), *xb.add(3)]);
+            accf[t] = _mm512_fmadd_ps(_mm512_set1_ps(dw * dx), _mm512_cvtepi32_ps(acci[t]), accf[t]);
+        }
+    }
+    for t in 0..NT {
+        let h = _mm256_add_ps(_mm512_castps512_ps256(accf[t]), _mm512_extractf32x8_ps(accf[t], 1));
+        let h = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+        let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        let h = _mm_add_ss(h, _mm_movehdup_ps(h));
+        out[t] = 0.125 * _mm_cvtss_f32(h);
+    }
+}
+
+/// [`iq_row_dot`]'s IQ4_NL arm for `NT` activations (Strata's
+/// `row_dot<IQ4_NL, NT>`): the codebook decode of a 32-value block happens
+/// once and every token applies it, so NT tokens cost one weight read.
+///
+/// IQ4_NL blocks are 32 values, so `n % 32 == 0` is the only requirement; the
+/// tail Q8_K block past `n` is zero-padded by the quantizer.
+///
+/// SAFETY: AVX2, `n % 32 == 0`, `w` holds `n/32 * 18` bytes, each `xs[t]` holds
+/// [`crate::cpu_moe::q8k_row_bytes`]`(n)` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn iq4nl_row_dot_avx2_nt<const NT: usize>(
+    n: usize, w: &[u8], xs: &[&[u8]; NT], out: &mut [f32; NT],
+) {
+    use std::arch::x86_64::*;
+    let kv = _mm_loadu_si128(KV_IQ4NL.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm_set1_epi16(1);
+    let mut total = [0f32; NT];
+    // Per Q8_K super-block: the Q8_K `d` scales the whole 256-value row chunk.
+    for b in 0..n.div_ceil(256) {
+        let mut acc = [0f32; NT];
+        for sb in b * 8..((b + 1) * 8).min(n / 32) {
+            let wb = w.as_ptr().add(sb * 18);
+            let db = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+            let packed = _mm_loadu_si128(wb.add(2) as *const __m128i);
+            let c_lo = _mm_shuffle_epi8(kv, _mm_and_si128(packed, mask));
+            let c_hi = _mm_shuffle_epi8(kv, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+            for t in 0..NT {
+                let xb = xs[t].as_ptr().add(b * Q8_K_BYTES);
+                let ap = xb.add(4 + 32 * (sb - b * 8));
+                let a_lo = _mm_loadu_si128(ap as *const __m128i);
+                let a_hi = _mm_loadu_si128(ap.add(16) as *const __m128i);
+                let p_lo = _mm_madd_epi16(
+                    _mm_maddubs_epi16(_mm_sign_epi8(c_lo, c_lo), _mm_sign_epi8(a_lo, c_lo)), ones);
+                let p_hi = _mm_madd_epi16(
+                    _mm_maddubs_epi16(_mm_sign_epi8(c_hi, c_hi), _mm_sign_epi8(a_hi, c_hi)), ones);
+                let s = hsum_i32_128_nt(_mm_add_epi32(p_lo, p_hi));
+                acc[t] += db * s as f32;
+            }
+        }
+        for t in 0..NT {
+            let xb = xs[t].as_ptr().add(b * Q8_K_BYTES);
+            let dx = f32::from_le_bytes([*xb, *xb.add(1), *xb.add(2), *xb.add(3)]);
+            total[t] += acc[t] * dx;
+        }
+    }
+    *out = total;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum_i32_128_nt(p: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let p = _mm_add_epi32(p, _mm_shuffle_epi32(p, 0b01_00_11_10));
+    _mm_cvtsi128_si32(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0b10_11_00_01)))
+}
+

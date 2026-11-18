@@ -1601,7 +1601,7 @@ mod q35 {
             let parts: Vec<(usize, Vec<f32>)> = if n == 1 && self.gate.rows % QK_K == 0
                 && crate::cpu_moe::gateup_fuse_enabled() {
                 let (inter, out_d) = (self.gate.rows, self.down.rows);
-                let irow = (inter / QK_K) * crate::cpu_moe::Q8_K_BYTES;
+                let irow = crate::cpu_moe::q8k_row_bytes(inter);
                 let mut aq = vec![0u8; active.len() * irow];
                 crate::cpu_moe::cpu_gate_up_swiglu_q8k(
                     self.gate.fmt, &self.gate.data, self.gate.stride,
@@ -1628,7 +1628,7 @@ mod q35 {
                     let (mut g, mut u) = (vec![0f32; m * inter], vec![0f32; m * inter]);
                     crate::cpu_moe::cpu_gemm_rows(self.gate.fmt, self.gate.slab(e), &sel, m, self.gate.cols, inter, &mut g);
                     crate::cpu_moe::cpu_gemm_rows(self.up.fmt, self.up.slab(e), &sel, m, self.up.cols, inter, &mut u);
-                    let irow = (inter / QK_K) * crate::cpu_moe::Q8_K_BYTES;
+                    let irow = crate::cpu_moe::q8k_row_bytes(inter);
                     let mut aq = vec![0u8; m * irow];
                     for i in 0..m {
                         crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut g[i * inter..(i + 1) * inter],

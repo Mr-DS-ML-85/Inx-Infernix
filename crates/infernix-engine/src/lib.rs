@@ -20,7 +20,9 @@ pub mod mtp;
 // CPU-MoE compute path (rayon + AVX2). File existed as untracked WIP;
 // registered as a module 2026-07-20 so llama_cuda's `crate::cpu_moe::*`
 // call sites resolve.
+pub mod cpu_affinity;
 pub mod cpu_moe;
+pub mod prefill_q36;
 pub mod cpu_q8;
 pub mod cpu_kq;
 pub mod cpu_neon;
