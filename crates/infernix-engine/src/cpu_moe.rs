@@ -1532,36 +1532,39 @@ pub fn cpu_gate_up_multi(
 ) {
     let rb = |f: CpuQuantFormat| f.row_bytes(cols);
     let (rbg, rbu) = (rb(fmt_gate), rb(fmt_up));
-    let total = experts.len() * rows;
+    let n_exp = experts.len();
+    let total = n_exp * rows;
     debug_assert!(gate_y.len() >= total && up_y.len() >= total);
     use rayon::prelude::*;
-    const CHUNK: usize = 32;
-    let n_tiles = total.div_ceil(CHUNK);
     let (ga, ua) = (gate_y.as_mut_ptr() as usize, up_y.as_mut_ptr() as usize);
-    // Tiles [0, n_tiles) are gate rows, [n_tiles, 2*n_tiles) up rows.
-    (0..2 * n_tiles).into_par_iter().for_each(|t| {
-        let is_up = t >= n_tiles;
-        let ti = if is_up { t - n_tiles } else { t };
+    // One task per (matrix, expert), not per 32-row tile. The old 32-row
+    // granularity made ~2*10*640/32 = 400 rayon tasks per layer in decode, and
+    // the dispatch overhead ate the whole gain: 8 experts measured 4.2 GB/s
+    // *aggregate* on 7 workers against 5.2 GB/s on one. Per-expert tasks are
+    // ~422 KB of sequential rows each, so the per-worker memory prefetch and
+    // the AVX-512 IQ2 loop both get to run flat.
+    (0..2 * n_exp).into_par_iter().for_each(|t| {
+        let is_up = t >= n_exp;
+        let kx = if is_up { t - n_exp } else { t };
         let (fmt, data, stride, rbytes, out) = if is_up {
             (fmt_up, up, up_stride, rbu, ua as *mut f32)
         } else {
             (fmt_gate, gate, gate_stride, rbg, ga as *mut f32)
         };
-        let end = ((ti + 1) * CHUNK).min(total);
-        for flat in ti * CHUNK..end {
-            let (kx, r) = (flat / rows, flat % rows);
-            let base = experts[kx] * stride + r * rbytes;
-            let a = if act_stride == 0 { act } else {
-                let c = act_idx[kx];
-                if (c + 1) * act_stride > act.len() {
-                    panic!("cpu_gate_up_multi: act_idx[{kx}]={c} stride={act_stride} act.len()={}                             act_idx.len()={} experts.len()={} rows={rows} total={total} flat={flat}",
-                           act.len(), act_idx.len(), experts.len());
-                }
-                &act[c * act_stride..(c + 1) * act_stride]
-            };
-            let v = dot_product(fmt, cols, &data[base..base + rbytes], a);
-            // SAFETY: every `flat` belongs to exactly one tile → disjoint writes.
-            unsafe { *out.add(flat) = v; }
+        let a = if act_stride == 0 { act } else {
+            let c = act_idx[kx];
+            if (c + 1) * act_stride > act.len() {
+                panic!("cpu_gate_up_multi: act_idx[{kx}]={c} stride={act_stride} act.len()={}                             act_idx.len()={} experts.len()={} rows={rows} total={total}",
+                       act.len(), act_idx.len(), experts.len());
+            }
+            &act[c * act_stride..(c + 1) * act_stride]
+        };
+        let base = experts[kx] * stride;
+        // SAFETY: each `(matrix, expert)` owns a disjoint `rows` block of `out`.
+        let dst = unsafe { out.add(kx * rows) };
+        for r in 0..rows {
+            let v = dot_product(fmt, cols, &data[base + r * rbytes..base + (r + 1) * rbytes], a);
+            unsafe { *dst.add(r) = v };
         }
     });
 }
