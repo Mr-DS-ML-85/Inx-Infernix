@@ -4079,6 +4079,94 @@ mod gq_tests {
         eprintln!("[nt] speed-up for prefill   : {:.2}x", single / quad);
     }
 
+    /// One expert's down projection (2560 rows x 640 cols of IQ4_NL) at the
+    /// single-thread speed the decoder actually gets, AVX-512 (`INX_IQ512=1`,
+    /// default) against the 128-bit AVX2 arm (`INX_IQ512=0`).
+    #[test]
+    #[ignore]
+    fn iq4nl_row_bench() {
+        use infernix_tensor::ggml_quant::QFmt;
+        let (rows, n) = (2560usize, 640usize);
+        let mut seed = 21u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u32
+        };
+        let nb = n / 32;
+        let mut w = vec![0u8; rows * nb * 18];
+        for b in 0..rows * nb {
+            let d = half::f16::from_f32(0.002 + (rnd() % 60) as f32 * 0.0005);
+            w[b * 18..b * 18 + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for k in 2..18 {
+                w[b * 18 + k] = (rnd() & 0xFF) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..n).map(|_| (rnd() % 1000) as f32 / 250.0 - 2.0).collect();
+        let mut xq = vec![0u8; q8k_row_bytes(n)];
+        quantize_row_q8_k(&x, &mut xq);
+        let rb = nb * 18;
+        let reps = 20;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..reps {
+            for r in 0..rows {
+                sink += dot_product(CpuQuantFormat::Gq(QFmt::IQ4_NL), n, &w[r * rb..(r + 1) * rb], &xq);
+            }
+        }
+        let s = t0.elapsed().as_secs_f64();
+        let bytes = (rows * rb * reps) as f64;
+        eprintln!("[iq4nl] rows/s {:.0} | {:.2} GB/s | sink {:.3}", rows as f64 * reps as f64 / s,
+                  bytes / s / 1e9, sink);
+    }
+
+    /// The AVX-512 IQ4_NL row dot must agree with dequantizing the row and the
+    /// Q8_K activation to f32 and dotting those. Widths chosen for the tail
+    /// case: 640 = 2 full Q8_K blocks + a 128-value half block (this model's
+    /// expert intermediate), 1024 = an exact multiple.
+    #[test]
+    fn iq4nl_avx512_matches_dequant() {
+        use infernix_tensor::ggml_quant::{decode32_i8, QFmt};
+        let mut seed = 77u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u32
+        };
+        for n in [640usize, 1024] {
+            let nb = n / 32;
+            let mut w = vec![0u8; nb * 18];
+            for b in 0..nb {
+                let d = half::f16::from_f32(0.003 + (rnd() % 50) as f32 * 0.0005);
+                w[b * 18..b * 18 + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+                for k in 2..18 {
+                    w[b * 18 + k] = (rnd() & 0xFF) as u8;
+                }
+            }
+            let x: Vec<f32> = (0..n).map(|_| (rnd() % 2000) as f32 / 400.0 - 2.5).collect();
+            let mut xq = vec![0u8; q8k_row_bytes(n)];
+            quantize_row_q8_k(&x, &mut xq);
+            // Reference: the row's own 32-value blocks decoded to f32, times the
+            // f32 dequantization of the Q8_K activation.
+            let mut want = 0f32;
+            let mut codes = [0i8; 32];
+            for sb in 0..nb {
+                let [d, db] = decode32_i8(QFmt::IQ4_NL, &w, sb * 32, &mut codes);
+                let _ = d;
+                let blk = sb / 8;
+                let xb = &xq[blk * Q8_K_BYTES..];
+                let dx = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let mut acc = 0f32;
+                for j in 0..32 {
+                    acc += codes[j] as f32 * (dx * xb[4 + 32 * (sb % 8) + j] as i8 as f32);
+                }
+                want += db * acc;
+            }
+            let got = dot_product(CpuQuantFormat::Gq(QFmt::IQ4_NL), n, &w, &xq);
+            let den = want.abs().max(1e-3);
+            assert!((got - want).abs() / den < 2e-3,
+                    "n={n}: avx512 {got} vs dequant reference {want}");
+        }
+    }
+
     /// Strata's multi-token pattern must produce what NT single-token calls
     /// produce (their `row_dot<TY,NT>` is checked bit-for-bit against the
     /// single-token kernels with `STRATA_Q36_VERIFY=1`; this is the same check).
