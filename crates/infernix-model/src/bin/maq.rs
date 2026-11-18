@@ -19,6 +19,7 @@ fn codec_name(c: u8) -> &'static str {
         codec_id::RAW => "raw",
         codec_id::LZ4 => "lz4",
         codec_id::LZMA => "lzma",
+        codec_id::ZSTD => "zstd",
         _ => "?",
     }
 }
@@ -87,7 +88,40 @@ fn convert(args: &[String]) {
     let block_bytes: usize = flag(args, "--block").and_then(|v| v.parse().ok()).unwrap_or(1_770_000);
     let raw = args.iter().any(|a| a == "--raw");
     let align: usize = flag(args, "--align").and_then(|v| v.parse().ok()).unwrap_or(4096);
-    let opt = WriteOptions { block_bytes, store_raw: raw, align, ..Default::default() };
+    // §12: restart granularity is a measured trade-off, so it is a flag.
+    let solid = match flag(args, "--solid").as_deref() {
+        Some("none") => infernix_maq::writer::Solid::None,
+        Some("layer") => infernix_maq::writer::Solid::Layer,
+        Some("hybrid") => infernix_maq::writer::Solid::Hybrid,
+        _ => infernix_maq::writer::Solid::Tensor,
+    };
+    let solid_max_bytes: usize = flag(args, "--solid-max-mb")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or(640 << 20);
+    let cost_mode = match flag(args, "--codec-mode").as_deref() {
+        Some("size") | Some("ratio") => infernix_maq::codec::CostMode::Size,
+        _ => infernix_maq::codec::CostMode::Latency,
+    };
+    let disk_mbps: f64 = flag(args, "--disk-mbps").and_then(|v| v.parse().ok()).unwrap_or(infernix_maq::codec::DEFAULT_DISK_MBPS);
+    let force_codec = match flag(args, "--codec").as_deref() {
+        Some("lz4") => Some(codec_id::LZ4),
+        Some("lzma") => Some(codec_id::LZMA),
+        Some("zstd") => Some(codec_id::ZSTD),
+        Some("raw") | Some("none") => Some(codec_id::RAW),
+        _ => None,
+    };
+    let opt = WriteOptions {
+        block_bytes,
+        disk_mbps,
+        cost_mode,
+        force_codec,
+        store_raw: raw,
+        align,
+        solid,
+        solid_max_bytes,
+        ..Default::default()
+    };
     let r = infernix_model::GgufReader::open(src).expect("open gguf");
     let mut f = std::fs::File::create(&out).expect("create archive");
     let only = flag(args, "--only");
@@ -97,10 +131,11 @@ fn convert(args: &[String]) {
     const LZ4: u32 = 1;
     const LZMA: u32 = 2;
     println!(
-        "{} -> {}: {} tensors, {} blocks in {:.1}s\n  {:.3} GB -> {:.3} GB ({:.3}x)  raw={} lz4={} lzma={}",
+        "{} -> {}: {} tensors, {} superblocks, {} blocks in {:.1}s\n  {:.3} GB -> {:.3} GB ({:.3}x)  raw={} lz4={} lzma={}  peak group {:.0} MB",
         src,
         out,
         cs.n_tensors,
+        cs.stats.n_superblocks,
         cs.stats.n_blocks,
         t.elapsed().as_secs_f64(),
         cs.stats.raw_bytes as f64 / 1e9,
@@ -108,7 +143,8 @@ fn convert(args: &[String]) {
         cs.stats.ratio(),
         cs.stats.by_codec[RAW as usize],
         cs.stats.by_codec[LZ4 as usize],
-        cs.stats.by_codec[LZMA as usize]
+        cs.stats.by_codec[LZMA as usize],
+        cs.stats.peak_group_bytes as f64 / 1e6
     );
 }
 
@@ -175,7 +211,7 @@ fn bench(args: &[String]) {
             let mut reps = 0;
             let mut out = Vec::new();
             while t.elapsed() < std::time::Duration::from_millis(120) || reps < 3 {
-                infernix_maq::codec::decompress(c, &comp, &mut out).unwrap();
+                infernix_maq::codec::decompress(c, &comp, sample.len(), &mut out).unwrap();
                 reps += 1;
             }
             mbps[c as usize] = (sample.len() * reps) as f64 / t.elapsed().as_secs_f64() / 1e6;

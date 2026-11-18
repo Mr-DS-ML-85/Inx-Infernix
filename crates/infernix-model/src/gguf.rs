@@ -396,14 +396,17 @@ impl GgufReader {
     }
 
     /// Decode a whole tensor from the archive (all its blocks) and pin it.
-    fn maq_tensor_bytes(&self, name: &str) -> Option<&[u8]> {
-        let a = self.maq.as_ref()?;
+    fn maq_tensor_bytes(&self, name: &str) -> std::result::Result<&[u8], String> {
+        let a = self.maq.as_ref().ok_or("no archive")?;
         let idx = {
             let mut index = self.maq_index.lock().unwrap();
             match index.get(name) {
                 Some(&i) => i,
                 None => {
-                    let bytes = a.read_tensor(name).ok()?;
+                    if a.tensor(name).is_none() {
+                        return Err(format!("tensor missing from the archive"));
+                    }
+                    let bytes = a.read_tensor(name).map_err(|e| e.to_string())?;
                     let mut store = self.maq_store.lock().unwrap();
                     store.push(std::sync::Arc::new(bytes));
                     let i = store.len() - 1;
@@ -417,7 +420,7 @@ impl GgufReader {
         // alive; cloning the Arc first keeps the allocation reachable even if
         // the store's Vec reallocates.
         let arc = self.maq_store.lock().unwrap()[idx].clone();
-        Some(unsafe { std::slice::from_raw_parts(arc.as_ptr(), arc.len()) })
+        Ok(unsafe { std::slice::from_raw_parts(arc.as_ptr(), arc.len()) })
     }
 
     /// Separate MTP head (Unsloth ships the NextN layer of its smaller quants
@@ -567,7 +570,7 @@ impl GgufReader {
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         if self.maq.is_some() {
             return self.maq_tensor_bytes(name)
-                .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found in MAQ archive: {name}")));
+                .map_err(|e| InfernixError::GgufParseError(format!("MAQ {name}: {e}")));
         }
         let info = self.tensors.get(name)
             .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;

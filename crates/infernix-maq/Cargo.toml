@@ -8,6 +8,7 @@ description = "7z-MAQ: model-aware quantized archive — lossless, restartable, 
 crc32fast = "1"
 lz4_flex = "0.14"
 lzma-rs = "0.3"
+zstd = "0.13"
 infernix-core = { path = "../infernix-core" }
 
 libc = "0.2"

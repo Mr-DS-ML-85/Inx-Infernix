@@ -13308,17 +13308,20 @@ impl LlamaGpuModel {
         // empty on purpose — anything that reads it directly must be gated.
         if gguf.is_maq() {
             let archive = gguf.maq_archive().expect("is_maq").clone();
-            let t = archive.tensor(name).ok_or_else(|| InfernixError::ModelLoadError(
-                format!("{name}: not in the MAQ archive")))?;
-            if t.n_blocks as usize != n_expert {
+            let (first_block, n_blocks) = {
+                let t = archive.tensor(name).ok_or_else(|| InfernixError::ModelLoadError(
+                    format!("{name}: not in the MAQ archive")))?;
+                (t.first_block, t.n_blocks)
+            };
+            if n_blocks as usize != n_expert {
                 return Err(InfernixError::ModelLoadError(format!(
-                    "{name}: archive has {} blocks for {n_expert} experts — reconvert with the MAQ converter (it writes one block per expert)",
-                    t.n_blocks)));
+                    "{name}: archive has {n_blocks} blocks for {n_expert} experts — reconvert with the MAQ converter (it writes one block per expert)"
+                )));
             }
             let maq = std::sync::Arc::new(MaqSrc {
                 archive,
-                first_block: t.first_block,
-                n_blocks: t.n_blocks,
+                first_block,
+                n_blocks,
                 name: name.to_string(),
             });
             return Ok(HostQWeight3D {

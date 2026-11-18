@@ -109,9 +109,12 @@ pub fn verify_filtered(
     only: Option<&str>,
 ) -> std::io::Result<Vec<String>> {
     let mut problems = Vec::new();
+    let mut checked = 0usize;
     for (name, info) in &reader.tensors {
         if let Some(pat) = only {
-            if !name.contains(pat) {
+            // Comma-separated, same as the converter, so a layer range can be
+            // verified without listing every tensor.
+            if !pat.split(',').any(|p| name.contains(p.trim())) {
                 continue;
             }
         }
@@ -125,11 +128,18 @@ pub fn verify_filtered(
             problems.push(format!("{name}: {} bytes in archive, {} in GGUF", t.raw_bytes, want.len()));
             continue;
         }
-        let got = archive.read_tensor(name)?;
+        let got = archive
+            .read_tensor(name)
+            .map_err(|e| std::io::Error::other(format!("{name}: {e}")))?;
+        checked += 1;
         if got != want {
             let at = got.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(0);
             problems.push(format!("{name}: first differing byte at {at} (dtype {:?})", info.dtype));
         }
+    }
+    // A verification that compared nothing must not look like a pass.
+    if checked == 0 {
+        problems.push("no tensors matched the requested pattern".to_string());
     }
     Ok(problems)
 }
