@@ -2972,6 +2972,15 @@ unsafe fn warm_pages(p: *const u8, len: usize) {
     let end = ((p as usize) + len + page - 1) & !(page - 1);
     let (start, n) = (start as *const u8, end - start);
     unsafe {
+        // `MADV_POPULATE_READ` (Linux 5.14+, 22) faults the range in *inside the
+        // kernel*, one syscall for the whole slab instead of ~320 trap-per-page
+        // round trips in the caller. With the routed set at 36.6 GB against 29 GB
+        // of RAM most expert bytes are page-cache hits, so the fault path itself
+        // is what caps GEMV at ~6.3 GB/s -- the pages are already in RAM.
+        if std::env::var("INX_POPULATE").map(|v| v != "0").unwrap_or(true) {
+            libc::madvise(start as *mut libc::c_void, n, 22 /* MADV_POPULATE_READ */);
+            return;
+        }
         libc::madvise(start as *mut libc::c_void, n, libc::MADV_WILLNEED);
         // Touching measured WORSE than the advice alone during prefill
         // (342 vs 302 ms in the first FFN) because it blocks the decode thread

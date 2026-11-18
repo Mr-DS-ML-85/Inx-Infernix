@@ -6,6 +6,26 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Q2_0 experts now use their own row kernel** (`cpu_moe::vec_dot_gq_q8_k`): linear 2-bit
+  formats went straight into the generic `decode32` loop (~1.5 GB/s), so the 28 `Q2_0` expert
+  tensors this pack already ships — every 640-wide `ffn_down_exps` plus `ffn_down_shexp` — were
+  the slowest thing in the token. Routing them to `q2_0_row_dot_avx512` took Flash-Next from
+  **6.1 to 7.3 tok/s** with no re-quantization at all, and it is why the earlier IQ4_NL -> Q2_0
+  overlay *lost* 27 % instead of winning: the conversion halved the bytes and then halved the
+  throughput of the half that remained.
+- **`INX_POPULATE` (default on)**: prefetched expert slabs are populated with
+  `MADV_POPULATE_READ` instead of `MADV_WILLNEED` — one syscall faults the whole slab inside the
+  kernel, rather than ~320 trap-per-page faults on the caller. With the routed set at 36.6 GB
+  against 29 GB of RAM most expert bytes are page-cache hits, so the fault path *is* the
+  bottleneck: `cpu_experts` **116 -> 82 ms**, 143 -> 105 ms per token. Flash-Next decode
+  **7.3 -> 8.6-9.6 tok/s**.
+- **`ffn_down_exps` requantized to Q2_0** with the overlay path (24 tensors, 11.32 -> 5.66 GB in
+  31 s on the GPU). Together with the two fixes above, Flash-Next goes **6.1 -> 8.6-9.6 tok/s**
+  (+45 %) on this box, and the host expert set drops 42.3 -> 36.6 GB.
+- **README: full environment-variable reference** (`## Environment variables`), grouped by
+  scheduling/faults, weight placement, attention/GEMM, KV/context, prefix-cache/MTP/distributed,
+  diagnostics — with the measured note on each flag that turned out counter-intuitive.
+
 - **GPU requantizer + GGUF overlay** (`requant` bin, `crates/infernix-model/src/bin/requant.rs`,
   kernels in `crates/infernix-tensor/src/cuda/kernels/requant_q2k.cu`): IQ4_NL -> f32 -> Q2_0/Q2_K
   entirely in VRAM (13.2 GB/s PCIe measured on this box). 471.9 MB of `blk.0.ffn_down_exps`
