@@ -196,7 +196,9 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_PIN_EXPERTS_MB` | `--pin-experts-mb` | `0` | Page-lock routed-expert slabs so H2D promotion is DMA. Keep **0** when the routed set does not fit: the lock is taken by layer order and locked cold slabs evict the hot ones (Flash-Next, 42 GB of experts on 29 GB RAM: 6.5 tok/s at 20000 vs 9.5 at 0). |
 | `INX_GPUEXPERT` | `--gpu-expert` | off | Stage the top-k routed experts in VRAM instead of host RAM. Only wins when the model does not fit VRAM (1.8× on an 8 GB card with a 35B MoE). |
 | `INX_GPUEXPERT_MB` | `--gpu-expert-mb` | auto | VRAM budget for that cache. |
-| `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache. |
+| `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache (`lfu` = least-frequently-used victim). TinyLFU admission is what keeps the pool useful; on an IQ pack it used to be discarded entirely — see the CHANGELOG. |
+| `INX_STREAM_SHARE` | — | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
+| `INX_STREAM_SLOTS` | — | `n_used + 2` | SCRATCH slots reserved beside the expert pool for that split (13 MB). |
 | `INX_ZERO_COPY_EXPERTS` | `--zero-copy-experts` | off | Read cache-missing experts straight out of page-locked host RAM inside the GPU kernels. Wins only on PCIe 5 ×16; measured 18 vs 45 tok/s on PCIe 4.0 ×8. |
 | `INX_ODIRECT_MB` | `--odirect-mb` | `0` | O_DIRECT expert-slab cache for the deferred host path. Scattered O_DIRECT reads run 3–5× faster than buffered on NVMe (1.1 → 3.4–5.0 GB/s), but it bypasses the page cache, so budget roughly what you want resident. |
 | `INX_MLOCK` | `--mmap-mode mlock` | off | `mlock` the whole mapping. |

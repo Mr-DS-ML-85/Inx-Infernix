@@ -96,9 +96,10 @@ impl Backend for TurboBackend {
         let mut batch_ok = false;
         if parallel >= 2 {
             if !model.batch_decode_capable() {
-                eprintln!("[parallel] --parallel {parallel}: this model/KV setup has no batched decode \
-                           (needs the generic layer stack, f16 paged KV, dense or VRAM-resident MoE); \
-                           serving one request at a time");
+                let why = model.batch_decode_reject_reasons();
+                eprintln!("[parallel] --parallel {parallel}: this model/KV setup has no batched decode, \
+                           serving one request at a time:");
+                for r in why { eprintln!("[parallel]   - {r}"); }
             } else {
                 match model.paged_reserve_slots(parallel) {
                     Ok(()) => { batch_ok = true; }

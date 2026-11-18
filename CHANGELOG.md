@@ -6,6 +6,26 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **An admitted expert miss was never promoted on IQ packs.** `gpu_moe_hybrid` was the only
+  consumer of the TinyLFU verdict in `admit_mask`, and it requires Q4_K/Q6_K slabs, so on a
+  2-bit pack the filter's answer was dropped on the floor: `promoted` stayed **0** for a whole
+  run and the VRAM expert pool only ever held the slabs router-prefetch happened to land there
+  (56 % hit, never improving, the rest computed on the host — the 4060 then sits at ~28 % while
+  the CPU runs the MoE). The eager path now promotes admitted misses itself: `promoted` 0 →
+  **20,587**, hit 56 → **61 %** on Qwen3.8-Flash-Next.
+- **Decode CPU/GPU miss split** (`INX_STREAM_SHARE`, `INX_STREAM_SLOTS`): a layer's VRAM misses
+  can now be divided between the engines — the host pool computes its share from RAM while the
+  decode thread copies the other share into scratch slots (allocated beside the pool, never
+  admitted) and the same per-expert launches compute them on the GPU. Both halves overlap instead
+  of one engine idling. **Measured off by default**: on a 2-bit pack the H2D source is pageable,
+  so a streamed miss stages through a pinned buffer *and* pays the page faults the host GEMV
+  would have paid — 2.6 streamed misses/layer cost more than the 0.8 ms of host work they
+  replace. The flag stays for packs whose H2D path is DMA (page-locked experts).
+- **`--parallel N` now says which condition failed.** The refusal printed one sentence naming
+  every possible cause at once; `batch_decode_reject_reasons()` reports the actual ones, e.g. for
+  Qwen3.8-Flash-Next: *"this architecture has no batched forward (qwen4exp/qwen35 chunk path
+  ineligible)"* + *"KV cache is not f16"*.
+
 - **Q2_0 experts now use their own row kernel** (`cpu_moe::vec_dot_gq_q8_k`): linear 2-bit
   formats went straight into the generic `decode32` loop (~1.5 GB/s), so the 28 `Q2_0` expert
   tensors this pack already ships — every 640-wide `ffn_down_exps` plus `ffn_down_shexp` — were
