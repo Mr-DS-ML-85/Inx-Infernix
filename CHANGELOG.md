@@ -4,6 +4,30 @@ All notable changes to `inx`. Release notes for tagged versions live in
 [`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
 (DDR5) unless stated otherwise.
 
+## [Unreleased]
+
+### Added
+
+**Qwen3.8-Flash-Next (experimental, branch `qwen3.8_flash_exp`)**
+- The `qwen4exp` architecture runs: 48 trunk layers (36 Gated DeltaNet + 12 Qwen Sparse Attention),
+  512 routed experts top-10 with 1 shared, expert intermediate 640, the 51B n-gram embedding table
+  (`ple_layer_ids = [2]`) served from host memory, `--gpu-expert` staging, expert deferral.
+  Measured on this box (RTX 4060 8 GB, 29 GB DDR5, UD-IQ2_XS): **8.2–11.8 tok/s decode**, 4.7–5.7 s
+  TTFT at a 57-token prompt, **262,144 tokens of context** (`--kv-type int4`).
+- Tagged pre-release `v0.2.5-beta.1`. Not for production: slower than a 16 GB card manages, and the
+  batched (tensor-core) prompt path still excludes this model.
+
+### Changed
+
+- `--pin-experts-mb` no longer helps when the routed experts exceed RAM. Locking the first N slabs by
+  layer order evicts the hot ones from the page cache; on Flash-Next's 42 GB of experts over 29 GB of
+  RAM that was 6.5 tok/s against 9.5 with the lock off. The flag's help text now says so.
+- Router look-ahead prefetch (`MADV_WILLNEED` on the next layer's predicted experts) is **on by
+  default**; `INX_PF=0` turns it off. It measured a loss only while the layer-order lock above was
+  starving the pages it needed.
+- Worker core pinning is **opt-in** (`INX_PIN=1`). The placement rule still wins in the isolated
+  bench (19.28 vs 17.7 GB/s) but starves the thread that feeds CUDA in the decoder (10.6 vs 11.8 tok/s).
+
 ## [0.2.4] — 2026-11-17
 
 ### Added
