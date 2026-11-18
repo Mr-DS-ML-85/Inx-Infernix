@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+infernix-maq = { path = "../infernix-maq" }
 indexmap = "2"
 infernix-core = { path = "../infernix-core" }
 infernix-tensor = { path = "../infernix-tensor" }
@@ -28,3 +29,7 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "maq"
+path = "src/bin/maq.rs"

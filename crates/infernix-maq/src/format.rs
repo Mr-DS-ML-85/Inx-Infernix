@@ -34,7 +34,7 @@ use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 8] = *b"MAQ1\0\0\0\0";
 pub const VERSION: u32 = 1;
-pub const HEADER_LEN: usize = 64;
+pub const HEADER_LEN: usize = 80;
 pub const SUPERBLOCK_ENTRY: usize = 12;
 pub const BLOCK_ENTRY: usize = 32;
 
@@ -59,11 +59,16 @@ pub struct FileHeader {
     pub tensor_dir_off: u64,
     pub superblock_off: u64,
     pub block_index_off: u64,
-    pub payload_off: u64,
     /// Total uncompressed payload bytes (the tensors only).
     pub raw_bytes: u64,
     /// Total compressed payload bytes.
     pub stored_bytes: u64,
+    /// Offset of the trailer (tensor directory, superblocks, block index).
+    /// Payload blocks are written first so a converter never has to hold more
+    /// than one tensor in RAM; the index is patched in afterwards.
+    pub index_off: u64,
+    /// Where the payload starts (right after the stored header region).
+    pub payload_off: u64,
 }
 
 /// The fixed 64-byte header. Section offsets are implicit (the header is
@@ -85,6 +90,8 @@ impl FileHeader {
         b[44..48].copy_from_slice(&self.n_blocks.to_le_bytes());
         b[48..56].copy_from_slice(&self.raw_bytes.to_le_bytes());
         b[56..64].copy_from_slice(&self.stored_bytes.to_le_bytes());
+        b[64..72].copy_from_slice(&self.index_off.to_le_bytes());
+        b[72..80].copy_from_slice(&self.payload_off.to_le_bytes());
         b
     }
 
@@ -119,11 +126,11 @@ impl FileHeader {
             n_blocks: u(44..48),
             raw_bytes: g(48..56),
             stored_bytes: g(56..64),
-            // The offsets are implicit: sections follow the header in order.
-            tensor_dir_off: HEADER_LEN as u64,
+            index_off: g(64..72),
+            payload_off: g(72..80),
+            tensor_dir_off: g(64..72),
             superblock_off: 0,
             block_index_off: 0,
-            payload_off: 0,
         })
     }
 }

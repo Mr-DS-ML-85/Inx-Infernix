@@ -92,7 +92,7 @@ fn convert(args: &[String]) {
     let mut f = std::fs::File::create(&out).expect("create archive");
     let only = flag(args, "--only");
     let t = Instant::now();
-    let cs = infernix_maq::gguf::convert_filtered(&r, &mut f, &opt, only.as_deref()).expect("convert");
+    let cs = infernix_model::maq::convert_filtered(&r, &mut f, &opt, only.as_deref()).expect("convert");
     const RAW: u32 = 0;
     const LZ4: u32 = 1;
     const LZMA: u32 = 2;
@@ -117,7 +117,7 @@ fn verify(gguf: &str, maq: &str) {
     let a = MaqArchive::open(maq).expect("open archive");
     let t = Instant::now();
     let only = flag(&std::env::args().collect::<Vec<_>>(), "--only");
-    let problems = infernix_maq::gguf::verify_filtered(&r, &a, only.as_deref()).expect("verify");
+    let problems = infernix_model::maq::verify_filtered(&r, &a, only.as_deref()).expect("verify");
     if problems.is_empty() {
         println!("OK: every tensor reconstructed byte for byte in {:.1}s", t.elapsed().as_secs_f64());
     } else {

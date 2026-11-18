@@ -27,7 +27,6 @@
 pub mod codec;
 pub mod direct;
 pub mod format;
-pub mod gguf;
 pub mod reader;
 pub mod writer;
 

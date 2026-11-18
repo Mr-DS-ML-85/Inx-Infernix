@@ -1479,7 +1479,6 @@ version = "0.2.5-beta.1"
 dependencies = [
  "crc32fast",
  "infernix-core",
- "infernix-model",
  "libc",
  "lz4_flex",
  "lzma-rs",
@@ -1493,6 +1492,7 @@ dependencies = [
  "half",
  "indexmap",
  "infernix-core",
+ "infernix-maq",
  "infernix-tensor",
  "libc",
  "memmap2",
