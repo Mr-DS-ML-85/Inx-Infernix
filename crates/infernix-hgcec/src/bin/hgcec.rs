@@ -20,10 +20,24 @@ impl Args {
         }
         None
     }
+    fn has(&self, k: &str) -> bool { self.av.iter().any(|a| a == k) }
     fn pos(&self, i: usize) -> Option<&String> { self.av.get(i) }
 }
 
 /// One model stream: a field of one tensor slab, with its interaction plan.
+fn ref_of(xf: Xf, i: usize, streams: &[Stream]) -> Option<&[u8]> {
+    if xf != Xf::DeltaRef { return None; }
+    let n = streams[i].work.len();
+    (0..i).find(|&j| streams[j].tensor < streams[i].tensor
+        && streams[j].field.name == streams[i].field.name
+        && streams[j].field.syms.len() == n)
+        .map(|j| streams[j].field.syms.as_slice())
+}
+
+fn xf_code(xf: Xf) -> u8 {
+    match xf { Xf::None => 0, Xf::Delta1 => 1, Xf::Xor1 => 2, Xf::DeltaP(_) => 3, Xf::DeltaRef => 4 }
+}
+
 struct Stream {
     tensor: usize,
     dtype: u32,
@@ -32,6 +46,20 @@ struct Stream {
     local: bool,
     n_ctx: usize,
     bits: f64,
+    xf: Xf,
+    work: Vec<u8>,
+}
+
+/// Symbols per block for the field's own block period — the stride a
+/// "predict from the same position of the previous block" transform must use.
+fn block_period(field_name: &str, dtype: u32) -> usize {
+    match (dtype, field_name) {
+        (20, "lo") | (20, "hi") => 16,
+        (22, "grid.qs") | (22, "sign") => 32,
+        (22, "grid.qh") => 8,
+        (22, "sc.lo") | (22, "sc.hi") | (22, "d.lo") | (22, "d.hi") => 8,
+        _ => 1,
+    }
 }
 
 fn positions(field_name: &str, n: usize, dtype: u32) -> Vec<u16> {
@@ -46,7 +74,7 @@ fn positions(field_name: &str, n: usize, dtype: u32) -> Vec<u16> {
 fn ctx_for(s: &Stream, streams: &[Stream], syms: &[Vec<u8>]) -> Vec<u16> {
     match s.ref_stream {
         Some(r) => syms[r].iter().map(|&x| x as u16).collect(),
-        None if s.local => positions(s.field.name, s.field.syms.len(), s.dtype),
+        None if s.local => positions(s.field.name, s.work.len(), s.dtype),
         None => vec![0u16; s.field.syms.len()],
     }
 }
@@ -57,6 +85,9 @@ fn cmd_bench(a: &Args) {
     let limit_mb: usize = a.flag("--limit-mb").and_then(|v| v.parse().ok()).unwrap_or(64);
     let experts: usize = a.flag("--experts").and_then(|v| v.parse().ok()).unwrap_or(3);
     let tile: usize = a.flag("--tile").and_then(|v| v.parse().ok()).unwrap_or(1 << 16);
+    // QFUSE §4: reversible field unmixing, selected per field by measured cost.
+    let qfuse = a.has("--qfuse");
+    let bitplane = a.has("--bitplane");
 
     let r = infernix_model::GgufReader::open(&src).expect("open gguf");
     let names: Vec<String> = r.tensor_names().into_iter()
@@ -99,21 +130,65 @@ fn cmd_bench(a: &Args) {
         for f in fields {
             streams.push(Stream {
                 tensor: e, dtype, field: f, ref_stream: None, local: false, n_ctx: 1, bits: 0.0,
+                xf: Xf::None, work: Vec::new(),
             });
         }
     }
 
+    // ---- QFUSE §4/§10.5 ablation: for every field, measure the residual
+    // entropy of each reversible transform and keep the cheapest. The metadata
+    // cost of a transform is one byte in the directory, so this objective is
+    // just "which residual is cheapest to code".
+    let mut xf_log: Vec<(String, Vec<(String, f64)>, f64, f64, f64)> = Vec::new();
+    for i in 0..streams.len() {
+        streams[i].work = streams[i].field.syms.clone();
+        if !qfuse { continue; }
+        let alpha = streams[i].field.alpha;
+        let n = streams[i].field.syms.len();
+        let stride = block_period(streams[i].field.name, streams[i].dtype) as u16;
+        let base = unary_bits(&streams[i].field.syms, alpha) / n as f64;
+        let mut cands: Vec<(Xf, f64)> = vec![(Xf::None, base)];
+        for xf in [Xf::Delta1, Xf::Xor1, Xf::DeltaP(stride.max(1))] {
+            let r = xf_apply(xf, &streams[i].field.syms, alpha, None);
+            cands.push((xf, unary_bits(&r, alpha) / n as f64));
+        }
+        // cross-expert reference (§4.5): same field, earlier slab
+        if let Some(j) = (0..i).find(|&j| {
+            streams[j].tensor < streams[i].tensor
+                && streams[j].field.name == streams[i].field.name
+                && streams[j].field.syms.len() == n
+        }) {
+            let r = xf_apply(Xf::DeltaRef, &streams[i].field.syms, alpha, Some(&streams[j].field.syms));
+            cands.push((Xf::DeltaRef, unary_bits(&r, alpha) / n as f64));
+        }
+        let (bx, bb) = cands.iter().cloned().fold((Xf::None, f64::INFINITY), |acc, c| if c.1 < acc.1 { c } else { acc });
+        streams[i].xf = bx;
+        let r = xf_apply(bx, &streams[i].field.syms, alpha, ref_of(bx, i, &streams));
+        // §5.2: bitplanes of the chosen residual. Sum of marginal plane
+        // entropies can never be below the symbol entropy, so this measures how
+        // much a bit-oriented coder loses, not what it gains.
+        let bits = (alpha as f64).log2() as u32;
+        let bp: f64 = bitplanes(&r, bits).iter()
+            .map(|pl| unary_bits(pl, 2) / n.max(1) as f64).sum();
+        xf_log.push((
+            format!("{}#{}", streams[i].field.name, streams[i].tensor),
+            cands.into_iter().map(|(x, b)| (x.name(), b)).collect(),
+            base, bb, bp,
+        ));
+        streams[i].work = r;
+    }
+
     // ---- interaction-graph selection (§6.3): measure, take the cheapest win.
-    let mut syms: Vec<Vec<u8>> = streams.iter().map(|s| s.field.syms.clone()).collect();
+    let mut syms: Vec<Vec<u8>> = streams.iter().map(|s| s.work.clone()).collect();
     let mut chosen = Vec::with_capacity(streams.len());
     for i in 0..streams.len() {
         let s = &streams[i];
         let n = s.field.syms.len();
         let alpha = s.field.alpha;
-        let uni = unary_bits(&s.field.syms, alpha);
+        let uni = unary_bits(&s.work, alpha);
         // local interaction: same block position
         let pos = positions(s.field.name, n, s.dtype);
-        let loc = conditional_bits(&s.field.syms, &pos, alpha, 1 + *pos.iter().max().unwrap_or(&0) as usize);
+        let loc = conditional_bits(&s.work, &pos, alpha, 1 + *pos.iter().max().unwrap_or(&0) as usize);
         // cross-expert / cross-layer: the same field of an earlier slab
         let mut best_ref: Option<(usize, f64)> = None;
         for j in 0..i {
@@ -121,7 +196,7 @@ fn cmd_bench(a: &Args) {
             if streams[j].field.name != s.field.name { continue; }
             if streams[j].field.syms.len() != n { continue; }
             let c: Vec<u16> = syms[j].iter().map(|&x| x as u16).collect();
-            let cb = conditional_bits(&s.field.syms, &c, alpha, alpha);
+            let cb = conditional_bits(&s.work, &c, alpha, alpha);
             let cost_bits = (alpha * alpha * 2 * 8) as f64;
             if let Some((_, cb0)) = best_ref {
                 if cb + cost_bits / n as f64 >= cb0 { continue; }
@@ -160,8 +235,8 @@ fn cmd_bench(a: &Args) {
         let s = &streams[i];
         let ctx = ctx_for(s, &streams, &decoded_syms);
         let mut counts = vec![0u32; s.n_ctx * s.field.alpha];
-        for k in 0..s.field.syms.len() {
-            counts[ctx[k] as usize * s.field.alpha + s.field.syms[k] as usize] += 1;
+        for k in 0..s.work.len() {
+            counts[ctx[k] as usize * s.field.alpha + s.work[k] as usize] += 1;
         }
         let m = Model::from_counts(&counts, s.n_ctx, s.field.alpha);
         // tiles, each independently decodable
@@ -169,9 +244,9 @@ fn cmd_bench(a: &Args) {
         let mut n_tiles = 0u32;
         let mut k = 0;
         let te = std::time::Instant::now();
-        while k < s.field.syms.len() {
-            let e = (k + tile).min(s.field.syms.len());
-            let enc = rans_encode(&m, &s.field.syms[k..e], &ctx[k..e]);
+        while k < s.work.len() {
+            let e = (k + tile).min(s.work.len());
+            let enc = rans_encode(&m, &s.work[k..e], &ctx[k..e]);
             stream_body.extend_from_slice(&(enc.len() as u32).to_le_bytes());
             stream_body.extend_from_slice(&enc);
             n_tiles += 1;
@@ -181,17 +256,18 @@ fn cmd_bench(a: &Args) {
         let td = std::time::Instant::now();
         // decode it back exactly as a reader would
         let mut p = 0usize;
-        let mut dec = Vec::with_capacity(s.field.syms.len());
+        let mut dec = Vec::with_capacity(s.work.len());
         while p < stream_body.len() {
             let len = u32::from_le_bytes([stream_body[p], stream_body[p + 1], stream_body[p + 2], stream_body[p + 3]]) as usize;
             let enc = &stream_body[p + 4..p + 4 + len];
-            let want = (s.field.syms.len() - dec.len()).min(tile);
+            let want = (s.work.len() - dec.len()).min(tile);
             dec.extend_from_slice(&rans_decode(&m, enc, want, &ctx[dec.len()..dec.len() + want]));
             p += 4 + len;
         }
         dec_secs += td.elapsed().as_secs_f64();
-        assert_eq!(dec, s.field.syms, "stream {} ({}) failed to round-trip", name, s.field.name);
-        decoded_syms[i] = dec;
+        assert_eq!(dec, s.work, "stream {} ({}) failed to round-trip", name, s.field.name);
+        // §8.1: undo the reversible unmixing before the bytes are reassembled.
+        decoded_syms[i] = xf_unapply(s.xf, &dec, s.field.alpha, ref_of(s.xf, i, &streams));
 
         tot_coded += stream_body.len() as u64;
         tot_model += m.model_bytes();
@@ -201,9 +277,9 @@ fn cmd_bench(a: &Args) {
         dir.extend_from_slice(&s.dtype.to_le_bytes());
         dir.extend_from_slice(&(s.field.alpha as u32).to_le_bytes());
         dir.extend_from_slice(&(s.n_ctx as u32).to_le_bytes());
-        dir.extend_from_slice(&(s.field.syms.len() as u64).to_le_bytes());
+        dir.extend_from_slice(&(s.work.len() as u64).to_le_bytes());
         dir.extend_from_slice(&(s.ref_stream.map(|x| x as u32).unwrap_or(u32::MAX)).to_le_bytes());
-        dir.extend_from_slice(&[s.local as u8, 0, 0, 0]);
+        dir.extend_from_slice(&[s.local as u8, xf_code(s.xf), 0, 0]);
         dir.extend_from_slice(&(n_tiles).to_le_bytes());
         dir.extend_from_slice(&(s.field.name.len() as u32).to_le_bytes());
         dir.extend_from_slice(s.field.name.as_bytes());
@@ -212,10 +288,10 @@ fn cmd_bench(a: &Args) {
 
         let (uni, loc, refc, rf, loc_on) = chosen[i];
         let picked = if rf.is_some() { "pairwise(ref)" } else if loc_on { "local(pos)" } else { "unary" };
-        let n = s.field.syms.len().max(1) as f64;
+        let n = s.work.len().max(1) as f64;
         rows.push(format!(
             "  {:<3} {:<9} {:>5} {:>10} {:>8.3} {:>8.3} {:>8.3}  {:<13} {:>10} {:>8}",
-            s.tensor, s.field.name, s.field.alpha, s.field.syms.len(),
+            s.tensor, s.field.name, s.field.alpha, s.work.len(),
             uni / n, loc / n, refc.map(|c| c / n).unwrap_or(f64::NAN), picked,
             stream_body.len(), m.model_bytes(),
         ));
@@ -257,6 +333,18 @@ fn cmd_bench(a: &Args) {
     let mb = raw_total as f64 / 1e6;
     println!("  encode {:.2} MB/s, decode {:.2} MB/s ({:.0}x slower than the 17 GB/s AVX-512 row kernel)",
         mb / enc_secs.max(1e-9), mb / dec_secs.max(1e-9), 17000.0 / (mb / dec_secs.max(1e-9)));
+    if qfuse {
+        println!();
+        println!("  QFUSE §10.5 ablation — reversible unmixing per field (bits/symbol):");
+        let mut gain = 0.0;
+        for (f, cands, before, after, bp) in &xf_log {
+            if *after < *before { gain += before - after; }
+            let cs: Vec<String> = cands.iter().map(|(n, b)| format!("{n}={b:.3}")).collect();
+            println!("    {:<24} {:>7.3} -> {:>7.3} (bitplanes {:>7.3}, {:+.3})  [{}]",
+                f, before, after, bp, bp - after, cs.join(", "));
+        }
+        println!("    mean residual gain {:.3} bits/symbol over {} fields", gain / xf_log.len() as f64, xf_log.len());
+    }
     println!("  byte-exact rebuild: {}", if ok { "YES" } else { "NO" });
     if !ok { std::process::exit(1); }
 }

@@ -49,6 +49,18 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 
 ### Added
+- **QFUSE ablation (`hgcec bench --qfuse`)**: the paper's §4 reversible modular
+  unmixing (cross-field, cross-block `deltaP`, cross-expert `deltaRef`) and §5.2
+  bitplanes, chosen per field by measured cost and inverted before byte
+  comparison. Result on 33 fields of two real tensors: **identity wins 33/33**,
+  mean residual gain **0.000 bits/symbol**; the flagship cross-expert transform is
+  the *worst* (`d.hi` 2.001 → 2.536 bits, `scale.hi` 3.625 → 4.144). Bitplanes are
+  never better and up to +1.044 bits/symbol (52 %) worse, as
+  `Σ H(bit_j) ≥ H(symbol)` requires. Field separation alone still gives 1.0523x /
+  1.0310x (+3.01 % over zstd -22), byte-exact. §6 fused execution is already how
+  `iq2xxs_row_dot_avx512` works (17 GB/s) — rANS inside the kernel would be
+  184–215x slower. See `docs/QFUSE_RESULTS.md`.
+
 - **`infernix-hgcec` — the HGCEC paper implemented end to end** (`hgcec bench`):
   field-aware symbolization (§3.2), interaction graph with measured reference
   selection (§6.3), unary + pairwise Hamiltonian energies (§4), deterministic

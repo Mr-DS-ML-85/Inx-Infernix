@@ -440,3 +440,109 @@ pub fn unary_only(fields: &[Field], tile: usize) -> (u64, u64) {
 }
 
 pub fn _unused(_: HashMap<u8, u8>) {}
+
+// ------------------------------------------------- QFUSE reversible unmixing (§4)
+//
+// Every transform here is a modular residual over the field's own alphabet, so
+// the inverse always exists (§4.2). The predictor never needs to be right — it
+// only has to make the residual cheaper than the original symbols.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Xf {
+    /// No transform.
+    None,
+    /// `u[i] = x[i] - x[i-1] (mod A)`
+    Delta1,
+    /// `u[i] = x[i] - x[i-P] (mod A)` — `P` = the field's block period, so this
+    /// predicts a symbol from the same position of the previous block.
+    DeltaP(u16),
+    /// `u[i] = x[i] ^ x[i-1]` — bitwise, still a bijection.
+    Xor1,
+    /// `u[i] = x[i] - ref[i] (mod A)` — the cross-expert / cross-layer reference
+    /// of §4.5, where `ref` is the same field of an earlier slab.
+    DeltaRef,
+}
+
+impl Xf {
+    pub fn name(&self) -> String {
+        match self {
+            Xf::None => "identity".into(),
+            Xf::Delta1 => "delta1".into(),
+            Xf::DeltaP(p) => format!("deltaP{p}"),
+            Xf::Xor1 => "xor1".into(),
+            Xf::DeltaRef => "deltaRef".into(),
+        }
+    }
+}
+
+/// Forward transform. `ref_syms` is required for `DeltaRef` (same length).
+pub fn xf_apply(xf: Xf, syms: &[u8], alpha: usize, ref_syms: Option<&[u8]>) -> Vec<u8> {
+    let a = alpha as i32;
+    let n = syms.len();
+    let mut out = vec![0u8; n];
+    match xf {
+        Xf::None => out.copy_from_slice(syms),
+        Xf::Delta1 | Xf::DeltaP(_) | Xf::Xor1 => {
+            let p = match xf { Xf::DeltaP(k) => k as usize, _ => 1 };
+            for i in 0..n {
+                let prev = if i >= p { syms[i - p] } else { 0 };
+                out[i] = match xf {
+                    Xf::Xor1 => syms[i] ^ prev,
+                    _ => (syms[i] as i32 - prev as i32).rem_euclid(a) as u8,
+                };
+            }
+        }
+        Xf::DeltaRef => {
+            let r = ref_syms.expect("DeltaRef needs a reference");
+            for i in 0..n {
+                let d = (syms[i] as i32 - r[i] as i32).rem_euclid(a);
+                out[i] = d as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Inverse transform: exactly undoes `xf_apply`.
+pub fn xf_unapply(xf: Xf, res: &[u8], alpha: usize, ref_syms: Option<&[u8]>) -> Vec<u8> {
+    let a = alpha as i32;
+    let n = res.len();
+    let mut out = vec![0u8; n];
+    match xf {
+        Xf::None => out.copy_from_slice(res),
+        Xf::Delta1 | Xf::DeltaP(_) | Xf::Xor1 => {
+            let p = match xf { Xf::DeltaP(k) => k as usize, _ => 1 };
+            for i in 0..n {
+                let prev = if i >= p { out[i - p] } else { 0 };
+                out[i] = match xf {
+                    Xf::Xor1 => res[i] ^ prev,
+                    _ => { let v = (res[i] as i32 + prev as i32).rem_euclid(a); v as u8 }
+                };
+            }
+        }
+        Xf::DeltaRef => {
+            let r = ref_syms.expect("DeltaRef needs a reference");
+            for i in 0..n {
+                let v = (res[i] as i32 + r[i] as i32).rem_euclid(a);
+                out[i] = v as u8;
+            }
+        }
+    }
+    out
+}
+
+/// §5.2 bitplane split: `alpha.ilog2()` planes, MSB..LSB, packed one symbol per
+/// byte so the same rANS core can code them.
+pub fn bitplanes(syms: &[u8], bits: u32) -> Vec<Vec<u8>> {
+    (0..bits).rev().map(|b| syms.iter().map(|&s| (s >> b) & 1).collect()).collect()
+}
+
+/// Inverse of `bitplanes`.
+pub fn unbitplanes(planes: &[Vec<u8>], bits: u32, n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n];
+    for (k, p) in planes.iter().enumerate() {
+        let b = bits - 1 - k as u32;
+        for i in 0..n { out[i] |= p[i] << b; }
+    }
+    out
+}
