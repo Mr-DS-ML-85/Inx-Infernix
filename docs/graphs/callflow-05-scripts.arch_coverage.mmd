@@ -1,0 +1,29 @@
+flowchart LR
+  n0["scripts.arch_coverage"]
+  n8[/"filesystem"/]
+  subgraph scripts_arch_coverage_py["scripts/arch_coverage.py"]
+    n1["main"]
+    n2["vllm_tasks"]
+    n3["converter_arches"]
+    n4["class_key"]
+    n5["engine_tables"]
+    n6["norm"]
+    n7["engine_status"]
+    n9["resolve"]
+    n10["reference_features"]
+  end
+  n0 -->|calls| n1
+  n1 -->|calls| n2
+  n1 -->|calls| n3
+  n1 -->|calls| n4
+  n1 -->|calls| n5
+  n1 -->|calls| n6
+  n1 -->|calls| n7
+  n3 -.->|reads| n8
+  n3 -.->|calls| n9
+  n4 -->|calls| n6
+  n5 -.->|reads| n8
+  n7 -->|calls| n10
+  n10 -.->|reads| n8
+  n10 -->|calls| n6
+  style n0 stroke-width:3px

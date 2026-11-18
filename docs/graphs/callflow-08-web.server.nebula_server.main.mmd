@@ -1,0 +1,7 @@
+flowchart LR
+  n0["web.server.nebula_server.main"]
+  subgraph web_server_nebula_server_main_py["web/server/nebula_server/main.py"]
+    n1["main"]
+  end
+  n0 -->|calls| n1
+  style n0 stroke-width:3px

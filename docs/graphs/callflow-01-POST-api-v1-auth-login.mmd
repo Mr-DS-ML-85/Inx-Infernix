@@ -1,0 +1,43 @@
+flowchart LR
+  n0(["POST /api/v1/auth/login"])
+  n9[/"database"/]
+  subgraph web_server_nebula_server_gateway_py["web/server/nebula_server/gateway.py"]
+    n1["login"]
+  end
+  subgraph web_server_nebula_server_users_py["web/server/nebula_server/users.py"]
+    n2["authenticate"]
+    n4["public_user"]
+    n5["user_by_email"]
+    n6["user_by_username"]
+  end
+  subgraph web_server_nebula_server_security_py["web/server/nebula_server/security.py"]
+    n3["issue_token"]
+    n7["verify_password"]
+    n8["_sign"]
+  end
+  subgraph web_server_nebula_server_db_py["web/server/nebula_server/db.py"]
+    n10["conn"]
+    n11["email_index"]
+    n12["json_get_redis"]
+    n13["user_key"]
+    n14["username_index"]
+  end
+  n0 -->|routes_to| n1
+  n1 -->|calls| n2
+  n1 -->|calls| n3
+  n1 -->|calls| n4
+  n2 -->|calls| n5
+  n2 -->|calls| n6
+  n2 -->|calls| n7
+  n3 -->|calls| n8
+  n5 -.->|reads| n9
+  n5 -->|calls| n10
+  n5 -->|calls| n11
+  n5 -->|calls| n12
+  n5 -->|calls| n13
+  n6 -.->|reads| n9
+  n6 -->|calls| n10
+  n6 -->|calls| n14
+  n6 -->|calls| n12
+  n6 -->|calls| n13
+  style n0 stroke-width:3px

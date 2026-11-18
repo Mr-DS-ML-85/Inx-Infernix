@@ -1,0 +1,24 @@
+flowchart LR
+  n0(["GET /api/v1/health"])
+  n2[/"database"/]
+  n6[/"http"/]
+  n7[/"cache"/]
+  subgraph web_server_nebula_server_gateway_py["web/server/nebula_server/gateway.py"]
+    n1["health"]
+  end
+  subgraph web_server_nebula_server_db_py["web/server/nebula_server/db.py"]
+    n3["ping"]
+    n5["conn"]
+  end
+  subgraph web_server_nebula_server_search_providers_py["web/server/nebula_server/search_providers.py"]
+    n4["search_providers_status"]
+  end
+  n0 -->|routes_to| n1
+  n1 -.->|reads| n2
+  n1 -->|calls| n3
+  n1 -->|calls| n4
+  n3 -->|calls| n5
+  n4 -.->|reads| n6
+  n4 -->|calls| n3
+  n5 -.->|reads| n7
+  style n0 stroke-width:3px

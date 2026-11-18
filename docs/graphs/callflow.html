@@ -1,0 +1,356 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>infernix-rs call flow</title>
+<style>:root{--bg:#f6f5f1;--fg:#1d1c1a;--muted:#6c685f;--line:#dcd7cb}
+@media (prefers-color-scheme:dark){:root{--bg:#121211;--fg:#ece8df;--muted:#a19b8e;--line:#33312c}}
+body{margin:0;padding:16px 20px;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:18px}h2{font-size:14px;color:var(--muted);font-family:ui-monospace,monospace}
+section{border-top:1px solid var(--line);padding:12px 0;overflow-x:auto}</style></head><body>
+<h1>infernix-rs call flow</h1><p style="color:var(--muted)">Solid arrows are observed (parsed, declared or traced);
+dashed arrows are inferred. Mermaid sources are next to this file.</p>
+<section><h2>GET /api/v1/health</h2><pre class="mermaid">flowchart LR
+  n0([&quot;GET /api/v1/health&quot;])
+  n2[/&quot;database&quot;/]
+  n6[/&quot;http&quot;/]
+  n7[/&quot;cache&quot;/]
+  subgraph web_server_nebula_server_gateway_py[&quot;web/server/nebula_server/gateway.py&quot;]
+    n1[&quot;health&quot;]
+  end
+  subgraph web_server_nebula_server_db_py[&quot;web/server/nebula_server/db.py&quot;]
+    n3[&quot;ping&quot;]
+    n5[&quot;conn&quot;]
+  end
+  subgraph web_server_nebula_server_search_providers_py[&quot;web/server/nebula_server/search_providers.py&quot;]
+    n4[&quot;search_providers_status&quot;]
+  end
+  n0 --&gt;|routes_to| n1
+  n1 -.-&gt;|reads| n2
+  n1 --&gt;|calls| n3
+  n1 --&gt;|calls| n4
+  n3 --&gt;|calls| n5
+  n4 -.-&gt;|reads| n6
+  n4 --&gt;|calls| n3
+  n5 -.-&gt;|reads| n7
+  style n0 stroke-width:3px</pre></section>
+<section><h2>POST /api/v1/auth/login</h2><pre class="mermaid">flowchart LR
+  n0([&quot;POST /api/v1/auth/login&quot;])
+  n9[/&quot;database&quot;/]
+  subgraph web_server_nebula_server_gateway_py[&quot;web/server/nebula_server/gateway.py&quot;]
+    n1[&quot;login&quot;]
+  end
+  subgraph web_server_nebula_server_users_py[&quot;web/server/nebula_server/users.py&quot;]
+    n2[&quot;authenticate&quot;]
+    n4[&quot;public_user&quot;]
+    n5[&quot;user_by_email&quot;]
+    n6[&quot;user_by_username&quot;]
+  end
+  subgraph web_server_nebula_server_security_py[&quot;web/server/nebula_server/security.py&quot;]
+    n3[&quot;issue_token&quot;]
+    n7[&quot;verify_password&quot;]
+    n8[&quot;_sign&quot;]
+  end
+  subgraph web_server_nebula_server_db_py[&quot;web/server/nebula_server/db.py&quot;]
+    n10[&quot;conn&quot;]
+    n11[&quot;email_index&quot;]
+    n12[&quot;json_get_redis&quot;]
+    n13[&quot;user_key&quot;]
+    n14[&quot;username_index&quot;]
+  end
+  n0 --&gt;|routes_to| n1
+  n1 --&gt;|calls| n2
+  n1 --&gt;|calls| n3
+  n1 --&gt;|calls| n4
+  n2 --&gt;|calls| n5
+  n2 --&gt;|calls| n6
+  n2 --&gt;|calls| n7
+  n3 --&gt;|calls| n8
+  n5 -.-&gt;|reads| n9
+  n5 --&gt;|calls| n10
+  n5 --&gt;|calls| n11
+  n5 --&gt;|calls| n12
+  n5 --&gt;|calls| n13
+  n6 -.-&gt;|reads| n9
+  n6 --&gt;|calls| n10
+  n6 --&gt;|calls| n14
+  n6 --&gt;|calls| n12
+  n6 --&gt;|calls| n13
+  style n0 stroke-width:3px</pre></section>
+<section><h2>POST /api/v1/auth/logout</h2><pre class="mermaid">flowchart LR
+  n0([&quot;POST /api/v1/auth/logout&quot;])
+  subgraph web_server_nebula_server_gateway_py[&quot;web/server/nebula_server/gateway.py&quot;]
+    n1[&quot;logout&quot;]
+  end
+  n0 --&gt;|routes_to| n1
+  style n0 stroke-width:3px</pre></section>
+<section><h2>POST /api/v1/auth/register</h2><pre class="mermaid">flowchart LR
+  n0([&quot;POST /api/v1/auth/register&quot;])
+  n8[/&quot;database&quot;/]
+  n17[/&quot;cache&quot;/]
+  subgraph web_server_nebula_server_gateway_py[&quot;web/server/nebula_server/gateway.py&quot;]
+    n1[&quot;register&quot;]
+  end
+  subgraph web_server_nebula_server_users_py[&quot;web/server/nebula_server/users.py&quot;]
+    n2[&quot;validate_credentials&quot;]
+    n3[&quot;user_by_username&quot;]
+    n4[&quot;user_by_email&quot;]
+    n5[&quot;create_user&quot;]
+    n7[&quot;public_user&quot;]
+  end
+  subgraph web_server_nebula_server_security_py[&quot;web/server/nebula_server/security.py&quot;]
+    n6[&quot;issue_token&quot;]
+    n14[&quot;hash_password&quot;]
+    n16[&quot;_sign&quot;]
+  end
+  subgraph web_server_nebula_server_db_py[&quot;web/server/nebula_server/db.py&quot;]
+    n9[&quot;conn&quot;]
+    n10[&quot;username_index&quot;]
+    n11[&quot;json_get_redis&quot;]
+    n12[&quot;user_key&quot;]
+    n13[&quot;email_index&quot;]
+    n15[&quot;json_set&quot;]
+  end
+  n0 --&gt;|routes_to| n1
+  n1 --&gt;|calls| n2
+  n1 --&gt;|calls| n3
+  n1 --&gt;|calls| n4
+  n1 --&gt;|calls| n5
+  n1 --&gt;|calls| n6
+  n1 --&gt;|calls| n7
+  n3 -.-&gt;|reads| n8
+  n3 --&gt;|calls| n9
+  n3 --&gt;|calls| n10
+  n3 --&gt;|calls| n11
+  n3 --&gt;|calls| n12
+  n4 -.-&gt;|reads| n8
+  n4 --&gt;|calls| n9
+  n4 --&gt;|calls| n13
+  n4 --&gt;|calls| n11
+  n4 --&gt;|calls| n12
+  n5 -.-&gt;|reads| n8
+  n5 -.-&gt;|writes| n8
+  n5 --&gt;|calls| n9
+  n5 --&gt;|calls| n14
+  n5 --&gt;|calls| n15
+  n5 --&gt;|calls| n12
+  n5 --&gt;|calls| n10
+  n5 --&gt;|calls| n13
+  n6 --&gt;|calls| n16
+  n9 -.-&gt;|reads| n17
+  style n0 stroke-width:3px</pre></section>
+<section><h2>crates/infernix-api/src/main</h2><pre class="mermaid">flowchart LR
+  n0[&quot;crates/infernix-api/src/main&quot;]
+  style n0 stroke-width:3px</pre></section>
+<section><h2>scripts.arch_coverage</h2><pre class="mermaid">flowchart LR
+  n0[&quot;scripts.arch_coverage&quot;]
+  n8[/&quot;filesystem&quot;/]
+  subgraph scripts_arch_coverage_py[&quot;scripts/arch_coverage.py&quot;]
+    n1[&quot;main&quot;]
+    n2[&quot;vllm_tasks&quot;]
+    n3[&quot;converter_arches&quot;]
+    n4[&quot;class_key&quot;]
+    n5[&quot;engine_tables&quot;]
+    n6[&quot;norm&quot;]
+    n7[&quot;engine_status&quot;]
+    n9[&quot;resolve&quot;]
+    n10[&quot;reference_features&quot;]
+  end
+  n0 --&gt;|calls| n1
+  n1 --&gt;|calls| n2
+  n1 --&gt;|calls| n3
+  n1 --&gt;|calls| n4
+  n1 --&gt;|calls| n5
+  n1 --&gt;|calls| n6
+  n1 --&gt;|calls| n7
+  n3 -.-&gt;|reads| n8
+  n3 -.-&gt;|calls| n9
+  n4 --&gt;|calls| n6
+  n5 -.-&gt;|reads| n8
+  n7 --&gt;|calls| n10
+  n10 -.-&gt;|reads| n8
+  n10 --&gt;|calls| n6
+  style n0 stroke-width:3px</pre></section>
+<section><h2>scripts.gguf_requant</h2><pre class="mermaid">flowchart LR
+  n0[&quot;scripts.gguf_requant&quot;]
+  style n0 stroke-width:3px</pre></section>
+<section><h2>src/main</h2><pre class="mermaid">flowchart LR
+  n0[&quot;src/main&quot;]
+  style n0 stroke-width:3px</pre></section>
+<section><h2>web.server.nebula_server.main</h2><pre class="mermaid">flowchart LR
+  n0[&quot;web.server.nebula_server.main&quot;]
+  subgraph web_server_nebula_server_main_py[&quot;web/server/nebula_server/main.py&quot;]
+    n1[&quot;main&quot;]
+  end
+  n0 --&gt;|calls| n1
+  style n0 stroke-width:3px</pre></section>
+<section><h2>web/app</h2><pre class="mermaid">flowchart LR
+  n0[&quot;web/app&quot;]
+  n14[/&quot;http&quot;/]
+  n15[&quot;click&quot;]
+  n16[&quot;keydown&quot;]
+  n17[&quot;input&quot;]
+  n18[&quot;change&quot;]
+  n19[&quot;resize&quot;]
+  n41[(&quot;failed&quot;)]
+  subgraph web_app_js[&quot;web/app.js&quot;]
+    n1[&quot;readJson&quot;]
+    n2[&quot;init&quot;]
+    n3[&quot;wireEvents&quot;]
+    n4[&quot;renderSidebar&quot;]
+    n5[&quot;renderThread&quot;]
+    n6[&quot;updateRegenerateState&quot;]
+    n7[&quot;updateInputState&quot;]
+    n8[&quot;updateSearchToggle&quot;]
+    n9[&quot;$&quot;]
+    n10[&quot;base&quot;]
+    n11[&quot;refreshModelPicker&quot;]
+    n12[&quot;refreshStatus&quot;]
+    n13[&quot;pollStatus&quot;]
+    n20[&quot;closeSidebar&quot;]
+    n21[&quot;openSidebar&quot;]
+    n22[&quot;deleteChat&quot;]
+    n23[&quot;selectChat&quot;]
+    n24[&quot;resizeInput&quot;]
+    n25[&quot;updateComposerMeta&quot;]
+    n26[&quot;handleSend&quot;]
+    n27[&quot;webSearchMode&quot;]
+    n28[&quot;toast&quot;]
+    n29[&quot;activeConv&quot;]
+    n30[&quot;copyText&quot;]
+    n31[&quot;editUserMessage&quot;]
+    n32[&quot;continueGeneration&quot;]
+    n33[&quot;regenerate&quot;]
+    n34[&quot;updateModelBadge&quot;]
+    n35[&quot;saveSettings&quot;]
+    n36[&quot;closeSettings&quot;]
+    n37[&quot;populateModelDatalist&quot;]
+    n38[&quot;saveState&quot;]
+    n39[&quot;newChat&quot;]
+    n40[&quot;openSettings&quot;]
+    n42[&quot;esc&quot;]
+    n43[&quot;messageHtml&quot;]
+    n44[&quot;updateAssistantBubble&quot;]
+    n45[&quot;scrollThread&quot;]
+    n46[&quot;canRegenerate&quot;]
+    n47[&quot;loggedIn&quot;]
+    n48[&quot;nebBase&quot;]
+    n49[&quot;fetchModels&quot;]
+    n50[&quot;addOpt&quot;]
+    n51[&quot;checkHealth&quot;]
+    n52[&quot;apiPortCollidesWithPage&quot;]
+    n53[&quot;doSubmit&quot;]
+    n54[&quot;closeAuth&quot;]
+    n55[&quot;openAuth&quot;]
+    n56[&quot;shareConversation&quot;]
+    n57[&quot;saveSettingsForm&quot;]
+    n58[&quot;estimateTokens&quot;]
+    n59[&quot;uid&quot;]
+  end
+  n0 --&gt;|calls| n1
+  n0 --&gt;|calls| n2
+  n2 --&gt;|calls| n3
+  n2 --&gt;|calls| n4
+  n2 --&gt;|calls| n5
+  n2 --&gt;|calls| n6
+  n2 --&gt;|calls| n7
+  n2 --&gt;|calls| n8
+  n2 --&gt;|calls| n9
+  n2 --&gt;|calls| n10
+  n2 --&gt;|calls| n11
+  n2 --&gt;|calls| n12
+  n2 --&gt;|calls| n13
+  n3 -.-&gt;|reads| n14
+  n3 --&gt;|consumes| n15
+  n3 --&gt;|consumes| n16
+  n3 --&gt;|consumes| n17
+  n3 --&gt;|consumes| n18
+  n3 --&gt;|consumes| n19
+  n3 --&gt;|calls| n9
+  n3 --&gt;|calls| n20
+  n3 --&gt;|calls| n21
+  n3 --&gt;|calls| n22
+  n3 --&gt;|calls| n23
+  n3 --&gt;|calls| n24
+  n3 --&gt;|calls| n7
+  n3 --&gt;|calls| n25
+  n3 --&gt;|calls| n26
+  n3 --&gt;|calls| n27
+  n3 --&gt;|calls| n8
+  n3 --&gt;|calls| n28
+  n3 --&gt;|calls| n29
+  n3 --&gt;|calls| n30
+  n3 --&gt;|calls| n31
+  n3 --&gt;|calls| n32
+  n3 --&gt;|calls| n33
+  n3 --&gt;|calls| n34
+  n3 --&gt;|calls| n35
+  n3 --&gt;|calls| n36
+  n3 --&gt;|calls| n37
+  n3 --&gt;|calls| n38
+  n3 --&gt;|calls| n4
+  n3 --&gt;|calls| n5
+  n3 --&gt;|calls| n6
+  n3 --&gt;|calls| n39
+  n3 --&gt;|calls| n40
+  n3 --&gt;|writes| n41
+  n4 --&gt;|calls| n9
+  n4 --&gt;|calls| n42
+  n5 --&gt;|calls| n29
+  n5 --&gt;|calls| n9
+  n5 --&gt;|calls| n43
+  n5 --&gt;|calls| n44
+  n5 --&gt;|calls| n45
+  n6 --&gt;|calls| n9
+  n6 --&gt;|calls| n46
+  n7 --&gt;|calls| n9
+  n8 --&gt;|calls| n27
+  n8 --&gt;|calls| n9
+  n10 --&gt;|calls| n47
+  n10 --&gt;|calls| n48
+  n11 --&gt;|calls| n9
+  n11 --&gt;|calls| n49
+  n11 --&gt;|calls| n50
+  n11 --&gt;|calls| n10
+  n11 --&gt;|calls| n34
+  n12 --&gt;|calls| n9
+  n12 --&gt;|calls| n51
+  n12 --&gt;|calls| n10
+  n12 --&gt;|calls| n42
+  n12 --&gt;|calls| n52
+  n13 --&gt;|calls| n12
+  n15 -.-&gt;|invokes| n53
+  n15 -.-&gt;|invokes| n54
+  n15 -.-&gt;|invokes| n39
+  n15 -.-&gt;|invokes| n55
+  n15 -.-&gt;|invokes| n20
+  n15 -.-&gt;|invokes| n26
+  n15 -.-&gt;|invokes| n33
+  n15 -.-&gt;|invokes| n56
+  n15 -.-&gt;|invokes| n40
+  n15 -.-&gt;|invokes| n36
+  n15 -.-&gt;|invokes| n57
+  n17 -.-&gt;|invokes| n4
+  n20 --&gt;|calls| n9
+  n21 --&gt;|calls| n9
+  n22 --&gt;|calls| n38
+  n22 --&gt;|calls| n4
+  n22 --&gt;|calls| n5
+  n22 --&gt;|calls| n6
+  n22 --&gt;|calls| n28
+  n23 --&gt;|calls| n38
+  n23 --&gt;|calls| n4
+  n23 --&gt;|calls| n5
+  n23 --&gt;|calls| n6
+  n23 --&gt;|calls| n20
+  n24 --&gt;|calls| n9
+  n25 --&gt;|calls| n9
+  n25 --&gt;|calls| n58
+  n26 --&gt;|calls| n9
+  n26 --&gt;|calls| n24
+  n26 --&gt;|calls| n7
+  n26 --&gt;|calls| n25
+  n26 --&gt;|calls| n29
+  n26 --&gt;|calls| n39
+  n26 --&gt;|calls| n59
+  style n0 stroke-width:3px</pre></section>
+<script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
+mermaid.initialize({startOnLoad:true,securityLevel:"strict",theme:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"default"});</script>
+</body></html>

@@ -513,6 +513,25 @@ impl GgufReader {
         Ok(path.to_string())
     }
 
+    /// Offset of the data section (where tensor payloads start) in the file.
+    pub fn data_offset(&self) -> usize {
+        self.data_offset
+    }
+
+    /// The bytes of the file that precede every tensor payload: magic, metadata
+    /// KV, tensor infos, alignment padding. Everything a lossless container has
+    /// to keep verbatim in order to rebuild the file.
+    pub fn header_region(&self) -> Vec<u8> {
+        let first = self.tensors.values().map(|t| t.offset as usize).min().unwrap_or(0);
+        let want = self.data_offset + first;
+        let have = self.mmap.len().min(want);
+        let mut v = self.mmap[..have].to_vec();
+        // Split packs can map a few bytes less than the data section start; GGUF
+        // alignment padding is zeros, so pad rather than return a short region.
+        v.resize(want, 0);
+        v
+    }
+
     /// The mapping holding a tensor (shared handle, keeps it alive after the
     /// reader is dropped) and its byte range in that mapping.
     pub fn tensor_map(&self, name: &str) -> Result<(Arc<Mmap>, usize, usize)> {

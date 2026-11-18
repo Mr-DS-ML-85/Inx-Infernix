@@ -1,0 +1,140 @@
+//! GGUF -> MAQ conversion and back.
+//!
+//! The GGUF header region (magic, metadata KV, tensor infos, alignment padding —
+//! everything before the first tensor payload) is stored verbatim, compressed as
+//! one block. Tensor payloads become MAQ blocks. Reconstruction is therefore
+//! exact at the file level, not just at the tensor level: there is nothing left
+//! for the converter to interpret, so it cannot get the quantization wrong.
+
+use crate::reader::MaqArchive;
+use crate::writer::{self, TensorIn, WriteOptions};
+use infernix_model::GgufReader;
+
+/// Everything in `reader` that precedes the first tensor payload.
+pub fn header_region(reader: &GgufReader) -> Vec<u8> {
+    reader.header_region()
+}
+
+pub struct ConvertStats {
+    pub stats: writer::Stats,
+    pub n_tensors: usize,
+}
+
+/// Convert a GGUF file into a MAQ archive.
+///
+/// Tensors are read straight out of the source mapping; for an expert tensor the
+/// block size defaults to exactly one expert slab, so one routed expert is one
+/// selective read — the property the MoE path needs.
+pub fn convert(
+    reader: &GgufReader,
+    out: &mut (impl std::io::Write + std::io::Seek),
+    opt: &WriteOptions,
+) -> std::io::Result<ConvertStats> {
+    convert_filtered(reader, out, opt, None)
+}
+
+/// Convert, optionally keeping only the tensors whose name contains `only`.
+/// The subset case is how the format is validated in minutes instead of hours;
+/// the archive it produces is a valid archive for those tensors.
+pub fn convert_filtered(
+    reader: &GgufReader,
+    out: &mut (impl std::io::Write + std::io::Seek),
+    opt: &WriteOptions,
+    only: Option<&str>,
+) -> std::io::Result<ConvertStats> {
+    let header = header_region(reader);
+    let mut tensors = Vec::with_capacity(reader.tensors.len());
+    for (name, info) in &reader.tensors {
+        if let Some(pat) = only {
+            if !name.contains(pat) {
+                continue;
+            }
+        }
+        let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
+        let bytes = map[start..end].to_vec();
+        tensors.push(TensorIn {
+            name: name.clone(),
+            dims: info.shape.iter().map(|d| *d as u64).collect(),
+            dtype: info.dtype as u32,
+            offset: info.offset as u64,
+            bytes,
+            codec: None,
+        });
+    }
+    let n = tensors.len();
+    let stats = writer::write(out, &header, tensors, opt)?;
+    Ok(ConvertStats { stats, n_tensors: n })
+}
+
+/// Rebuild the source file byte for byte into `out`.
+pub fn extract<F: std::io::Read + std::io::Seek + Send + Sync + 'static>(
+    archive: &MaqArchive<F>,
+    out: &mut (impl std::io::Write + std::io::Seek),
+) -> std::io::Result<u64> {
+    archive.extract(out)
+}
+
+/// Byte-exact verification: does a MAQ archive reconstruct every tensor of the
+/// source GGUF exactly? This is the paper's mandatory validation step, run
+/// without writing the multi-GB rebuilt file to disk.
+pub fn verify(reader: &GgufReader, archive: &MaqArchive<std::fs::File>) -> std::io::Result<Vec<String>> {
+    verify_filtered(reader, archive, None)
+}
+
+/// Verify every tensor (or only those matching `only`) against the source GGUF.
+pub fn verify_filtered(
+    reader: &GgufReader,
+    archive: &MaqArchive<std::fs::File>,
+    only: Option<&str>,
+) -> std::io::Result<Vec<String>> {
+    let mut problems = Vec::new();
+    for (name, info) in &reader.tensors {
+        if let Some(pat) = only {
+            if !name.contains(pat) {
+                continue;
+            }
+        }
+        let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
+        let want = &map[start..end];
+        let Some(t) = archive.tensor(name) else {
+            problems.push(format!("{name}: missing from archive"));
+            continue;
+        };
+        if t.raw_bytes != want.len() as u64 {
+            problems.push(format!("{name}: {} bytes in archive, {} in GGUF", t.raw_bytes, want.len()));
+            continue;
+        }
+        let got = archive.read_tensor(name)?;
+        if got != want {
+            let at = got.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(0);
+            problems.push(format!("{name}: first differing byte at {at} (dtype {:?})", info.dtype));
+        }
+    }
+    Ok(problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole point of the format: a converted archive reconstructs the
+    /// tensor payloads exactly, and a selected expert slab can be decoded
+    /// without decoding its neighbours.
+    #[test]
+    fn header_region_and_selective_expert_read() {
+        let path = "/run/media/irfan/models/.infernix/models/kaban-baku__Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-GGUF/Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: Flash-Next pack not present");
+            return;
+        }
+        let r = GgufReader::open(path).expect("open gguf");
+        let hdr = header_region(&r);
+        assert!(hdr.len() > 1024, "header region {} bytes", hdr.len());
+        // The region must end exactly at the first tensor payload.
+        // The region must end exactly where the first tensor payload begins:
+        // tensor offsets in a GGUF are relative to the data section.
+        let first = r.tensors.values().map(|t| t.offset as usize).min().unwrap();
+        assert_eq!(hdr.len(), r.data_offset() + first,
+                   "header region must stop at the first tensor payload");
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "infernix-maq"
+version.workspace = true
+edition.workspace = true
+description = "7z-MAQ: model-aware quantized archive — lossless, restartable, selectively decodable"
+
+[dependencies]
+crc32fast = "1"
+lz4_flex = "0.14"
+lzma-rs = "0.3"
+infernix-model = { path = "../infernix-model" }
+infernix-core = { path = "../infernix-core" }
+
+[lib]
+name = "infernix_maq"
+path = "src/lib.rs"
+
+[[bin]]
+name = "maq"
+path = "src/bin/maq.rs"

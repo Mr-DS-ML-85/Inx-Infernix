@@ -1,0 +1,55 @@
+flowchart LR
+  n0(["POST /api/v1/auth/register"])
+  n8[/"database"/]
+  n17[/"cache"/]
+  subgraph web_server_nebula_server_gateway_py["web/server/nebula_server/gateway.py"]
+    n1["register"]
+  end
+  subgraph web_server_nebula_server_users_py["web/server/nebula_server/users.py"]
+    n2["validate_credentials"]
+    n3["user_by_username"]
+    n4["user_by_email"]
+    n5["create_user"]
+    n7["public_user"]
+  end
+  subgraph web_server_nebula_server_security_py["web/server/nebula_server/security.py"]
+    n6["issue_token"]
+    n14["hash_password"]
+    n16["_sign"]
+  end
+  subgraph web_server_nebula_server_db_py["web/server/nebula_server/db.py"]
+    n9["conn"]
+    n10["username_index"]
+    n11["json_get_redis"]
+    n12["user_key"]
+    n13["email_index"]
+    n15["json_set"]
+  end
+  n0 -->|routes_to| n1
+  n1 -->|calls| n2
+  n1 -->|calls| n3
+  n1 -->|calls| n4
+  n1 -->|calls| n5
+  n1 -->|calls| n6
+  n1 -->|calls| n7
+  n3 -.->|reads| n8
+  n3 -->|calls| n9
+  n3 -->|calls| n10
+  n3 -->|calls| n11
+  n3 -->|calls| n12
+  n4 -.->|reads| n8
+  n4 -->|calls| n9
+  n4 -->|calls| n13
+  n4 -->|calls| n11
+  n4 -->|calls| n12
+  n5 -.->|reads| n8
+  n5 -.->|writes| n8
+  n5 -->|calls| n9
+  n5 -->|calls| n14
+  n5 -->|calls| n15
+  n5 -->|calls| n12
+  n5 -->|calls| n10
+  n5 -->|calls| n13
+  n6 -->|calls| n16
+  n9 -.->|reads| n17
+  style n0 stroke-width:3px

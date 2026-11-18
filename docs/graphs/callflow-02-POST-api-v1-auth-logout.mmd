@@ -1,0 +1,7 @@
+flowchart LR
+  n0(["POST /api/v1/auth/logout"])
+  subgraph web_server_nebula_server_gateway_py["web/server/nebula_server/gateway.py"]
+    n1["logout"]
+  end
+  n0 -->|routes_to| n1
+  style n0 stroke-width:3px

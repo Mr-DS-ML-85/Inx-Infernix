@@ -7,6 +7,7 @@ members = [
     "crates/infernix-core",
     "crates/infernix-tensor",
     "crates/infernix-model",
+    "crates/infernix-maq",
     "crates/infernix-engine",
     "crates/infernix-api",
     "crates/infernix-py",

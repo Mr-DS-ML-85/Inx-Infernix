@@ -1,0 +1,33 @@
+flowchart TB
+  subgraph L_interface["interface layer"]
+    crates_infernix_api["crates/infernix-api"]
+    crates_infernix_engine["crates/infernix-engine"]
+    src["src"]
+    web["web"]
+    web_server["web/server"]
+  end
+  subgraph L_shared["shared layer"]
+    crates_infernix_core["crates/infernix-core"]
+    crates_infernix_model["crates/infernix-model"]
+    crates_infernix_py["crates/infernix-py"]
+    crates_infernix_tensor["crates/infernix-tensor"]
+    crates_uaia["crates/uaia"]
+    scripts["scripts"]
+    unified_architecture_src["unified-architecture/src"]
+  end
+  crates_infernix_api -->|"2 imports"| crates_infernix_core
+  crates_infernix_api -->|"2 imports"| crates_infernix_engine
+  crates_infernix_api -->|"3 imports"| crates_infernix_model
+  crates_infernix_api -->|"1 imports"| crates_infernix_tensor
+  crates_infernix_engine -->|"33 imports"| crates_infernix_core
+  crates_infernix_engine -->|"14 imports"| crates_infernix_model
+  crates_infernix_engine -->|"12 imports"| crates_infernix_tensor
+  crates_infernix_model -->|"6 imports"| crates_infernix_core
+  crates_infernix_model -->|"1 imports"| crates_infernix_tensor
+  crates_infernix_py -->|"1 imports"| crates_infernix_core
+  crates_infernix_py -->|"1 imports"| crates_infernix_engine
+  crates_infernix_tensor -->|"1 imports"| crates_infernix_core
+  R_cache[("cache")]
+  R_database[("database")]
+  R_filesystem[("filesystem")]
+  R_http[("http")]
