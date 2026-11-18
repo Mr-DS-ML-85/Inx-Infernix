@@ -24,6 +24,7 @@ const ALIGN: usize = 32;
 const GGML_TYPE_IQ4_NL: u32 = 20;
 const GGML_TYPE_Q2_0: u32 = 42;
 const GGML_TYPE_Q2_K: u32 = 10;
+const GGML_TYPE_IQ2_XXS: u32 = 16;
 
 fn align_up(v: usize, a: usize) -> usize { v.div_ceil(a) * a }
 
@@ -55,7 +56,11 @@ fn main() {
     let target = match target.as_str() {
         "q2_0" => (GGML_TYPE_Q2_0, 64usize, 18usize),
         "q2_k" => (GGML_TYPE_Q2_K, 256usize, 84usize),
-        other => { eprintln!("--to {other}: only q2_0 and q2_k exist"); std::process::exit(2); }
+        // The one 2-bit target the runtime has an AVX-512 row kernel for, so it
+        // is the only conversion that gets smaller *and* faster (see
+        // `iq2xxs_row_dot_avx512`).
+        "iq2_xxs" => (GGML_TYPE_IQ2_XXS, 256usize, 66usize),
+        other => { eprintln!("--to {other}: only q2_0, q2_k and iq2_xxs exist"); std::process::exit(2); }
     };
     if let Err(e) = run(&model, &out, &only, target, limit, cpu_only) {
         eprintln!("requant: {e}");
@@ -244,6 +249,7 @@ fn requant_gpu(
         let mut dev_out = ctx.alloc_u8(d_out.len())?;
         match type_id {
             GGML_TYPE_Q2_0 => ctx.iq4nl_to_q2_0(&dev_in, &mut dev_out, n)?,
+            GGML_TYPE_IQ2_XXS => ctx.iq4nl_to_iq2_xxs(&dev_in, &mut dev_out, n)?,
             _ => ctx.iq4nl_to_q2_k(&dev_in, &mut dev_out, n)?,
         }
         let got = ctx.device_to_host_u8(&dev_out)?;
@@ -268,6 +274,7 @@ fn requant_cpu(src: &[u8], dst: &mut [u8], n_elems: usize, type_id: u32) -> Resu
         let out_off = s / block_w * tt(type_id);
         match type_id {
             GGML_TYPE_Q2_0 => quantize_row_q2_0(&f[..n], &mut dst[out_off..out_off + n / 64 * 18]),
+            GGML_TYPE_IQ2_XXS => infernix_tensor::ggml_quant::quantize_row_iq2_xxs(&f[..n], &mut dst[out_off..out_off + n / 256 * 66]),
             _ => quantize_row_q2_k(&f[..n], &mut dst[out_off..out_off + n / 256 * 84]),
         }
         s += n;

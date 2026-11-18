@@ -315,3 +315,19 @@ question**. The lossless floor is ~73 GB for the pack. Only requantization
 below it, and the largest tensor, `per_layer_token_embd.weight`
 (28.80 GB, 4.5 bpw, 160-wide rows), has no 2-bit format in tree that divides
 160, so it cannot shrink at all.
+
+## Which 2-bit target actually fits which tensor (measured, Flash-Next)
+
+| tensor | ne0 (row width) | current | 256-wide block divides ne0? | usable target |
+|---|---|---|---|---|
+| `ffn_gate_exps` / `ffn_up_exps` | 2560 | IQ2_S 2.5625 | yes | **IQ2_XXS 2.0625** |
+| `ffn_down_exps` | 640 | IQ4_NL 4.50 | **no** (640/256 = 2.5) | none of the in-tree 256-wide formats |
+| `per_layer_token_embd.weight` | 160 | IQ4_NL 4.50 | no | none |
+
+Per routed expert slab (640x2560 x3): gate 525 KB + up 525 KB + down 943 KB =
+**1.99 MB**, of which the 640-wide `down` is 47%. So a conversion of gate/up alone
+buys ~8% per-token bytes, and the real prize is a **32-wide** 2-bit block
+(10 bytes / 32 values = 2.5 bpw, the same E8 group promoted to a whole block)
+which needs its own encoder, decoder and AVX-512 row dot. That is the next piece
+of work; it cannot be done by reusing ggml's 256-wide IQ2_XXS layout, because
+ggml requires the block to divide `ne0` and 640 = 2.5 x 256.
