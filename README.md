@@ -109,7 +109,17 @@ prompt, greedy, 40 tokens out):
 | config | decode tok/s | TTFT |
 |---|---|---|
 | v0.2.4 defaults (`--pin-experts-mb 20000`, prefetch off, pinned workers) | 6.5–7.6 | ~12.9 s |
-| this branch defaults | 8.2–11.8 (mean ~9.8) | 4.7–5.7 s |
+| branch defaults before this session's fixes | 6.0–6.1 | 7.3–9.7 s |
+| + `Q2_0` experts routed to their row kernel | 7.3 | 7.3 s |
+| + `ffn_down` requantized to Q2_0 (`requant` overlay) | 8.4 | 7.5 s |
+| + `MADV_POPULATE_READ` on prefetched slabs | 8.6–9.6 | 6.0–6.3 s |
+
+The last three rows are this session's work and they compound: the pack ships 28 `Q2_0` tensors
+that were silently falling through to the generic `decode32` loop (~1.5 GB/s) — routing them to
+`q2_0_row_dot_avx512` took the unmodified model from 6.1 to 7.3 tok/s, and the 24 `IQ4_NL`
+`ffn_down_exps` slabs (11.3 → 5.7 GB) added the rest. The routed set is now 36.6 GB against 29 GB
+of RAM, so most expert bytes are page-cache hits and the cost is the fault path itself
+(`cpu_experts` 116 → 82 ms with bulk population).
 
 `run` invocation:
 
@@ -130,9 +140,12 @@ default expert-pool reservation used to force a 32768 clamp; a 900 MB pool frees
   TTFT 8.95 → 4.81 s. It is off on `master` because the layer-order lock above gave it nowhere to land.
 - Worker core pinning is **off by default** (`INX_PIN=1` to enable): the pinned workers starve the
   thread that feeds CUDA (10.6 vs 11.8 tok/s).
-- Host experts still read ~850 MB/token from RAM at ~7 GB/s. The next step is requantizing the
-  IQ4_NL down projection to IQ2_XXS so the 42 GB set fits RAM, plus a tensor-core prefill for this
-  model (the `qwen4exp` hyper-connection path is still per-token).
+- Host experts still read ~730 MB/token from RAM at ~8 GB/s, and the GPU idles at ~28 % because
+  the routed experts are host-computed. The next steps are splitting the routed set between CPU and
+  GPU per layer (PCIe 4.0 ×8 costs ~49 ms H2D for the whole 730 MB, against 82 ms of host time) and
+  a tensor-core prefill for this model (the `qwen4exp` hyper-connection path is still per-token).
+- Requantize with `requant -m shard2.gguf -o down-q2_0.gguf --only ffn_down_exps --to q2_0` and run
+  with `INX_OVERLAY=down-q2_0.gguf`; the source GGUF is never modified and the overlay is deletable.
 
 Also ported to pure Rust from the Strata / PolyStrata / XeStrata pull (`prefill_q36.rs`): their
 128-vs-64-row expert-tile pick, the expert grouping tables, and a scale-during-SwiGLU, all tested
@@ -151,6 +164,117 @@ against their published picks.
 | Agents re-sending history | keep the prefix cache on (default) | first token 0.5–3.5 s instead of ~38 s |
 
 Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENCE.md).
+
+## 🔧 Environment variables
+
+Every tunable is an env var; the ones with a CLI flag are also settable as a flag (the flag takes
+precedence, it just sets the variable). Defaults below are what this branch ships — the notes say
+which ones were measured and where they helped, because several are counter-intuitive.
+
+### Scheduling, prefetch and page faults (host MoE path)
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_PF` | — | `1` | Router look-ahead prefetch: warm the slabs the *next* layer's router predicted while layer L computes. Measured Flash-Next: 9.5 → 10.6 tok/s, TTFT 8.95 → 4.81 s. `INX_PF=0` disables. |
+| `INX_POPULATE` | — | `1` | Use `MADV_POPULATE_READ` on each prefetched slab: one syscall faults the range in inside the kernel instead of ~320 trap-per-page faults. Measured Flash-Next `cpu_experts` 116 → 82 ms when the routed set is page-cache resident. `0` uses `MADV_WILLNEED` only. |
+| `INX_PF_TOUCH` | — | off | Also touch one byte per page after advising. Measured *worse*: it blocks the decode thread for the whole slab. |
+| `INX_PIN` | — | `0` | Pin MoE workers to physical cores. Measured worse on Flash-Next (starves the thread feeding CUDA: 11.8 → 10.6 tok/s); a win for pure-CPU hosting. |
+| `INX_MOE_THREADS` | `--moe-threads` | `0` | Rayon threads for the host MoE GEMV; `0` = all cores. |
+| `INX_SPINPOOL` | `--spinpool` | unset | MoE worker spin pool size instead of Rayon's default. Measured harmful on this box. |
+| `INX_CPU_ISA` | `--cpu-isa` | `auto` | Host kernel tier: `scalar`, `avx2`, `avx512`, `avx512-vnni`; ARM: `neon`, `dotprod`. A tier the CPU lacks falls back to the best one below it. |
+| `INX_IQ512` | — | `1` | 512-bit IQ2_XXS/IQ4_NL row kernels (17 GB/s vs 11.5 AVX2). `0` forces the AVX2 ones. |
+| `INX_Q20` | — | `1` | 512-bit Q2_0 row kernel (`vpermb` + `vpmultishiftqb`, 3 instructions per block). `0` falls back. |
+| `INX_TILED_GEMM` | — | `1` | Tiled host expert GEMV. |
+| `INX_REPACK` | `--repack` | off | Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only). |
+| `INX_RAYON_DIAG` | `--rayon-diag` | off | Which Rayon threads actually ran the GEMV. |
+
+### Where the expert weights live
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_DEFER_MISSES` | `--defer-misses` | off | Expert Deferral: compute cache-missing experts on the host from RAM instead of promoting 2 MB over PCIe (~10× slower than DDR5). The default for a MoE bigger than VRAM. |
+| `INX_PIN_EXPERTS_MB` | `--pin-experts-mb` | `0` | Page-lock routed-expert slabs so H2D promotion is DMA. Keep **0** when the routed set does not fit: the lock is taken by layer order and locked cold slabs evict the hot ones (Flash-Next, 42 GB of experts on 29 GB RAM: 6.5 tok/s at 20000 vs 9.5 at 0). |
+| `INX_GPUEXPERT` | `--gpu-expert` | off | Stage the top-k routed experts in VRAM instead of host RAM. Only wins when the model does not fit VRAM (1.8× on an 8 GB card with a 35B MoE). |
+| `INX_GPUEXPERT_MB` | `--gpu-expert-mb` | auto | VRAM budget for that cache. |
+| `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache. |
+| `INX_ZERO_COPY_EXPERTS` | `--zero-copy-experts` | off | Read cache-missing experts straight out of page-locked host RAM inside the GPU kernels. Wins only on PCIe 5 ×16; measured 18 vs 45 tok/s on PCIe 4.0 ×8. |
+| `INX_ODIRECT_MB` | `--odirect-mb` | `0` | O_DIRECT expert-slab cache for the deferred host path. Scattered O_DIRECT reads run 3–5× faster than buffered on NVMe (1.1 → 3.4–5.0 GB/s), but it bypasses the page cache, so budget roughly what you want resident. |
+| `INX_MLOCK` | `--mmap-mode mlock` | off | `mlock` the whole mapping. |
+| `INX_CACHE_RAM_MB` | `--cache-ram-mb` | auto | Host KV/weight cache budget for the CPU backend. |
+| `INX_OVERLAY` | — | unset | Attach a requantization overlay GGUF written by the `requant` tool; tensors are matched by name and the source file is never modified. `INX_OVERLAY=experts-q2_0.gguf inx run -m model.gguf …` |
+| `INX_OVERRIDE_TENSOR` | `--override-tensor` | unset | llama.cpp `-ot`: `<regex>=<buffer>[,...]`, e.g. `\.ffn_.*_exps\.=CPU` or `=CUDA0`. |
+| `INX_EXPERT_Q4K` | `--expert-q4k` | off | **Lossy**: requantize Q6_K routed experts to Q4_K at load. |
+| `INX_EXPERT_MAQ` | — | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |
+| `INX_MAQ_CACHE_MB` | — | auto | RAM cache for decompressed `.maq` superblocks. |
+| `INX_MAQ_PARTS` | — | auto | `:`-separated `.maq` parts that live on different filesystems; otherwise parts are discovered as `model-000NN-of-0000N.maq` siblings. |
+
+### Attention, prefill and GEMM
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_ATTN_QB` | — | `16` | Query rows per attention block. |
+| `INX_GQA_SPLITS` | — | auto | How the decode GQA kernel splits heads across blocks. |
+| `INX_ATTN_SPLIT_MUL` | — | auto | Multiplier for the split-K attention reduction. |
+| `INX_FA_ACC16` | — | off | f16 attention accumulation (faster, small accuracy cost). |
+| `INX_PREFILL_GEMM_N` | `--prefill-gemm-n` | auto | Prefill GEMM column tile. |
+| `INX_PREFILL_D4` | — | `1` | 4-row-deep prefill path for 128-wide tensors. |
+| `INX_UBATCH` | `--ubatch` | auto | Micro-batch size for prefill. |
+| `INX_BATCH_GEMV_MAX` | — | auto | Row count above which a batched GEMV becomes a GEMM. |
+| `INX_BATCH_LEGACY` | — | off | Old batched MoE forward (A/B only). |
+| `INX_SPLITK_MUL` / `INX_NO_GEMM_SPLITK` | — | auto / off | Tune or disable split-K GEMM. |
+| `INX_GEMM_ROW_TILE` / `INX_NO_SMALL_TILE` | — | auto / off | Row tile size for the tiled GEMM. |
+| `INX_NO_GATEUP_FUSE` / `INX_NO_SWIGLU_Q8` / `INX_NO_SHEXP_OVERLAP` / `INX_NO_GQA_DECODE` / `INX_NO_BATCH_GRAPH` / `INX_NO_IQ4_FAST` | — | off | Kill switches for each fused fast path; all are A/B hooks, not knobs. |
+
+### KV cache, context and ropes
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_KV_CACHE` | `--kv-cache` | `full` | `full` or `opusedge` (telemetry-scored KV eviction: native SSM/DeltaNet Δ, RMS-drift, router importance). Lossy — check with `inx perplexity`. |
+| `INX_OE_BUDGET` | `--opusedge-budget` | ctx/8 | KV tokens kept resident. |
+| `INX_OE_POLICY` | `--opusedge-policy` | `auto` | `selkv`, `denseevic`, `gakv`, `moe`, `smsa`, `heavy`, `random`, `recency`. |
+| `INX_OE_CAL` | `--opusedge-cal` | `auto` | Contextual Accuracy Locking tier: `code`, `reasoning`, `chat`, `summarize`, `off`, `S_k`. |
+| `INX_OE_SINK` / `INX_OE_RECENT` | `--opusedge-sink/-recent` | `4` / `64` | Protected attention sinks and rolling window. |
+| `INX_OE_LAYERS` | `--opusedge-layers` | `flat` | `pyramid`, `inverse`, `split`. |
+| `INX_OE_GHOST` | `--opusedge-ghost` | off | Demote evicted tokens to int4 instead of deleting them. |
+| `INX_OE_DECAY` | `--opusedge-decay` | `1.0` | Heavy policy: per-token attention-mass decay. |
+| `INX_OE_PRIMITIVES` / `INX_OE_DELTA_AR_K` / `INX_OE_ORACLE` / `INX_OE_SNAPSHOT` | `--opusedge-*` | off | `delta-ar`, `eb-ar`; MTP lookahead oracle weight; JSONL eviction audit log. |
+| `INX_CACHE_TYPE_K` / `INX_CACHE_TYPE_V` | `--kv-type` | `f16` | `f16`, `int8`, `int4`. Flash-Next at 262,144 tokens: 1.91 GB int4. |
+| `INX_CONTEXT_SHIFT` / `INX_N_KEEP` | `--context-shift`, `--keep` | off | Rolling context: drop the oldest tokens and keep the first N. |
+| `INX_ROPE_FREQ_BASE`, `INX_ROPE_FREQ_SCALE`, `INX_ROPE_SCALE`, `INX_ROPE_SCALING` | `--rope-*` | model | RoPE overrides. |
+| `INX_YARN_ORIG_CTX`, `INX_YARN_EXT_FACTOR`, `INX_YARN_ATTN_FACTOR`, `INX_YARN_BETA_FAST`, `INX_YARN_BETA_SLOW` | `--yarn-*` | model | YaRN overrides for contexts beyond the trained window. |
+
+### Prefix cache, MTP and speculative decoding
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_NO_PREFIX_CACHE` | `--no-prefix-cache` | off | Prefill every prompt from scratch. |
+| `INX_RADIX_CACHE` | `--radix-cache` | off | SGLang-style radix prefix cache in a paged pool, with recurrent-state checkpoints for hybrid models. |
+| `INX_RADIX_CKPTS` / `INX_CTX_CKPTS` / `INX_CKPT_MIN_STEP` | `--radix-ckpts`, `--ctx-ckpts` | auto / auto / auto | Checkpoint counts and minimum spacing. |
+| `INX_MTP_MODEL` | `--mtp-model` | auto | Separate GGUF holding the MTP/NextN layer; auto-found in `MTP/` beside the model. |
+| `INX_MTP_SHARED` | `--mtp-shared` | off | GPU drafts and verifies the anchor column; the CPU computes draft-column expert misses concurrently. |
+| `INX_MTP_EXPERT_MB` | `--mtp-expert-mb` | auto | VRAM budget for the drafter's own expert pool. |
+| `INX_MTP_DRAFT_VOCAB` | `--mtp-draft-vocab` | auto | Draft vocab size. |
+| `INX_SPEC_NGRAM_K` | `--spec-ngram-k` | auto | Context window the n-gram drafter matches against. |
+| `INX_SPEC_PROF` | — | off | Per-token speculative acceptance profile. |
+
+### Distributed
+
+| var | flag | default | effect |
+|---|---|---|---|
+| `INX_PEERS` | `--peers` | unset | Layer/pipeline peers (`inx worker` addresses). |
+| `INX_EXPERT_PEERS` | `--expert-peers` | unset | Expert-parallel peers, each holding a share of every MoE layer; implies `--defer-misses`. |
+| `INX_DIST_TOKEN` | `--dist-token` | unset | Shared secret for distributed nodes. Prefer the env var to keep it out of `ps`. |
+| `INX_DISCOVER`, `INX_DIST_TIMEOUT_S`, `INX_DIST_SPLIT`, `INX_DIST_MEM_GB`, `INX_DIST_TOKEN` | `--discover` etc. | — | Peer discovery and memory-weighted split control. |
+
+### Diagnostics
+
+`INX_PROF` (per-token profile: `sync+d2h`, `cpu_experts`, `h2d+add`, `gpu_attn+shexp`), `INX_STAGE`
+(layer-stage timings), `INX_DBG`, `INX_DUMP` (tensor dumps), `INX_GGML_REF` (compare against a ggml
+reference), `INX_BENCH` (bench tracing), `INX_POOL_DBG`, `INX_GPUEXPERT_DEBUG_LIVE` (per-token expert
+cache hit/miss), `INX_MQD_MAXN`, `INX_NO_MQD`, `INX_VALIDATE_MOE_BATCH=<n>`, `INX_VALIDATE_BATCH`,
+`INX_VALIDATE_PAGED`, `INX_VALIDATE_NCOLS`, `INX_DISCOVER`, `INX_IMAGE_MIN_TOKENS`,
+`INX_IMAGE_MAX_TOKENS`, `INX_MMPROJ_F32`, `INX_GDN_BF`, `INX_GDN_WY`, `INX_Q8_ALLFMT`,
+`INX_IQ_WIDEN`, `INX_FORCE_CPU`, `INX_NO_BATCH_GRAPH`, and the `INX_TEST_*` fixture paths.
 
 ## 🚀 Quick Start
 

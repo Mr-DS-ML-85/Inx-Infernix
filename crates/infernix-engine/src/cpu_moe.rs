@@ -1245,7 +1245,18 @@ impl CpuQuantFormat {
 
 /// `<W row, x>` for a generic block format against Q8_K activations.
 fn vec_dot_gq_q8_k(q: infernix_tensor::ggml_quant::QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
+    use infernix_tensor::ggml_quant::QFmt;
     if infernix_tensor::ggml_quant::has_i8_codes(q) { return vec_dot_codes_q8_k(q, n, w, x); }
+    // Linear 2-bit formats have their own row kernel; without this the whole
+    // generic scalar loop below runs at ~1.5 GB/s and a Q2_0 conversion makes
+    // decode SLOWER even though it halves the bytes (measured: 143 -> 220 ms
+    // of cpu_experts per token).
+    #[cfg(target_arch = "x86_64")]
+    {
+        if q == QFmt::Q2_0 && n % 64 == 0 && crate::cpu_kq::iq512_vbmi_ok() {
+            return unsafe { crate::cpu_kq::q2_0_row_dot_avx512(n, w, x) };
+        }
+    }
     let span = CpuQuantFormat::Gq(q).bytes_per_qk();
     let mut y = [0f32; 32];
     let mut sum = 0f32;
