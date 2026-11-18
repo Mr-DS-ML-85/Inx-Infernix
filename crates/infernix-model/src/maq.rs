@@ -144,6 +144,60 @@ pub fn verify_filtered(
     Ok(problems)
 }
 
+
+/// Convert **one shard** of a split GGUF into its own `.maq` part.
+///
+/// A 75 GB pack cannot be archived on a 43 GB-free disk in one file, and a
+/// lossless archive is not smaller than its payload (measured 1.007x on this
+/// model's IQ experts), so the archive is written shard by shard:
+/// `model-00001-of-00003.maq` holds exactly the tensors of
+/// `model-00001-of-00003.gguf`. Each part keeps its shard's own GGUF header
+/// region, so it declares only the tensors it actually holds, and
+/// `GgufReader::open_maq` merges the parts the way GGUF shards are merged.
+/// The parts may live on different filesystems.
+pub fn convert_part(
+    reader: &GgufReader,
+    out: &mut (impl std::io::Write + std::io::Seek),
+    opt: &WriteOptions,
+    part: usize,
+) -> std::io::Result<ConvertStats> {
+    if part >= reader.n_files() {
+        return Err(std::io::Error::other(format!(
+            "part {part}: this model has only {} file(s)", reader.n_files())));
+    }
+    let header = reader.file_header_region(part);
+    let mut w = writer::MaqWriter::begin(out, &header, opt)?;
+    let mut names: Vec<(String, Vec<usize>, u64, u64)> = reader.tensors_of_file(part);
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut n_tensors = 0usize;
+    for (name, shape, _off, _nbytes) in &names {
+        let bytes = if reader.is_maq() {
+            reader.tensor_bytes(name).map_err(std::io::Error::other)?.to_vec()
+        } else {
+            let (map, start, end) = reader.tensor_map(name).map_err(std::io::Error::other)?;
+            map[start..end].to_vec()
+        };
+        let block = if shape.len() == 3 && shape[2] > 0 {
+            Some((bytes.len() / shape[2]).max(1))
+        } else { None };
+        let info = reader.tensors.get(name).expect("tensor");
+        let raw_len = bytes.len();
+        w.add_tensor(writer::TensorIn {
+            name: name.clone(),
+            dims: shape.iter().map(|d| *d as u64).collect(),
+            dtype: info.dtype as u32,
+            offset: info.offset as u64,
+            bytes,
+            codec: None,
+            block,
+        })?;
+        let _ = raw_len;
+        n_tensors += 1;
+    }
+    let stats = w.finish()?;
+    Ok(ConvertStats { n_tensors, stats })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

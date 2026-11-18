@@ -286,3 +286,32 @@ independent microblocks by 0.6% on identical bytes while staying seekable); H3 i
 **false on NVMe, true below ~143 MB/s**; H4/H5 hold structurally (selective fetch
 by expert id, decoded-superblock cache) but cannot speed this decoder because the
 hot set already lives in the page cache.
+
+## Lossless ceiling on the real pack (measured per region, 32 MB slices)
+
+Fresh-Next pack, 74.75 GB, sampled from each dominant dtype region and pushed
+through the strongest coders available on this box:
+
+| region (dtype) | size | zstd -22 --long=27 | xz -9e | bzip2 -9 | 7z PPMd o16 |
+|---|---|---|---|---|---|
+| **IQ2_S** gate/up | 21.50 GB | 1.0000x | 0.9999x | 0.9956x | 0.9834x |
+| **IQ4_NL** down + PLE | 40.16 GB | 1.0204x | 1.0117x | 0.9996x | 0.9991x |
+| **type-42** (IQ2_XS-like) down | 5.60 GB | 1.1019x | 1.0931x | 1.0494x | 1.0804x |
+| **IQ2_XXS** | 3.46 GB | ~1.00x | ~1.00x | ~1.00x | ~1.00x |
+
+Weighted best case for the whole pack: **74.75 GB -> ~73.4 GB (1.018x)**.
+Three of four regions are *incompressible*: `xz` and PPMd, the two strongest
+general coders, return 100.0 % / 98.3 %. This is not a codec choice, it is the
+entropy bound of IQ-quantized weights — the literature puts the ceiling for
+Q4_K GGUF tensors at 1.041-1.076x and lower for IQ types
+([Practical Limits of Lossless Compression…](https://www.ijcaonline.org/archives/volume187/number120/rotem-ijca-2026-a71cdd2650e6.pdf),
+[On the Compressibility of Quantized LLMs](https://arxiv.org/abs/2403.01384)).
+Ratios of 1.8x+ reported elsewhere (`rANS` over int4) need a *uniform* int4
+container; these tensors are already lattice codebooks at 2.06-4.5 bpw.
+
+Consequence for the archive target: 45.95 GB -> 16-20 GB is **not a compression
+question**. The lossless floor is ~73 GB for the pack. Only requantization
+(§7.1, lossy, a separate tool + deletable overlay — never inside MAQ) can go
+below it, and the largest tensor, `per_layer_token_embd.weight`
+(28.80 GB, 4.5 bpw, 160-wide rows), has no 2-bit format in tree that divides
+160, so it cannot shrink at all.

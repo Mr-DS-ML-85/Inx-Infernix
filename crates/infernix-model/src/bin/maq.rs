@@ -82,9 +82,76 @@ fn info(path: &str) {
     }
 }
 
+/// `--part k`: archive only shard `k` of a split pack, into
+/// `<stem>-0000(k+1)-of-0000N.maq`. The parts are merged on open.
+fn part_output_name(src: &str, part: usize, n_files: usize) -> String {
+    let path = std::path::Path::new(src);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let toks: Vec<&str> = stem.split('-').collect();
+    let prefix = match toks.iter().position(|t| *t == "of") {
+        Some(p) if p > 0 => toks[..p - 1].join("-"),
+        _ => stem.to_string(),
+    };
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    dir.join(format!("{prefix}-{:05}-of-{:05}.maq", part + 1, n_files))
+        .to_string_lossy().to_string()
+}
+
+/// Write options shared by whole-model and per-part conversion.
+fn part_write_options(args: &[String]) -> WriteOptions {
+    let solid = match flag(args, "--solid").as_deref() {
+        Some("none") => infernix_maq::writer::Solid::None,
+        Some("layer") => infernix_maq::writer::Solid::Layer,
+        Some("hybrid") => infernix_maq::writer::Solid::Hybrid,
+        _ => infernix_maq::writer::Solid::Tensor,
+    };
+    WriteOptions {
+        block_bytes: flag(args, "--block").and_then(|v| v.parse().ok()).unwrap_or(1_770_000),
+        disk_mbps: flag(args, "--disk-mbps").and_then(|v| v.parse().ok())
+            .unwrap_or(infernix_maq::codec::DEFAULT_DISK_MBPS),
+        cost_mode: match flag(args, "--codec-mode").as_deref() {
+            Some("size") | Some("ratio") => infernix_maq::codec::CostMode::Size,
+            _ => infernix_maq::codec::CostMode::Latency,
+        },
+        force_codec: match flag(args, "--codec").as_deref() {
+            Some("lz4") => Some(codec_id::LZ4),
+            Some("lzma") => Some(codec_id::LZMA),
+            Some("zstd") => Some(codec_id::ZSTD),
+            Some("raw") | Some("none") => Some(codec_id::RAW),
+            _ => None,
+        },
+        store_raw: args.iter().any(|a| a == "--raw"),
+        align: flag(args, "--align").and_then(|v| v.parse().ok()).unwrap_or(4096),
+        solid,
+        solid_max_bytes: flag(args, "--solid-max-mb")
+            .and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20).unwrap_or(640 << 20),
+        ..Default::default()
+    }
+}
+
 fn convert(args: &[String]) {
     let src = &args[0];
-    let out = flag(args, "-o").unwrap_or_else(|| src.replace(".gguf", ".maq"));
+    let part: Option<usize> = flag(args, "--part").and_then(|v| v.parse::<usize>().ok());
+    let out = match (&part, flag(args, "-o")) {
+        (Some(_), Some(o)) => o,
+        (Some(k), None) => {
+            let r = infernix_model::GgufReader::open(src).expect("open gguf");
+            part_output_name(src, *k, r.n_files())
+        }
+        (None, Some(o)) => o,
+        (None, None) => src.replace(".gguf", ".maq"),
+    };
+    if let Some(k) = part {
+        let r = infernix_model::GgufReader::open(src).expect("open gguf");
+        let mut f = std::fs::File::create(&out).expect("create archive");
+        let opt = part_write_options(args);
+        let t = Instant::now();
+        let cs = infernix_model::maq::convert_part(&r, &mut f, &opt, k).expect("convert part");
+        println!("{} [part {}/{}] -> {}: {} tensors in {:.1}s, {:.3} GB -> {:.3} GB ({:.3}x)",
+            src, k + 1, r.n_files(), out, cs.n_tensors, t.elapsed().as_secs_f64(),
+            cs.stats.raw_bytes as f64 / 1e9, cs.stats.stored_bytes as f64 / 1e9, cs.stats.ratio());
+        return;
+    }
     let block_bytes: usize = flag(args, "--block").and_then(|v| v.parse().ok()).unwrap_or(1_770_000);
     let raw = args.iter().any(|a| a == "--raw");
     let align: usize = flag(args, "--align").and_then(|v| v.parse().ok()).unwrap_or(4096);
@@ -122,6 +189,7 @@ fn convert(args: &[String]) {
         solid_max_bytes,
         ..Default::default()
     };
+    let _ = part;
     let r = infernix_model::GgufReader::open(src).expect("open gguf");
     let mut f = std::fs::File::create(&out).expect("create archive");
     let only = flag(args, "--only");
