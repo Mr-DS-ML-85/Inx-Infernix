@@ -848,6 +848,33 @@ pub unsafe fn iq_row_dot(q: QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
                 total += acc * d;
             }
         }
+        // 64 weights per block (18 B): [f16 d][16 x 2-bit codes], linear values.
+        // 28 tensors of this pack are Q2_0 (all the 640-wide `ffn_down`), and
+        // without this arm they fall through to the generic decoder at ~2 GB/s.
+        QFmt::Q2_0 => {
+            if iq512_vbmi_ok() && n % 64 == 0 {
+                // SAFETY: AVX-512 VBMI checked; n % 64 as required.
+                return q2_0_row_dot_avx512(n, w, x);
+            }
+            for sb in 0..n / 64 {
+                let wb = &w[sb * 18..];
+                let db = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+                let b = sb / 4;
+                let sub = sb % 4;
+                let xb = &x[b * Q8_K_BYTES..];
+                let d = f32::from_le_bytes([xb[0], xb[1], xb[2], xb[3]]);
+                let mut acc = 0f32;
+                for j in 0..16 {
+                    let byte = wb[2 + j];
+                    let ax = 4 + 64 * sub + 4 * j;
+                    for s in 0..4 {
+                        let q = ((byte >> (2 * s)) & 3) as f32 - 1.0;
+                        acc += q * *xb.as_ptr().add(ax + s) as i8 as f32;
+                    }
+                }
+                total += acc * db * d;
+            }
+        }
         // 32 weights per block (18 B): [f16 d][16 packed nibbles], non-linear
         // values. Weights 0..15 are the LOW nibbles of the packed bytes and
         // 16..31 the high ones, which is exactly `decode32_i8`'s order.
@@ -934,6 +961,17 @@ pub unsafe fn iq_row_dot(q: QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
 
 /// Whether [`iq2xxs_row_dot_avx512`] can run here.
 #[cfg(target_arch = "x86_64")]
+/// AVX-512 VBMI (byte permute + multishift), needed by the Q2_0 kernel.
+#[cfg(target_arch = "x86_64")]
+pub fn iq512_vbmi_ok() -> bool {
+    std::sync::OnceLock::new().get_or_init(|| {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vbmi")
+    }).to_owned()
+}
+
 pub fn iq512_ok() -> bool {
     use std::sync::OnceLock;
     static OK: OnceLock<bool> = OnceLock::new();
@@ -1216,6 +1254,135 @@ pub unsafe fn iq4nl_row_dot_avx512(n: usize, w: &[u8], x: &[u8]) -> f32 {
         total += _mm512_reduce_add_ps(accv) * d;
     }
     total
+}
+
+/// Q2_0 (64 weights in 18 bytes): `[f16 d][16 x 2-bit codes]`, weight `j` is
+/// code `(qs[j/4] >> 2*(j%4)) & 3` minus one, times `d` — ggml's
+/// `quantize_row_q2_0_ref` (`byte_index = j/4`, `bit_offset = (j%4)*2`).
+///
+/// The interleaved quads are the whole problem: one code byte holds four
+/// *consecutive* weights, so a 64-weight block needs four bit-pair shifts and
+/// eight bytes of index arithmetic. Two instructions do all of it:
+/// `vpermb` replicates each code byte into the four lanes that need it, and
+/// `vpmultishiftqb` extracts the right bit pair per lane (the offsets depend
+/// only on the lane, so the control vector is a constant).
+///
+/// SAFETY: AVX-512 VBMI, `n % 64 == 0`, `w` holds `n/64 * 18` bytes, `x` holds
+/// [`crate::cpu_moe::q8k_row_bytes`]`(n)` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,f16c")]
+pub unsafe fn q2_0_row_dot_avx512(n: usize, w: &[u8], x: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert!(n % 64 == 0);
+    let m3 = _mm512_set1_epi8(3);
+    let one = _mm512_set1_epi8(1);
+    let ones16 = _mm512_set1_epi16(1);
+    let zero = _mm512_setzero_si512();
+    // Lane 8k+l takes code byte 2k + l/4 (so a byte is repeated into the four
+    // lanes that consume its four bit pairs) and extracts bit pair l%4.
+    let mut idx_v = [0i8; 64];
+    for k in 0..16 {
+        for g in 0..4 {
+            idx_v[4 * k + g] = k as i8;
+        }
+    }
+    let idx = _mm512_loadu_si512(idx_v.as_ptr() as *const __m512i);
+    let mut ctrl = [0i8; 64];
+    for k in 0..8 {
+        for l in 0..8 {
+            ctrl[8 * k + l] = (8 * l + 2 * (l % 4)) as i8;
+        }
+    }
+    let ctrl = _mm512_loadu_si512(ctrl.as_ptr() as *const __m512i);
+    let mut total = 0f32;
+    for b in 0..n.div_ceil(QK_K) {
+        let xb = x.as_ptr().add(b * Q8_K_BYTES);
+        let d = f32::from_le_bytes([*xb, *xb.add(1), *xb.add(2), *xb.add(3)]);
+        let xq = xb.add(4);
+        let s0 = b * 4;
+        let s1 = ((b + 1) * 4).min(n / 64);
+        let mut accv = _mm512_setzero_ps();
+        for sb in s0..s1 {
+            let wp = w.as_ptr().add(sb * 18);
+            let db = half::f16::from_bits(u16::from_le_bytes([*wp, *wp.add(1)])).to_f32();
+            let codes = _mm512_broadcast_i32x4(_mm_loadu_si128(wp.add(2) as *const __m128i));
+            let q = _mm512_and_si512(
+                _mm512_multishift_epi64_epi8(ctrl, _mm512_permutexvar_epi8(idx, codes)), m3);
+            let a = _mm512_loadu_si512(xq.add(64 * (sb - s0)) as *const __m512i);
+            // (q - 1) * a, with maddubs' unsigned-left/signed-right split.
+            let c = _mm512_sub_epi8(q, one);
+            let neg = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(c), zero, a);
+            let p = _mm512_madd_epi16(
+                _mm512_maddubs_epi16(_mm512_abs_epi8(c), neg), ones16);
+            accv = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), _mm512_set1_ps(db), accv);
+        }
+        total += _mm512_reduce_add_ps(accv) * d;
+    }
+    total
+}
+
+/// [`q2_0_row_dot_avx512`] for `NT` activations sharing one weight row — the
+/// Strata `row_dot<TY,NT>` shape. The 2-bit decode (vpermb + multishift) happens
+/// once per 64-weight block and all `NT` tokens reuse it, so `NT` activations
+/// cost one weight read instead of `NT`.
+///
+/// SAFETY: AVX-512 VBMI, `n % 64 == 0`, `w` holds `n/64 * 18` bytes, each
+/// `xs[t]` holds [`crate::cpu_moe::q8k_row_bytes`]`(n)` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,f16c")]
+pub unsafe fn q2_0_row_dot_avx512_nt<const NT: usize>(
+    n: usize, w: &[u8], xs: &[&[u8]; NT], out: &mut [f32; NT],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(n % 64 == 0);
+    let m3 = _mm512_set1_epi8(3);
+    let one = _mm512_set1_epi8(1);
+    let ones16 = _mm512_set1_epi16(1);
+    let zero = _mm512_setzero_si512();
+    let mut idx_v = [0i8; 64];
+    for k in 0..16 {
+        for g in 0..4 {
+            idx_v[4 * k + g] = k as i8;
+        }
+    }
+    let idx = _mm512_loadu_si512(idx_v.as_ptr() as *const __m512i);
+    let mut ctrl = [0i8; 64];
+    for k in 0..8 {
+        for l in 0..8 {
+            ctrl[8 * k + l] = (8 * l + 2 * (l % 4)) as i8;
+        }
+    }
+    let ctrl = _mm512_loadu_si512(ctrl.as_ptr() as *const __m512i);
+    let mut total = [0f32; NT];
+    for b in 0..n.div_ceil(QK_K) {
+        let mut ds = [0f32; NT];
+        for t in 0..NT {
+            let xb = xs[t].as_ptr().add(b * Q8_K_BYTES);
+            ds[t] = f32::from_le_bytes([*xb, *xb.add(1), *xb.add(2), *xb.add(3)]);
+        }
+        let s0 = b * 4;
+        let s1 = ((b + 1) * 4).min(n / 64);
+        let mut accv = [_mm512_setzero_ps(); NT];
+        for sb in s0..s1 {
+            let wp = w.as_ptr().add(sb * 18);
+            let db = half::f16::from_bits(u16::from_le_bytes([*wp, *wp.add(1)])).to_f32();
+            let codes = _mm512_broadcast_i32x4(_mm_loadu_si128(wp.add(2) as *const __m128i));
+            let q = _mm512_and_si512(
+                _mm512_multishift_epi64_epi8(ctrl, _mm512_permutexvar_epi8(idx, codes)), m3);
+            let c = _mm512_sub_epi8(q, one);
+            let ca = _mm512_abs_epi8(c);
+            let neg = _mm512_movepi8_mask(c);
+            for t in 0..NT {
+                let a = _mm512_loadu_si512(
+                    xs[t].as_ptr().add(b * Q8_K_BYTES + 4 + 64 * (sb - s0)) as *const __m512i);
+                let as_ = _mm512_mask_sub_epi8(a, neg, zero, a);
+                let p = _mm512_madd_epi16(_mm512_maddubs_epi16(ca, as_), ones16);
+                accv[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), _mm512_set1_ps(db), accv[t]);
+            }
+        }
+        for t in 0..NT { total[t] += _mm512_reduce_add_ps(accv[t]) * ds[t]; }
+    }
+    out.copy_from_slice(&total);
 }
 
 /// [`iq_row_dot`]'s IQ4_NL arm for `NT` activations (Strata's
