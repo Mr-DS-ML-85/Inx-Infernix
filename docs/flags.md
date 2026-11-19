@@ -17,7 +17,9 @@ Every engine knob is a flag. This file covers **both branches**: `master` (**199
 
 `run`, `serve` and `bench` flatten the same `Tunables`, so nearly every flag works in all three;
 the `where` column names exceptions only. Values in `<...>` are required, `[=...]` optional
-(`--prefetch` alone means true, `--prefetch=false` disables).
+(`--prefetch` alone means true, `--prefetch=false` disables). The tables below therefore cover the
+model-serving commands; the other subcommands (`maq`, `requant`, `dist`, `pull`, `ls`, …) each have a
+few flags of their own, listed by `inx <sub> --help`.
 
 ## Branch-only flags (`qwen3.8_flash_exp`)
 
