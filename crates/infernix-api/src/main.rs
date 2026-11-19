@@ -634,7 +634,16 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "odirect-mb" => odirect_mb = "INX_ODIRECT_MB" : usize => "Budget (MB) for the O_DIRECT expert-slab cache used by the deferred host path; 0 = off (mmap page cache). O_DIRECT reads of scattered expert slabs run 3-5x faster than buffered ones on NVMe (1.1 -> 3.4-5.0 GB/s here); the cache replaces the page cache that O_DIRECT bypasses, so give it roughly what you want resident.";
     "cpu-isa" => cpu_isa = "INX_CPU_ISA" : String => "Instruction set for the host MoE kernels: auto (default, best this CPU has) | scalar | avx2 | avx512 (AVX-512BW, no VNNI) | avx512-vnni; on ARM: neon (no sdot) | dotprod (no i8mm). A tier the CPU lacks falls back to the best one below it.";
     "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
+    "q20-kernel" => q20 = "INX_Q20" : usize => "Route 2-bit Q2_0 expert tensors to the AVX-512 row kernel (default on when the CPU has it). Turning it off runs them through the generic decode loop at ~1.5 GB/s instead of 17, which is a 20-40%% decode loss on a pack with Q2_0 tensors.";
+    "iq512" => iq512 = "INX_IQ512" : usize => "AVX-512 IQ2_XXS row kernel (default on). Off = AVX2 path, measured 11.6 -> 6.9 GB/s.";
+    "pf-touch" => pf_touch = "INX_PF_TOUCH" : usize => "Eagerly touch prefetched pages so the fault happens on the prefetch thread instead of the compute thread; 0 = off.";
     "tail-skip" => tail_skip = "INX_TAIL_SKIP" : usize => "LOSSY, XeStrata's STRATA_ROUTE_TAIL_SKIP, 0 = off: a routed expert at this rank or lower that MISSED the VRAM cache contributes zero instead of being read from RAM and computed (no renormalisation). Measured Flash-Next: +5-7% decode (median 82.8/75.7 -> 75.9/70.6 ms); 7 is the value upstream ships. Check --temp 0 output before relying on it.";
+    "gpu-expert-mb" => gpu_expert_mb = "INX_GPUEXPERT_MB" : u64 => "VRAM budget (MB) for the hot-expert pool; 0/absent = auto (free VRAM after weights and KV, minus 512 MB). Clamped to what actually fits, and the clamp is logged. Measured on Flash-Next: pool size is NOT a lever (2126 vs 2524 MB moved decode 10.0 -> 10.1 tok/s), so leave it auto.";
+    "stream-share" => stream_share = "INX_STREAM_SHARE" : f32 => "Fraction of VRAM-miss experts copied into scratch slots and computed on the GPU instead of the host (0 = off, default). Measured on Flash-Next IQ packs: a loss, because the slabs are pageable so the copy stages through a pinned buffer AND still pays the page faults. Only pays when the slabs are page-locked.";
+    "expert-maq" => expert_maq = "INX_EXPERT_MAQ" : String => "Path to a .maq archive to serve routed-expert slabs from (random access, decompressed per block) instead of the GGUF mmap. Slower than mmap when the working set fits in page cache; the point is fitting a bigger model.";
+    "maq-cache-mb" => maq_cache_mb = "INX_MAQ_CACHE_MB" : usize => "RAM (MB) of decompressed .maq superblocks to keep; 0 = no cache.";
+    "expert-ram-mb" => expert_ram_mb = "INX_EXPERT_RAM_MB" : usize => "LFU RAM cache of hot expert slabs (XeStrata's --resident-budget-gib). MEASURED LOSS on this box: 77.3 -> 112.8 ms/token at 4 GB. Only pays where RAM exceeds the routed set; kept for that case and for the control it provides.";
+    "ram-admit" => ram_admit = "INX_RAM_ADMIT" : u8 => "Misses a slab needs before --expert-ram-mb copies it in; 2 = default, 255 = never admit (isolates the slice-kernel path).";
     "overlay" => overlay = "INX_OVERLAY" : String => "Attach a requantization overlay GGUF from the `requant` tool; tensors match by name and the source pack is never modified. Biggest single win on a 2-bit pack whose ffn_down slabs are still 4.5 bpw: requant -m shard2.gguf -o down-q2_0.gguf --only ffn_down_exps --to q2_0 took 11.32 -> 5.66 GB and 7.3 -> 8.4 tok/s.";
 });
 #[derive(Args, Clone, Debug, Default)]
@@ -749,6 +758,9 @@ impl KernelTune {
     fn apply_env(&self) { self.kernelflags.apply_env(); self.kernelargs.apply_env(); }
 }
 engine_tunables!(DiagFlags, "Diagnostics", {
+    "prof" => prof = "INX_PROF" : bool => "Per-token timing split (moe / sync+d2h / cpu_experts / h2d+add / gpu_attn+shexp+other) on stderr.";
+    "stage" => stage = "INX_STAGE" : bool => "Per-stage timing for the weight-staging paths (expert fetch, MAQ block reads, expert-ram hit rate); very chatty, one line per layer cluster.";
+    "hc-selftest" => hc_selftest = "INX_HC_SELFTEST" : bool => "qwen4exp only: at every hyper-connection layer, recompute the sub-block input with the batched (chunked-prefill) chain at n_tok=1 and print the difference against the per-token result. The oracle for the batched prefill work; costs a sync per layer.";
     "debug-tokens" => debug_tokens = "INFERNIX_DEBUG_TOKENS" : bool => "Verbose token and layer tracing.";
     "debug-mitm" => debug_mitm = "INFERNIX_DEBUG_MITM" : bool => "MITM GPU-vs-CPU comparison at every op; prints the first divergence.";
     "mitm" => mitm = "INFERNIX_MITM" : bool => "Dump activations for offline comparison.";
@@ -777,6 +789,50 @@ impl DiagTune {
 
 /// Every engine tunable, grouped. Flattened into the model-loading commands so
 /// one `inx <cmd> --help` lists the lot.
+/// Universal escape hatch: set ANY engine variable from the command line, so no
+/// tuning knob has to be remembered as a shell assignment.
+///
+/// `--set INX_RAM_ADMIT=255` is exactly `INX_RAM_ADMIT=255 inx ...`. Repeatable,
+/// and applied before the named tunables (which only write a variable when it is
+/// not already set), so an explicit `--set` wins over a mapped flag.
+///
+/// Only `INX_*` and `INFERNIX_*` names are accepted: anything else is far more
+/// likely a typo than a real knob, and failing loudly beats an inert flag.
+/// `true`/`false` are normalised to `1`/`0` because some reading sites test for
+/// presence rather than value.
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct EnvSet {
+    /// Set an engine variable from the CLI (repeatable), e.g.
+    /// `--set INX_RAM_ADMIT=255 --set INX_PROF=1`.
+    #[arg(long = "set", value_name = "NAME=VALUE", action = clap::ArgAction::Append,
+          help_heading = "Diagnostics")]
+    pub set: Vec<String>,
+}
+
+impl EnvSet {
+    fn apply_env(&self) {
+        for kv in &self.set {
+            let Some((name, val)) = kv.split_once('=') else {
+                eprintln!("--set: expected NAME=VALUE, got '{kv}'");
+                continue;
+            };
+            let name = name.trim();
+            if !(name.starts_with("INX_") || name.starts_with("INFERNIX_")) {
+                eprintln!("--set: '{name}' is not an engine variable (INX_* / INFERNIX_*)");
+                continue;
+            }
+            let val = match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" => "1".to_string(),
+                "false" | "off" | "no" => "0".to_string(),
+                _ => val.trim().to_string(),
+            };
+            // SAFETY: single-threaded at this point — argument handling runs
+            // before any model or worker thread exists.
+            unsafe { std::env::set_var(name, &val) };
+        }
+    }
+}
+
 /// Every engine tunable, grouped. Flattened into the model-loading commands so
 /// one `inx <cmd> --help` lists the lot.
 #[derive(Args, Clone, Debug, Default)]
@@ -791,10 +847,13 @@ pub(crate) struct Tunables {
     pub kernel: KernelTune,
     #[command(flatten)]
     pub diag: DiagTune,
+    #[command(flatten)]
+    pub envset: EnvSet,
 }
 
 impl Tunables {
     fn apply_env(&self) {
+        self.envset.apply_env();   // first: an explicit --set wins over mapped flags
         self.expert.apply_env();
         self.mtp.apply_env();
         self.kv.apply_env();
