@@ -19196,6 +19196,72 @@ impl LlamaGpuModel {
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_combine: {e}")))
     }
 
+    /// Batched [`Self::gpu_hc_norm`]: one launch for a whole prefill chunk.
+    /// `res` is `[n_tok][hc][n_embd]`, `out` gets the same layout.
+    fn gpu_hc_norm_batch(&self, res: &CudaSlice<f32>, gamma: &CudaSlice<f32>,
+                         out: &mut CudaSlice<f32>, n_tok: usize, n_embd: usize,
+                         hc: usize, eps: f32) -> Result<()> {
+        let module = self.ctx.get_module("qwen4exp_ops")
+            .ok_or_else(|| InfernixError::BackendError("qwen4exp_ops not loaded".into()))?;
+        let func = module.load_function("hc_norm_gamma_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("hc_norm_gamma_batch_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (hc as u32, n_tok as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(res).arg(gamma).arg(out)
+                .arg(&(n_tok as i32)).arg(&(n_embd as i32)).arg(&(hc as i32)).arg(&eps)
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_norm_batch: {e}")))
+    }
+
+    /// Batched [`Self::gpu_hc_mix`]: `xn`/`gate` are `[n_tok][hc][n_embd]`,
+    /// `out` is `[n_tok][n_embd]`.
+    fn gpu_hc_mix_batch(&self, xn: &CudaSlice<f32>, gate: &CudaSlice<f32>,
+                        out: &mut CudaSlice<f32>, n_tok: usize, n_embd: usize,
+                        hc: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen4exp_ops")
+            .ok_or_else(|| InfernixError::BackendError("qwen4exp_ops not loaded".into()))?;
+        let func = module.load_function("hc_mix_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("hc_mix_batch_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n_embd as u32).div_ceil(256), n_tok as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(xn).arg(gate).arg(out)
+                .arg(&(n_tok as i32)).arg(&(n_embd as i32)).arg(&(hc as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_mix_batch: {e}")))
+    }
+
+    /// Batched [`Self::gpu_hc_combine`]: `res` is `[n_tok][hc][n_embd]`,
+    /// `blk` is `[n_tok][n_embd]`, `inject` is `[n_tok][hc]`.
+    fn gpu_hc_combine_batch(&self, res: &mut CudaSlice<f32>, blk: &CudaSlice<f32>,
+                            inject: &CudaSlice<f32>, n_tok: usize, n_embd: usize,
+                            hc: usize) -> Result<()> {
+        let module = self.ctx.get_module("qwen4exp_ops")
+            .ok_or_else(|| InfernixError::BackendError("qwen4exp_ops not loaded".into()))?;
+        let func = module.load_function("hc_combine_batch_f32")
+            .map_err(|e| InfernixError::BackendError(format!("hc_combine_batch_f32: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: ((n_embd as u32).div_ceil(256), n_tok as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(res).arg(blk).arg(inject)
+                .arg(&(n_tok as i32)).arg(&(n_embd as i32)).arg(&(hc as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_combine_batch: {e}")))
+    }
+
     /// In-place scale `buf *= s` (`scale_inplace_f32`); `s = 0.0` zeroes a buffer.
     fn gpu_q4_scale(&self, buf: &mut CudaSlice<f32>, s: f32, n: usize) -> Result<()> {
         let module = self.ctx.get_module("qwen4exp_ops")

@@ -9346,6 +9346,74 @@ extern "C" __global__ void hc_combine_f32(
     }
 }
 
+// ── batched (chunked-prefill) hyper-connection ops ─────────────────────────
+// Same arithmetic as the three batch-1 kernels above; the token rides blockIdx.y
+// so one launch covers a whole prefill chunk. `t` selects the token's slice of
+// the `[n_tok][hc][n_embd]` residual block. Verified against the batch-1
+// kernels by `tests/hc_batch.rs`.
+extern "C" __global__ void hc_norm_gamma_batch_f32(
+    const float* __restrict__ src,
+    const float* __restrict__ gamma,
+    float* __restrict__ dst,
+    int n_tok, int n_embd, int hc, float eps
+) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    if (c >= hc || t >= n_tok) return;
+    __shared__ float red[256];
+    const long long base = ((long long)t * hc + c) * n_embd;   // both sides use the same gamma
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const float v = src[base + i];
+        acc += v * v;
+    }
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / (float)n_embd + eps);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        dst[base + i] = src[base + i] * scale * gamma[base + i];
+    }
+}
+
+extern "C" __global__ void hc_mix_batch_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n_tok, int n_embd, int hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= n_embd || t >= n_tok) return;
+    const long long tb = (long long)t * hc * n_embd;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const long long o = tb + (long long)c * n_embd + i;
+        s += xn[o] * (1.0f / (1.0f + expf(-gate[o])));
+    }
+    out[(long long)t * n_embd + i] = s / (float)hc;
+}
+
+extern "C" __global__ void hc_combine_batch_f32(
+    float* __restrict__ res,
+    const float* __restrict__ blk,
+    const float* __restrict__ inject,
+    int n_tok, int n_embd, int hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= n_embd || t >= n_tok) return;
+    const long long tb = (long long)t * hc * n_embd;
+    const float b = blk[(long long)t * n_embd + i];
+    for (int c = 0; c < hc; ++c) {
+        const float w = 2.0f / (1.0f + expf(-inject[(long long)t * hc + c] / (float) hc));
+        res[tb + (long long)c * n_embd + i] += b * w;
+    }
+}
+
 // buf[i] *= s
 extern "C" __global__ void scale_inplace_f32(float* __restrict__ buf, float s, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
