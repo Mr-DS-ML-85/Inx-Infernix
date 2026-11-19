@@ -500,3 +500,41 @@ mid line, GB10's 65,536 threshold, A4000 staged, A6000 wide, K-quant 5.86 floor,
 Turing's no-upper-end rule). `grouping_reads_each_expert_once_per_tile` asserts
 1,000 routed rows over 512 experts produce strictly fewer weight reads than rows.
 138 tests pass.
+
+## Port verdict: `--resident-budget-gib` (LFU RAM expert cache)
+
+XeStrata's RAM-budget mechanism was ported (LFU with an epoch tiebreak, a TinyLFU
+admission bar, a hard byte budget, per-slab `Arc` hand-off to the slice kernels —
+`crates/infernix-engine/src/ram_expert.rs`) and measured on Flash-Next,
+`--gpu-expert --defer-misses`, 24 tokens, `--kv-type int4`, `INX_OVERLAY` of the
+`ffn_down` Q2_0 set (routed set 36.6 GB):
+
+| `INX_EXPERT_RAM_MB` | off | 4000 | 8000 | 14000 | never admit (`INX_RAM_ADMIT=255`) |
+|---|---|---|---|---|---|
+| median ms/token | **77.3** | 112.8 | 104.5 | 103.1 | 77.5 |
+| tok/s | **12.9** | 8.9 | 9.6 | 9.7 | 12.9 |
+
+It is a **loss at every budget**, and a small budget is the worst case (copy a
+lot, hold little). Three measured facts explain it:
+
+1. `free -g` during a run: 29 total, 21 `buff/cache`, 23 available. The routed set
+   is 36.6 GB, so the page cache is *already* the best available approximation of
+   the hot set, and every anonymous byte held here is a byte taken from it — and
+   unlike a file page, anonymous memory cannot be dropped when the page cache is
+   needed back, so the kernel evicts *more* of the set.
+2. `MADV_POPULATE_READ` (default) already faults a resident slab in with one
+   syscall, so a page-cache hit costs no trap. Residency therefore saves nothing
+   that could pay for the `memcpy` on admission.
+3. The control that isolates the kernel path — `INX_RAM_ADMIT=255`, which never
+   copies and feeds the shared `cpu_gate_up_multi_slices` /
+   `cpu_gemv_multi_slices` tail straight from the mmap — measures 77.5 ms against
+   the layout-specialised path's 77.3 ms. The slice kernels are not the cost;
+   the copies are.
+
+XeStrata ships the same mechanism at 10.0–11.1 → 17.2 tok/s with a 36 GiB budget,
+because their box has 96 GB of RAM for a routed set that fits inside it with room
+to spare. Same code, opposite result: **the variable is RAM capacity relative to
+the routed set, not the cache policy.** This is the second independent measurement
+pointing at the same ceiling (the first being the B70 budget table itself), and it
+is why the next structural move is fewer bytes per expert (IQ1_S on gate/up),
+not another cache.
