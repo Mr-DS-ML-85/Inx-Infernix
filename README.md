@@ -174,9 +174,17 @@ Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENC
 
 ## 🔧 Environment variables
 
-Every tunable is an env var; the ones with a CLI flag are also settable as a flag (the flag takes
-precedence, it just sets the variable). Defaults below are what this branch ships — the notes say
-which ones were measured and where they helped, because several are counter-intuitive.
+**Every** tunable has a CLI flag now, and anything without a dedicated one can be set with
+`--set NAME=VALUE` (repeatable), so no shell assignment is ever needed:
+
+```bash
+inx run -m model.gguf --prof --tail-skip 7 --set INX_RAM_ADMIT=255   # == INX_PROF=1 INX_TAIL_SKIP=7 ...
+```
+
+`--set` accepts only `INX_*` / `INFERNIX_*` names (a typo fails loudly instead of doing nothing),
+normalises `true/false` to `1/0`, and is applied **before** the mapped flags so an explicit `--set`
+wins. Defaults below are what this branch ships — the notes say which ones were measured and where
+they helped, because several are counter-intuitive.
 
 ### Scheduling, prefetch and page faults (host MoE path)
 
@@ -189,8 +197,8 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_MOE_THREADS` | `--moe-threads` | `0` | Rayon threads for the host MoE GEMV; `0` = all cores. |
 | `INX_SPINPOOL` | `--spinpool` | unset | MoE worker spin pool size instead of Rayon's default. Measured harmful on this box. |
 | `INX_CPU_ISA` | `--cpu-isa` | `auto` | Host kernel tier: `scalar`, `avx2`, `avx512`, `avx512-vnni`; ARM: `neon`, `dotprod`. A tier the CPU lacks falls back to the best one below it. |
-| `INX_IQ512` | — | `1` | 512-bit IQ2_XXS/IQ4_NL row kernels (17 GB/s vs 11.5 AVX2). `0` forces the AVX2 ones. |
-| `INX_Q20` | — | `1` | 512-bit Q2_0 row kernel (`vpermb` + `vpmultishiftqb`, 3 instructions per block). `0` falls back. |
+| `INX_IQ512` | `--iq512` | `1` | 512-bit IQ2_XXS/IQ4_NL row kernels (17 GB/s vs 11.5 AVX2). `0` forces the AVX2 ones. |
+| `INX_Q20` | `--q20-kernel` | `1` | 512-bit Q2_0 row kernel (`vpermb` + `vpmultishiftqb`, 3 instructions per block). `0` falls back. |
 | `INX_TILED_GEMM` | — | `1` | Tiled host expert GEMV. |
 | `INX_REPACK` | `--repack` | off | Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only). |
 | `INX_RAYON_DIAG` | `--rayon-diag` | off | Which Rayon threads actually ran the GEMV. |
@@ -204,7 +212,7 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_GPUEXPERT` | `--gpu-expert` | off | Stage the top-k routed experts in VRAM instead of host RAM. Only wins when the model does not fit VRAM (1.8× on an 8 GB card with a 35B MoE). |
 | `INX_GPUEXPERT_MB` | `--gpu-expert-mb` | auto | VRAM budget for that cache. |
 | `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache (`lfu` = least-frequently-used victim). TinyLFU admission is what keeps the pool useful; on an IQ pack it used to be discarded entirely — see the CHANGELOG. |
-| `INX_STREAM_SHARE` | — | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
+| `INX_STREAM_SHARE` | `--stream-share` | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
 | `INX_STREAM_SLOTS` | — | `n_used + 2` | SCRATCH slots reserved beside the expert pool for that split (13 MB). |
 | `INX_TAIL_SKIP` | `--tail-skip` | `0` (off) | XeStrata's `STRATA_ROUTE_TAIL_SKIP`: a **missed** expert routed at this rank or lower contributes zero — not read, not computed (weights are not renormalised, so the answer changes slightly). `7` measured **+5–7 %** decode here (median 82.8/75.7 → 75.9/70.6 ms), matching upstream's +7.5 % on an RTX 4070; upstream also reports KL 0.0053 and HumanEval 77 → 79 of 82. Opt-in because it is lossy. |
 | `INX_ZERO_COPY_EXPERTS` | `--zero-copy-experts` | off | Read cache-missing experts straight out of page-locked host RAM inside the GPU kernels. Wins only on PCIe 5 ×16; measured 18 vs 45 tok/s on PCIe 4.0 ×8. |
@@ -214,8 +222,8 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_OVERLAY` | `--overlay` | unset | Attach a requantization overlay GGUF written by the `requant` tool; tensors are matched by name and the source file is never modified. `INX_OVERLAY=experts-q2_0.gguf inx run -m model.gguf …` |
 | `INX_OVERRIDE_TENSOR` | `--override-tensor` | unset | llama.cpp `-ot`: `<regex>=<buffer>[,...]`, e.g. `\.ffn_.*_exps\.=CPU` or `=CUDA0`. |
 | `INX_EXPERT_Q4K` | `--expert-q4k` | off | **Lossy**: requantize Q6_K routed experts to Q4_K at load. |
-| `INX_EXPERT_MAQ` | — | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |
-| `INX_MAQ_CACHE_MB` | — | auto | RAM cache for decompressed `.maq` superblocks. |
+| `INX_EXPERT_MAQ` | `--expert-maq` | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |
+| `INX_MAQ_CACHE_MB` | `--maq-cache-mb` | auto | RAM cache for decompressed `.maq` superblocks. |
 | `INX_EXPERT_RAM_MB` | — | unset (off) | LFU RAM cache of hot expert slabs, i.e. XeStrata's `--resident-budget-gib`. **Measured loss on 29 GB RAM: 77.3 ms/token off, 112.8 at 4 GB, 104 at 8–14 GB.** The anonymous cache steals page cache from a 36.6 GB working set, and `MADV_POPULATE_READ` already removed the faults residency would save, so it pays only where RAM exceeds the routed set (XeStrata's 96 GB box: 10 to 17 tok/s). `INX_RAM_ADMIT` = misses before a slab is copied in (default 2, 255 = never). |
 | `INX_MAQ_PARTS` | — | auto | `:`-separated `.maq` parts that live on different filesystems; otherwise parts are discovered as `model-000NN-of-0000N.maq` siblings. |
 
