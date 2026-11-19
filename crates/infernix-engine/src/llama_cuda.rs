@@ -1759,6 +1759,18 @@ fn gpu_expert_cache_enabled() -> bool {
         Ok("1") | Ok("on") | Ok("yes") | Ok("true")))
 }
 
+/// XeStrata's `STRATA_ROUTE_TAIL_SKIP` (`INX_TAIL_SKIP`): a *missed* expert that
+/// a token routes at this rank or lower contributes nothing — it is neither
+/// read from RAM nor computed. The routed weights are NOT renormalised, so the
+/// answer differs slightly; upstream measured RTX 4070 serve decode +7.5 to
+/// +24.5%, KL 0.0053, top-1 agreement 97.8%, HumanEval 77 -> 79 of 82.
+/// `0` (default here) disables it; `1..=9` sets the rank, `n_used` skips none.
+#[cfg(feature = "cuda")]
+fn tail_skip_rank() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("INX_TAIL_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// How many of a layer's host misses to stream to the GPU instead
 /// (`INX_STREAM_SHARE`, a fraction of the misses; `0` keeps every miss on the
 /// host). The default balances the two engines on this class of box: a host
@@ -1806,6 +1818,8 @@ pub struct GpuExpertCache {
     scratch_next: usize,
     /// Experts computed through a scratch slot (diagnostics).
     streamed: u64,
+    /// Missed experts dropped by the route-tail skip (diagnostics).
+    tail_skipped: u64,
     g_stride: usize,
     u_stride: usize,
     d_stride: usize,
@@ -2390,7 +2404,7 @@ impl GpuExpertCache {
                               blocks: down.blocks, fmt: down.fmt, expert_stride: down.expert_stride },
             slot_ids,
             slot_host: vec![0i32; n_used],
-            n_slots, n_used, n_scratch, scratch_next: 0, streamed: 0,
+            n_slots, n_used, n_scratch, scratch_next: 0, streamed: 0, tail_skipped: 0,
             g_stride: g, u_stride: u, d_stride: d,
             resident: HashMap::new(),
             slot_key: {
@@ -2757,8 +2771,9 @@ impl Drop for GpuExpertCache {
             n, 100.0 * self.hits as f64 / n as f64,
             self.evictions, self.promote_bytes as f64 / 1e6,
             if self.deferred > 0 {
-                format!(" misses: host={} gpu_streamed={} promoted={} prefetched={}",
-                        self.deferred - self.admitted, self.streamed, self.admitted, self.prefetched)
+                format!(" misses: host={} gpu_streamed={} tail_skipped={} promoted={} prefetched={}",
+                        self.deferred - self.admitted, self.streamed, self.tail_skipped,
+                        self.admitted, self.prefetched)
             } else { String::new() },
         );
     }
@@ -15749,9 +15764,25 @@ impl LlamaGpuModel {
         // PCIe, instead of 2 MB of weights. The activation also has to come
         // back once (8 KB), and it can ride the barrier we already take for
         // slot resolution, so no new synchronization class is introduced.
-        let deferred_all: Vec<usize> = (0..n_used)
+        let mut deferred_all: Vec<usize> = (0..n_used)
             .filter(|&kx| cache.slot_host[kx] < 0)
             .collect();
+        // Route-tail skip (XeStrata's STRATA_ROUTE_TAIL_SKIP): the smallest
+        // weights of a top-k routing are the ones whose experts most often miss
+        // the VRAM pool, and their contribution is the least that can be lost.
+        // Point them at the zero slab so neither the host GEMV nor an H2D is
+        // spent on them; the weights keep their original values.
+        let tail = tail_skip_rank();
+        if tail > 0 && tail < n_used && !deferred_all.is_empty() {
+            let before = deferred_all.len();
+            for &kx in &deferred_all {
+                if kx >= tail { cache.slot_host[kx] = 0; }
+            }
+            self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
+                .map_err(|e| InfernixError::BackendError(format!("gpuxpert tail skip h2d: {e}")))?;
+            deferred_all.retain(|&kx| cache.slot_host[kx] < 0);
+            cache.tail_skipped += (before - deferred_all.len()) as u64;
+        }
         // ---- CPU/GPU split of the deferred misses (`INX_STREAM_SHARE`).
         //
         // Without this the 4060 idles through the whole host half: at a 56%

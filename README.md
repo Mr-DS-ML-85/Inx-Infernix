@@ -121,6 +121,13 @@ that were silently falling through to the generic `decode32` loop (~1.5 GB/s) �
 of RAM, so most expert bytes are page-cache hits and the cost is the fault path itself
 (`cpu_experts` 116 → 82 ms with bulk population).
 
+**Reference point (XeStrata's own numbers, `docs/DETAILS.md` in their tree):** decode depends on how much
+of the expert set a machine can hold, not on the kernel. On a 32 GB Arc Pro B70 + i7-14700 + 96 GB RAM
+they measure **24.3 tok/s** for this model with a 66 GiB expert RAM budget and **10.0–11.1 tok/s** with
+no RAM budget (`--mmap-experts`, experts read through the OS file cache). The 20–30 tok/s figures
+circulating for Qwen3.8-Flash-Next belong to that first machine; an 8 GB / 29 GB box saturates at
+roughly what that same engine reports for the no-budget case, which is where inx is now.
+
 `run` invocation:
 
 ```
@@ -199,6 +206,7 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache (`lfu` = least-frequently-used victim). TinyLFU admission is what keeps the pool useful; on an IQ pack it used to be discarded entirely — see the CHANGELOG. |
 | `INX_STREAM_SHARE` | — | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
 | `INX_STREAM_SLOTS` | — | `n_used + 2` | SCRATCH slots reserved beside the expert pool for that split (13 MB). |
+| `INX_TAIL_SKIP` | — | `0` (off) | XeStrata's `STRATA_ROUTE_TAIL_SKIP`: a **missed** expert routed at this rank or lower contributes zero — not read, not computed (weights are not renormalised, so the answer changes slightly). `7` measured **+5–7 %** decode here (median 82.8/75.7 → 75.9/70.6 ms), matching upstream's +7.5 % on an RTX 4070; upstream also reports KL 0.0053 and HumanEval 77 → 79 of 82. Opt-in because it is lossy. |
 | `INX_ZERO_COPY_EXPERTS` | `--zero-copy-experts` | off | Read cache-missing experts straight out of page-locked host RAM inside the GPU kernels. Wins only on PCIe 5 ×16; measured 18 vs 45 tok/s on PCIe 4.0 ×8. |
 | `INX_ODIRECT_MB` | `--odirect-mb` | `0` | O_DIRECT expert-slab cache for the deferred host path. Scattered O_DIRECT reads run 3–5× faster than buffered on NVMe (1.1 → 3.4–5.0 GB/s), but it bypasses the page cache, so budget roughly what you want resident. |
 | `INX_MLOCK` | `--mmap-mode mlock` | off | `mlock` the whole mapping. |
