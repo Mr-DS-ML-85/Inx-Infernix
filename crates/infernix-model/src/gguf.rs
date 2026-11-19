@@ -629,6 +629,18 @@ impl GgufReader {
     }
 
     /// (mapping, data offset, path) of file `f`.
+    /// Path of the shard file that holds `name`'s payload, and the absolute
+    /// byte offset of that payload inside the file.
+    ///
+    /// The PLE row cache reads the 28.8 GB n-gram table with `O_DIRECT` and
+    /// needs both; `tensor_map` only returns the mapping.
+    pub fn tensor_file_offset(&self, name: &str) -> Result<(String, u64)> {
+        let info = self.tensors.get(name)
+            .ok_or_else(|| InfernixError::GgufParseError(format!("Tensor not found: {name}")))?;
+        let (_, off, path) = self.file(info.file);
+        Ok((path.to_string(), (off + info.offset as usize) as u64))
+    }
+
     fn file(&self, f: usize) -> (&Arc<Mmap>, usize, &str) {
         if f == 0 { (&self.mmap, self.data_offset, &self.path) }
         else { let s = &self.extra[f - 1]; (&s.mmap, s.data_offset, &s.path) }

@@ -137,9 +137,15 @@ roughly what that same engine reports for the no-budget case, which is where inx
 
 ```
 inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
-    --gpu-expert --pin-experts-mb 0 --defer-misses --expert-q4k --kv-type int4 \
+    --gpu-expert --defer-misses --pin-experts-mb 0 --kv-type int4 \
     --temp 0 -p "The capital of France is" -n 40
 ```
+
+`--pin-experts-mb` is the classic way to lose 40 % of this model's speed on this box: 20 GB
+locked leaves ~8 GB of page cache for the 36.6 GB routed set (measured 6.5 → 9.5 tok/s).
+`-c 32768` instead of 262k returns 1.7 GB of KV VRAM to the expert pool. Why the numbers are
+what they are, which upstream levers we already have, and what would move the needle:
+[docs/SPEEDUP_RESEARCH.md](docs/SPEEDUP_RESEARCH.md).
 
 **262,144-token context:** `-c 262144 --kv-type int4 --n-hot-expert 900` (KV 1.91 GB int4). The
 default expert-pool reservation used to force a 32768 clamp; a 900 MB pool frees the 1.91 GB.
@@ -228,6 +234,10 @@ they helped, because several are counter-intuitive.
 | `INX_MLOCK` | `--mmap-mode mlock` | off | `mlock` the whole mapping. |
 | `INX_CACHE_RAM_MB` | `--cache-ram-mb` | auto | Host KV/weight cache budget for the CPU backend. |
 | `INX_OVERLAY` | `--overlay` | unset | Attach a requantization overlay GGUF written by the `requant` tool; tensors are matched by name and the source file is never modified. `INX_OVERLAY=experts-q2_0.gguf inx run -m model.gguf …` |
+| `INX_MOE_HOT` | `--moe-hot-profile` | built-in | Betelgeuse's hot-expert profile (`profile-qwen4exp.bin`, top-72 experts/layer from an offline trace) as an **admission prior**: a profiled expert is promoted on its first miss instead of waiting to outvote the victim. Loading it (1296 pre-loads) measured hit 61.8 % vs 64.8 % unseeded, so the slots are NOT pre-filled by default; `INX_MOE_HOT_SEED=1` restores that (helps only a cold start). `off` / a path to load their binary or a text file. |
+| `INX_MOE_HOT_ROUNDS` | `--moe-hot-rounds` | slots/layers | Cap of profiled experts per layer the prior covers; 0 disables it. |
+| `INX_PLE_SSD` | `--ple-ssd` | on | The qwen4exp n-gram table (28.8 GB, 320M rows x 160) is read with `O_DIRECT` + an in-RAM row LRU instead of page-faulting its mmap; measured 77.8 % row-gather hit on 32 tokens with 0.3 MB read from the SSD. Applies ONLY to that table (`per_layer_token_embd.weight`). |
+| `INX_PLE_CACHE_MB` | `--ple-cache-mb` | 256 | RAM for the n-gram row cache above (2.9M rows of 90 B at 256 MB); 0 = no cache. |
 | `INX_OVERRIDE_TENSOR` | `--override-tensor` | unset | llama.cpp `-ot`: `<regex>=<buffer>[,...]`, e.g. `\.ffn_.*_exps\.=CPU` or `=CUDA0`. |
 | `INX_EXPERT_Q4K` | `--expert-q4k` | off | **Lossy**: requantize Q6_K routed experts to Q4_K at load. |
 | `INX_EXPERT_MAQ` | `--expert-maq` | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |
