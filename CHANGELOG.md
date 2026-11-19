@@ -6,6 +6,20 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Flags for the four env vars that actually moved the numbers**, so none of them has to be
+  remembered or typed as an env assignment: `--tail-skip <rank>`, `--overlay <path>`,
+  `--prefetch[=false]`, `--populate[=false]`. They appear in `--help` of `run`, `serve` and `bench`
+  (all three flatten `Tunables`) and were each verified end to end:
+  `--tail-skip 7` -> `tail_skipped=3248` (run) and `tail_skipped=18417` (bench);
+  `--overlay` with no env var -> 8.6 tok/s, the same as `INX_OVERLAY`;
+  `--populate=false` -> `cpu_experts` 85 -> 112 ms; `serve` answered a chat completion with all four set.
+- **`--prefetch=false` did nothing whenever an expert pool was active.** The off switch lived in
+  `prefetch_host`, which the `prefetch()` branch never reaches when a background prefetcher exists,
+  so on every `--gpu-expert` run the flag was silently ignored (`prefetched` 4982 either way).
+  `prefetch()` now checks it first: `prefetched` 4982 -> **0** with the flag.
+- Env booleans now accept what the CLI writes: `false`/`off`/`no`/`0` all mean off (`env_off`), so
+  `--prefetch=false` and `--populate=false` mean what their help says.
+
 - **Route-tail skip** (`INX_TAIL_SKIP`, XeStrata's `STRATA_ROUTE_TAIL_SKIP`): a missed expert routed at
   rank >= N contributes zero instead of being read from RAM and computed. Measured here on
   Qwen3.8-Flash-Next, interleaved A/B, 32 tokens: median **82.8 / 75.7 -> 75.9 / 70.6 ms**

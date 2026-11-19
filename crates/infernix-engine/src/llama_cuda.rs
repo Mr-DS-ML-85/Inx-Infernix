@@ -1759,6 +1759,15 @@ fn gpu_expert_cache_enabled() -> bool {
         Ok("1") | Ok("on") | Ok("yes") | Ok("true")))
 }
 
+/// Is env var `name` explicitly off? Accepts what the CLI writes for a bool
+/// (`false`) as well as `0`, `off` and `no`, so `--prefetch=false` and
+/// `--populate=false` mean what the flag help says they mean.
+#[cfg(feature = "cuda")]
+fn env_off(name: &str) -> bool {
+    matches!(std::env::var(name).map(|v| v.to_ascii_lowercase()).as_deref(),
+             Ok("0") | Ok("off") | Ok("false") | Ok("no"))
+}
+
 /// XeStrata's `STRATA_ROUTE_TAIL_SKIP` (`INX_TAIL_SKIP`): a *missed* expert that
 /// a token routes at this rank or lower contributes nothing — it is neither
 /// read from RAM nor computed. The routed weights are NOT renormalised, so the
@@ -2302,7 +2311,7 @@ impl GpuExpertCache {
         // (8.4 tok/s off vs 7.7 on). With the layer-order lock gone the same
         // measurement is 9.5 tok/s without readahead and 10.6 with it, and TTFT
         // 8.95 s -> 4.81 s (Flash-Next, 8 GB card, 29 GB RAM).
-        if matches!(std::env::var("INX_PF").as_deref(), Ok("0") | Ok("off")) { return Ok(()); }
+        if env_off("INX_PF") { return Ok(()); }
         let (gate, up, down) = (&*hint.gate, &*hint.up, &*hint.down);
         let n_expert = self.n_expert;
         let strides = (gate.expert_stride as usize, up.expert_stride as usize,
@@ -2325,6 +2334,10 @@ impl GpuExpertCache {
     }
 
     unsafe fn prefetch(&mut self, ctx: &CudaContextWrapper, hint: NextLayerHint) -> Result<()> {
+        // The off switch lives in `prefetch_host`, which this branch never
+        // reaches when a background prefetcher exists — so `--prefetch=false`
+        // (and `INX_PF=0`) silently did nothing on any run with an expert pool.
+        if env_off("INX_PF") { return Ok(()); }
         if self.prefetcher.is_none() { return unsafe { self.prefetch_host(hint) }; }
         let (gate, up, down) = (&*hint.gate, &*hint.up, &*hint.down);
         let key_base = gate.data.as_ptr() as usize;
@@ -3075,7 +3088,7 @@ unsafe fn warm_pages(p: *const u8, len: usize) {
         // round trips in the caller. With the routed set at 36.6 GB against 29 GB
         // of RAM most expert bytes are page-cache hits, so the fault path itself
         // is what caps GEMV at ~6.3 GB/s -- the pages are already in RAM.
-        if std::env::var("INX_POPULATE").map(|v| v != "0").unwrap_or(true) {
+        if !env_off("INX_POPULATE") {
             libc::madvise(start as *mut libc::c_void, n, 22 /* MADV_POPULATE_READ */);
             return;
         }
