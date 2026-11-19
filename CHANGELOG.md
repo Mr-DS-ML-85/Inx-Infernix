@@ -6,12 +6,15 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
-- **`docs/flags.md`: the complete flag reference for both branches** — 199 flags on `master`, 217 on
+- **`docs/flags.md`: the complete flag reference, on every branch** — 199 flags on `master`, 217 on
   this branch (a strict superset), grouped by the same headings `--help` uses, with the value shape,
   which commands accept each one, and the measured note where a flag is counter-intuitive. Generated
   from the built binary's `--help` output plus a `git show` set difference of
   `crates/infernix-api/src/main.rs`, so it cannot drift from reality the way hand-written tables do.
-  README links it from the environment-variable section.
+  README links it from the environment-variable section. The two `opt/*` branches get their own
+  version instead of a copy: they predate the unified `Tunables` and have 20 unique `#[arg]` flags
+  driven by `infernix.toml`/`FlagOverrides`, so their file documents that CLI and points at this
+  branch for the current one.
 
 - **Flags for the four env vars that actually moved the numbers** are listed below with the RAM-cache,
   pool and NaN-router findings from the same session.
