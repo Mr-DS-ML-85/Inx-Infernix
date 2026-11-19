@@ -174,6 +174,9 @@ Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENC
 
 ## 🔧 Environment variables
 
+The **complete flag list for both branches** (199 on `master`, 217 here, with the
+18 branch-only ones marked) is [`docs/flags.md`](docs/flags.md).
+
 **Every** tunable has a CLI flag now, and anything without a dedicated one can be set with
 `--set NAME=VALUE` (repeatable), so no shell assignment is ever needed:
 
