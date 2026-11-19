@@ -1829,6 +1829,9 @@ pub struct GpuExpertCache {
     streamed: u64,
     /// Missed experts dropped by the route-tail skip (diagnostics).
     tail_skipped: u64,
+    /// All-NaN router rows zeroed instead of aborting the run (int4 KV
+    /// overflow hazard on Flash-Next; see the eager-path guard).
+    nan_router: u64,
     g_stride: usize,
     u_stride: usize,
     d_stride: usize,
@@ -2417,7 +2420,7 @@ impl GpuExpertCache {
                               blocks: down.blocks, fmt: down.fmt, expert_stride: down.expert_stride },
             slot_ids,
             slot_host: vec![0i32; n_used],
-            n_slots, n_used, n_scratch, scratch_next: 0, streamed: 0, tail_skipped: 0,
+            n_slots, n_used, n_scratch, scratch_next: 0, streamed: 0, tail_skipped: 0, nan_router: 0,
             g_stride: g, u_stride: u, d_stride: d,
             resident: HashMap::new(),
             slot_key: {
@@ -2784,8 +2787,8 @@ impl Drop for GpuExpertCache {
             n, 100.0 * self.hits as f64 / n as f64,
             self.evictions, self.promote_bytes as f64 / 1e6,
             if self.deferred > 0 {
-                format!(" misses: host={} gpu_streamed={} tail_skipped={} promoted={} prefetched={}",
-                        self.deferred - self.admitted, self.streamed, self.tail_skipped,
+                format!(" misses: host={} gpu_streamed={} tail_skipped={} nan_router={} promoted={} prefetched={}",
+                        self.deferred - self.admitted, self.streamed, self.tail_skipped, self.nan_router,
                         self.admitted, self.prefetched)
             } else { String::new() },
         );
@@ -15750,6 +15753,22 @@ impl LlamaGpuModel {
             for kx in 0..n_used {
                 let e = cache.slot_host[kx];
                 if e < 0 || e as usize >= n_expert {
+                    // All-NaN router row: `e == INT_MAX` is the top-k kernel's
+                    // "nothing won" sentinel, seen intermittently on Flash-Next
+                    // with int4 KV at ~530+ prompt tokens. The replay path
+                    // already treats this as non-fatal (it skips the promote),
+                    // so do the same rather than aborting the whole run: point
+                    // the slot at slot 0, which is all-zeros by construction,
+                    // so this expert contributes nothing. Degraded token, but
+                    // the request survives and the count is reported.
+                    if e == i32::MAX {
+                        cache.nan_router += 1;
+                        cache.slot_host[kx] = 0;
+                        if cache.nan_router <= 3 {
+                            eprintln!("gpuxpert-eager: all-NaN router id at kx={kx} layer={layer_idx} — zeroing that expert (count={})", cache.nan_router);
+                        }
+                        continue;
+                    }
                     return Err(InfernixError::BackendError(format!(
                         "gpuxpert-eager: expert id {e} out of range (n_expert={n_expert}) kx={kx} layer={layer_idx} ids={:?}", cache.slot_host)));
                 }
