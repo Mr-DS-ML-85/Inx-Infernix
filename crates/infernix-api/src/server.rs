@@ -917,7 +917,16 @@ async fn chat_completions(
                 // Split the raw output into reasoning / content / tool_calls.
                 // With both toggles off this is a cheap passthrough (content =
                 // the full text, no tool_calls, no reasoning_content).
+                if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") {
+                    eprintln!("[dbg] gen: {} tokens, text={:?} reasoning={} tools={} first3={:?}",
+                              gen.tokens.len(), gen.text(), do_reasoning, do_tools,
+                              gen.tokens.iter().take(3).map(|t| (t.token_id, t.text.as_str())).collect::<Vec<_>>());
+                }
                 let parsed = crate::parsers::parse_complete(&gen.text(), do_reasoning, do_tools, opens_in_reasoning);
+                if infernix_core::env_on("INFERNIX_DEBUG_TOKENS") {
+                    eprintln!("[dbg] parsed content={:?} reasoning={:?}",
+                              parsed.content, parsed.reasoning_content.as_deref().map(|r| &r[..r.len().min(60)]));
+                }
                 let has_tools = !parsed.tool_calls.is_empty();
                 // OpenAI reports finish_reason "tool_calls" when the turn ends in
                 // a function call; otherwise keep the backend's reason.

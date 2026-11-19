@@ -251,3 +251,90 @@ layer the drift starts at 1e-5 and is amplified by the residual growth. Both
 paths answer identically on the two prompts measured, which is the property that
 matters; bit-exactness across MoE tiers is not achievable by reordering kernels.
 `INX_HC_PREFILL=0` is the reference path if you need it.
+
+## Step 5 (half) — the four flags, measured this session
+
+`--parallel-prefill-chunk` and `--parallel` were exercised on `qwen35`
+(0.8B MTP GGUF), where serve text round-trips; `--prefill-cpu-share` needs MoE so
+it was exercised on `qwen4exp` directly.
+
+| flag | model | result |
+|---|---|---|
+| chunked prefill (default) | `qwen4exp` | **17–19% faster** than per-token, same text (A/B/A above) |
+| `--prefill-cpu-share auto` vs `0` | `qwen4exp`, 80-token prompt | **neutral** (5.40 / 6.02 / 5.36 s cold; 2.51 / 2.52 / 2.51 s warm) — the routed set is page-cache resident and the host is already saturated by its own expert GEMVs, so splitting adds overhead |
+| `--parallel 4` | `qwen35`, 4 × 28-token, 48-tok | **2.4× aggregate** (4×174 ms serial → 294 ms wall), byte-identical text |
+| `--parallel-prefill-chunk 256` | `qwen35`, 4 concurrent | works — prompt admission 8/19/31/42 ms while earlier streams keep decoding |
+| `--parallel 2 / 4` batched decode | `qwen4exp` | **correct, default-on** after the per-slot PLE fix below — Paris/Berlin/Rome/Madrid with no bleed; per-stream decode falls (1.3–3.3 tok/s at 4) because the box is bandwidth-bound |
+
+> A correction worth recording: an earlier note in this file reported
+> "`5834` then `248045` (EOS sentinel)" as evidence of a broken batched decode.
+> Those were **not generated tokens** — `5834`/`248045` are `tok=` fields of the
+> `[qwen4exp] PLE table ready:` debug line, captured by a `grep tok=`. Serve was
+> generating normally; the empty `choices[0].text` that made it *look* broken
+> was the reasoning/content split (the model was still inside
+> `reasoning_content` at 6–16 tokens, and the legacy `/v1/completions` shim maps
+> only `content`). With `max_tokens 48` the same server returns
+> `content="Paris"` plus a `reasoning_content` trace.
+
+### Batched decode on `qwen4exp` — fixed and measured
+
+**The batched-decode path is now correct and default-on** (`INX_HC_PARALLEL=0`
+opts out). Verified with distinct concurrent prompts at `--parallel 2` and
+`--parallel 4`: France→Paris, Germany→Berlin, Italy→Rome, Spain→Madrid, zero
+cross-sequence bleed (two requests with different prompts at the same position
+are the sharpest possible test of state isolation).
+
+What upstream does, observed from the engine trees in
+`inference-engines/` and online:
+
+* **llama.cpp** (`src/models/qwen4exp.cpp`, `llama-memory-recurrent.cpp`):
+  every recurrent/hybrid model keeps **per-sequence state rows** in a recurrent
+  memory (`llama_memory_recurrent`). PLE specifically has two per-layer rows —
+  the dilated-conv history ("one conv history per cache tensor: delta-net and
+  PLE each have their own", `build_conv_state_at`) — and the n-gram predecessor
+  tokens are read **from the per-seq KV cells** (`get_prev_tokens`, "the
+  predecessor tokens live in the attention KV cells (ext.tok)"), missing cells
+  reading as EOS. Nothing indexes history by an absolute position. Conspiracy
+  batches must be equal-length per sequence (`split_equal`, `n_rs_seq` rollback
+  constraint), and the open [ragged-batching RFC #32337](https://github.com/ggml-org/llama.cpp/pull/32337)
+  layers `seq_info` `[4, n_seqs]` (replay, first token, token count, keep) on
+  top.
+* **vLLM** (`v1/worker/mamba_utils.py`): mamba/hybrid state indexed by
+  per-request **`state_indices`** gathered in-kernel, never by position.
+* **sglang** (`srt/mem_cache/memory_pool.py`): a dedicated `MambaPool` reached
+  via each request's `req_pool_indices`.
+* **ik_llama.cpp** [issue #1932](https://github.com/ikawrakow/ik_llama.cpp/issues/1932):
+  the *classic* concurrency bug for these models — a per-token subgraph loop
+  over the shared recurrent pool lets ggml's allocator reuse a still-live
+  scratch offset → cross-sequence bleed at `-np >= 3`. The fix was exactly the
+  shape ours already has for GDN: **one batched multi-seq call with a seq map
+  routing each token to its own state row**.
+
+Infernix's `qwen4exp` path had both defects the upstream design forbids:
+
+1. **PLE state was single-instance and position-keyed**: one `ple_tokens`
+   `Vec<u32>` and one device conv row in the per-token scratch, truncated to
+   `pos0` at every chunk. Two sequences in two slots could never keep separate
+   histories. Fixed with `PleSlotState { hist, conv, tokens }` per slot
+   (`data.ple_slots`), grown to `max_batch_slots`, slot = column (the mismatch
+   upstream warned about in #1932 verbatim).
+2. **The conv history was wiped every token**: `Qwen35HcScratch::ple_hist` was
+   zeroed at the start of each single-token forward, so the per-token path
+   computed `w[0]·x` instead of the full 3-tap dilated conv — divergence from
+   the chunk path (whose history accumulates) and from llama.cpp (whose
+   per-sequence rows persist for the whole sequence). History now resets at
+   position 0, like a fresh sequence.
+
+**Measured (interleaved, same box, 57-token templated prompts, f16 paged KV):**
+
+| config | per-request content | prompt (first token) | decode |
+|---|---|---|---|
+| `--parallel 1` (serial, 2 reqs) | Paris, Berlin | 3.84 / 3.89 s | 11.3 / 12.2 tok/s |
+| `--parallel 2` (2 concurrent) | Paris, Berlin | 7.6 s / 3.8 s | 5.0 / 3.3 tok/s |
+| `--parallel 4` (4 concurrent) | Paris, Berlin, Rome, Madrid | 7.7 / 3.7 / 16.0 / 11.8 s | 1.3–2.9 tok/s |
+
+Aggregate wall time 4 serial ≈ 33 s vs 4 concurrent ≈ 25 s — parallelism helps
+aggregate latency, but per-stream decode drops, so this box stays
+bandwidth-bound (routed experts, 36.6 GB > 29 GB RAM). The claim in the README
+is throughput the batch gives a model that is *compute*-bound on the GPU
+(qwen35 family: 2.3×); on `qwen4exp` it is a concurrency feature, not a speedup.

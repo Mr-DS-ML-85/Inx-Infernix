@@ -350,10 +350,15 @@ mut on_token: Option<&mut dyn FnMut(TokenOutput) -> bool>,
     // character and emits the whole character once the run closes, so a
     // consumer that concatenates `text` gets exactly the right string.
     let mut dec = tokenizer.stream_decoder();
+    let dbg_tok = infernix_core::env_on("INFERNIX_DEBUG_TOKENS");
     let mut tokens: Vec<TokenOutput> = generated_ids.iter().map(|&id| {
+        let piece = dec.push(id);
+        if dbg_tok {
+            eprintln!("[gen] id={id} piece={piece:?} whole={:?}", tokenizer.decode(&[id]));
+        }
         TokenOutput {
             token_id: id,
-            text: dec.push(id),
+            text: piece,
             finished: false,
             finish_reason: None,
             logprob: 0.0,
