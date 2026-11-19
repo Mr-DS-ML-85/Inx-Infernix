@@ -40,7 +40,11 @@ fn batched_hc_kernels_equal_batch1() {
         }).collect()
     };
     let res = rnd(n_res);
-    let gamma: Vec<f32> = rnd(n_res).iter().map(|v| 0.5 + v * 0.5).collect();
+    // `[hc][n_embd]`, exactly like `blk.N.hc_attn_norm.weight` (10240 rows on
+    // Flash-Next): per-STREAM, shared across tokens. Sizing it `[n][hc][n_embd]`
+    // is what hid the batch kernel's `gamma[base+i]` bug — the oracle sliced the
+    // big gamma the same wrong way, so both sides agreed while both were wrong.
+    let gamma: Vec<f32> = rnd(HC * NE).iter().map(|v| 0.5 + v * 0.5).collect();
     let gate = rnd(n_res);
     let inject = rnd(NT * HC);
     let blk = rnd(NT * NE);
@@ -72,7 +76,7 @@ fn batched_hc_kernels_equal_batch1() {
         let (a, b) = (t * HC * NE, (t + 1) * HC * NE);
         unsafe {
             ctx.stream.launch_builder(&norm1)
-                .arg(&d_res.slice(a..b)).arg(&d_gamma.slice(a..b)).arg(&mut xn_ref.slice_mut(a..b))
+                .arg(&d_res.slice(a..b)).arg(&d_gamma).arg(&mut xn_ref.slice_mut(a..b))
                 .arg(&(NE as i32)).arg(&(HC as i32)).arg(&EPS)
                 .launch(cfg((HC as u32, 1, 1))).expect("norm1");
             let (c, d) = (t * NE, (t + 1) * NE);

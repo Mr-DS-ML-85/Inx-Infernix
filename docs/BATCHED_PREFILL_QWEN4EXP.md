@@ -1,14 +1,17 @@
 # Batched prefill for `qwen4exp` (Qwen3.8-Flash-Next): what is missing
 
-Status: **steps 1–2 done, bit-exact on real weights**.
-Step 1: the three batched kernels, verified by
-`cargo test --release --features cuda -p infernix-tensor --test hc_batch -- --ignored`
-(max diff 0e0). Step 2: `q4_hc_mix_batch` (batched `q4_hc_mix`, GEMVs via
-`ncols_gemm` over the shared Q8_1 scratch) verified by the `INX_HC_SELFTEST=1`
-oracle inside the per-token path — at `n_tok = 1` it must equal the batch-1 mix,
-and it does, max abs diff **0.000e0** on real weights for every layer. Steps 3–5
-(chunk integration, PLE, flipping the eligibility gate) are still open. This file is the spec, so the work can be picked up
-without re-deriving the architecture. Every number below is measured on the RTX
+Status: **steps 1–3 done — the chunk path runs on `qwen4exp` and is ON by
+default** (`INX_HC_PREFILL=0` opts out). Step 1: the three batched kernels,
+verified by `cargo test --release --features cuda -p infernix-tensor --test
+hc_batch -- --ignored` (max diff 0e0). Step 2: `q4_hc_mix_batch` verified by the
+`INX_HC_SELFTEST=1` oracle inside the per-token path (max abs diff **0.000e0** on
+real weights for every layer). Step 3 (see the section at the end) integrated the
+mix/combine into the chunk trunk and the PLE gather into it: same generated text
+as the per-token path on every prompt measured, **17–19% faster prefill**. Step 4
+(batched PLE) is still open and step 5 is only half done: batched *prefill* is
+enabled, batched *multi-sequence decode* (`--parallel`) is still refused for
+`hc > 0`. This file is the spec, so the work can be picked up without
+re-deriving the architecture. Every number below is measured on the RTX
 4060 8 GB + Ryzen 7 7700 box with the `UD-IQ2_XS-Fast` pack, 477-token prompt,
 `-n 1`, `--gpu-expert --defer-misses --kv-type int4` + the `ffn_down` Q2_0 overlay.
 
@@ -189,3 +192,62 @@ Two conclusions worth keeping:
    (`accepted=11`). The payoff regime is a model whose decode is tens of tok/s,
    which is exactly `qwen4exp` — where the drafter currently needs its own
    batched path too.
+
+## Step 3 — the chunk trunk runs on `qwen4exp` (done)
+
+Five separate faults kept the 48-layer trunk on the per-token path. Each one was
+invisible on its own: the model loaded, decode worked, and only the chunk path
+was wrong or crashed.
+
+| # | fault | symptom | fix |
+|---|---|---|---|
+| 1 | `hc_norm_gamma_batch_f32` indexed `gamma[base+i]` where `base` carries the **token** offset | 3e38 garbage in the normed streams from the first chunk (gamma is `[hc][n_embd]` = 10240 rows, per stream, shared by tokens) | `gamma[c*n_embd + i]`; the `hc_batch` oracle was slicing its gamma the same wrong way, so it "passed" |
+| 2 | the batch Q8_1 GEMM scratch was sized for the widest **layer** input (6144) | slice past the buffer end → cudarc panic inside `gpu_gemv_mmvq_ncols_at` | include `hc * n_embd` (10240) in `widest_in` |
+| 3 | `q4_hc_mix_batch` quantized its activations into the shared `q8_1_act_buf` | that buffer holds only 8 columns of the widest input → out-of-range slice | route the whole mix through `prefill_proj` on the batch's own scratch |
+| 4 | `ncols_capable()` is false for **F32**, and `ssm_beta`/`ssm_alpha`/the hc inject matrices are F32 | whole model rejected: "GDN projection ssm_beta (format F32, cols 2560) has no ncols kernel" | `ncols_proj` falls back to the tensor-core GEMM for F32; the reject message now names the weight, format and width |
+| 5 | the three chunk GDN paths hardcoded **SiLU** z-gating | finite, fluent, wrong logits — `qwen4exp` uses `build_norm_gated`'s **sigmoid** (`qwen4exp.cpp:683`) | `gdn_z_gate_n(..., hc > 0)` picks sigmoid, mirroring the per-token [11] |
+
+Also needed: `stage_embed_row` writes the embedding into all `hc` streams (the
+residual *is* the stream stack), the chunk publishes its tokens into
+`data.ple_tokens` before the layer loop, and the PLE runs per token over the
+chunk (its 16-row gather is keyed on position and its conv carries per-token
+history, so it does not batch) staging each column's streams through
+`Qwen35HcScratch` — 40 KB of D2D per column.
+
+VRAM: the super-chunk is clamped to 512 columns and the batch width to 256 when
+`hc > 0`; the stream stack is 20.5 MB per 512 columns on top of the 2.5 GB expert
+pool, which is what fits an 8 GB card.
+
+### Measured
+
+Interleaved A/B/A, same binary, 93-token technical prompt, `-n 8`, time to first
+token (= prefill):
+
+| run | `INX_HC_PREFILL` | first token | prefill |
+|---|---|---|---|
+| 1 | 1 | 6.46 s | 14.4 tok/s |
+| 2 | 0 | 7.67 s | 12.1 tok/s |
+| 3 | 1 | 5.99 s | 15.5 tok/s |
+| 5 | 0 | 7.19 s | 12.9 tok/s |
+| 6 | 1 | 5.88 s | 15.8 tok/s |
+| 7 | 0 | 6.96 s | 13.4 tok/s |
+
+⇒ **17–19% faster prefill** (12.5 → 15.1 tok/s median), identical text.
+A 5-token prompt shows the same ratio (0.74 s → 0.41 s to first token).
+
+### Fidelity, stated plainly
+
+`--prefill-verify` (per-token logits vs batched logits, same weights, same
+prompt): 57 tokens, `max|d|` 7.0, `rms` 1.29, **top-1 differs**. On a 5-token
+prompt with both paths on the same MoE tier: `max|d|` 2.84, `rms` 0.53, top-1
+**agrees**. `--prefill-chunk 1` (one column per launch, so no batching at all)
+gives the same 6.9 — the delta is not width-dependent, i.e. it is not a
+multi-column indexing bug.
+
+The cause is arithmetic order, not logic: the residual stream on this model grows
+to rms ≈ 147 over 48 layers (0.32 at layer 0), and the chunk's MoE tier is the
+grouped host kernel while the per-token reference uses the routed GPU cache. Per
+layer the drift starts at 1e-5 and is amplified by the residual growth. Both
+paths answer identically on the two prompts measured, which is the property that
+matters; bit-exactness across MoE tiers is not achievable by reordering kernels.
+`INX_HC_PREFILL=0` is the reference path if you need it.

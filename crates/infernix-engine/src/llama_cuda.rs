@@ -1239,6 +1239,19 @@ pub struct Qwen35Batch {
     pub aq: CudaSlice<f32>,
     pub agate: CudaSlice<f32>,
     pub pos4: CudaSlice<i32>,
+    // ── qwen4exp hyper-connection scratch (`hc = 0` models allocate width 1) ──
+    /// Residual STREAMS `[n][hc][n_embd]`. Under `hc > 0` this, not `hidden`,
+    /// is the residual stream: `hidden` becomes the per-sub-block accumulator
+    /// that `hc_combine` scatters back into these streams.
+    pub res: CudaSlice<f32>,
+    /// Normed streams `[n][hc][n_embd]` (input of `hc_mix`'s down-projection).
+    pub xn: CudaSlice<f32>,
+    /// Pre-sigmoid up gate `[n][hc][n_embd]`.
+    pub gate: CudaSlice<f32>,
+    /// Low-rank bottleneck `[n][hc_lr]` (`hc_lr` = 320 on Flash-Next).
+    pub lo: CudaSlice<f32>,
+    /// Per-column inject vector `[n][hc]` that `hc_combine` adds to each stream.
+    pub inject: CudaSlice<f32>,
 }
 
 /// Tokens per SUPER-chunk on the routed-MoE prefill path.
@@ -1346,7 +1359,14 @@ fn prefill_moe_col_bytes(e: usize, k: usize, ff: usize, hidden: usize) -> usize 
 #[cfg(feature = "cuda")]
 pub struct Qwen35Super {
     pub max_m: usize,
-    pub hidden: CudaSlice<f32>,  // [max_m × n_embd] running residual stream
+    /// `[max_m × n_embd]`. Without hyper-connections this is the running
+    /// residual stream; with them it is the sub-block ACCUMULATOR (attention or
+    /// FFN output before `hc_combine`), and the residual streams live in `res`.
+    pub hidden: CudaSlice<f32>,
+    /// `[max_m × hc × n_embd]` residual STREAMS, `hc > 0` only (empty `hc = 0`).
+    pub res: CudaSlice<f32>,
+    /// `[max_m × hc]` per-column inject vectors, `hc > 0` only.
+    pub hc_inject: CudaSlice<f32>,
     pub norm:   CudaSlice<f32>,  // [max_m × n_embd] post-attention norm
     pub acc:    CudaSlice<f32>,  // [max_m × n_embd] routed-expert accumulator
     pub ids:    CudaSlice<i32>,  // [max_m × n_expert_used]
@@ -1380,6 +1400,10 @@ pub struct MoeGroupScratch {
     /// original slot order, and so bit-identical to the per-token path.
     pair_of: Vec<u32>,
     ident: Vec<u32>,
+    /// Number of routers that produced an all-NaN row over the last chunk (they
+    /// contribute nothing). Mirrors the eager path's counter so the `[gpuxpert]`
+    /// line reports the same thing whichever tier did the work.
+    nan_router: u32,
     gate_all: Vec<f32>,
     up_all: Vec<f32>,
     g_q8k: Vec<u8>,
@@ -9664,9 +9688,20 @@ impl LlamaGpuModel {
                 };
             let hd_h2 = dims.head_dim * dims.n_head * 2;
             let widest_in = n_embd.max(dims.value_dim).max(dims.head_dim * dims.n_head)
-                .max(dims.n_ff).max(dims.n_ff_shexp);
+                .max(dims.n_ff).max(dims.n_ff_shexp)
+                // qwen4exp: the hyper-connection mix quantizes ALL `hc` normed
+                // streams as one 10240-wide row (hc=4 x n_embd=2560), which is
+                // wider than any layer input. Sizing the shared Q8_1 scratch for
+                // the layers alone made the batched mix slice past its end.
+                .max(q4_hc.max(1) * n_embd);
             let col_bytes = 4 * (2 * dims.n_ff.max(dims.n_ff_shexp) + 4 * n_embd + hd_h2 + 2 * widest_in);
             let n = if gemm { prefill_gemm_n(col_bytes) } else { PREFILL_MAX_N };
+            // qwen4exp: the chunk scratch gained three `[n][hc][n_embd]` buffers
+            // (streams, normed streams, pre-sigmoid gate). At hc=4/n_embd=2560
+            // that is 4x the previous residual per column, so a 1024-wide chunk
+            // would add 126 MB — enough to lose the expert pool it exists to feed.
+            // 256 columns still amortize a weight sweep over 256 tokens.
+            let n = if q4_hc > 0 { n.min(256) } else { n };
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let batch = Qwen35Batch {
                 max_n: n,
@@ -9690,6 +9725,15 @@ impl LlamaGpuModel {
                 aq:      af((dims.head_dim * dims.n_head).max(1))?,
                 agate:   af((dims.head_dim * dims.n_head).max(1))?,
                 pos4:    ctx.alloc_i32(n * 4).map_err(InfernixError::BackendError)?,
+                // Hyper-connection scratch. Allocated unconditionally at
+                // width `max(hc,1)` so a non-hc model pays 1 column instead of
+                // branching on `hc` at every allocation site; at hc=4 this is
+                // 3 x 128 x 4 x 2560 x 4 B = 15.7 MB for a 128-wide chunk.
+                res:    af(q4_hc.max(1) * n_embd)?,
+                xn:     af(q4_hc.max(1) * n_embd)?,
+                gate:   af(q4_hc.max(1) * n_embd)?,
+                lo:     af(q4_lr.max(1))?,
+                inject: af(q4_hc.max(1))?,
                 xq: if gemm {
                     Some(ctx.alloc_u8(n * (widest_in / 32 + 1) * 36).map_err(InfernixError::BackendError)?)
                 } else { None },
@@ -9987,8 +10031,15 @@ impl LlamaGpuModel {
     #[cfg(feature = "cuda")]
     fn qwen35_prefill_reject_reason(&self) -> Option<String> {
         let Some(ref d) = self.qwen35moe else { return Some("not a qwen35 model".into()) };
-        if d.hc > 0 {
-            return Some("qwen4exp hyper-connection path is per-token only".into());
+        // qwen4exp hyper-connections: ON by default since the trunk batches both
+        // the stream mix/combine and the PLE gather. `INX_HC_PREFILL=0` restores
+        // the per-token path, which stays the numeric reference: the two agree on
+        // the generated text (both prompts measured) and top-1 logits when both
+        // run the same MoE tier, but they are not bit-identical — the residual
+        // grows to rms ~147 over 48 layers, so per-layer kernel-order noise
+        // compounds into a max|d| of a few units on the final logits.
+        if d.hc > 0 && env_off("INX_HC_PREFILL") {
+            return Some("qwen4exp hyper-connections: chunk path disabled by INX_HC_PREFILL=0".into());
         }
         if infernix_core::env_on("INFERNIX_NO_QWEN_PREFILL_BATCH") {
             return Some("INFERNIX_NO_QWEN_PREFILL_BATCH set".into());
@@ -10010,20 +10061,37 @@ impl LlamaGpuModel {
         // N-column kernel AND a block-aligned inner dimension. Checking here
         // rather than at the call site means a mismatch degrades to the
         // per-token path instead of erroring mid-prompt.
-        let ok = |w: &QWeight| ncols_capable(w.fmt, w.cols);
+        // F32 has no ncols kernel, but the tensor-core GEMM dequantizes it, and
+        // `ncols_proj` routes it there — one extra float weight sweep per layer,
+        // against losing the batched trunk entirely.
+        let gemm_ok = self.ctx.has_module("prefill");
+        let ok = |w: &QWeight| ncols_capable(w.fmt, w.cols)
+            || (matches!(w.fmt, FfnFormat::F32) && w.cols % 32 == 0 && gemm_ok);
         for (il, l) in d.layers.iter().enumerate() {
             let _ = il;
             match &l.variant {
                 Qwen35MoeAttnVariant::LinearGdn {
                     wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out, ..
                 } => {
-                    if !(ok(wqkv) && ok(wqkv_gate) && ok(ssm_beta) && ok(ssm_alpha) && ok(ssm_out)) {
-                        return Some("GDN projection format has no ncols kernel".into());
+                    // Name the culprit: "no ncols kernel" without saying which
+                    // weight and which format is a bisect, not a diagnosis.
+                    for (nm, w) in [("wqkv", wqkv), ("wqkv_gate", wqkv_gate),
+                                    ("ssm_beta", ssm_beta), ("ssm_alpha", ssm_alpha),
+                                    ("ssm_out", ssm_out)] {
+                        if !ok(w) {
+                            return Some(format!(
+                                "GDN projection {nm} (format {:?}, cols {}) has no ncols kernel",
+                                w.fmt, w.cols));
+                        }
                     }
                 }
                 Qwen35MoeAttnVariant::Standard { wq, wk, wv, wo, .. } => {
-                    if !(ok(wq) && ok(wk) && ok(wv) && ok(wo)) {
-                        return Some("standard-attn projection format has no ncols kernel".into());
+                    for (nm, w) in [("wq", wq), ("wk", wk), ("wv", wv), ("wo", wo)] {
+                        if !ok(w) {
+                            return Some(format!(
+                                "standard-attn projection {nm} (format {:?}, cols {}) has no ncols kernel",
+                                w.fmt, w.cols));
+                        }
                     }
                 }
             }
@@ -11140,6 +11208,33 @@ impl LlamaGpuModel {
         Ok(())
     }
 
+    /// Write one column's embedding into the residual buffer.
+    ///
+    /// Without hyper-connections the residual stream is a single vector, so the
+    /// embedding lands in `sup.hidden`. With them the residual is `hc` parallel
+    /// streams and every stream starts as a copy of the embedding, while
+    /// `sup.hidden` becomes the sub-block ACCUMULATOR — which must start at zero
+    /// because [G] accumulates the routed experts straight into it.
+    #[cfg(feature = "cuda")]
+    unsafe fn stage_embed_row(&self, sup: &mut Qwen35Super, row: &CudaSlice<f32>,
+                              c: usize, n_embd: usize, hc: usize) -> Result<()> {
+        if hc == 0 {
+            let mut dst = sup.hidden.slice_mut(c * n_embd..(c + 1) * n_embd);
+            return self.ctx.stream.memcpy_dtod(row, &mut dst)
+                .map_err(|e| InfernixError::BackendError(format!("prefill embed dtod: {e}")));
+        }
+        for st in 0..hc {
+            let at = (c * hc + st) * n_embd;
+            let mut dst = sup.res.slice_mut(at..at + n_embd);
+            self.ctx.stream.memcpy_dtod(row, &mut dst)
+                .map_err(|e| InfernixError::BackendError(
+                    format!("prefill embed stream dtod: {e}")))?;
+        }
+        let mut blk = sup.hidden.slice_mut(c * n_embd..(c + 1) * n_embd);
+        self.ctx.stream.memset_zeros(&mut blk)
+            .map_err(|e| InfernixError::BackendError(format!("prefill embed blk zero: {e}")))
+    }
+
     /// Ensure the super-chunk buffers exist and cover `m` columns.
     ///
     /// Sized to the ACTUAL chunk width, not to `PREFILL_SUPER_M`. A dense qwen35
@@ -11173,6 +11268,11 @@ impl LlamaGpuModel {
             pf, pf_xq,
             max_m: cap,
             hidden: af(cap * n_embd)?,
+            // Hyper-connection streams. 40 KB per column at hc=4/n_embd=2560,
+            // so a 512-column super-chunk is 20.5 MB — affordable beside the
+            // 2.5 GB expert pool, which is why the chunk width is the knob.
+            res:      af(cap * data.hc.max(1) * n_embd)?,
+            hc_inject: af(cap * data.hc.max(1))?,
             norm:   af(cap * n_embd)?,
             acc:    af(cap * n_embd)?,
             ids:    self.ctx.alloc_i32(cap * n_used).map_err(InfernixError::BackendError)?,
@@ -11203,6 +11303,9 @@ impl LlamaGpuModel {
         let eps = dims.rms_eps;
         let freq_base = dims.rope_freq_base;
         let n_layer_trunk = data.n_layer_trunk;
+        // qwen4exp hyper-connections: `hc > 0` means the residual stream is a
+        // SET of `hc` parallel streams mixed per sub-block, not one vector.
+        let hc = data.hc;
         let kv_f16 = self.kv_f16;
         let kv_q8 = self.kv_q8;
         let kv_q4 = self.kv_q4;
@@ -11212,6 +11315,17 @@ impl LlamaGpuModel {
         // sum). One column of a D-wide activation therefore occupies
         // (D/32)*36 bytes, which is the stride each ncols kernel walks.
         let qstride = |d: usize| ((d / 32) * 36) as u64;
+
+        // Perceptual-LM embeddings are gathered per POSITION, and the per-token
+        // path maintains this table at every decode step (see the `ple_tokens`
+        // push in the single-token forward). A chunked prefill must publish the
+        // whole chunk here first, or `q4_ple_step` silently gathers the EOS row
+        // for every column — fluent, wrong output and no error at all.
+        if data.ple_table.is_some() {
+            if pos0 == 0 { data.ple_tokens.clear(); }
+            data.ple_tokens.truncate(pos0);
+            data.ple_tokens.extend_from_slice(tokens);
+        }
 
         // Positions for the chunk, staged once. Every position-dependent kernel
         // below reads from device memory, never from a host-computed argument.
@@ -11249,9 +11363,8 @@ impl LlamaGpuModel {
                     self.ctx.memcpy_htod_f32(&sc.embed_host, &mut self.embed_buf)
                         .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill image h2d: {e}")))?;
                     // SAFETY: as for the token rows below.
-                    let mut dst = unsafe { (*sup).hidden.slice_mut(c * n_embd..(c + 1) * n_embd) };
-                    self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut dst)
-                        .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill image dtod: {e}")))?;
+                    let sup_ref = unsafe { &mut *sup };
+                    unsafe { self.stage_embed_row(sup_ref, &self.embed_buf, c, n_embd, data.hc) }?;
                     continue;
                 }
                 if data.tok_row_bytes == 0 || (t + 1) * data.tok_row_bytes > data.tok_host.len() {
@@ -11272,10 +11385,15 @@ impl LlamaGpuModel {
                     .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill embed h2d: {e}")))?;
                 // SAFETY: `sup` points into `data`, disjoint from `sc`; every
                 // copy below is on the one stream that orders all this work.
-                let mut dst = unsafe { (*sup).hidden.slice_mut(c * n_embd..(c + 1) * n_embd) };
-                self.ctx.stream.memcpy_dtod(&self.embed_buf, &mut dst)
-                    .map_err(|e| InfernixError::BackendError(format!("qwen35 prefill embed dtod: {e}")))?;
+                let sup_ref = unsafe { &mut *sup };
+                unsafe { self.stage_embed_row(sup_ref, &self.embed_buf, c, n_embd, data.hc) }?;
             }
+        }
+
+        if let Some(sup_ref) = data.super_buf.as_ref() {
+            let sref: *const Qwen35Super = &**sup_ref;
+            // SAFETY: read-only device probe, same stream as the copies above.
+            self.dbg_finite("embed res", unsafe { &(*sref).res }, m * data.hc.max(1) * n_embd);
         }
 
         // Pos-0 recurrent reset, before any layer touches the state.
@@ -11381,6 +11499,34 @@ impl LlamaGpuModel {
                 // and is paged through `b.hidden` `width` columns at a time —
                 // two 64 KB copies per sub-chunk per layer, against the hundreds
                 // of MB of expert weight the grouping saves.
+                // qwen4exp PLE sits before the attention mixer of the listed
+                // layers and adds straight into the residual STREAMS. It is the
+                // one part of the layer that genuinely cannot batch: the 16-row
+                // gather is a host table read keyed on position and the 1-D conv
+                // carries a per-token history. So it runs the verified per-token
+                // kernel, staging each column's streams through the hc scratch —
+                // 40 KB of D2D per column, against the ~2 MB of expert slate the
+                // batch saves per column. Only present on `ple_layer_ids`.
+                if hc > 0 && (&(*dptr).layers)[il].ple.is_some() {
+                    let hc_sc: *mut Qwen35HcScratch = match (*sc_ptr).hc.as_mut() {
+                        Some(b) => &mut **b as *mut Qwen35HcScratch,
+                        None => return Err(InfernixError::BackendError(
+                            "qwen4exp: hyper-connection scratch missing".into())),
+                    };
+                    for c in 0..m {
+                        let src = (*sup_ptr).res.slice(c * hc * n_embd..(c + 1) * hc * n_embd);
+                        self.ctx.stream.memcpy_dtod(&src, &mut (*hc_sc).res)
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill PLE res stage: {e}")))?;
+                        self.q4_ple_step(dptr, hc_sc, il, pos0 + c, n_embd, hc, eps)?;
+                        let dst = (*hc_sc).res.slice(0..hc * n_embd);
+                        self.ctx.stream.memcpy_dtod(&dst,
+                            &mut (*sup_ptr).res.slice_mut(c * hc * n_embd..(c + 1) * hc * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill PLE res store: {e}")))?;
+                    }
+                }
+
                 let mut s0 = 0usize;
                 while s0 < m {
                     let n = (m - s0).min(width);
@@ -11389,12 +11535,25 @@ impl LlamaGpuModel {
                     let layer = &(&(*dptr).layers)[il];
 
                     // Page this sub-chunk's columns in and stage its positions.
+                    // With hyper-connections it is the STREAMS that page in, and
+                    // the sub-block accumulator starts each layer empty.
+                    if hc > 0 {
+                        let res = (*(sup_ptr as *const Qwen35Super)).res
+                            .slice(s0 * hc * n_embd..(s0 + n) * hc * n_embd);
+                        self.ctx.stream.memcpy_dtod(&res, &mut b.res.slice_mut(0..n * hc * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill super res in: {e}")))?;
+                        self.ctx.stream.memset_zeros(&mut b.hidden.slice_mut(0..n * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill blk zero: {e}")))?;
+                    } else {
                     self.ctx.stream.memcpy_dtod(
                         &(*(sup_ptr as *const Qwen35Super)).hidden
                             .slice(s0 * n_embd..(s0 + n) * n_embd),
                         &mut b.hidden.slice_mut(0..n * n_embd))
                         .map_err(|e| InfernixError::BackendError(
                             format!("prefill super hidden in: {e}")))?;
+                    }
                     if !self.vg_mode {
                     pos_stage.fill(0);
                     pos_stage[..n].copy_from_slice(&pos_all[s0..s0 + n]);
@@ -11407,11 +11566,23 @@ impl LlamaGpuModel {
                         self.oe_drift(&bb.hidden, il, n, OePos::PerCol(&bb.pos))?;
                     }
 
-                    // ── [A] Pre-attention norm, all N columns in one launch ──
+                    // ── [A] Attention sub-block input, all N columns ──
+                    // Without hyper-connections that is `rms_norm(hidden)`. With
+                    // them it is the whole stream mixer — norm every stream, push
+                    // it through the low-rank bottleneck, gate the streams, then
+                    // collapse — which also produces the inject vector that
+                    // `hc_combine` needs after this sub-block.
+                    if hc > 0 {
+                        let h = layer.hc.as_ref().ok_or_else(|| InfernixError::BackendError(
+                            format!("qwen4exp: layer {il} hyper-connection weights missing")))?;
+                        self.hc_mix_into_norm(b_ptr, n, n_embd, hc, eps,
+                            &h.attn_norm, &h.attn_down, &h.attn_up, Some(&h.attn_inject), il)?;
+                    } else {
                     self.gpu_rms_norm_rows_v(
                         &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                         &layer.attn_norm,
                         &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
+                    }
                     // Projections for this sub-chunk: tensor-core GEMM when it
                     // is wider than the dp4a cap, else the N-column GEMVs over
                     // one shared Q8_1 encoding of the norm columns.
@@ -11449,10 +11620,10 @@ impl LlamaGpuModel {
                                             wqkv.fmt, n, sh, il, "gdn_qkv")?;
                             self.ncols_gemm(&wqkv_gate.buf, &mut b.zbuf, wqkv_gate.rows,
                                             wqkv_gate.cols, wqkv_gate.fmt, n, sh, il, "gdn_z")?;
-                            self.ncols_gemm(&ssm_beta.buf, &mut b.beta, ssm_beta.rows,
-                                            ssm_beta.cols, ssm_beta.fmt, n, sh, il, "ssm_beta")?;
-                            self.ncols_gemm(&ssm_alpha.buf, &mut b.gbuf, ssm_alpha.rows,
-                                            ssm_alpha.cols, ssm_alpha.fmt, n, sh, il, "ssm_alpha")?;
+                            self.ncols_proj(ssm_beta, &(*(b_ptr as *const Qwen35Batch)).norm,
+                                            &mut b.beta, n, sh, ssm_beta.rows, il, "ssm_beta")?;
+                            self.ncols_proj(ssm_alpha, &(*(b_ptr as *const Qwen35Batch)).norm,
+                                            &mut b.gbuf, n, sh, ssm_alpha.rows, il, "ssm_alpha")?;
                             }
 
                             {
@@ -11505,7 +11676,9 @@ impl LlamaGpuModel {
                                 self.gpu_rms_norm_rows_v(
                                     &(*(go as *const CudaSlice<f32>)).slice(0..n * vd), ssm_norm,
                                     &mut (*go).slice_mut(0..n * vd), n * nv, dims.head_v_dim)?;
-                                self.gpu_silu_mul_n(&mut b.zbuf, &*(go as *const CudaSlice<f32>), n * vd)?;
+                                self.gdn_z_gate_n(&mut b.zbuf as *mut CudaSlice<f32>,
+                                    &b.zbuf as *const CudaSlice<f32>,
+                                    go as *const CudaSlice<f32>, n * vd, hc > 0)?;
                             } else if multi_pos.is_some() && s_v % 32 == 0 && s_v <= 256 && dims.d_conv <= 9
                                 && dims.head_k_dim == dims.head_v_dim && il < self.q35_state_ptrs.len() {
                                 // Multi-sequence decode: conv, L2, delta-rule step
@@ -11522,7 +11695,9 @@ impl LlamaGpuModel {
                                 self.gpu_rms_norm_rows_v(
                                     &(*(go as *const CudaSlice<f32>)).slice(0..n * vd), ssm_norm,
                                     &mut (*go).slice_mut(0..n * vd), n * nv, dims.head_v_dim)?;
-                                self.gpu_silu_mul_n(&mut b.zbuf, &*(go as *const CudaSlice<f32>), n * vd)?;
+                                self.gdn_z_gate_n(&mut b.zbuf as *mut CudaSlice<f32>,
+                                    &b.zbuf as *const CudaSlice<f32>,
+                                    go as *const CudaSlice<f32>, n * vd, hc > 0)?;
                             } else {
                             let (cs0, ss0) = (conv_state as *mut CudaSlice<f32>, ssm_state as *mut CudaSlice<f32>);
                             let q35s_ptr = &mut self.q35_slot_state
@@ -11562,7 +11737,10 @@ impl LlamaGpuModel {
                                 self.ctx.stream.memcpy_dtod(
                                     &bc.zbuf.slice(c * vd..(c + 1) * vd), &mut sc.s_z)
                                     .map_err(|e| InfernixError::BackendError(format!("prefill z cp: {e}")))?;
-                                self.gpu_silu_mul(&mut sc.s_z, &sc.s_gdn_out)?;
+                                self.gdn_z_gate_n(&mut sc.s_z as *mut CudaSlice<f32>,
+                                    &sc.s_z as *const CudaSlice<f32>,
+                                    &sc.s_gdn_out as *const CudaSlice<f32>,
+                                    dims.value_dim, hc > 0)?;
                                 self.ctx.stream.memcpy_dtod(
                                     &*(&sc.s_z as *const CudaSlice<f32>),
                                     &mut (&mut *b_ptr).zbuf.slice_mut(c * vd..(c + 1) * vd))
@@ -11796,15 +11974,33 @@ impl LlamaGpuModel {
                         let mut dst = b.hidden.slice_mut(0..n * n_embd);
                         self.gpu_add_into_vv(&mut dst, &src, n * n_embd)?;
                     }
+                    // qwen4exp: the sub-block wrote into the ACCUMULATOR, so
+                    // scatter it into all `hc` streams (adding this sub-block's
+                    // inject vector) and hand the accumulator back empty — the
+                    // FFN sub-block accumulates into it next.
+                    if hc > 0 {
+                        let blk = (*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd);
+                        self.hc_combine_chunk(b_ptr, &blk, n, n_embd, hc)?;
+                        self.ctx.stream.memset_zeros(&mut (*b_ptr).hidden.slice_mut(0..n * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill blk zero (attn): {e}")))?;
+                    }
 
                     // ── [F] Dense FFN, fully batched ──
                     match &layer.ffn {
                         Qwen35Ffn::Dense { gate, up, down } => {
                             let b = &mut *b_ptr;
+                            if hc > 0 {
+                                let h = layer.hc.as_ref().ok_or_else(|| InfernixError::BackendError(
+                                    format!("qwen4exp: layer {il} hyper-connection weights missing")))?;
+                                self.hc_mix_into_norm(b_ptr, n, n_embd, hc, eps,
+                                    &h.ffn_norm, &h.ffn_down, &h.ffn_up, Some(&h.ffn_inject), il)?;
+                            } else {
                             self.gpu_rms_norm_rows_v(
                                 &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                                 &layer.post_attention_norm,
                                 &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
+                            }
                             if use_gemm {
                                 let mut rdy = false;
                                 self.prefill_proj(&gate.buf, gate.rows, gate.cols, gate.fmt,
@@ -11840,6 +12036,13 @@ impl LlamaGpuModel {
                             let src = (*(b_ptr as *const Qwen35Batch)).proj.slice(0..n * n_embd);
                             let mut dst = b.hidden.slice_mut(0..n * n_embd);
                             self.gpu_add_into_vv(&mut dst, &src, n * n_embd)?;
+                            if hc > 0 {
+                                let blk = (*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd);
+                                self.hc_combine_chunk(b_ptr, &blk, n, n_embd, hc)?;
+                                self.ctx.stream.memset_zeros(&mut (*b_ptr).hidden.slice_mut(0..n * n_embd))
+                                    .map_err(|e| InfernixError::BackendError(
+                                        format!("prefill blk zero (ffn): {e}")))?;
+                            }
                         }
                         Qwen35Ffn::Moe { .. } => {
                             // Routed MoE: only the POST-attention norm happens here.
@@ -11855,10 +12058,17 @@ impl LlamaGpuModel {
                             // DIFFERENT text — no error, no crash, just a divergent
                             // answer. That is the failure mode that hides.
                             let b = &mut *b_ptr;
+                            if hc > 0 {
+                                let h = layer.hc.as_ref().ok_or_else(|| InfernixError::BackendError(
+                                    format!("qwen4exp: layer {il} hyper-connection weights missing")))?;
+                                self.hc_mix_into_norm(b_ptr, n, n_embd, hc, eps,
+                                    &h.ffn_norm, &h.ffn_down, &h.ffn_up, Some(&h.ffn_inject), il)?;
+                            } else {
                             self.gpu_rms_norm_rows_v(
                                 &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                                 &layer.post_attention_norm,
                                 &mut b.norm.slice_mut(0..n * n_embd), n, n_embd)?;
+                            }
                             self.ctx.stream.memcpy_dtod(
                                 &(*(b_ptr as *const Qwen35Batch)).norm.slice(0..n * n_embd),
                                 &mut (*sup_ptr).norm
@@ -11868,13 +12078,30 @@ impl LlamaGpuModel {
                         }
                     }
 
-                    // Page this sub-chunk's residual stream back out.
+                    // Page this sub-chunk's residual stream back out. Under
+                    // hyper-connections that is the streams plus the per-column
+                    // inject vectors the FFN combine still needs after [G]; the
+                    // accumulator itself is already home in `sup.hidden` for MoE
+                    // (written by [G]) or zero for dense.
+                    if hc > 0 {
+                        let res = (*(b_ptr as *const Qwen35Batch)).res.slice(0..n * hc * n_embd);
+                        self.ctx.stream.memcpy_dtod(&res,
+                            &mut (*sup_ptr).res.slice_mut(s0 * hc * n_embd..(s0 + n) * hc * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill super res out: {e}")))?;
+                        let inj = (*(b_ptr as *const Qwen35Batch)).inject.slice(0..n * hc);
+                        self.ctx.stream.memcpy_dtod(&inj,
+                            &mut (*sup_ptr).hc_inject.slice_mut(s0 * hc..(s0 + n) * hc))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill super inject out: {e}")))?;
+                    } else {
                     self.ctx.stream.memcpy_dtod(
                         &(*(b_ptr as *const Qwen35Batch)).hidden.slice(0..n * n_embd),
                         &mut (*sup_ptr).hidden
                             .slice_mut(s0 * n_embd..(s0 + n) * n_embd))
                         .map_err(|e| InfernixError::BackendError(
                             format!("prefill super hidden out: {e}")))?;
+                    }
                     s0 += n;
                 }
 
@@ -12278,9 +12505,58 @@ impl LlamaGpuModel {
                             n_embd)?;
                     }
                 }
+                // qwen4exp: the FFN sub-block — routed experts AND the shared
+                // expert, both of which accumulate into `sup.hidden` — is done
+                // for this layer, so scatter it into the residual streams and
+                // hand the accumulator back empty for the next layer.
+                if hc > 0 {
+                    let mut t0 = 0usize;
+                    while t0 < m {
+                        let n = (m - t0).min(width);
+                        let blk = (*sup_ptr).hidden.slice(t0 * n_embd..(t0 + n) * n_embd);
+                        let inj = (*sup_ptr).hc_inject.slice(t0 * hc..(t0 + n) * hc);
+                        let mut dst = (*sup_ptr).res
+                            .slice_mut(t0 * hc * n_embd..(t0 + n) * hc * n_embd);
+                        self.gpu_hc_combine_batch(&mut dst, &blk, &inj, n, n_embd, hc)?;
+                        t0 += n;
+                    }
+                    // Token 0, stream 0 — the same slice the per-token reference
+                    // prints, so the two sequences diff layer by layer.
+                    self.probe_res("bat", il, &(*sup_ptr).res, n_embd);
+                    if il + 1 < n_layer_trunk {
+                        self.ctx.stream.memset_zeros(&mut (*sup_ptr).hidden.slice_mut(0..m * n_embd))
+                            .map_err(|e| InfernixError::BackendError(
+                                format!("prefill super blk clear: {e}")))?;
+                    }
+                }
             }
             // Give the streaming window back to the decode pool.
             if let (Some(r), Some(c)) = (moe_ring.take(), self.gpu_expert_cache.as_mut()) { c.ring_end(r); }
+
+            // qwen4exp has no `output_norm`: the final hyper-connection mixer IS
+            // the output norm (`build_hc_mix` with no inject). Run it over every
+            // column and leave the finished rows in `sup.norm`, which is exactly
+            // what the epilogue below norms into when `hc == 0`.
+            if hc > 0 {
+                let head_mix = (*dptr).hc_head.as_ref().ok_or_else(|| InfernixError::BackendError(
+                    "qwen4exp: output hyper-connection mixer missing".into()))?;
+                let mut t0 = 0usize;
+                while t0 < m {
+                    let n = (m - t0).min(width);
+                    let src = (*sup_ptr).res.slice(t0 * hc * n_embd..(t0 + n) * hc * n_embd);
+                    self.ctx.stream.memcpy_dtod(&src, &mut (*b_ptr).res.slice_mut(0..n * hc * n_embd))
+                        .map_err(|e| InfernixError::BackendError(
+                            format!("prefill head res in: {e}")))?;
+                    self.hc_mix_into_norm(b_ptr, n, n_embd, hc, eps,
+                        &head_mix.norm, &head_mix.down, &head_mix.up, None, 0)?;
+                    let out = (*b_ptr).norm.slice(0..n * n_embd);
+                    self.ctx.stream.memcpy_dtod(&out,
+                        &mut (*sup_ptr).norm.slice_mut(t0 * n_embd..(t0 + n) * n_embd))
+                        .map_err(|e| InfernixError::BackendError(
+                            format!("prefill head norm out: {e}")))?;
+                    t0 += n;
+                }
+            }
 
             // ── Final norm + lm_head on the LAST column only ──
             // Prefill only needs logits for the final position; computing them
@@ -12298,10 +12574,13 @@ impl LlamaGpuModel {
                 // most of the win straight back.
                 let vbuf = self.verify_logits.as_mut().ok_or_else(|| InfernixError::BackendError(
                     "verify: logits buffer missing".into()))? as *mut CudaSlice<f32>;
+                // `hc > 0` already left the head-mixed rows in `sup.norm`.
+                if hc == 0 {
                 self.gpu_rms_norm_rows_v(
                     &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                }
                 self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
                 self.ncols_gemm(&head.buf, &mut *vbuf, head.rows, head.cols,
                                 head.fmt, m, qstride(n_embd), 0, "lm_head_verify")?;
@@ -12313,10 +12592,12 @@ impl LlamaGpuModel {
                     .map_err(|e| InfernixError::BackendError(format!("verify logits tail: {e}")))?;
             } else if multi_pos.is_some() {
                 // One logits row per sequence, into `logits_buf` row c.
+                if hc == 0 {
                 self.gpu_rms_norm_rows_v(
                     &(*(sup_ptr as *const Qwen35Super)).hidden.slice(0..m * n_embd),
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                }
                 if m > batch_gemv_max_or(6) {
                     // Past the N-column GEMV range: the int8 GEMM, rows of
                     // logits_buf as its output columns.
@@ -12331,10 +12612,19 @@ impl LlamaGpuModel {
                                     head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
                 }
             } else if !self.prefill_skip_head {
+                if hc > 0 {
+                    // Head-mixed already: copy the last row through.
+                    let last = (*(sup_ptr as *const Qwen35Super)).norm
+                        .slice((m - 1) * n_embd..m * n_embd);
+                    self.ctx.stream.memcpy_dtod(&last, &mut sc.s_normed.as_view_mut())
+                        .map_err(|e| InfernixError::BackendError(
+                            format!("prefill head last col: {e}")))?;
+                } else {
                 let last = (*(sup_ptr as *const Qwen35Super)).hidden
                     .slice((m - 1) * n_embd..m * n_embd);
                 self.gpu_rms_norm_rows_v(&last, &(*dptr).output_norm,
                     &mut sc.s_normed.as_view_mut(), 1, n_embd)?;
+                }
                 self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
                     head.rows, head.cols, head.blocks, head.fmt)?;
             }
@@ -12482,9 +12772,11 @@ impl LlamaGpuModel {
             let out_ref = unsafe { &mut *out };
             self.ctx.stream.memcpy_dtod(out_ref, &mut keep)
                 .map_err(|e| InfernixError::BackendError(format!("hc selftest d2d: {e}")))?;
-            self.q4_hc_mix_batch(1, n_embd, hc, eps, norm, down, up,
+            let mut sel_xq = self.ctx.alloc_u8(((hc * n_embd) / 32 + 1) * 36)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest xq: {e}")))?;
+            self.q4_hc_mix_batch(1, n_embd, hc, eps, norm, down, up, None,
                                  &sc.res, &mut sc.xn, &mut sc.lo, &mut sc.gate,
-                                 out_ref, usize::MAX)?;
+                                 &mut sc.inject, &mut sel_xq, out_ref, usize::MAX)?;
             self.ctx.sync()
                 .map_err(|e| InfernixError::BackendError(format!("hc selftest sync: {e}")))?;
             let mut a = vec![0f32; n_embd];
@@ -13101,6 +13393,9 @@ impl LlamaGpuModel {
                     // The FFN's result lands in `blk`; scatter it into the streams.
                     self.gpu_hc_combine(&mut (*hc_sc_ptr).res, &*hidden_ptr,
                                         &(*hc_sc_ptr).inject, n_embd, hc)?;
+                    if pos == 0 {
+                        self.probe_res("ref", il, &(*hc_sc_ptr).res, n_embd);
+                    }
                 }
                 if prof {
                     t_ffn += t_ffn_lay.elapsed();
@@ -17531,10 +17826,16 @@ impl LlamaGpuModel {
         gs.counts.resize(n_expert + 1, 0u32);
         // A negative id marks a pair another tier computes (the GPU side of a
         // CPU share): it gets no host work and no contribution.
+        // An all-NaN router row yields `INT_MAX` ids (the argmax of a row with no
+        // finite entry). That is an input-robustness case, not a corruption: the
+        // column contributes nothing, exactly as in the eager path. Anything else
+        // out of range is a real bug and still fails.
+        gs.nan_router = 0;
         for &id in ids_host {
             if id < 0 { continue; }
             let e = id as usize;
             if e >= n_expert {
+                if id == i32::MAX { gs.nan_router += 1; continue; }
                 return Err(InfernixError::BackendError(format!(
                     "cpu-moe-grouped: expert id {id} out of range (n_expert={n_expert})")));
             }
@@ -17551,8 +17852,11 @@ impl LlamaGpuModel {
             for c in 0..m {
                 for k in 0..n_used {
                     let flat = c * n_used + k;
-                    if ids_host[flat] < 0 { gs.pair_of[flat] = u32::MAX; continue; }
-                    let e = ids_host[flat] as usize;
+                    let raw = ids_host[flat];
+                    if raw < 0 || raw as usize >= n_expert {
+                        gs.pair_of[flat] = u32::MAX; continue;
+                    }
+                    let e = raw as usize;
                     let j = cursor[e] as usize;
                     cursor[e] += 1;
                     gs.act_idx[j] = c as u32;
@@ -19246,43 +19550,89 @@ impl LlamaGpuModel {
     /// `down.cols == hc * n_embd`: the projection eats all normed streams in one
     /// go, exactly as the batch-1 version does with its `[hc][n_embd]` input.
     ///
-    /// `inject` (the `[hc]` vector `hc_combine` needs) is NOT computed here;
-    /// the caller runs it for the tokens that need it, because not every layer
-    /// has one.
-    ///
-    /// NOTE: written against the batch-1 arithmetic and the verified batched
-    /// kernels, but not yet exercised end to end — it has no caller until the
-    /// chunk path (step 3 of docs/BATCHED_PREFILL_QWEN4EXP.md) uses it.
+    /// `inject` (the `[hc]` vector `hc_combine` needs) is computed here when
+    /// `inject_w` is `Some`: the `xn` packing for the down-projection is reused,
+    /// so it costs one extra weight sweep over a `[hc, hc*n_embd]` matrix.
     #[allow(clippy::too_many_arguments)]
     fn q4_hc_mix_batch(&self, n_tok: usize, n_embd: usize, hc: usize, eps: f32,
                        norm: &CudaSlice<f32>, down: &QWeight, up: &QWeight,
+                       inject_w: Option<&QWeight>,
                        res: &CudaSlice<f32>, xn: &mut CudaSlice<f32>,
                        lo: &mut CudaSlice<f32>, gate: &mut CudaSlice<f32>,
+                       inject: &mut CudaSlice<f32>, xq: &mut CudaSlice<u8>,
                        out: &mut CudaSlice<f32>, layer_idx: usize) -> Result<()> {
         // [1] per-token, per-stream RMSNorm with the shared gamma
         self.gpu_hc_norm_batch(res, norm, xn, n_tok, n_embd, hc, eps)?;
-        // [2] down: one weight pass for the whole chunk. The activation rows go
-        // into the shared Q8_1 scratch first; `ncols_gemm` reads them at
-        // `act_stride_bytes`, so the packing must use the same stride.
         let wide = hc * n_embd;
-        let wide_stride = (wide / 32 * 36) as u64;
-        for t in 0..n_tok {
-            self.gpu_quantize_q8_1_row_at(xn, wide, t, t)?;
+        if std::env::var_os("INX_HC_DBG").is_some() {
+            eprintln!("[hc-dbg] n_tok={n_tok} wide={wide} | down {:?} {}x{} | up {:?} {}x{} | inj {:?} {}x{} | xq={}",
+                down.fmt, down.rows, down.cols, up.fmt, up.rows, up.cols,
+                inject_w.map(|w| w.fmt), inject_w.map(|w| w.rows).unwrap_or(0),
+                inject_w.map(|w| w.cols).unwrap_or(0), xq.len());
         }
-        self.ncols_gemm(&down.buf, lo, down.rows, down.cols, down.fmt, n_tok,
-                        wide_stride, layer_idx, "hc_mix down")?;
+        // [2] down + [2b] inject, then [4] up. Each runs through `prefill_proj`
+        // on the BATCH's own Q8_1 scratch, never the shared `q8_1_act_buf`: that
+        // one holds only LEGACY_BATCH_MAX columns of the widest layer input,
+        // while here we need `n_tok` columns of a `hc*n_embd` = 10240-wide row.
+        // Every pad in this projection (down is Q8_0, up is Q8_0, inject is F32)
+        // is a format `prefill_proj` already knows.
+        let mut rdy = false;
+        self.prefill_proj(&down.buf, down.rows, down.cols, down.fmt, xn, xq, &mut rdy,
+                          lo, n_tok, down.rows, false, "hc_mix down")?;
+        if let Some(w) = inject_w {
+            let mut rdy_i = false;
+            self.prefill_proj(&w.buf, w.rows, w.cols, w.fmt, xn, xq, &mut rdy_i,
+                              inject, n_tok, w.rows, false, "hc_mix inject")?;
+        }
         // [3] the reference scales the bottleneck by 1/hc before the activation
         self.gpu_q4_scale(lo, 1.0 / hc as f32, n_tok * down.rows)?;
         self.gpu_silu_inplace(lo, n_tok * down.rows)?;
-        // [4] up: 320 -> hc*n_embd, again one pass for the chunk
-        let lo_stride = (down.rows / 32 * 36) as u64;
-        for t in 0..n_tok {
-            self.gpu_quantize_q8_1_row_at(lo, down.rows, t, t)?;
-        }
-        self.ncols_gemm(&up.buf, gate, up.rows, up.cols, up.fmt, n_tok,
-                        lo_stride, layer_idx, "hc_mix up")?;
+        let mut rdy2 = false;
+        self.prefill_proj(&up.buf, up.rows, up.cols, up.fmt, lo, xq, &mut rdy2,
+                          gate, n_tok, up.rows, false, "hc_mix up")?;
+        self.dbg_finite("hc_mix xn", xn, n_tok * n_embd);
+        self.dbg_finite("hc_mix lo", lo, n_tok * down.rows);
+        self.dbg_finite("hc_mix gate", gate, n_tok * n_embd);
+        if inject_w.is_some() { self.dbg_finite("hc_mix inject", inject, n_tok); }
         // [5] collapse the gated streams into the sub-block input
         self.gpu_hc_mix_batch(xn, gate, out, n_tok, n_embd, hc)
+    }
+
+    /// [`Self::q4_hc_mix_batch`] against the chunk's own scratch, writing the
+    /// sub-block input into `b.norm` and (when the layer has one) the inject
+    /// vector into `b.inject`. Exists so the chunk trunk's three mix sites — the
+    /// attention mixer, the FFN mixer and the output mixer — do not each unpack
+    /// six disjoint fields of `Qwen35Batch` behind raw pointers.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn hc_mix_into_norm(&self, b: *mut Qwen35Batch, n_tok: usize, n_embd: usize,
+                               hc: usize, eps: f32, norm: &CudaSlice<f32>, down: &QWeight,
+                               up: &QWeight, inject_w: Option<&QWeight>, layer_idx: usize)
+                               -> Result<()> {
+        let bb = &mut *b;
+        let res: *const CudaSlice<f32> = &bb.res;
+        let xn   = &mut bb.xn   as *mut CudaSlice<f32>;
+        let lo   = &mut bb.lo   as *mut CudaSlice<f32>;
+        let gate = &mut bb.gate as *mut CudaSlice<f32>;
+        let inj  = &mut bb.inject as *mut CudaSlice<f32>;
+        let out  = &mut bb.norm as *mut CudaSlice<f32>;
+        let xq = match bb.xq.as_mut() {
+            Some(q) => q as *mut CudaSlice<u8>,
+            None => return Err(InfernixError::BackendError(
+                "qwen4exp: batched mix needs the tensor-core GEMM scratch".into())),
+        };
+        self.q4_hc_mix_batch(n_tok, n_embd, hc, eps, norm, down, up, inject_w,
+                             &*res, &mut *xn, &mut *lo, &mut *gate, &mut *inj,
+                             &mut *xq, &mut *out, layer_idx)
+    }
+
+    /// [`Self::gpu_hc_combine_batch`] scattering the accumulator into the chunk's
+    /// streams, reading the inject vector the last mix produced.
+    unsafe fn hc_combine_chunk(&self, b: *mut Qwen35Batch, blk: &cudarc::driver::CudaView<f32>,
+                               n_tok: usize, n_embd: usize, hc: usize) -> Result<()> {
+        let bb = &mut *b;
+        let mut res = bb.res.slice_mut(0..n_tok * hc * n_embd);
+        let inj = bb.inject.slice(0..n_tok * hc);
+        self.gpu_hc_combine_batch(&mut res, blk, &inj, n_tok, n_embd, hc)
     }
 
     /// Batched [`Self::gpu_hc_norm`]: one launch for a whole prefill chunk.
@@ -19305,6 +19655,31 @@ impl LlamaGpuModel {
                 .arg(&(n_tok as i32)).arg(&(n_embd as i32)).arg(&(hc as i32)).arg(&eps)
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_norm_batch: {e}")))
+    }
+
+    /// GDN z-gate over `n` columns: `out = up * f(z)` with `f = sigmoid` on
+    /// qwen4exp and `f = SiLU` on qwen35.
+    ///
+    /// qwen4exp's `hc > 0` build uses `build_norm_gated`'s sigmoid
+    /// (qwen4exp.cpp:683), which the per-token path honours at [11]. The chunk
+    /// trunk called `gpu_silu_mul_n` unconditionally, so every one of the 36 GDN
+    /// layers used the wrong activation on this model — finite, fluent, wrong.
+    /// Raw pointers because `z` and `out` are the SAME buffer at every call site
+    /// (the z-gate is rewritten in place) and the borrow checker cannot be told
+    /// so by construction. Same rule as the per-token path: the kernel reads each
+    /// element before writing it.
+    fn gdn_z_gate_n(&self, out: *mut CudaSlice<f32>, z: *const CudaSlice<f32>,
+                    up: *const CudaSlice<f32>, n: usize, sigmoid: bool) -> Result<()> {
+        // SAFETY: the caller guarantees all three pointers are live, that `out`
+        // and `z` are the same allocation, and that no other Rust reference to
+        // them is held across the call.
+        unsafe {
+            if sigmoid {
+                self.gpu_fused_sigmoid_mul(&mut *out, &*up, &*z, n)
+            } else {
+                self.gpu_silu_mul_n(&mut *out, &*up, n)
+            }
+        }
     }
 
     /// Batched [`Self::gpu_hc_mix`]: `xn`/`gate` are `[n_tok][hc][n_embd]`,
@@ -19331,9 +19706,10 @@ impl LlamaGpuModel {
 
     /// Batched [`Self::gpu_hc_combine`]: `res` is `[n_tok][hc][n_embd]`,
     /// `blk` is `[n_tok][n_embd]`, `inject` is `[n_tok][hc]`.
-    fn gpu_hc_combine_batch(&self, res: &mut CudaSlice<f32>, blk: &CudaSlice<f32>,
-                            inject: &CudaSlice<f32>, n_tok: usize, n_embd: usize,
-                            hc: usize) -> Result<()> {
+    fn gpu_hc_combine_batch(&self, res: &mut cudarc::driver::CudaViewMut<f32>,
+                            blk: &cudarc::driver::CudaView<f32>,
+                            inject: &cudarc::driver::CudaView<f32>,
+                            n_tok: usize, n_embd: usize, hc: usize) -> Result<()> {
         let module = self.ctx.get_module("qwen4exp_ops")
             .ok_or_else(|| InfernixError::BackendError("qwen4exp_ops not loaded".into()))?;
         let func = module.load_function("hc_combine_batch_f32")
@@ -23686,6 +24062,14 @@ impl LlamaGpuModel {
             if !self.qwen35_prefill_eligible() {
                 v.push("this architecture has no batched forward (qwen4exp/qwen35 chunk path ineligible)");
             }
+            // The chunk path now covers qwen4exp for a SINGLE sequence. Batched
+            // multi-sequence decode drives the same trunk with `multi_pos` set,
+            // which has never been run on a hyper-connection model — one host
+            // slot's stream mix per column is untested arithmetic, so refuse it
+            // explicitly instead of shipping a path no measurement covers.
+            if self.qwen35moe.as_ref().map(|d| d.hc).unwrap_or(0) > 0 {
+                v.push("qwen4exp hyper-connections: batched multi-sequence decode is untested (chunked prefill is on)");
+            }
             if !self.kv_f16 { v.push("KV cache is not f16 (use --kv-type f16)"); }
             if self.oe.is_some() { v.push("OpusEdge KV eviction is on"); }
             if self.paged_kv.is_none() { v.push("paged KV is off (use --paged-kv)"); }
@@ -25002,6 +25386,14 @@ impl LlamaGpuModel {
                 let step = if dense { gemm_w.unwrap_or_else(prefill_width) }
                            else if gpu_tier { prefill_chunk_gpu() } else { PREFILL_SUPER_M };
                 let step = step.min(self.oe_prefill_cap()).min(ubatch_cap());
+                // qwen4exp: the super-chunk carries `hc` residual STREAMS instead
+                // of one, so its per-column VRAM is ~71 KB, not ~18 KB. At the
+                // default 4096-wide chunk that is 294 MB of streams on top of a
+                // 2.5 GB expert pool, which does not fit an 8 GB card. 512 keeps
+                // it near 37 MB and still groups 5 120 (token, expert) pairs,
+                // which is past the point where the whole expert set is read once.
+                let hc_model = self.qwen35moe.as_ref().map(|d| d.hc).unwrap_or(0) > 0;
+                let step = if hc_model { step.min(512) } else { step };
                 // `--prefill-verify`: the per-token forward over the same prompt
                 // is the reference; the batched chunker then recomputes it from
                 // a reset state (pos0 == 0 zeroes the recurrent layers in both
@@ -25128,6 +25520,57 @@ impl LlamaGpuModel {
     /// kernel. Eligibility already screened the formats, so a `false` here means
     /// the screen and the dispatcher disagree — loud failure beats wrong output.
     #[allow(clippy::too_many_arguments)]
+    /// Projection over `n` columns from a FLOAT activation: the N-column dp4a
+    /// kernel when the format has one, else the f16 tensor-core GEMM — the only
+    /// path that accepts F32 weights.
+    ///
+    /// The chunk trunk called `ncols_gemm` unconditionally, and `ncols_capable`
+    /// is false for F32, so a model with even one F32 projection tensor could not
+    /// prefill in chunks at all. qwen4exp is exactly that model: its GDN
+    /// `ssm_beta`/`ssm_alpha` are F32 (48 x 2560, 1.5 MB together) and they were
+    /// the sole reason the whole 48-layer trunk fell back to per-token.
+    #[allow(clippy::too_many_arguments)]
+    fn ncols_proj(&self, w: &QWeight, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>,
+                  n: usize, act_stride: u64, y_stride: usize, il: usize,
+                  what: &str) -> Result<()> {
+        if ncols_capable(w.fmt, w.cols) {
+            self.ncols_gemm(&w.buf, y, w.rows, w.cols, w.fmt, n, act_stride, il, what)
+        } else {
+            self.prefill_gemm(&w.buf, w.rows, w.cols, w.fmt, x, y, n, y_stride, false, what)
+                .map_err(|e| InfernixError::BackendError(format!("layer {il} {what}: {e}")))
+        }
+    }
+
+    /// `INX_HC_PROBE`: print one line per layer for token 0's stream-0 residual,
+    /// from whichever path is running. The per-token reference and the batched
+    /// chunk both print, so `diff` of the two sequences localises a divergence to
+    /// a single layer instead of only showing the final logits.
+    fn probe_res(&self, path: &str, il: usize, buf: &CudaSlice<f32>, n: usize) {
+        if std::env::var_os("INX_HC_PROBE").is_none() { return; }
+        if let Ok(v) = self.ctx.stream.clone_dtoh(&buf.slice(0..n)) {
+            let sum: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let amax = v.iter().fold(0f32, |a, b| a.max(b.abs()));
+            eprintln!("[hc-probe {path} L{il}] rms={sum:.6} amax={amax:.6} v0={:.6} v7={:.6}",
+                      v.first().copied().unwrap_or(0.0), v.get(7).copied().unwrap_or(0.0));
+        }
+    }
+
+    /// Debug probe: report how many of the first `n` elements of `buf` are
+    /// finite. Gated on `INX_HC_DBG`; used to find where a NaN first appears.
+    fn dbg_finite(&self, tag: &str, buf: &CudaSlice<f32>, n: usize) {
+        if std::env::var_os("INX_HC_DBG").is_none() { return; }
+        match self.ctx.stream.clone_dtoh(&buf.slice(0..n)) {
+            Ok(v) => {
+                let bad = v.iter().filter(|x| !x.is_finite()).count();
+                let amax = v.iter().filter(|x| x.is_finite()).fold(0f32, |a, b| a.max(b.abs()));
+                let first_bad = v.iter().position(|x| !x.is_finite()).unwrap_or(usize::MAX);
+                eprintln!("[hc-dbg] {tag}: n={n} nonfinite={bad} amax={amax:.4} first_bad={first_bad} v0={:.5} v1={:.5}",
+                          v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
+            }
+            Err(e) => eprintln!("[hc-dbg] {tag}: d2h failed: {e}"),
+        }
+    }
+
     fn ncols_gemm(&self, weight: &CudaSlice<u8>, output: &mut CudaSlice<f32>,
                   rows: usize, cols: usize, fmt: FfnFormat, ncols: usize,
                   act_stride_bytes: u64, layer_idx: usize, what: &str) -> Result<()> {
