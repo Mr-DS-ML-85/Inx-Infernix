@@ -122,3 +122,38 @@ batch 1, i.e. **prefill 9 → 40–60 tok/s**, with 2 900-token prompts dropping
 Verification that matters: the same 477-token prompt must produce the same first
 token as the per-token path (with `--temp 0`) and prefill must be timed against
 the 53.3 s / 9.0 tok/s baseline above, interleaved A/B/A.
+
+## Step 3 in detail (the remaining work, as located in the code)
+
+The chunk trunk at `llama_cuda.rs:11376–11900` already has the shape hc needs: a
+super-chunk residual `sup.hidden` [`m`][`n_embd`] paged into `b.hidden` `width`
+columns at a time, and per layer `[A] norm -> projections -> sub-block -> add`.
+Hyper-connections only change three things, all inside that loop:
+
+1. **Residual storage.** `sup.hidden` (`[m][n_embd]`) becomes `sup.res`
+   (`[m][hc][n_embd]`); at `m = 512, hc = 4, n_embd = 2560` that is 20.5 MB.
+   Init is `hc` copies of the embedding row, exactly as the per-token path does
+   (`q4 res init`, `llama_cuda.rs:12622`).
+2. **Per sub-chunk, before `[A]`.** Replace the `sup.res -> b.hidden` copy with
+   `q4_hc_mix_batch(n, n_embd, hc, eps, norm, down, up, res_slice, xn, lo, gate,
+   &mut b.hidden, il)`. The mix output **is** the sub-block input, so `[A]`'s
+   `gpu_rms_norm_rows_v(b.hidden -> b.norm)` must be replaced by a plain copy
+   (`b.norm = mix_out`), and `b.hidden` zeroed afterwards — that turns the
+   existing `b.hidden += sublayer(...)` accumulation into `b.blk`, the same trick
+   the per-token path uses by repointing `hidden_ptr` at `hs.blk`.
+3. **Per sub-chunk, after the sub-block.**
+   `inject = ncols_gemm(layer.hc.*_inject, xn)` -> `[n][hc]`, then
+   `gpu_hc_combine_batch(res_slice, b.blk, inject, n, n_embd, hc)`.
+
+New batch buffers next to `b.norm` in `Qwen35Batch`: `xn`, `gate` [`width`][`hc·n_embd`],
+`lo` [`width`][`hc_lr`], `inject` [`width`][`hc`] — at `width = 128` that is 5.2 MB,
+1.6 MB and 0.5 KB. The FFN sub-block repeats 2–3 with the `ffn_*` triple.
+
+**PLE (layer 2 only)** stays per token for now: stage `res[t]` into `hs.res`, run
+`q4_ple_step`, copy back. One layer out of 48, so the copy cost is invisible next
+to the trunk, and it avoids porting the dilated causal conv to a batch axis.
+
+Gate for trying it without risking the default path: `INX_HC_PREFILL=1` in
+`qwen35_prefill_reject_reason()`, so an incorrect chunk computes wrong logits but
+the shipped path is untouched until first-token equality is proven against the
+per-token path. Raise `width` only after that check passes at width 128.
