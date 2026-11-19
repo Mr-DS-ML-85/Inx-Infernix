@@ -6,6 +6,20 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Route-tail skip** (`INX_TAIL_SKIP`, XeStrata's `STRATA_ROUTE_TAIL_SKIP`): a missed expert routed at
+  rank >= N contributes zero instead of being read from RAM and computed. Measured here on
+  Qwen3.8-Flash-Next, interleaved A/B, 32 tokens: median **82.8 / 75.7 -> 75.9 / 70.6 ms**
+  (5-7 %, `tail_skipped=4785`), and 11.4 vs 7.6 tok/s decode on a 67-token prompt. Off by default
+  because it is lossy (weights are not renormalised); upstream's own figures are +7.5-24.5 %,
+  KL 0.0053, HumanEval 77 -> 79 of 82.
+- **Reference measurement for the "20-30 tok/s" expectation**: XeStrata's `docs/DETAILS.md` reports
+  24.3 tok/s for this model on a 32 GB Arc Pro B70 + 96 GB RAM **with a 66 GiB expert RAM budget**,
+  and **10.0-11.1 tok/s with no RAM budget** on the same machine. inx on an 8 GB RTX 4060 + 29 GB
+  RAM measures 8.2-14.2 tok/s depending on page-cache state -- the same regime, on a quarter of the
+  memory. The remaining gap is a RAM-capacity question (their `--resident-budget-gib`, an LFU RAM
+  cache of expert slabs), not a kernel one: our `--pin-experts-mb` is the same idea with a
+  layer-order policy, which is why it measures worse than leaving it off.
+
 - **An admitted expert miss was never promoted on IQ packs.** `gpu_moe_hybrid` was the only
   consumer of the TinyLFU verdict in `admit_mask`, and it requires Q4_K/Q6_K slabs, so on a
   2-bit pack the filter's answer was dropped on the floor: `promoted` stayed **0** for a whole
