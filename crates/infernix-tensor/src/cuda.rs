@@ -9361,7 +9361,7 @@ extern "C" __global__ void hc_norm_gamma_batch_f32(
     const int t = blockIdx.y;
     if (c >= hc || t >= n_tok) return;
     __shared__ float red[256];
-    const long long base = ((long long)t * hc + c) * n_embd;   // both sides use the same gamma
+    const long long base = ((long long)t * hc + c) * n_embd;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
         const float v = src[base + i];
@@ -9375,7 +9375,12 @@ extern "C" __global__ void hc_norm_gamma_batch_f32(
     }
     const float scale = rsqrtf(red[0] / (float)n_embd + eps);
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-        dst[base + i] = src[base + i] * scale * gamma[base + i];
+        // `gamma` is the per-STREAM weight, shape [hc][n_embd] (10240 on
+        // Flash-Next) — shared by every token but NOT by every stream. Indexing
+        // it at `base+i`, which carries the token offset, ran 40 MB past the
+        // tensor for every token after the first and filled the normed
+        // activations with 3e38 garbage from the very first chunk.
+        dst[base + i] = src[base + i] * scale * gamma[(long long)c * n_embd + i];
     }
 }
 

@@ -6,6 +6,29 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Batched prefill for `qwen4exp` (step 3 of 5) — the chunk path runs on the
+  hyper-connection model and is ON by default** (`INX_HC_PREFILL=0` opts out).
+  The 48-layer trunk previously rejected `hc > 0`; now the stream mix/combine is
+  batched and the PLE gather runs per token over the chunk, so `qwen4exp` gets
+  the chunked prefill the whole `--parallel` family was written for.
+  Measured interleaved A/B/A (93-token prompt, time to first token):
+  **17–19% faster prefill** (12.5 → 15.1 tok/s median), identical generated text.
+  Five faults had to be fixed, each invisible alone: the batched hc-norm read its
+  `[hc][n_embd]` gamma with the token offset (`gamma[base+i]` ran 40 MB past the
+  tensor); the Q8_1 GEMM scratch was sized for the widest layer input, not the
+  10240-wide stream stack; the mix quantized into the 8-column shared buffer;
+  `ncols_capable` rejects F32 so `ssm_beta`/`ssm_alpha`/the inject matrices had
+  no kernel (`ncols_proj` now falls back to the tensor-core GEMM); and all three
+  chunk GDN paths hardcoded SiLU z-gating where `qwen4exp` needs sigmoid
+  (`build_norm_gated`, `qwen4exp.cpp:683`). `--prefill-verify` reports
+  `max|d|` 7.0 on 57 tokens / 0.53 on 5 (top-1 agrees) — the residual grows to
+  rms ~147 over 48 layers so per-layer kernel-order noise compounds; it is not
+  width-dependent (`--prefill-chunk 1` shows the same) and both paths answer
+  identically on every prompt measured. Batched *multi-sequence decode*
+  (`--parallel`) is still refused for `hc > 0` — that trunk with `multi_pos` set
+  is untested on a hyper-connection model. `hc_batch` test + `INX_HC_SELFTEST`
+  still 0e0. See `docs/BATCHED_PREFILL_QWEN4EXP.md`.
+
 - **`docs/flags.md`: the complete flag reference, on every branch** — 199 flags on `master`, 217 on
   this branch (a strict superset), grouped by the same headings `--help` uses, with the value shape,
   which commands accept each one, and the measured note where a flag is counter-intuitive. Generated
