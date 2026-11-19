@@ -3187,6 +3187,99 @@ fn maq_src_for(name: &str, expert_stride: u64, n_expert: usize) -> Option<std::s
     }))
 }
 
+/// The three-kernel host expert FFN over **one slice per expert**.
+///
+/// This is the shape both non-mmap sources share: a MAQ archive hands back one
+/// decoded block per expert, and the RAM cache hands back one owned slab per
+/// expert. Neither can index a single tensor with `data + e*stride`, because
+/// their experts are not contiguous, so the slice kernels take a `&[&[u8]]`
+/// instead. Kept in one place so the two paths cannot drift apart.
+#[allow(clippy::too_many_arguments)]
+fn host_expert_sum_slices(
+    gf: crate::cpu_moe::CpuQuantFormat, uf: crate::cpu_moe::CpuQuantFormat,
+    df: crate::cpu_moe::CpuQuantFormat,
+    gs: &[&[u8]], us: &[&[u8]], ds: &[&[u8]],
+    acol: &[usize], wts: &[f32],
+    xq: &[u8], xq_stride: usize,
+    cols: usize, ffn: usize, hd: usize, nd: usize, acc: &mut [f32],
+) {
+    let gq_stride = crate::cpu_moe::q8k_row_bytes(ffn);
+    let mut gq = vec![0u8; nd * gq_stride];
+    let mut gbuf = vec![0f32; nd * ffn];
+    let mut ubuf = vec![0f32; nd * ffn];
+    crate::cpu_moe::cpu_gate_up_multi_slices(gf, gs, uf, us, xq, xq_stride, acol, cols, ffn,
+                                             &mut gbuf, &mut ubuf);
+    for i in 0..nd {
+        crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut gbuf[i * ffn..(i + 1) * ffn],
+                                                   &ubuf[i * ffn..(i + 1) * ffn],
+                                                   &mut gq[i * gq_stride..(i + 1) * gq_stride]);
+    }
+    let mut dout = vec![0f32; nd * hd];
+    // down: cols = ffn (input), rows = hd (output)
+    crate::cpu_moe::cpu_gemv_multi_slices(df, ds, &gq, gq_stride, ffn, hd, &mut dout);
+    for i in 0..nd {
+        let (c, wk) = (acol[i], wts[i]);
+        for (a, &v) in acc[c * hd..(c + 1) * hd].iter_mut().zip(&dout[i * hd..(i + 1) * hd]) {
+            *a += wk * v;
+        }
+    }
+}
+
+/// [`host_expert_sum_slices`] fed from the LFU RAM cache (`--expert-ram-mb`).
+///
+/// A miss copies the slab into memory this process owns; every later use is a
+/// slice of resident anonymous memory, with no page fault and no competition
+/// from other file traffic. Measured difference between those two regimes on
+/// this model, per XeStrata's own numbers: 10.0-11.1 tok/s against 17.2.
+#[allow(clippy::too_many_arguments)]
+fn host_expert_sum_ram(
+    cache: &std::sync::Mutex<crate::ram_expert::RamExpertCache>,
+    gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+    exps: &[usize], acol: &[usize], wts: &[f32],
+    xq: &[u8], xq_stride: usize, acc: &mut [f32],
+) -> Result<()> {
+    let (cols, ffn, hd, nd) = (gate.cols, gate.rows, down.rows, exps.len());
+    let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
+    let (gl, ul, dl) = (gate.expert_stride as usize, up.expert_stride as usize,
+                        down.expert_stride as usize);
+    // Distinct key spaces per role: the payload address differs per tensor, so
+    // the same expert id under gate/up/down never collides.
+    let (gkb, ukb, dkb) = (gate.data.as_ptr() as usize, up.data.as_ptr() as usize,
+                           down.data.as_ptr() as usize);
+    // Residents first (short lock), then one slice list mixing resident slabs
+    // and mmap slices: a cold expert is read straight from the mapping, exactly
+    // as the uncached path does, so it costs nothing to be uncached.
+    let (mut gv, mut uv, mut dv) = (Vec::with_capacity(nd), Vec::with_capacity(nd),
+                                    Vec::with_capacity(nd));
+    {
+        let mut c = cache.lock().map_err(|_| InfernixError::Other("expert-ram poisoned".into()))?;
+        for &e in exps {
+            gv.push(c.get_or_admit((gkb, e as u32), &gate.data[e * gl..(e + 1) * gl]));
+            uv.push(c.get_or_admit((ukb, e as u32), &up.data[e * ul..(e + 1) * ul]));
+            dv.push(c.get_or_admit((dkb, e as u32), &down.data[e * dl..(e + 1) * dl]));
+        }
+    }
+    // Both inputs must share one lifetime for the match to compile; a closure
+    // cannot express that, a nested fn can.
+    fn pick<'a>(v: &'a [Option<std::sync::Arc<Vec<u8>>>], data: &'a [u8],
+                stride: usize, i: usize, e: usize) -> &'a [u8] {
+        match &v[i] { Some(a) => a.as_slice(), None => &data[e * stride..(e + 1) * stride] }
+    }
+    let gs: Vec<&[u8]> = (0..nd).map(|i| pick(&gv, &gate.data, gl, i, exps[i])).collect();
+    let us: Vec<&[u8]> = (0..nd).map(|i| pick(&uv, &up.data, ul, i, exps[i])).collect();
+    let ds: Vec<&[u8]> = (0..nd).map(|i| pick(&dv, &down.data, dl, i, exps[i])).collect();
+    host_expert_sum_slices(gf, uf, df, &gs, &us, &ds, acol, wts, xq, xq_stride,
+                           cols, ffn, hd, nd, acc);
+    if std::env::var_os("INX_STAGE").is_some() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n % 64 == 0 {
+            if let Some(l) = crate::ram_expert::stats_line() { eprintln!("{l}"); }
+        }
+    }
+    Ok(())
+}
+
 /// The whole MoE host path over MAQ blocks: fetch one slab per routed expert,
 /// then run the slice-based kernels on them directly. No gathering, no staging
 /// buffer, no re-derivation of expert geometry from dtype+shape.
@@ -3222,26 +3315,8 @@ fn host_expert_sum_maq(
     let us: Vec<&[u8]> = u.iter().map(|a| a.as_slice()).collect();
     let ds: Vec<&[u8]> = d.iter().map(|a| a.as_slice()).collect();
 
-    let gq_stride = crate::cpu_moe::q8k_row_bytes(ffn);
-    let mut gq = vec![0u8; nd * gq_stride];
-    let mut gbuf = vec![0f32; nd * ffn];
-    let mut ubuf = vec![0f32; nd * ffn];
-    crate::cpu_moe::cpu_gate_up_multi_slices(gf, &gs, uf, &us, xq, xq_stride, acol, cols, ffn,
-                                             &mut gbuf, &mut ubuf);
-    for i in 0..nd {
-        crate::cpu_moe::fused_swiglu_quantize_q8_k(&mut gbuf[i * ffn..(i + 1) * ffn],
-                                                   &ubuf[i * ffn..(i + 1) * ffn],
-                                                   &mut gq[i * gq_stride..(i + 1) * gq_stride]);
-    }
-    let mut dout = vec![0f32; nd * hd];
-    // down: cols = ffn (input), rows = hd (output)
-    crate::cpu_moe::cpu_gemv_multi_slices(df, &ds, &gq, gq_stride, ffn, hd, &mut dout);
-    for i in 0..nd {
-        let (c, wk) = (acol[i], wts[i]);
-        for (a, &v) in acc[c * hd..(c + 1) * hd].iter_mut().zip(&dout[i * hd..(i + 1) * hd]) {
-            *a += wk * v;
-        }
-    }
+    host_expert_sum_slices(gf, uf, df, &gs, &us, &ds, acol, wts, xq, xq_stride,
+                           cols, ffn, hd, nd, acc);
     if std::env::var_os("INX_STAGE").is_some() {
         let n = STAGE_N.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n % 64 == 0 {
@@ -3329,6 +3404,14 @@ fn host_expert_sum(gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3
         }
     }
     let t_gu = if std::env::var_os("INX_STAGE").is_some() { Some(std::time::Instant::now()) } else { None };
+    // LFU RAM cache first: when it is on, the whole point is to stop touching
+    // the mmap at all, so every path below (repacked, fused, specialised) would
+    // defeat it by reading `gate.data` directly.
+    if let Some(cache) = crate::ram_expert::global() {
+        if gate.x8().is_none() && up.x8().is_none() {
+            return host_expert_sum_ram(cache, gate, up, down, exps, acol, wts, xq, xq_stride, acc);
+        }
+    }
     let (gf, uf, df) = (host_fmt(gate.fmt)?, host_fmt(up.fmt)?, host_fmt(down.fmt)?);
     // MAQ path: one archive block per expert, read with O_DIRECT and decoded
     // straight out of an aligned buffer — there is no staging copy here at all.
