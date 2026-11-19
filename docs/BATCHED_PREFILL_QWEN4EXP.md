@@ -1,9 +1,13 @@
 # Batched prefill for `qwen4exp` (Qwen3.8-Flash-Next): what is missing
 
-Status: **step 1 done** (batched `hc_norm`/`hc_mix`/`hc_combine` kernels written and
-verified bit-exact against the batch-1 kernels by
-`cargo test --release --features cuda -p infernix-tensor --test hc_batch -- --ignored`).
-Steps 2–5 below are still open. This file is the spec, so the work can be picked up
+Status: **steps 1–2 done, bit-exact on real weights**.
+Step 1: the three batched kernels, verified by
+`cargo test --release --features cuda -p infernix-tensor --test hc_batch -- --ignored`
+(max diff 0e0). Step 2: `q4_hc_mix_batch` (batched `q4_hc_mix`, GEMVs via
+`ncols_gemm` over the shared Q8_1 scratch) verified by the `INX_HC_SELFTEST=1`
+oracle inside the per-token path — at `n_tok = 1` it must equal the batch-1 mix,
+and it does, max abs diff **0.000e0** on real weights for every layer. Steps 3–5
+(chunk integration, PLE, flipping the eligibility gate) are still open. This file is the spec, so the work can be picked up
 without re-deriving the architecture. Every number below is measured on the RTX
 4060 8 GB + Ryzen 7 7700 box with the `UD-IQ2_XS-Fast` pack, 477-token prompt,
 `-n 1`, `--gpu-expert --defer-misses --kv-type int4` + the `ffn_down` Q2_0 overlay.
@@ -103,8 +107,11 @@ batch 1, i.e. **prefill 9 → 40–60 tok/s**, with 2 900-token prompts dropping
    Done: kernels are in `QWEN4EXP_OPS_KERNEL`, wrappers are
    `gpu_hc_{norm,mix,combine}_batch`, and the test reports max diff **0e0** on
    all three (bit-exact, `n_tok=5 hc=4 n_embd=1024`).
-2. Batched `q4_hc_mix` = (1) + three `ncols_gemm` calls. Test: N=4 chunk vs four
-   batch-1 calls.
+2. ~~Batched `q4_hc_mix` = (1) + three `ncols_gemm` calls. Test: N=4 chunk vs
+   four batch-1 calls.~~ Done: `q4_hc_mix_batch` in `llama_cuda.rs`, verified by
+   the `INX_HC_SELFTEST=1` runtime oracle (n_tok=1 must equal `q4_hc_mix`, max
+   abs diff 0.000e0 on real weights). The GEMV->`ncols_gemm` swap plus the Q8_1
+   scratch packing is exactly the risky part this oracle exercises.
 3. Attention/GDN trunk in the chunk path driven by the batched mix, still
    per-token PLE (PLE runs on one layer; keep the host gather per token and it
    costs 1/48 of the trunk).

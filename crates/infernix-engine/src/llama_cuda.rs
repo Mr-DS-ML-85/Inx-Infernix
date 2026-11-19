@@ -12467,7 +12467,44 @@ impl LlamaGpuModel {
             self.gpu_gemv(&sc.xn, &w.buf, &mut sc.inject,
                           w.rows, w.cols, w.blocks, w.fmt)?;
         }
-        self.gpu_hc_mix(&sc.xn, &sc.gate, &mut *out, n_embd, hc)
+        let r = self.gpu_hc_mix(&sc.xn, &sc.gate, &mut *out, n_embd, hc);
+
+        // ── oracle: the batched chain at n_tok = 1 must equal this one ──
+        // Not a tolerance test: same arithmetic, so a mismatch means the chunked
+        // prefill would silently compute a different model. Armed by
+        // `INX_HC_SELFTEST=1`; costs one D2D copy, one recompute and one sync per
+        // layer, so it is never on by default.
+        if std::env::var_os("INX_HC_SELFTEST").is_some() {
+            static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut keep = self.ctx.alloc_f32(n_embd)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest alloc: {e}")))?;
+            let out_ref = unsafe { &mut *out };
+            self.ctx.stream.memcpy_dtod(out_ref, &mut keep)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest d2d: {e}")))?;
+            self.q4_hc_mix_batch(1, n_embd, hc, eps, norm, down, up,
+                                 &sc.res, &mut sc.xn, &mut sc.lo, &mut sc.gate,
+                                 out_ref, usize::MAX)?;
+            self.ctx.sync()
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest sync: {e}")))?;
+            let mut a = vec![0f32; n_embd];
+            let mut b = vec![0f32; n_embd];
+            self.ctx.memcpy_dtoh_f32(&keep, &mut a)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest d2h a: {e}")))?;
+            self.ctx.memcpy_dtoh_f32(out_ref, &mut b)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest d2h b: {e}")))?;
+            let maxd = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let rel = a.iter().zip(&b)
+                .map(|(x, y)| (x - y).abs() / x.abs().max(1e-6)).fold(0.0f32, f32::max);
+            if n < 4 || maxd > 1e-3 {
+                eprintln!("[hc-selftest #{n}] batch-1 vs batched(n_tok=1): max abs {maxd:.3e} rel {rel:.3e}");
+            }
+            if maxd > 1e-2 { eprintln!("[hc-selftest] MISMATCH — batched hc mix is not the same model"); }
+            // Leave `out` holding the batch-1 result, which is the trusted one.
+            self.ctx.stream.memcpy_dtod(&keep, out_ref)
+                .map_err(|e| InfernixError::BackendError(format!("hc selftest restore: {e}")))?;
+        }
+        r
     }
 
     /// One qwen4exp PLE step — the n-gram embedding block that sits before the
@@ -19194,6 +19231,58 @@ impl LlamaGpuModel {
                 .arg(&(n_embd as i32)).arg(&(hc as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("hc_combine: {e}")))
+    }
+
+    /// Batched [`Self::q4_hc_mix`] for a prefill chunk: the same
+    /// `norm -> down -> silu -> up -> gated collapse` chain, with every GEMV
+    /// replaced by one `ncols_gemm` over all `n_tok` tokens.
+    ///
+    /// Layouts, all token-major (`t` is the outer index):
+    ///   `res`, `xn`  `[n_tok][hc][n_embd]`
+    ///   `lo`         `[n_tok][down.rows]`      (the 320-wide bottleneck)
+    ///   `gate`       `[n_tok][hc][n_embd]`
+    ///   `out`        `[n_tok][n_embd]`
+    ///
+    /// `down.cols == hc * n_embd`: the projection eats all normed streams in one
+    /// go, exactly as the batch-1 version does with its `[hc][n_embd]` input.
+    ///
+    /// `inject` (the `[hc]` vector `hc_combine` needs) is NOT computed here;
+    /// the caller runs it for the tokens that need it, because not every layer
+    /// has one.
+    ///
+    /// NOTE: written against the batch-1 arithmetic and the verified batched
+    /// kernels, but not yet exercised end to end — it has no caller until the
+    /// chunk path (step 3 of docs/BATCHED_PREFILL_QWEN4EXP.md) uses it.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_hc_mix_batch(&self, n_tok: usize, n_embd: usize, hc: usize, eps: f32,
+                       norm: &CudaSlice<f32>, down: &QWeight, up: &QWeight,
+                       res: &CudaSlice<f32>, xn: &mut CudaSlice<f32>,
+                       lo: &mut CudaSlice<f32>, gate: &mut CudaSlice<f32>,
+                       out: &mut CudaSlice<f32>, layer_idx: usize) -> Result<()> {
+        // [1] per-token, per-stream RMSNorm with the shared gamma
+        self.gpu_hc_norm_batch(res, norm, xn, n_tok, n_embd, hc, eps)?;
+        // [2] down: one weight pass for the whole chunk. The activation rows go
+        // into the shared Q8_1 scratch first; `ncols_gemm` reads them at
+        // `act_stride_bytes`, so the packing must use the same stride.
+        let wide = hc * n_embd;
+        let wide_stride = (wide / 32 * 36) as u64;
+        for t in 0..n_tok {
+            self.gpu_quantize_q8_1_row_at(xn, wide, t, t)?;
+        }
+        self.ncols_gemm(&down.buf, lo, down.rows, down.cols, down.fmt, n_tok,
+                        wide_stride, layer_idx, "hc_mix down")?;
+        // [3] the reference scales the bottleneck by 1/hc before the activation
+        self.gpu_q4_scale(lo, 1.0 / hc as f32, n_tok * down.rows)?;
+        self.gpu_silu_inplace(lo, n_tok * down.rows)?;
+        // [4] up: 320 -> hc*n_embd, again one pass for the chunk
+        let lo_stride = (down.rows / 32 * 36) as u64;
+        for t in 0..n_tok {
+            self.gpu_quantize_q8_1_row_at(lo, down.rows, t, t)?;
+        }
+        self.ncols_gemm(&up.buf, gate, up.rows, up.cols, up.fmt, n_tok,
+                        lo_stride, layer_idx, "hc_mix up")?;
+        // [5] collapse the gated streams into the sub-block input
+        self.gpu_hc_mix_batch(xn, gate, out, n_tok, n_embd, hc)
     }
 
     /// Batched [`Self::gpu_hc_norm`]: one launch for a whole prefill chunk.
