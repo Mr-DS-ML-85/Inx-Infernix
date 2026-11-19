@@ -157,3 +157,35 @@ Gate for trying it without risking the default path: `INX_HC_PREFILL=1` in
 `qwen35_prefill_reject_reason()`, so an incorrect chunk computes wrong logits but
 the shipped path is untouched until first-token equality is proven against the
 per-token path. Raise `width` only after that check passes at width 128.
+
+## The same four flags on a model without hyper-connections
+
+Measured on `Qwen3.5-0.8B.Q4_K_M` (517 MB, arch `qwen35`, built-in NextN head
+`blk.24.nextn.*`) — the family where `qwen35_prefill_reject_reason()` returns
+`None`, i.e. where these flags are supposed to work. Same `inx` binary, same box.
+
+| flag | command | measured |
+|---|---|---|
+| baseline | `run -n 32` | **304 tok/s** decode |
+| batched prefill | `serve` + 3 000-token prompt | 0.32 s ⇒ ~9 400 tok/s prefill |
+| `--parallel 4` | 4 × 96-token requests, concurrent | all 4 in **0.54 s** |
+| `--parallel 1` | same 4 requests | 0.33 / 0.63 / 0.93 / **1.24 s** (serialized) |
+| ⇒ batched decode | | **2.3× aggregate throughput**, +64% per-request latency |
+| `--parallel-prefill-chunk 0 vs 128` | 3 000-token prompt + a short one concurrently | short request 0.118 s vs 0.115 s |
+| MTP `--mtp-shared --mtp-gpu --mtp-depth 3` | `run -n 256` | 225.3 tok/s, **accepted=11** |
+| MTP depth 1 | same | 282.0 tok/s |
+| no MTP | same | 258.7 / 304.0 tok/s |
+
+Two conclusions worth keeping:
+
+1. **The flags are not broken — they are gated.** `--parallel`,
+   `--parallel-prefill-chunk`, `--prefill-cpu-share` and the batched MoE prefill
+   all hang off the batched forward. On `qwen35` they do exactly what the help
+   text promises. On `qwen4exp` the `hc > 0` early return makes all four inert,
+   which is why the model shows none of these numbers.
+2. **MTP is a latency lever, not a throughput lever**, and it needs a slow
+   enough model to pay for itself: at 304 tok/s the drafter's extra forward
+   passes cost 13–26% (225–282 vs 259–304 tok/s) even while accepting drafts
+   (`accepted=11`). The payoff regime is a model whose decode is tens of tok/s,
+   which is exactly `qwen4exp` — where the drafter currently needs its own
+   batched path too.
