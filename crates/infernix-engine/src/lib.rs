@@ -23,6 +23,7 @@ pub mod mtp;
 pub mod cpu_affinity;
 pub mod cpu_moe;
 pub mod odirect;
+pub mod ram_expert;
 pub mod prefill_q36;
 pub mod cpu_q8;
 pub mod cpu_kq;
