@@ -6,7 +6,21 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
-- **Flags for the four env vars that actually moved the numbers**, so none of them has to be
+- **Flags for the four env vars that actually moved the numbers** are listed below with the RAM-cache,
+  pool and NaN-router findings from the same session.
+
+- **Long-prompt crash with `--gpu-expert --kv-type int4` fixed.** An all-NaN router row (`e == INT_MAX`,
+  the top-k kernel's "nothing won" sentinel) reached the eager path, which aborted the whole run with
+  `expert id 2147483647 out of range`. Observed once on a ~2 900-token prompt at layer 4; not
+  reproducible at 683 tokens, so it is data-dependent. That expert is now pointed at the resident
+  zero slab (contributing nothing), counted as `nan_router` in the `[gpuxpert]` report, and warned
+  once — the same tolerance the replay path already had. Degraded token instead of a dead request.
+- **Bigger VRAM expert pool is not a lever (measured).** The pool is clamped to
+  `free VRAM - 512 MB - prefill reserve`: `--prefill-chunk 4096/1024/512` buys a 2126/2524/2518 MB
+  pool and hit 59.4/63.2/62.5%, and decode stays flat at 10.0/10.0/10.1 tok/s. An earlier
+  2200 -> 6200 MB sweep looked like +11%, but every one of those runs was clamped to ~2.2-2.5 GB,
+  so that was page-cache drift, not the pool — the same trap interleaved A/B/A exists to catch.
+, so none of them has to be
   remembered or typed as an env assignment: `--tail-skip <rank>`, `--overlay <path>`,
   `--prefetch[=false]`, `--populate[=false]`. They appear in `--help` of `run`, `serve` and `bench`
   (all three flatten `Tunables`) and were each verified end to end:
