@@ -24,6 +24,8 @@ pub mod cpu_affinity;
 pub mod cpu_moe;
 pub mod odirect;
 pub mod ram_expert;
+pub mod moe_hot;
+pub mod ple_ssd;
 pub mod prefill_q36;
 pub mod cpu_q8;
 pub mod cpu_kq;

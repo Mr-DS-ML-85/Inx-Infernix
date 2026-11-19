@@ -6,6 +6,32 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Betelgeuse's hot-expert profile, as an admission prior** (`moe_hot.rs`,
+  `--moe-hot-profile` / `INX_MOE_HOT`). The 48×72 table from their
+  `moe_hot_profile.h` loads by default for `qwen4exp` (their binary
+  `profile-qwen4exp.bin` loads as-is too); a profiled expert is promoted on
+  its **first miss** instead of waiting to outvote the TinyLFU victim.
+  Loading the profile into VRAM slots instead measured **worse** (61.8 % hit,
+  13303 MB promoted vs 64.8 % / 10507 MB unseeded) — the stale seeds get
+  evicted and the real set is promoted anyway — so pre-filling the pool is
+  `INX_MOE_HOT_SEED=1` (it does help a cold start: 7.6 → 9.2 tok/s).
+- **The 28.8 GB n-gram table reads through an SSD row cache, not mmap pages**
+  (`ple_ssd.rs`, `--ple-ssd` / `INX_PLE_SSD`, `--ple-cache-mb` /
+  `INX_PLE_CACHE_MB`). The PLE gather (16 rows of 90 B per token, in 16
+  unrelated pages of a 320M-row file) now issues one aligned `O_DIRECT` read
+  per miss and keeps a 256 MB LRU of raw rows. Measured on 32 tokens:
+  **576 gathers, 77.8 % hit, 0.3 MB read from the SSD**, page cache never
+  polluted. Applies only to `per_layer_token_embd.weight`; expert slabs keep
+  their own paths. `--ple-ssd=false` is the mmap reference.
+- **`docs/SPEEDUP_RESEARCH.md`**: upstream comparison (llama.cpp `-ot
+  exps=CPU`, Strata/XeStrata budgets, vLLM GDN tracking, Betelgeuse
+  `--moe-direct-io`) mapped onto what this engine already does, the measured
+  13 tok/s ceiling explanation (36.6 GB routed set vs 29 GB RAM, ~1 GB of
+  host expert reads per token), and the flag mistakes that cost 40 %
+  (`--pin-experts-mb 20000`, `--prefill-chunk 4096` shrinking the pool 1335 →
+  563 slots).
+- **`scripts/gen_flags.py`**: `docs/flags.md` (201 flags) is now generated
+  from `inx run|bench|serve --help`, `--check` for CI.
 - **Batched multi-sequence decode (`--parallel`) works on `qwen4exp` and is
   default-on** (`INX_HC_PARALLEL=0` opts out). Verified with distinct
   concurrent prompts at 2 and 4 slots — France→Paris, Germany→Berlin,

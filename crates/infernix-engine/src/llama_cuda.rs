@@ -12,6 +12,7 @@ use cudarc::driver::safe::{CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushK
 
 #[cfg(feature = "cuda")]
 use infernix_core::{ModelSpec, Result, InfernixError};
+use crate::moe_hot;
 #[cfg(feature = "cuda")]
 use infernix_model::GgufReader;
 
@@ -641,6 +642,28 @@ pub struct PleTable {
     pub fmt: FfnFormat,
     pub row_bytes: usize,
     pub n_rows: usize,
+    /// SSD row cache (`--ple-ssd`, default on): gathers rows with O_DIRECT
+    /// reads + an LRU instead of faulting 4 KiB pages out of the mmap. `None`
+    /// keeps the mmap path (the opt-out and the reference).
+    ssd: Option<std::sync::Mutex<crate::ple_ssd::PleRowCache>>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PleTable {
+    /// End-of-run line for the SSD row cache. Not a metric anyone reads per
+    /// token, but it is the difference between "the cache pays" and "the cache
+    /// is decoration", so it must be in the log.
+    fn drop(&mut self) {
+        let Some(c) = self.ssd.as_ref() else { return };
+        let Ok(c) = c.lock() else { return };
+        let (hits, misses, bytes) = c.stats();
+        let n = hits + misses;
+        if n == 0 { return; }
+        eprintln!(
+            "[qwen4exp] PLE rows: {n} row gathers, hit {:.1}% ({hits} / {misses} misses), \
+             {} of {} slots resident, {:.1} MB read from the SSD",
+            100.0 * hits as f64 / n as f64, c.resident(), c.capacity(), bytes as f64 / 1e6);
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -719,6 +742,8 @@ pub struct Qwen35HcScratch {
     pub ple_conv: CudaSlice<f32>,
     /// Host gather scratch, `[n_embd]`.
     pub ple_host: Vec<f32>,
+    /// Reused raw-quantized row buffer for the SSD PLE cache (no per-token alloc).
+    pub ple_raw: Vec<u8>,
     /// Previous-token ring per PLE layer (oldest first, `ngram - 1` deep).
     pub ple_prev: Vec<u32>,
     /// Next write slot in `ple_prev` modulo `ngram - 1`.
@@ -1917,6 +1942,15 @@ pub struct GpuExpertCache {
     hits: u64,
     misses: u64,
     evictions: u64,
+    /// Experts installed by the hot-profile seed (never counted as hits).
+    seeded: u64,
+    /// Hot-profile prior, `n_layers * n_expert` bytes (1 = in the offline hot
+    /// set). A profile is worth more as an ADMISSION prior than as pre-loaded
+    /// slots: seeding 1296 experts measured hit 61.8% / 13303 MB promoted
+    /// against 64.8% / 10507 MB unseeded, because TinyLFU then evicts the stale
+    /// seeds and the real hot set is promoted anyway. Admitting a profiled
+    /// expert on its FIRST miss costs no slot and skips the warm-up.
+    hot_prior: Option<Vec<u8>>,
     promote_bytes: u64,
     /// Expert Deferral accounting: misses computed on the host, and how many
     /// of those the admission filter then let into the pool.
@@ -2489,7 +2523,7 @@ impl GpuExpertCache {
             slot_freq: vec![0u32; n_slots],
             // Age after roughly two full pool turnovers.
             freq_limit: (n_slots as u32).saturating_mul(2).max(1024),
-            hits: 0, misses: 0, evictions: 0, promote_bytes: 0,
+            hits: 0, misses: 0, evictions: 0, seeded: 0, hot_prior: None, promote_bytes: 0,
             deferred: 0, admitted: 0,
             next_hint: None,
             prefetcher: Prefetcher::new(ctx, g + u + d)
@@ -2566,6 +2600,42 @@ impl GpuExpertCache {
         self.install(ctx, key, e, gate, up, down, layer)
     }
 
+    /// Seed one expert into a free slot as a PRIOR (Betelgeuse
+    /// `moe_hot_seed`): no hit/miss bookkeeping, and epoch/heat 1 so the first
+    /// genuinely-used experts evict seeds rather than the reverse. No-op when
+    /// the expert is already resident or the pool has no free slot.
+    fn seed_one(&mut self, ctx: &CudaContextWrapper, layer: usize, e: usize,
+                gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D) -> Result<bool> {
+        let key = (gate.data.as_ptr() as usize, e as u32);
+        if self.resident.contains_key(&key) { return Ok(false); }
+        if !self.slot_key.iter().any(|k| k.is_none()) { return Ok(false); }
+        let slot = self.install(ctx, key, e, gate, up, down, layer)?;
+        self.slot_epoch[slot as usize] = 1;
+        self.slot_freq[slot as usize] = 1;
+        Ok(true)
+    }
+
+    /// Round-robin the profile into the pool: top-1 of every layer, then top-2,
+    /// and so on, so a budget too small for the whole profile still covers all
+    /// layers uniformly (layer-major seeding leaves 47 layers cold and measures
+    /// worse than no seed at all).
+    fn seed_hot(&mut self, ctx: &CudaContextWrapper, hot: &moe_hot::Profile,
+                layers: &[(&HostQWeight3D, &HostQWeight3D, &HostQWeight3D)],
+                rounds: usize) -> Result<usize>
+    {
+        let mut seeded = 0usize;
+        for k in 0..rounds {
+            let mut any = false;
+            for (il, (g, u, d)) in layers.iter().enumerate() {
+                let Some(&e) = hot.get(il).and_then(|r| r.get(k)) else { continue };
+                if self.seed_one(ctx, il, e as usize, g, u, d)? { seeded += 1; any = true; }
+            }
+            if !any { break; }   // pool full (or every pick already resident)
+        }
+        self.seeded = self.seeded.saturating_add(seeded as u64);
+        Ok(seeded)
+    }
+
     /// Aging: halve the heat so long-dead experts stop outvoting whatever
     /// the model is routing to now. Cheap (n_layers*n_expert adds) and only
     /// runs once per pool turnover.
@@ -2593,6 +2663,10 @@ impl GpuExpertCache {
         let idx = layer * self.n_expert + e;
         self.key_freq[idx] = self.key_freq[idx].saturating_add(1);
         if self.slot_key.iter().any(|k| k.is_none()) { return true; }
+        // An offline-profiled hot expert is admitted on its first miss: the
+        // profile already paid for the evidence this filter would spend
+        // thousands of tokens collecting.
+        if self.hot_prior.as_ref().is_some_and(|h| h.get(idx) == Some(&1)) { return true; }
         let mut victim = 1usize;
         for i in 2..self.n_slots {
             if self.slot_epoch[i] < self.slot_epoch[victim] { victim = i; }
@@ -3012,6 +3086,52 @@ fn maybe_init_gpu_expert_cache<'a>(
                                     .map(|(i, (g, _, _))| (g.data.as_ptr() as usize, i))
                                     .collect(),
                                 n_scratch)?;
+    // ── Hot-profile seed (Betelgeuse `moe_hot_seed`) ──
+    // The pool otherwise starts empty and spends the first few hundred tokens
+    // paying disk reads and H2D for experts an offline trace already knows are
+    // the hot ones. Round-robin over layers, clamped to what fits.
+    if env_off("INX_MOE_HOT") {
+        eprintln!("[gpuxpert{label}] hot profile off (INX_MOE_HOT=0)");
+    } else if let Some((hot, source)) = moe_hot::resolve(layers.len(), n_expert) {
+        // 1. Admission prior (default): profiled experts skip the TinyLFU
+        //    warm-up and are promoted on their first miss.
+        let per_layer = (n_slots / layers.len().max(1))
+            .min(hot.first().map_or(0, |r| r.len()));
+        let rounds = match std::env::var("INX_MOE_HOT_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => n.min(per_layer),
+            None => per_layer,
+        };
+        if rounds > 0 {
+            let mut prior = vec![0u8; layers.len() * n_expert];
+            let mut marked = 0usize;
+            for (il, row) in hot.iter().enumerate() {
+                for &e in row.iter().take(rounds) {
+                    let i = il * n_expert + e as usize;
+                    if prior[i] == 0 { prior[i] = 1; marked += 1; }
+                }
+            }
+            c.hot_prior = Some(prior);
+            eprintln!("[gpuxpert{label}] hot profile: {marked} experts admitted on first miss \
+                       (top-{rounds} of {} layers, {source})", layers.len());
+        }
+        // 2. Pre-loading the slots themselves is opt-in: measured hit 61.8% /
+        //    13303 MB promoted against 64.8% / 10507 MB unseeded on this box,
+        //    i.e. the stale seeds are evicted and the real set is promoted
+        //    anyway. Only a cold start benefits, so it must be asked for.
+        if std::env::var("INX_MOE_HOT_SEED").ok().is_some_and(|v| v == "1" || v == "true" || v == "on") {
+            let slabs: Vec<(&HostQWeight3D, &HostQWeight3D, &HostQWeight3D)> =
+                layers.iter().map(|(g, u, d)| (&**g, &**u, &**d)).collect();
+            let t0 = std::time::Instant::now();
+            match c.seed_hot(ctx, &hot, &slabs, rounds) {
+                Ok(n) if n > 0 => eprintln!(
+                    "[gpuxpert{label}] hot seed: {n} experts installed from {source} — \
+                     top-{rounds} of {} layers in {:.1}s",
+                    layers.len(), t0.elapsed().as_secs_f64()),
+                Ok(_) => eprintln!("[gpuxpert{label}] hot seed: nothing to install ({source})"),
+                Err(e) => eprintln!("[gpuxpert{label}] hot seed failed: {e}"),
+            }
+        }
+    }
     // Module #1: pin the expert slabs (opt-in, budgeted) so promotion H2D is
     // DMA instead of a host-blocking staged copy. Done AFTER the budget check
     // so a pool that cannot be built does not pin anything.
@@ -3058,6 +3178,7 @@ fn maybe_init_gpu_expert_cache<'a>(
         (n_slots * bundle as usize) as f64 / 1e6,
         bundle as f64 / 1e6, budget_mb, free >> 20,
     );
+
     Ok(Some(Box::new(c)))
 }
 
@@ -8824,13 +8945,46 @@ impl LlamaGpuModel {
             return Err(InfernixError::ModelLoadError(
                 "qwen4exp PLE: layer_multipliers shorter than the n-gram size".into()));
         }
-        eprintln!("[qwen4exp] PLE table: {n_rows} rows x {head_dim} ({:?}), {:.1} GB mapped read-only \
-                   from the SSD (never loaded into RAM or VRAM)", fmt,
-                   (n_rows * row_bytes) as f64 / 1e9);
+        // ── SSD row cache ──
+        // The gather touches `n_heads` (16) rows of ~90 B per token, in 16
+        // unrelated pages of a 28.8 GB file. Going through the mmap makes each
+        // of those a page fault that competes with the routed-expert slabs for
+        // RAM; the cache issues one aligned O_DIRECT read instead and keeps the
+        // rows that recur (n-gram triples repeat constantly within one
+        // generation). Opt out with `--ple-ssd=false` to get the mmap path.
+        let ssd = if env_off("INX_PLE_SSD") {
+            None
+        } else {
+            let budget_mb = std::env::var("INX_PLE_CACHE_MB").ok()
+                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+            match gguf.tensor_file_offset(NAME) {
+                Ok((path, base)) => match crate::ple_ssd::PleRowCache::open(
+                    &path, base, row_bytes, n_rows, budget_mb)
+                {
+                    Ok(c) => {
+                        eprintln!("[qwen4exp] PLE rows: O_DIRECT gather + {} MB LRU \
+                                   ({} rows of {row_bytes} B); --ple-cache-mb to size, \
+                                   --ple-ssd=false for the mmap path",
+                                  budget_mb, c.capacity());
+                        Some(std::sync::Mutex::new(c))
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4exp] PLE rows: SSD cache unavailable ({e}); \
+                                   falling back to the mmap");
+                        None
+                    }
+                },
+                Err(e) => { eprintln!("[qwen4exp] PLE rows: no file offset ({e})"); None }
+            }
+        };
+        eprintln!("[qwen4exp] PLE table: {n_rows} rows x {head_dim} ({:?}), {:.1} GB {}",
+                   fmt, (n_rows * row_bytes) as f64 / 1e9,
+                   if ssd.is_some() { "read on demand from the SSD (never mapped into RAM or VRAM)" }
+                   else { "mapped read-only from the SSD (never loaded into RAM or VRAM)" });
         Ok(Some(PleTable {
             map, off, head_dim, n_heads, ngram, per_gram,
             eos: gguf.get_usize("qwen4exp.ple.eos_token_id").unwrap_or(0) as u32,
-            mult, offsets, vocab, fmt, row_bytes, n_rows,
+            mult, offsets, vocab, fmt, row_bytes, n_rows, ssd,
         }))
     }
 
@@ -9682,6 +9836,7 @@ impl LlamaGpuModel {
                 ple_gated:  af(hc_dim)?,
                 ple_conv:   af(hc_dim)?,
                 ple_host:   vec![0.0f32; dims.n_embd],
+                ple_raw:    Vec::new(),
                 ple_prev:   Vec::new(),
                 ple_pos:    0,
             };
@@ -12922,12 +13077,33 @@ impl LlamaGpuModel {
                 "PLE: host scratch {} != {} heads x {} dims",
                 sc.ple_host.len(), table.n_heads, table.head_dim)));
         }
-        for h in 0..table.n_heads {
-            let at = table.off + rows[h] * table.row_bytes;
-            let src = &table.map[at..at + table.row_bytes];
-            let row = infernix_tensor::ggml_quant::decode(table.fmt_q(), src, table.head_dim);
-            sc.ple_host[h * table.head_dim..(h + 1) * table.head_dim]
-                .copy_from_slice(&row);
+        let hd = table.head_dim;
+        let rb = table.row_bytes;
+        match table.ssd.as_ref() {
+            Some(cache) => {
+                // One aligned O_DIRECT read per row on a miss, a memcpy on a
+                // hit. The lock is uncontended (one forward at a time) and
+                // covers 16 rows, not a layer.
+                if sc.ple_raw.len() != rb { sc.ple_raw.resize(rb, 0); }
+                let mut cache = cache.lock()
+                    .map_err(|_| InfernixError::BackendError("PLE row cache poisoned".into()))?;
+                for h in 0..table.n_heads {
+                    cache.row(rows[h], &mut sc.ple_raw).map_err(|e| {
+                        InfernixError::BackendError(format!("PLE row {}: {e}", rows[h]))
+                    })?;
+                    let row = infernix_tensor::ggml_quant::decode(
+                        table.fmt_q(), &sc.ple_raw, hd);
+                    sc.ple_host[h * hd..(h + 1) * hd].copy_from_slice(&row);
+                }
+            }
+            None => {
+                for h in 0..table.n_heads {
+                    let at = table.off + rows[h] * rb;
+                    let src = &table.map[at..at + rb];
+                    let row = infernix_tensor::ggml_quant::decode(table.fmt_q(), src, hd);
+                    sc.ple_host[h * hd..(h + 1) * hd].copy_from_slice(&row);
+                }
+            }
         }
         if pos == 0 {
             eprintln!("[qwen4exp] PLE table ready: tok={cur} rows[0..4]={:?}", &rows[..4]);
