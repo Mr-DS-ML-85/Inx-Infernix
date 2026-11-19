@@ -216,6 +216,7 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_EXPERT_Q4K` | `--expert-q4k` | off | **Lossy**: requantize Q6_K routed experts to Q4_K at load. |
 | `INX_EXPERT_MAQ` | — | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |
 | `INX_MAQ_CACHE_MB` | — | auto | RAM cache for decompressed `.maq` superblocks. |
+| `INX_EXPERT_RAM_MB` | — | unset (off) | LFU RAM cache of hot expert slabs, i.e. XeStrata's `--resident-budget-gib`. **Measured loss on 29 GB RAM: 77.3 ms/token off, 112.8 at 4 GB, 104 at 8–14 GB.** The anonymous cache steals page cache from a 36.6 GB working set, and `MADV_POPULATE_READ` already removed the faults residency would save, so it pays only where RAM exceeds the routed set (XeStrata's 96 GB box: 10 to 17 tok/s). `INX_RAM_ADMIT` = misses before a slab is copied in (default 2, 255 = never). |
 | `INX_MAQ_PARTS` | — | auto | `:`-separated `.maq` parts that live on different filesystems; otherwise parts are discovered as `model-000NN-of-0000N.maq` siblings. |
 
 ### Attention, prefill and GEMM

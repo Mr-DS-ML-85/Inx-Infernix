@@ -243,6 +243,17 @@ All notable changes to `inx`. Release notes for tagged versions live in
   the IQ4_NL down projection to IQ2_XXS so the set fits RAM.
 - The chunked (tensor-core) prefill path still refuses `hc > 0`; prompts run per-token.
 
+- **LFU RAM cache of hot expert slabs: ported, measured, and it is a loss (`INX_EXPERT_RAM_MB`, off).**
+  XeStrata's `--resident-budget-gib` is worth 10.0-11.1 -> 17.2 tok/s on their 96 GB box; the straight
+  port onto 29 GB RAM with a 36.6 GB routed set inverts it. Flash-Next, median ms/token: **77.3** (off),
+  112.8 (4 GB), 104.5 (8 GB), 103.1 (14 GB). The anonymous cache steals page cache from the working set
+  it is meant to protect, and `MADV_POPULATE_READ` already made a resident mmap page fault-free, so
+  residency has nothing to pay the copy-back with. The control (`INX_RAM_ADMIT=255`, never admit, which
+  also routes the host path through the shared slice kernels rather than the layout-specialised ones)
+  measures 77.5 ms, so the slice kernels are not the cost. `crates/infernix-engine/src/ram_expert.rs`
+  (LFU with epoch tiebreak, admission bar, budget guard, 3 unit tests) stays as the experiment that
+  pins the ceiling to **memory capacity, not a kernel**.
+
 ## [Unreleased]
 
 ### Added
