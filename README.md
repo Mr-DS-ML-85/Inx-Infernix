@@ -182,8 +182,8 @@ which ones were measured and where they helped, because several are counter-intu
 
 | var | flag | default | effect |
 |---|---|---|---|
-| `INX_PF` | — | `1` | Router look-ahead prefetch: warm the slabs the *next* layer's router predicted while layer L computes. Measured Flash-Next: 9.5 → 10.6 tok/s, TTFT 8.95 → 4.81 s. `INX_PF=0` disables. |
-| `INX_POPULATE` | — | `1` | Use `MADV_POPULATE_READ` on each prefetched slab: one syscall faults the range in inside the kernel instead of ~320 trap-per-page faults. Measured Flash-Next `cpu_experts` 116 → 82 ms when the routed set is page-cache resident. `0` uses `MADV_WILLNEED` only. |
+| `INX_PF` | `--prefetch` | `1` | Router look-ahead prefetch: warm the slabs the *next* layer's router predicted while layer L computes. Measured Flash-Next: 9.5 → 10.6 tok/s, TTFT 8.95 → 4.81 s. `INX_PF=0` disables. |
+| `INX_POPULATE` | `--populate` | `1` | Use `MADV_POPULATE_READ` on each prefetched slab: one syscall faults the range in inside the kernel instead of ~320 trap-per-page faults. Measured Flash-Next `cpu_experts` 116 → 82 ms when the routed set is page-cache resident. `0` uses `MADV_WILLNEED` only. |
 | `INX_PF_TOUCH` | — | off | Also touch one byte per page after advising. Measured *worse*: it blocks the decode thread for the whole slab. |
 | `INX_PIN` | — | `0` | Pin MoE workers to physical cores. Measured worse on Flash-Next (starves the thread feeding CUDA: 11.8 → 10.6 tok/s); a win for pure-CPU hosting. |
 | `INX_MOE_THREADS` | `--moe-threads` | `0` | Rayon threads for the host MoE GEMV; `0` = all cores. |
@@ -206,12 +206,12 @@ which ones were measured and where they helped, because several are counter-intu
 | `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache (`lfu` = least-frequently-used victim). TinyLFU admission is what keeps the pool useful; on an IQ pack it used to be discarded entirely — see the CHANGELOG. |
 | `INX_STREAM_SHARE` | — | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
 | `INX_STREAM_SLOTS` | — | `n_used + 2` | SCRATCH slots reserved beside the expert pool for that split (13 MB). |
-| `INX_TAIL_SKIP` | — | `0` (off) | XeStrata's `STRATA_ROUTE_TAIL_SKIP`: a **missed** expert routed at this rank or lower contributes zero — not read, not computed (weights are not renormalised, so the answer changes slightly). `7` measured **+5–7 %** decode here (median 82.8/75.7 → 75.9/70.6 ms), matching upstream's +7.5 % on an RTX 4070; upstream also reports KL 0.0053 and HumanEval 77 → 79 of 82. Opt-in because it is lossy. |
+| `INX_TAIL_SKIP` | `--tail-skip` | `0` (off) | XeStrata's `STRATA_ROUTE_TAIL_SKIP`: a **missed** expert routed at this rank or lower contributes zero — not read, not computed (weights are not renormalised, so the answer changes slightly). `7` measured **+5–7 %** decode here (median 82.8/75.7 → 75.9/70.6 ms), matching upstream's +7.5 % on an RTX 4070; upstream also reports KL 0.0053 and HumanEval 77 → 79 of 82. Opt-in because it is lossy. |
 | `INX_ZERO_COPY_EXPERTS` | `--zero-copy-experts` | off | Read cache-missing experts straight out of page-locked host RAM inside the GPU kernels. Wins only on PCIe 5 ×16; measured 18 vs 45 tok/s on PCIe 4.0 ×8. |
 | `INX_ODIRECT_MB` | `--odirect-mb` | `0` | O_DIRECT expert-slab cache for the deferred host path. Scattered O_DIRECT reads run 3–5× faster than buffered on NVMe (1.1 → 3.4–5.0 GB/s), but it bypasses the page cache, so budget roughly what you want resident. |
 | `INX_MLOCK` | `--mmap-mode mlock` | off | `mlock` the whole mapping. |
 | `INX_CACHE_RAM_MB` | `--cache-ram-mb` | auto | Host KV/weight cache budget for the CPU backend. |
-| `INX_OVERLAY` | — | unset | Attach a requantization overlay GGUF written by the `requant` tool; tensors are matched by name and the source file is never modified. `INX_OVERLAY=experts-q2_0.gguf inx run -m model.gguf …` |
+| `INX_OVERLAY` | `--overlay` | unset | Attach a requantization overlay GGUF written by the `requant` tool; tensors are matched by name and the source file is never modified. `INX_OVERLAY=experts-q2_0.gguf inx run -m model.gguf …` |
 | `INX_OVERRIDE_TENSOR` | `--override-tensor` | unset | llama.cpp `-ot`: `<regex>=<buffer>[,...]`, e.g. `\.ffn_.*_exps\.=CPU` or `=CUDA0`. |
 | `INX_EXPERT_Q4K` | `--expert-q4k` | off | **Lossy**: requantize Q6_K routed experts to Q4_K at load. |
 | `INX_EXPERT_MAQ` | — | unset | Serve routed experts from a `.maq` archive instead of the GGUF. |

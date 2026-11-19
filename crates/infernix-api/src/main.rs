@@ -611,6 +611,8 @@ engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
     "expert-q4k" => expert_q4k = "INX_EXPERT_Q4K" : bool => "LOSSY: requantize Q6_K routed experts to Q4_K at load. ~13% less expert traffic and ~15% more resident experts in the same VRAM. Off by default - costs accuracy.";
     "gpu-expert" => gpu_expert = "INX_GPUEXPERT" : bool => "Enable routed-expert offload: stage the top-k experts in VRAM instead of host RAM. Off by default - only helps when the model does not fit in VRAM (measured 1.8x on an 8 GB card with a 35B MoE). Size it with --n-hot-expert.";
     "repack" => repack = "INX_REPACK" : bool => "Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only).";
+    "prefetch" => prefetch = "INX_PF" : bool => "Router look-ahead prefetch (ON by default, `--prefetch=false` disables): warm the slabs the next layer's router predicted while this layer computes. Measured Flash-Next: 9.5 -> 10.6 tok/s and TTFT 8.95 -> 4.81 s.";
+    "populate" => populate = "INX_POPULATE" : bool => "Fault prefetched slabs with MADV_POPULATE_READ instead of MADV_WILLNEED (ON by default, `--populate=false` disables): one syscall per slab inside the kernel rather than ~320 trap-per-page faults. Measured on Flash-Next: cpu_experts 116 -> 82 ms of a 143 ms token.";
 });
 
 engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
@@ -632,6 +634,8 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "odirect-mb" => odirect_mb = "INX_ODIRECT_MB" : usize => "Budget (MB) for the O_DIRECT expert-slab cache used by the deferred host path; 0 = off (mmap page cache). O_DIRECT reads of scattered expert slabs run 3-5x faster than buffered ones on NVMe (1.1 -> 3.4-5.0 GB/s here); the cache replaces the page cache that O_DIRECT bypasses, so give it roughly what you want resident.";
     "cpu-isa" => cpu_isa = "INX_CPU_ISA" : String => "Instruction set for the host MoE kernels: auto (default, best this CPU has) | scalar | avx2 | avx512 (AVX-512BW, no VNNI) | avx512-vnni; on ARM: neon (no sdot) | dotprod (no i8mm). A tier the CPU lacks falls back to the best one below it.";
     "spinpool" => spinpool = "INX_SPINPOOL" : usize => "Size of the MoE worker spin pool; 0 = Rayon default.";
+    "tail-skip" => tail_skip = "INX_TAIL_SKIP" : usize => "LOSSY, XeStrata's STRATA_ROUTE_TAIL_SKIP, 0 = off: a routed expert at this rank or lower that MISSED the VRAM cache contributes zero instead of being read from RAM and computed (no renormalisation). Measured Flash-Next: +5-7% decode (median 82.8/75.7 -> 75.9/70.6 ms); 7 is the value upstream ships. Check --temp 0 output before relying on it.";
+    "overlay" => overlay = "INX_OVERLAY" : String => "Attach a requantization overlay GGUF from the `requant` tool; tensors match by name and the source pack is never modified. Biggest single win on a 2-bit pack whose ffn_down slabs are still 4.5 bpw: requant -m shard2.gguf -o down-q2_0.gguf --only ffn_down_exps --to q2_0 took 11.32 -> 5.66 GB and 7.3 -> 8.4 tok/s.";
 });
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ExpertTune {
