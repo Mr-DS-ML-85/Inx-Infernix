@@ -331,7 +331,7 @@ impl TokenizerWrapper {
 
     /// Incremental detokenizer for streaming output. See [`StreamDecoder`].
     pub fn stream_decoder(&self) -> StreamDecoder<'_> {
-        StreamDecoder { tk: self, pending: Vec::new(), prev: Vec::new() }
+        StreamDecoder { tk: self, pending: Vec::new(), prev: Vec::new(), warned: false }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -1105,6 +1105,9 @@ pub struct StreamDecoder<'a> {
     pending: Vec<u32>,
     /// Tail of already-emitted ids, used as decode context.
     prev: Vec<u32>,
+    /// One-shot latch so a failing decoder reports its first error, not one
+    /// line per token.
+    warned: bool,
 }
 
 impl<'a> StreamDecoder<'a> {
@@ -1151,11 +1154,26 @@ impl<'a> StreamDecoder<'a> {
             Ok(s) if !s.contains('\u{FFFD}') => { self.commit(); s }
             Ok(s) if self.pending.len() >= Self::MAX_PENDING => { self.commit(); s }
             Ok(_) => String::new(),
-            Err(_) if self.pending.len() >= Self::MAX_PENDING => {
+            Err(e) if self.pending.len() >= Self::MAX_PENDING => {
+                // A decoder that fails is not the same as a character that is
+                // still being assembled: dropping the run silently turned every
+                // token of a broken tokenizer into empty text, so the whole
+                // reply came back as `""` with a healthy token count. Say it.
+                if !self.warned {
+                    self.warned = true;
+                    eprintln!("[tokenizer] decode failed for {:?}: {e} — emitting empty text",
+                              self.pending);
+                }
                 self.pending.clear();
                 String::new()
             }
-            Err(_) => String::new(),
+            Err(e) => {
+                if !self.warned {
+                    self.warned = true;
+                    eprintln!("[tokenizer] decode failed for {id}: {e}");
+                }
+                String::new()
+            }
         }
     }
 

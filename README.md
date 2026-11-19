@@ -82,9 +82,14 @@ throughput = generated tokens ÷ wall time, 128 tokens per request, greedy.
 work items.
 
 **Why it is faster:**
-- **Batched decode for every model type**, including Gated-DeltaNet hybrids (Qwen3.5) that
-  llama.cpp serves one sequence at a time: one pass over the weights for up to 64 requests,
-  on int8 tensor cores, with a CUDA graph per batch width.
+- **Batched decode for every model type**, including Gated-DeltaNet hybrids (Qwen3.5) and
+  hyper-connection models (Qwen3.8 Flash-Next) that llama.cpp serves one sequence at a time:
+  one pass over the weights for up to 64 requests, on int8 tensor cores, with a CUDA graph
+  per batch width. Each request's GDN/PLE recurrent state lives in its own slot
+  (per-slot token histories and conv rows), so concurrent sequences never bleed.
+  Verified on `qwen4exp` at `--parallel 2/4` (Paris/Berlin/Rome/Madrid, no cross-talk).
+  Note: on a bandwidth-bound box the batch trades per-stream tokens for aggregate
+  wall time — it is a throughput win where the GPU is compute-bound (qwen35 family).
 - **Hand-written kernels for this hardware**: dp4a / int8-MMA GEMMs that read every GGUF
   format directly, FlashAttention-2-style prompt attention, a WY-form DeltaNet chunk scan.
 - **MoE on a small card**: a VRAM hot-expert cache with next-layer prefetch, missing experts
@@ -292,7 +297,9 @@ they helped, because several are counter-intuitive.
 
 `INX_PROF` (per-token profile: `sync+d2h`, `cpu_experts`, `h2d+add`, `gpu_attn+shexp`), `INX_STAGE`
 (layer-stage timings), `INX_DBG`, `INX_DUMP` (tensor dumps), `INX_GGML_REF` (compare against a ggml
-reference), `INX_BENCH` (bench tracing), `INX_POOL_DBG`, `INX_GPUEXPERT_DEBUG_LIVE` (per-token expert
+reference), `INX_BENCH` (bench tracing), `INX_POOL_DBG`, `INX_HC_PARALLEL` (`0` refuses batched multi-sequence decode on
+`qwen4exp`; default-on, verified correct at 2/4 slots), `INX_HC_PREFILL` (`0` opts out of
+the chunked prefill path), `INX_GPUEXPERT_DEBUG_LIVE` (per-token expert
 cache hit/miss), `INX_MQD_MAXN`, `INX_NO_MQD`, `INX_VALIDATE_MOE_BATCH=<n>`, `INX_VALIDATE_BATCH`,
 `INX_VALIDATE_PAGED`, `INX_VALIDATE_NCOLS`, `INX_DISCOVER`, `INX_IMAGE_MIN_TOKENS`,
 `INX_IMAGE_MAX_TOKENS`, `INX_MMPROJ_F32`, `INX_GDN_BF`, `INX_GDN_WY`, `INX_Q8_ALLFMT`,

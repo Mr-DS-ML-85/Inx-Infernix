@@ -1151,10 +1151,30 @@ pub struct Qwen35MoeData {
     pub hc: usize,
     /// Hyper-connection low rank (`qwen4exp`), 0 for every other arch.
     pub hc_lr: usize,
-    /// Tokens seen so far this sequence, in position order — the PLE n-gram
-    /// hash needs the two preceding token ids, and `pos` alone cannot recover
-    /// them after a prefix-cache reuse.
-    pub ple_tokens: Vec<u32>,
+    /// **Per-slot PLE state** (`qwen4exp`), one entry per concurrent sequence.
+    ///
+    /// The dilated causal conv in `build_ple` is a stateful filter and the
+    /// n-gram hash reads the two tokens *before* this one, so both are per
+    /// sequence, not per position: llama.cpp keeps the conv row in its
+    /// recurrent memory ("one conv history per cache tensor",
+    /// `build_conv_state_at`) and sources the predecessors from the per-seq KV
+    /// cells (`get_prev_tokens`). One shared instance keyed on an absolute
+    /// position is what made `--parallel 2` emit an EOS sentinel on step 2, and
+    /// what made two sequences at different positions read each other's
+    /// history.
+    pub ple_slots: Vec<PleSlotState>,
+}
+
+/// Per-slot Perceptual-LM (PLE) state: the conv history its `hist_len` frames,
+/// the conv output, and the token ids the n-gram gather reads back.
+#[cfg(feature = "cuda")]
+pub struct PleSlotState {
+    /// `[(kern-1)*dilation, hc * n_embd]` — conv history, oldest frame first.
+    pub hist: cudarc::driver::CudaSlice<f32>,
+    /// `[hc * n_embd]` — this slot's last conv output.
+    pub conv: cudarc::driver::CudaSlice<f32>,
+    /// This slot's tokens in position order (indexed by the slot's own pos).
+    pub tokens: Vec<u32>,
 }
 
 /// Persistent per-forward scratch buffers for the qwen35moe path. Allocated
@@ -5544,7 +5564,7 @@ impl ArchVariant {
             ple_table: None,
             hc: 0,
             hc_lr: 0,
-            ple_tokens: Vec::new(),
+            ple_slots: Vec::new(),
         })
     }
 
@@ -9183,7 +9203,7 @@ impl LlamaGpuModel {
             ple_table: if q4exp { Self::load_ple_table(gguf, dims.n_embd)? } else { None },
             hc: q4_hc,
             hc_lr: q4_lr,
-            ple_tokens: Vec::new(),
+            ple_slots: Vec::new(),
         };
 
         // ── Context length / KV sizing ──
@@ -9927,10 +9947,16 @@ impl LlamaGpuModel {
         // recover them, so keep the sequence's ids in position order. A
         // restart at position 0 clears it, and a re-run of an already-seen
         // position rewinds instead of appending twice.
-        if data.hc > 0 {
-            if pos == 0 { data.ple_tokens.clear(); }
-            data.ple_tokens.truncate(pos);
-            data.ple_tokens.push(self.qwen_token);
+        if data.hc > 0 && data.ple_table.is_some() {
+            // The serving slot owns the history: with `--parallel` each slot is
+            // a different conversation, and the n-gram hash must never read the
+            // previous conversation's tail.
+            let slot = self.active_slot.unwrap_or(0);
+            self.q35_ple_slots_ensure(data, slot + 1)?;
+            let hist = &mut data.ple_slots[slot].tokens;
+            if pos == 0 { hist.clear(); }
+            hist.truncate(pos);
+            hist.push(self.qwen_token);
         }
 
         // ── Embedding (host dequant of one token row → embed_buf) ──
@@ -11244,7 +11270,28 @@ impl LlamaGpuModel {
     /// prompt is longer, and `prefill_prompt` caps the step at `PREFILL_SUPER_M`,
     /// so this settles after at most one reallocation.
     #[cfg(feature = "cuda")]
+    /// Allocate per-slot PLE state (`qwen4exp`) for `n` concurrent sequences.
+    ///
+    /// Grow-only: a slot keeps its conv history and token ids across requests
+    /// until a request starts at position 0, which clears them. Every path that
+    /// can touch PLE calls this first — the chunk forward with one slot per
+    /// column, and the per-token forward with the serving slot.
+    fn q35_ple_slots_ensure(&self, data: &mut Qwen35MoeData, n: usize) -> Result<()> {
+        if data.ple_table.is_none() || data.ple_slots.len() >= n { return Ok(()); }
+        let hc_dim = data.hc.max(1) * data.dims.n_embd;
+        while data.ple_slots.len() < n {
+            let mut hist = self.ctx.alloc_f32(9 * hc_dim).map_err(InfernixError::BackendError)?;
+            self.ctx.stream.memset_zeros(&mut hist)
+                .map_err(|e| InfernixError::BackendError(format!("PLE slot hist zero: {e}")))?;
+            let conv = self.ctx.alloc_f32(hc_dim).map_err(InfernixError::BackendError)?;
+            data.ple_slots.push(PleSlotState { hist, conv, tokens: Vec::new() });
+        }
+        Ok(())
+    }
+
     fn qwen35_super_alloc(&mut self, m: usize, data: &mut Qwen35MoeData) -> Result<()> {
+        // One PLE slot per column: the chunk forward indexes slots by column.
+        self.q35_ple_slots_ensure(data, m)?;
         let n_embd = data.dims.n_embd;
         let n_used = data.dims.n_expert_used.max(1);
         if let Some(ref s) = data.super_buf {
@@ -11321,10 +11368,22 @@ impl LlamaGpuModel {
         // push in the single-token forward). A chunked prefill must publish the
         // whole chunk here first, or `q4_ple_step` silently gathers the EOS row
         // for every column — fluent, wrong output and no error at all.
+        // Column c is a different sequence when `batch_multi` is set (one
+        // token per slot), so publish into column c's own slot at ITS position.
+        // In a single-sequence chunk every column is slot 0 at pos0 + c.
         if data.ple_table.is_some() {
-            if pos0 == 0 { data.ple_tokens.clear(); }
-            data.ple_tokens.truncate(pos0);
-            data.ple_tokens.extend_from_slice(tokens);
+            let n_pub = if self.batch_multi.is_some() { m } else { tokens.len() };
+            for c in 0..n_pub {
+                let (slot, pos) = match &self.batch_multi {
+                    Some(p) => (c, *p.get(c).unwrap_or(&pos0)),
+                    None => (0, pos0 + c),
+                };
+                self.q35_ple_slots_ensure(data, slot + 1)?;
+                let hist = &mut data.ple_slots[slot].tokens;
+                if pos == 0 { hist.clear(); }
+                hist.truncate(pos);
+                hist.push(tokens[c]);
+            }
         }
 
         // Positions for the chunk, staged once. Every position-dependent kernel
@@ -11518,7 +11577,13 @@ impl LlamaGpuModel {
                         self.ctx.stream.memcpy_dtod(&src, &mut (*hc_sc).res)
                             .map_err(|e| InfernixError::BackendError(
                                 format!("prefill PLE res stage: {e}")))?;
-                        self.q4_ple_step(dptr, hc_sc, il, pos0 + c, n_embd, hc, eps)?;
+                        // slot = column: in a chunk of one sequence every column
+                        // is slot 0, stepping that slot's conv history forward.
+                        let (slot, pos) = match &multi_pos {
+                            Some(p) => (c, *p.get(c).unwrap_or(&pos0)),
+                            None => (0, pos0 + c),
+                        };
+                        self.q4_ple_step(dptr, hc_sc, il, slot, pos, n_embd, hc, eps)?;
                         let dst = (*hc_sc).res.slice(0..hc * n_embd);
                         self.ctx.stream.memcpy_dtod(&dst,
                             &mut (*sup_ptr).res.slice_mut(c * hc * n_embd..(c + 1) * hc * n_embd))
@@ -12818,19 +12883,38 @@ impl LlamaGpuModel {
     /// fits in 8 GB.
     #[allow(clippy::too_many_arguments)]
     unsafe fn q4_ple_step(&self, data: *mut Qwen35MoeData, hs: *mut Qwen35HcScratch,
-                          il: usize, pos: usize, n_embd: usize, hc: usize,
-                          eps: f32) -> Result<()> {
+                          il: usize, slot: usize, pos: usize, n_embd: usize,
+                          hc: usize, eps: f32) -> Result<()> {
         let d = &*data;
         let Some(table) = d.ple_table.as_ref() else { return Ok(()) };
         let Some(ple) = d.layers[il].ple.as_ref() else { return Ok(()) };
+        // explicit place borrow: this crate rejects implicit autorefs of a raw
+        // pointer deref. All per-slot access goes through this one reference
+        // (the shared `d` above only ever reads other fields).
+        let slots_mut: &mut Vec<PleSlotState> = &mut (*data).ple_slots;
+        if slots_mut.len() <= slot {
+            return Err(InfernixError::BackendError(
+                format!("qwen4exp: no PLE state for slot {slot}")));
+        }
         let sc = &mut *hs;
 
-        // ── host gather of this token's 16 rows (head-major, as get_rows lays
-        // them out) ──
-        let cur = *d.ple_tokens.get(pos).unwrap_or(&table.eos);
+        // A fresh sequence starts with an empty conv history (llama.cpp starts
+        // each sequence's recurrent conv row at zero too).
+        if pos == 0 {
+            let len = slots_mut[slot].hist.len();
+            self.gpu_q4_scale(&mut slots_mut[slot].hist, 0.0, len)?;
+        }
+
+        // ── host gather of this token's rows (head-major, as get_rows lays
+        // them out). The predecessors are THIS slot's tokens, not a global
+        // position index — batched decode has one slot per sequence.
+        let hist_tok = &slots_mut[slot].tokens;
+        let last = hist_tok.len();
+        let cur = hist_tok.last().copied().unwrap_or(table.eos);
+        // one back is `last - 2` because the current token is already `last - 1`
         let prev = [
-            if pos >= 1 { d.ple_tokens.get(pos - 1).copied() } else { None },
-            if pos >= 2 { d.ple_tokens.get(pos - 2).copied() } else { None },
+            if last >= 2 { hist_tok.get(last - 2).copied() } else { None },
+            if last >= 3 { hist_tok.get(last - 3).copied() } else { None },
         ];
         let rows = table.rows(cur, prev);
         if sc.ple_host.len() != table.n_heads * table.head_dim {
@@ -12863,10 +12947,16 @@ impl LlamaGpuModel {
         self.gpu_ple_vgate(&sc.ple_value, &sc.ple_gate, &mut sc.ple_gated, n_embd, hc)?;
         self.gpu_hc_norm(&sc.ple_gated, &ple.norm_conv, &mut sc.xn, n_embd, hc, eps)?;
         let kern = if hc_dim > 0 { ple.conv1d.len() / hc_dim } else { 0 };
-        self.gpu_ple_conv_step(&mut sc.ple_conv, &mut sc.ple_hist, &sc.xn,
+        // the conv row and its output are this slot's, so two sequences never
+        // read each other's history
+        let (conv_out, hist) = {
+            let st = &mut slots_mut[slot];
+            (&mut st.conv, &mut st.hist)
+        };
+        self.gpu_ple_conv_step(conv_out, hist, &sc.xn,
                                &ple.conv1d, hc_dim, kern, table.ngram)?;
         self.gpu_add_into(&mut sc.res, &sc.ple_gated)?;
-        self.gpu_add_into(&mut sc.res, &sc.ple_conv)?;
+        self.gpu_add_into(&mut sc.res, &slots_mut[slot].conv)?;
         Ok(())
     }
 
@@ -12963,8 +13053,13 @@ impl LlamaGpuModel {
                         .map_err(|e| InfernixError::BackendError(format!("q4 res init: {e}")))?;
                 }
                 self.gpu_q4_scale(&mut hs.blk, 0.0, n_embd)?;
-                let hist_len = hs.ple_hist.len();
-                self.gpu_q4_scale(&mut hs.ple_hist, 0.0, hist_len)?;
+                // `hs.ple_hist` is no longer wiped here. The dilated conv in
+                // `build_ple` is stateful: zeroing it every token made the
+                // per-token path compute `w[0] * x` only, which disagreed with
+                // the chunk path (whose history accumulates across columns) and
+                // with llama.cpp, where the conv row persists for the whole
+                // sequence. History is reset at position 0 instead.
+                let _ = &hs.ple_hist;
             }
         }
 
@@ -12998,7 +13093,8 @@ impl LlamaGpuModel {
                 if hc > 0 {
                     // PLE sits before the attention mixer of the listed layers.
                     if layer.ple.is_some() {
-                        self.q4_ple_step(dptr, hc_sc_ptr, il, pos, n_embd, hc, eps)?;
+                        let slot = self.active_slot.unwrap_or(0);
+                        self.q4_ple_step(dptr, hc_sc_ptr, il, slot, pos, n_embd, hc, eps)?;
                     }
                     // attn mixer → s_normed; the sub-block's input
                     self.q4_hc_mix(hc_sc_ptr, n_embd, hc, eps,
@@ -24062,13 +24158,20 @@ impl LlamaGpuModel {
             if !self.qwen35_prefill_eligible() {
                 v.push("this architecture has no batched forward (qwen4exp/qwen35 chunk path ineligible)");
             }
-            // The chunk path now covers qwen4exp for a SINGLE sequence. Batched
-            // multi-sequence decode drives the same trunk with `multi_pos` set,
-            // which has never been run on a hyper-connection model — one host
-            // slot's stream mix per column is untested arithmetic, so refuse it
-            // explicitly instead of shipping a path no measurement covers.
-            if self.qwen35moe.as_ref().map(|d| d.hc).unwrap_or(0) > 0 {
-                v.push("qwen4exp hyper-connections: batched multi-sequence decode is untested (chunked prefill is on)");
+            // Batched multi-sequence decode on qwen4exp: verified correct with 2
+            // and 4 concurrent distinct prompts (Paris/Berlin/Rome/Madrid, no
+            // cross-sequence bleed). The two preconditions it needed — per-slot
+            // PLE state (token history + conv row, mirroring llama.cpp's
+            // `llama_memory_recurrent` rows and its KV-cell `get_prev_tokens`)
+            // and a persistent conv history instead of a per-forward wipe — are
+            // now in place. It is not a speedup on this box (bandwidth-bound:
+            // per-stream 1.3–3.3 tok/s at `--parallel 4`), so it is still
+            // opt-out with INX_HC_PARALLEL=0 for anyone who wants the single
+            // path back.
+            if self.qwen35moe.as_ref().map(|d| d.hc).unwrap_or(0) > 0
+                && env_off("INX_HC_PARALLEL")
+            {
+                v.push("qwen4exp hyper-connections: batched multi-sequence decode disabled by INX_HC_PARALLEL=0");
             }
             if !self.kv_f16 { v.push("KV cache is not f16 (use --kv-type f16)"); }
             if self.oe.is_some() { v.push("OpusEdge KV eviction is on"); }

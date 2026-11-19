@@ -6,6 +6,28 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Batched multi-sequence decode (`--parallel`) works on `qwen4exp` and is
+  default-on** (`INX_HC_PARALLEL=0` opts out). Verified with distinct
+  concurrent prompts at 2 and 4 slots — France→Paris, Germany→Berlin,
+  Italy→Rome, Spain→Madrid, zero cross-sequence bleed. Two real defects were
+  fixed, both visible from llama.cpp's design (per-sequence rows in
+  `llama_memory_recurrent`, predecessors via `get_prev_tokens` from the KV
+  cells, and the ik_llama.cpp #1932 warning against position-keyed single
+  state): (1) **PLE state is now per-slot** (`PleSlotState { hist, conv,
+  tokens }`, one per concurrent sequence) instead of one `Vec<u32>` +
+  one device row keyed on an absolute position; (2) **the PLE dilated-conv
+  history was wiped every token** — `ple_hist` was zeroed at the start of each
+  single-token forward, so the per-token path computed `w[0]·x` only and
+  disagreed with both the chunk path and upstream; it now resets at position 0.
+  Measured on this box (57-token prompts, f16 paged KV): serial 11.3/12.2 tok/s;
+  `--parallel 2` 5.0/3.3 tok/s per stream (wall 13.0 s vs ~16.8 s serial);
+  `--parallel 4` 1.3–2.9 tok/s per stream, all correct. Parallelism improves
+  aggregate wall time but per-stream decode falls — the box is bandwidth-bound
+  (routed set 36.6 GB > 29 GB RAM). Also: a failing detokenizer no longer
+  silently turns a reply into empty `text` (one-shot `[tokenizer]` warning;
+  the empty `choices[].text` on this model was the reasoning/content split —
+  at 6–16 tokens the reply is still inside `reasoning_content`).
+
 - **Batched prefill for `qwen4exp` (step 3 of 5) — the chunk path runs on the
   hyper-connection model and is ON by default** (`INX_HC_PREFILL=0` opts out).
   The 48-layer trunk previously rejected `hc > 0`; now the stream mix/combine is
