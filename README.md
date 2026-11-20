@@ -180,6 +180,7 @@ against their published picks.
 | Long context, little memory | `--kv-type int4` / `--kv-cache opusedge --opusedge-ghost 2` | 4× smaller KV; 90 % evicted at +8 % PPL |
 | CPU only | `-ngl 0 --parallel 8`, a native-kernel quant | 1.28× llama-server at 8 users |
 | Agents re-sending history | keep the prefix cache on (default) | first token 0.5–3.5 s instead of ~38 s |
+| Same system prompt / chat history, MoE on `qwen4exp` | `serve --paged-kv --radix-cache` | 298-token prompt re-sent: TTFT **27.4 s → 4.3 s** (33× at 8 output tokens), output byte-identical |
 
 Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENCE.md).
 

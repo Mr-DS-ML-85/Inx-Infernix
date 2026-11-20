@@ -92,6 +92,12 @@ else does**:
 * measured on a 32-token generation: **576 gathers, 77.8 % hit, 0.3 MB read from
   the SSD**. The rows recur because n-gram triples repeat within a generation.
 
+On decode speed this is **neutral** (A/B/A x3, 48 tokens, warm page cache: 12.1/12.6
+tok/s with the cache against 12.8/12.1 through mmap) and it leaves the expert pool's
+hit rate untouched (57.7 % either way) — 16 rows per token is small enough that mmap's
+page-cache pressure does not show. Kept on because it costs nothing measurable and
+keeps a 28.8 GB file out of the page cache entirely.
+
 `--ple-ssd=false` restores the mmap path; that is the reference to compare against.
 
 ## 5. Why this box stops at ~13 tok/s (and the 20-30 tok/s claims are real, elsewhere)

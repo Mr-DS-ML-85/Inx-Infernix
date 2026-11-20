@@ -23,6 +23,24 @@ All notable changes to `inx`. Release notes for tagged versions live in
   **576 gathers, 77.8 % hit, 0.3 MB read from the SSD**, page cache never
   polluted. Applies only to `per_layer_token_embd.weight`; expert slabs keep
   their own paths. `--ple-ssd=false` is the mmap reference.
+- **`--radix-cache` now actually reuses prefixes on `qwen4exp`** — 298-token prompt
+  re-sent through `serve --paged-kv --radix-cache`: TTFT **27.4 s → 4.3 s**
+  (`cached_tokens 297`, output byte-identical to the cold run), 22.6 s → 0.69 s at
+  `max_tokens 8`. The cache looked enabled but never hit: the lookup stops one token
+  short of the prompt so the last token can produce logits, while a hybrid model may
+  only resume at a recurrent checkpoint, and the only checkpoint was written at the
+  full length (`token match 297, rec=true, reused 0`). The prompt now prefills its last
+  token in two steps with a checkpoint at the boundary. Also fixed the checkpoint
+  budget: it was sized from placeholder state buffers, so 32 x 112 MB snapshots were
+  allowed and the first cache hit OOM'd an 8 GB card; it is now bounded by free VRAM.
+  `--paged-kv` (block-table KV, prerequisite) and `--radix-cache` are documented in
+  `docs/SPEEDUP_RESEARCH.md` §6b. Restoring the per-slot `q35_slot_state` copies as well
+  was measured **wrong** (same prompt, different text) and is deliberately not done.
+- **Measured verdicts for the two new levers**: the PLE SSD row cache is decode-neutral
+  (12.1/12.6 vs 12.8/12.1 tok/s, A/B/A x3, expert hit rate 57.7 % either way) and the
+  hot-profile prior raises the pool hit rate early (61.5/62.3 % vs 53.1/52.9 % at equal
+  access counts, host misses 102 vs 117 per token) without a decode delta separable from
+  page-cache warming.
 - **`docs/SPEEDUP_RESEARCH.md`**: upstream comparison (llama.cpp `-ot
   exps=CPU`, Strata/XeStrata budgets, vLLM GDN tracking, Betelgeuse
   `--moe-direct-io`) mapped onto what this engine already does, the measured
