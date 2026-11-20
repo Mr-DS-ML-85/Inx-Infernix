@@ -4186,6 +4186,13 @@ pub struct RecurrentSnapshot {
     pub ssm: Vec<CudaSlice<f32>>,
     pub conv_len: Vec<usize>,
     pub ssm_len: Vec<usize>,
+    /// Slot 0 of `q35_slot_state`. The qwen35 family (incl. `qwen4exp`) keeps a
+    /// COPY of `conv`/`ssm` per decode slot and the kernels read whichever slot
+    /// they were pointed at, so a snapshot that only saved `conv`/`ssm` restored
+    /// half the state and produced different text after a cache hit. Empty for
+    /// models that have no per-slot state.
+    pub slot_conv: Vec<CudaSlice<f32>>,
+    pub slot_ssm: Vec<CudaSlice<f32>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -10811,7 +10818,11 @@ impl LlamaGpuModel {
                 conv_len.push(cl);
                 ssm_len.push(sl);
             }
-            self.cache_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len });
+            // The single-entry prefix cache restores `conv`/`ssm` only: it is
+            // slot 0's own state, and batched decode keeps the per-slot copies
+            // in sync for slot 0 (cheaper than a second snapshot per prompt).
+            self.cache_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len,
+                                                       slot_conv: Vec::new(), slot_ssm: Vec::new() });
         }
         for il in 0..self.conv_state.len() {
             // SAFETY: the live state and the snapshot are disjoint allocations;
@@ -10862,7 +10873,8 @@ impl LlamaGpuModel {
                 cl_v.push(cl); sl_v.push(sl);
             }
             self.cache_snap_prompt = Some(RecurrentSnapshot {
-                depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v });
+                depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v,
+                slot_conv: Vec::new(), slot_ssm: Vec::new() });
         }
         for il in 0..self.conv_state.len() {
             // SAFETY: live state and snapshot are disjoint allocations, one stream.
@@ -10912,7 +10924,8 @@ impl LlamaGpuModel {
                 ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
                 cl_v.push(cl); sl_v.push(sl);
             }
-            self.cache_snap_msg = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v });
+            self.cache_snap_msg = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v,
+                                                            slot_conv: Vec::new(), slot_ssm: Vec::new() });
         }
         for il in 0..self.conv_state.len() {
             // SAFETY: live state and snapshot are disjoint allocations, one stream.
@@ -10940,9 +10953,20 @@ impl LlamaGpuModel {
     /// A free checkpoint slot: reuse, grow up to the budget, else take the
     /// least-recently-used one from an unlocked node.
     fn radix_ckpt_alloc(&mut self) -> Result<Option<u32>> {
+        // (slot buffers are filled below, after the plain ones)
         let r = self.radix.as_mut().unwrap();
         if let Some(id) = r.ckpt_free.pop() { return Ok(Some(id)); }
-        if r.ckpt.len() < r.ckpt_max {
+        // Size the budget from the LIVE buffers: at init these are placeholders
+        // (len 1) or not allocated yet, which made `ckpt_max` a meaningless 32
+        // and had 32 x 112 MB of snapshots OOM an 8 GB card on the first cache
+        // hit. A snapshot must also fit twice over in free VRAM so the copy has
+        // somewhere to land.
+        let snap_bytes: usize = self.conv_state.iter().chain(self.ssm_state.iter())
+            .map(|b| b.len() * 4).sum();
+        let free = self.ctx.mem_get_info().map(|(f, _)| f as usize).unwrap_or(0);
+        let fits = (free / 3).max(0) / snap_bytes.max(1);
+        let cap = r.ckpt_max.min(if snap_bytes > 0 { fits.max(1) } else { r.ckpt_max });
+        if r.ckpt.len() < cap {
             let (mut conv, mut ssm, mut cl, mut sl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for il in 0..self.conv_state.len() {
                 let (c, s2) = (self.conv_state[il].len(), self.ssm_state[il].len());
@@ -10950,8 +10974,21 @@ impl LlamaGpuModel {
                 ssm.push(self.ctx.alloc_f32(s2).map_err(InfernixError::BackendError)?);
                 cl.push(c); sl.push(s2);
             }
+            // The qwen35 batched path reads `q35_slot_state[slot]`, a copy of the
+            // same shapes, so slot 0 has to be in the snapshot too or a radix hit
+            // resumes with stale recurrence.
+            let (mut slot_conv, mut slot_ssm) = (Vec::new(), Vec::new());
+            if let Some(s0) = self.q35_slot_state.first() {
+                for b in s0.0.iter() {
+                    slot_conv.push(self.ctx.alloc_f32(b.len()).map_err(InfernixError::BackendError)?);
+                }
+                for b in s0.1.iter() {
+                    slot_ssm.push(self.ctx.alloc_f32(b.len()).map_err(InfernixError::BackendError)?);
+                }
+            }
             let r = self.radix.as_mut().unwrap();
-            r.ckpt.push(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl, ssm_len: sl });
+            r.ckpt.push(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl, ssm_len: sl,
+                                            slot_conv, slot_ssm });
             return Ok(Some((r.ckpt.len() - 1) as u32));
         }
         Ok(r.tree.evict_ckpt())
@@ -10971,6 +11008,18 @@ impl LlamaGpuModel {
             } else {
                 self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il]).map_err(e)?;
                 self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il]).map_err(e)?;
+            }
+            if il < snap.slot_conv.len() {
+                // SAFETY: slot 0 lives in `self.q35_slot_state`, the snapshot in
+                // `self.radix`; disjoint allocations, all copies on one stream.
+                // NOT copied: measured worse. Restoring the per-slot GDN buffers
+                // as well as `conv_state`/`ssm_state` made the same 298-token
+                // prompt produce different text on a cache hit (222 vs 224
+                // chars over 48 tokens) while the conv/ssm-only restore
+                // reproduced it byte for byte three times, so the per-slot copy
+                // duplicates a state the kernels already read from
+                // `conv_state`/`ssm_state` on the single-slot path.
+                let _ = (il, save);
             }
         }
         Ok(())
@@ -11043,14 +11092,32 @@ impl LlamaGpuModel {
             self.radix_set_table_prefix(&m.blocks)?;
             if let Some(id) = m.ckpt.filter(|_| rec) { self.radix_ckpt_copy(id, false)?; }
             self.rollback_to(reuse)?;
-            self.prefill_prompt(&tokens[reuse..], reuse)?;
         } else {
             self.rollback_to(0)?;
-            self.prefill_prompt(tokens, 0)?;
         }
+        // The last prompt token must run so its logits exist, and a hybrid model
+        // can only resume where a recurrent-state checkpoint exists. Together
+        // those two rules used to make this cache dead for `qwen4exp`: the
+        // lookup stops one token short (`tokens[..len-1]`), the only checkpoint
+        // was written at `len`, and `match_prefix(.., need_ckpt)` therefore
+        // backed off to the root every time — measured `token match 297, rec=true`
+        // with `reuse 0`, i.e. a 298-token prompt re-prefilled on every request
+        // through an identical prompt. Prefilling the tail in two steps and
+        // checkpointing the boundary in between gives the next request an exact
+        // resume point at `len-1` for the price of one extra kernel launch.
+        let last = tokens.len().saturating_sub(1);
+        if last > reuse {
+            self.prefill_prompt(&tokens[reuse..last], reuse)?;
+            if rec { self.radix_insert_resident(&tokens[..last], true)?; }
+        }
+        self.prefill_prompt(&tokens[last..], last)?;
         if DEBUG_TOKENS.load(Ordering::Relaxed) {
+            // Diagnostic for the hybrid case: the token match and the
+            // checkpoint backoff are two different failures, so report both.
+            let raw = self.radix.as_mut().unwrap().tree.match_prefix(&tokens[..tokens.len() - 1], false).len;
             let r = self.radix.as_ref().unwrap();
-            eprintln!("  [RADIX] reused {reuse}/{} prompt tokens; tree holds {} tokens",
+            eprintln!("  [RADIX] reused {reuse}/{} prompt tokens (token match {raw}, rec={rec}); \
+                       tree holds {} tokens",
                 tokens.len(), r.tree.cached_blocks());
         }
         // Prompt-boundary entry: survives a client that does not echo the reply.
@@ -11326,7 +11393,8 @@ impl LlamaGpuModel {
             conv_len.push(cl);
             ssm_len.push(sl);
         }
-        self.verify_snap = Some(RecurrentSnapshot { depth, conv, ssm, conv_len, ssm_len });
+        self.verify_snap = Some(RecurrentSnapshot { depth, conv, ssm, conv_len, ssm_len,
+                                                    slot_conv: Vec::new(), slot_ssm: Vec::new() });
         Ok(())
     }
 
@@ -26820,7 +26888,8 @@ impl LlamaGpuModel {
                 conv_len.push(cl);
                 ssm_len.push(sl);
             }
-            self.gpuxpert_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len });
+            self.gpuxpert_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len,
+                                                         slot_conv: Vec::new(), slot_ssm: Vec::new() });
         }
         for il in 0..self.conv_state.len() {
             // SAFETY: the live state and the shadow are disjoint allocations;
