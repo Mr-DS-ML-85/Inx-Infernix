@@ -2729,6 +2729,16 @@ impl GpuExpertCache {
         // `>=`, not `>`: ties go to the newcomer. Measured on Ornith (RTX 4060,
         // tg128): `>=` 61.9 tok/s at 81.6% hit, `>` 47.9-58.2 at ~70%, never
         // admitting 43.7 (48% hit), always admitting 33.5 (PCIe-bound again).
+        // `never`: hold the pool at whatever the hot-profile seeded and compute
+        // every later miss on the host. With 29 GB of RAM the experts are
+        // already in the page cache (measured: 23 GB in buff/cache), so hosting
+        // the GEMV reads DDR5 at ~17 GB/s instead of paying a 2.18 MB PCIe
+        // promotion per miss — measured 434 MB/token promoted, which is the
+        // whole token budget at 6 GB/s. Admission is the wrong trade once the
+        // page cache already holds the expert.
+        if matches!(std::env::var("INX_GPUEXPERT_ADMISSION").as_deref(), Ok("never") | Ok("0")) {
+            return false;
+        }
         self.key_freq[idx] >= self.slot_freq[victim]
     }
 
@@ -6813,8 +6823,18 @@ impl LlamaGpuModel {
         // table from it.
         // MoE layers only become eligible once the grouped-expert scratch
         // exists, so build it whenever the tensor-core path can serve the model.
-        if m.prefill_batched_eligible() || (m.prefill_gemm_capable() && m.qwen35moe.is_none()) {
-            let _ = m.ensure_prefill_batch();
+        // Build the prefill scratch for EVERY model that can serve it. The
+        // `qwen35moe.is_none()` guard was wrong: qwen35moe is rejected by
+        // `prefill_batched_eligible` ("owns its own forward"), so the AND made
+        // this false for exactly the arch that has the most to gain, and
+        // `sup.pf` then stayed None — which is the gate the tensor-core MoE
+        // gemm sits behind. Measured: with the guard, INX_TC_TRACE never fired
+        // and prefill ran 5.64 ms/token (177 tok/s) on Ornith-35B; the grouped
+        // int8 MMA path was dead code on every MoE.
+        if m.prefill_batched_eligible() || m.prefill_gemm_capable() {
+            if let Err(e) = m.ensure_prefill_batch() {
+                eprintln!("[prefill] batch scratch unavailable ({e}); prompts run per-token");
+            }
         }
         Ok(m)
     }
@@ -25066,6 +25086,14 @@ impl LlamaGpuModel {
     fn prefill_gemm_q8_grouped_r(&self, w: &WtView<'_>, xq: &CudaSlice<u8>, x_index: Option<&CudaSlice<i32>>,
                                  mo: &PrefillMoe, n_tiles: usize, range: u64, y: &mut CudaSlice<f32>,
                                  what: &str) -> Result<()> {
+        if std::env::var_os("INX_TC_TRACE").is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 512 == 0 {
+                eprintln!("[tc-trace] grouped-TC GEMM #{n} what={what} rows={} cols={} fmt={:?} tiles={n_tiles}",
+                          w.rows, w.cols, w.fmt);
+            }
+        }
         let code = prefill_gemm_fmt(w.fmt).ok_or_else(|| InfernixError::BackendError(
             format!("grouped gemm {what}: {:?}", w.fmt)))?;
         let row_bytes = (w.cols / weights_per_block(w.fmt)) * ffn_block_bytes(w.fmt);
@@ -25564,7 +25592,11 @@ impl LlamaGpuModel {
         });
         // Offloaded (host) experts: each chunk streams or host-computes every
         // expert layer once, so the chunk is `--prefill-chunk` wide, not 256.
-        let offloaded = self.layers.iter().any(|l| matches!(l.ffn, FfnKind::MoeCpuFused(_)));
+        let offloaded = self.layers.iter().any(|l| matches!(l.ffn, FfnKind::MoeCpuFused(_)))
+            // qwen35moe / qwen4exp keep NO generic `self.layers` — the trunk lives
+            // in `self.qwen35moe` — so this was `false` for every MoE and the
+            // scratch was sized as if the model were dense.
+            || self.qwen35moe.is_some();
         let hidden_dim = self.spec.hidden_size;
         let q_rows = self.spec.num_heads * self.spec.head_dim;
         let kv_rows = self.kv_dim;
@@ -25577,7 +25609,17 @@ impl LlamaGpuModel {
             FfnKind::MoeCpuFused(m) => Some((m.n_expert, m.n_expert_used, m.gate.rows)),
             _ => None })
             .fold(None, |acc: Option<(usize, usize, usize)>, (e, k, f)| Some(match acc {
-                None => (e, k, f), Some((a, b, c)) => (a.max(e), b.max(k), c.max(f)) }));
+                None => (e, k, f), Some((a, b, c)) => (a.max(e), b.max(k), c.max(f)) }))
+            // The qwen35-family MoE carries its dims on `self.qwen35moe`, not on
+            // `self.layers` (which is empty). Without this fallback
+            // `ensure_prefill_batch` returned "model has no dense or MoE FFN
+            // layer" for EVERY qwen35moe/qwen4exp model, the scratch was never
+            // built, `sup.pf` stayed None, and the grouped int8 tensor-core
+            // expert GEMM was dead code: measured Ornith-35B prefill
+            // 5.62 ms/token (178 tok/s) vs the ~2,150 the MMA path documents.
+            .or_else(|| self.qwen35moe.as_ref()
+                .map(|d| (d.dims.n_expert, d.dims.n_expert_used, d.dims.n_ff_exp))
+                .filter(|&(e, k, f)| e > 0 && k > 0 && f > 0));
         if inter == 0 && moe_dims.is_none() {
             return Err(InfernixError::BackendError(
                 "prefill batch: model has no dense or MoE FFN layer".into()));
