@@ -182,6 +182,14 @@ against their published picks.
 | Agents re-sending history | keep the prefix cache on (default) | first token 0.5–3.5 s instead of ~38 s |
 | Same system prompt / chat history, MoE on `qwen4exp` | `serve --paged-kv --radix-cache` | 298-token prompt re-sent: TTFT **27.4 s → 4.3 s** (33× at 8 output tokens), output byte-identical |
 
+`--pof` / `-ngl N` runs the layers that do not fit on the host with the quantized CPU kernels.
+On the Qwen3.5 / 3.6 / 3.8 hybrid family it accepts both DeltaNet weight layouts: the split
+`attn_qkv` + `attn_gate` and `ssm_beta` + `ssm_alpha` tensors, and the merged `attn_qkv_gate` /
+`ssm_beta_alpha` that bartowski / Unsloth UD quants ship. Rows are self-contained byte runs in
+every GGUF block format, so the merged form is sliced as stored — byte-identical to the split
+weights — and the GPU side does the same (also under full offload). `--linear-layout split|merged`
+forces one form; `auto` (the default) prefers split when both are present.
+
 Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENCE.md).
 
 ## 🔧 Environment variables

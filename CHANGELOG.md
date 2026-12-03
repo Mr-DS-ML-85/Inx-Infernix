@@ -6,6 +6,16 @@ All notable changes to `inx`. Release notes for tagged versions live in
 
 ## [Unreleased]
 
+- **Merged (UD) DeltaNet tensors, including `--pof`** (`--linear-layout` / `INX_LINEAR_LAYOUT`).
+  bartowski / Unsloth UD quants fuse the linear-attention projections into one weight instead of
+  the split `attn_qkv` + `attn_gate` and `ssm_beta` + `ssm_alpha` pairs — `attn_qkv_gate`
+  (qkv 10240 | gate 6144) and `ssm_beta_alpha` (48 | 48) on the 27B. Both loaders now resolve
+  per layer (split when present, else the merged rows; `split` / `merged` force one form) and
+  slice the **stored bytes**: quant blocks run along the input dim, so an output row is
+  self-contained and the slice is numerically identical to the split tensors — no dequant, no
+  loss. The GPU path already did this; the CPU front behind `--pof` / `-ngl N` still demanded
+  the split names and died with `Tensor not found: blk.0.attn_qkv.weight`. Verified on RadixArk
+  DaisyRose-27B UD-IQ2_XS with `-ngl 40 -c 512 --kv-type int4` (24 host + 40 GPU layers).
 - **Betelgeuse's hot-expert profile, as an admission prior** (`moe_hot.rs`,
   `--moe-hot-profile` / `INX_MOE_HOT`). The 48×72 table from their
   `moe_hot_profile.h` loads by default for `qwen4exp` (their binary
