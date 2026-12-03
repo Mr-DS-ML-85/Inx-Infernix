@@ -1969,6 +1969,17 @@ pub struct GpuExpertCache {
     /// domain) can take over instead of being locked out forever by stale heat.
     key_freq: Vec<u32>,
     slot_freq: Vec<u32>,
+    /// Which layer each slot's expert belongs to (`u16::MAX` = empty/sentinel).
+    /// MoE expert access is a deterministic SEQUENTIAL LAYER pattern, not
+    /// temporal locality — so a global LRU/LFU lets whichever layer is running
+    /// right now hog the pool and every other layer collides on every token
+    /// (measured: 246 evictions/token against 1062 slots, 72% hit). The quota
+    /// policy in `claim_slot` keeps ~n_slots/n_layer slots per layer instead.
+    slot_layer: Vec<u16>,
+    /// Live slot count per layer, maintained on install/evict so the quota
+    /// scan is O(n_layer) with no allocation on the decode path.
+    layer_slots: Vec<u32>,
+    n_layer_q: usize,
     freq_limit: u32,
     hits: u64,
     misses: u64,
@@ -2562,6 +2573,9 @@ impl GpuExpertCache {
             epoch: 0,
             key_freq: vec![0u32; n_layers * n_expert],
             slot_freq: vec![0u32; n_slots],
+            slot_layer: vec![u16::MAX; n_slots],
+            layer_slots: vec![0u32; n_layers],
+            n_layer_q: n_layers,
             // Age after roughly two full pool turnovers.
             freq_limit: (n_slots as u32).saturating_mul(2).max(1024),
             hits: 0, misses: 0, evictions: 0, seeded: 0, hot_prior: None, promote_bytes: 0,
@@ -2810,8 +2824,50 @@ impl GpuExpertCache {
         let lfu = matches!(
             std::env::var("INX_GPUEXPERT_ADMISSION").as_deref(),
             Ok("lfu") | Ok("1") | Ok("true") | Ok("on"));
+        // OFF by default: measured 5.9 tok/s against 9.0 for plain LRU on
+        // Qwen3.8 IQ2_XS (-c 8192 --tail-skip 7 --head-cpu, -n 96). The papers
+        // this follows (SpecMD, "Fewer Expert Transfers" 2026) argue from a
+        // deterministic layer-uniform access pattern; this pack's routed traffic
+        // is not layer-uniform — a few layers carry most of the misses, so a
+        // quota evicts a hot expert from a heavy layer to hold a cold one in a
+        // light layer, and the re-admission costs PCIe. Kept behind
+        // `INX_GPUEXPERT_QUOTA=1` for the packs it does fit.
+        let quota_pol = infernix_core::env_on("INX_GPUEXPERT_QUOTA");
         let slot = match self.slot_key.iter().position(|k| k.is_none()) {
             Some(i) => i,
+            None if quota_pol && self.n_layer_q > 0 => {
+                // Per-layer quota (SpecMD / "Fewer Expert Transfers Without
+                // Changing Routing", 2026): the cache must hold each layer's
+                // own hottest experts, because a token walks the layers in
+                // order and an expert evicted from layer L is needed again
+                // exactly one token later. Evict, from the most over-
+                // provisioned layer, its least-used expert (oldest epoch on
+                // ties) — never from a layer that is at or under quota.
+                let quota = (self.n_slots / self.n_layer_q).max(1) as u32;
+                let mut worst = 0usize; let mut worst_n = 0u32;
+                for l in 0..self.n_layer_q {
+                    if self.layer_slots[l] > worst_n { worst_n = self.layer_slots[l]; worst = l; }
+                }
+                if worst_n > quota {
+                    let mut best = usize::MAX;
+                    for i in 1..self.n_slots {
+                        if self.slot_layer[i] as usize != worst { continue; }
+                        if best == usize::MAX
+                            || self.slot_freq[i] < self.slot_freq[best]
+                            || (self.slot_freq[i] == self.slot_freq[best]
+                                && self.slot_epoch[i] < self.slot_epoch[best])
+                        { best = i; }
+                    }
+                    if best != usize::MAX { best } else { 1 }
+                } else {
+                    // Every layer at quota: fall back to plain LRU.
+                    let mut best = 0usize;
+                    for i in 1..self.n_slots {
+                        if self.slot_epoch[i] < self.slot_epoch[best] { best = i; }
+                    }
+                    best
+                }
+            }
             None if lfu => {
                 // Least frequently used, oldest-epoch tiebreak. Same loop shape
                 // as the LRU path so the cost is identical (n_slots compares).
@@ -2833,6 +2889,8 @@ impl GpuExpertCache {
             }
         };
         if let Some(old) = self.slot_key[slot] {
+            let ol = self.slot_layer[slot] as usize;
+            if ol < self.n_layer_q && self.layer_slots[ol] > 0 { self.layer_slots[ol] -= 1; }
             self.resident.remove(&old);
             self.evictions += 1;
             // The evicted expert's table entry (possibly another layer's row)
@@ -2857,6 +2915,14 @@ impl GpuExpertCache {
         self.epoch += 1;
         self.slot_epoch[slot] = self.epoch;
         self.slot_key[slot] = Some(key);
+        if self.slot_layer[slot] as usize != layer && layer < self.n_layer_q {
+            if (self.slot_layer[slot] as usize) < self.n_layer_q {
+                let prev = self.slot_layer[slot] as usize;
+                if self.layer_slots[prev] > 0 { self.layer_slots[prev] -= 1; }
+            }
+            self.slot_layer[slot] = layer as u16;
+            self.layer_slots[layer] += 1;
+        }
         self.resident.insert(key, slot as i32);
         self.table_host[layer * self.n_expert + e] = slot as i32;
         self.table_dirty = true;
