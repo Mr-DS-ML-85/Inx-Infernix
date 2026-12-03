@@ -380,6 +380,34 @@ pub fn dot_32_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
 pub fn dot_iq_mr(q: QFmt, nb: usize, w: &[u8], ys: &[&[u8]], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
+        // AVX-512 VNNI first: two rows per `dpbusd`. The AVX2 kernel below is
+        // the fallback and also finishes a trailing odd row.
+        // OFF by default: measured a REGRESSION, 8.8 and 8.1 tok/s against 13.4
+        // for the AVX2 kernel below on the same pack and flags. Two reasons,
+        // both structural: AVX-512 has no `sign_epi8`, so the codes' sign costs
+        // `movepi8_mask` + `mask_sub_epi8` per block where AVX2 gets it in one
+        // instruction; and the two rows' 16-weight groups need four distinct
+        // scales per block, so every block builds a 16-lane scale vector with
+        // `setr_ps` before its `fmadd` instead of accumulating in i32. Q4_K's
+        // VNNI sibling does not pay either cost, which is why it wins there and
+        // this does not win here. Kept, correct, behind `INX_IQ_VNNI=1`.
+        if std::env::var_os("INX_IQ_VNNI").is_some()
+            && crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx512Vnni && ys.len() >= 2 {
+            let m = ys.len();
+            let pairs = m / 2;
+            for p in 0..pairs {
+                // SAFETY: tier checked above; both rows are nb*A_BLOCK bytes.
+                let (va, vb) = unsafe { iq_dot32_2r_vnni(q, nb, w, ys[2 * p], ys[2 * p + 1]) };
+                out[2 * p] = va;
+                out[2 * p + 1] = vb;
+            }
+            if m % 2 == 1 {
+                let r = m - 1;
+                // SAFETY: AVX2 is implied by AVX-512 VNNI.
+                unsafe { dot_iq_mr_avx2_row(q, nb, w, ys[r], &mut out[r..]) };
+            }
+            return;
+        }
         if crate::cpu_moe::cpu_isa() >= crate::cpu_moe::CpuIsa::Avx2 {
             // SAFETY: AVX2 checked; slices sized by the caller.
             unsafe { dot_iq_mr_avx2(q, nb, w, ys, out) };
@@ -539,6 +567,75 @@ unsafe fn dot_iq_mr_avx2_f<const F: u8>(nb: usize, w: &[u8], ys: &[&[u8]], out: 
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
         out[r] = _mm_cvtss_f32(s);
     }
+}
+
+/// One row through the AVX2 kernel (odd tail of [`dot_iq_mr`]).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_iq_mr_avx2_row(q: QFmt, nb: usize, w: &[u8], y: &[u8], out: &mut [f32]) {
+    let one = [y];
+    dot_iq_mr_avx2(q, nb, w, &one, out);
+}
+
+/// AVX-512 VNNI IQ dot, **two rows at once**.
+///
+/// The AVX2 kernels (`dot_32_mr_avx2`, `dot_iq_mr_avx2_f`) compute an int8 dot
+/// with the two-instruction emulation `maddubs` + `madd` at 256 bits. On Zen 4 /
+/// Ice Lake `vpdpbusd` does the four-byte accumulate in one instruction at 512
+/// bits. Q4_K already had that sibling (`vec_dot_q4_k_q8_k_vnni_mr`,
+/// cpu_moe.rs:971); the IQ formats did not, so an IQ2_XS pack — this engine's
+/// routed experts — ran the host GEMV at half vector width on a CPU that does
+/// Q4_K at full width. That is the measured 4x gap between host expert time
+/// (476-595 us/layer) and the DDR5 floor for the bytes it reads (~19 ms/token).
+///
+/// One `dpbusd` covers two rows: lanes 0-7 hold row `a`'s 32 codes, lanes 8-15
+/// row `b`'s. `dpbusd` needs an unsigned left operand, so the codes' sign is
+/// moved onto the activations: `|codes| * (-a where codes<0 else a) = codes*a`.
+/// AVX-512 has no `sign_epi8`, so the negation is `mask_sub_epi8` driven by
+/// `movepi8_mask(codes)`. Per block the two halves carry different activation
+/// scales and the two 16-weight groups different code scales, so the scale
+/// vector is built per block and one `fmadd` folds it in.
+///
+/// SAFETY: caller checked `cpu_isa() >= Avx512Vnni`; both rows are at least
+/// `nb * A_BLOCK` bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn iq_dot32_2r_vnni(q: QFmt, nb: usize, w: &[u8], ya: &[u8], yb: &[u8]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    use crate::cpu_q8::A_BLOCK;
+    let mut acc = _mm512_setzero_ps();
+    let zero = _mm512_setzero_si512();
+    for i in 0..nb {
+        let cv = iq_codes_avx2(q, w, 32 * i);
+        let sc = infernix_tensor::ggml_quant::iq_scales(q, w, 32 * i);
+        let ca = _mm256_sign_epi8(cv, cv);              // |codes|
+        let aa = _mm256_loadu_si256(ya.as_ptr().add(i * A_BLOCK + 4) as *const __m256i);
+        let ab = _mm256_loadu_si256(yb.as_ptr().add(i * A_BLOCK + 4) as *const __m256i);
+        let ca512 = _mm512_inserti64x4(_mm512_castsi256_si512(ca), ca, 1);
+        let cv512 = _mm512_inserti64x4(_mm512_castsi256_si512(cv), cv, 1);
+        let av = _mm512_inserti64x4(_mm512_castsi256_si512(aa), ab, 1);
+        // sign(a, codes) = -a where codes < 0, else a.
+        let neg = _mm512_movepi8_mask(cv512);
+        let sgn = _mm512_mask_sub_epi8(av, neg, zero, av);
+        let pi = _mm512_dpbusd_epi32(zero, ca512, sgn);
+        let o = i * A_BLOCK;
+        let da = f32::from_le_bytes([ya[o], ya[o + 1], ya[o + 2], ya[o + 3]]);
+        let db = f32::from_le_bytes([yb[o], yb[o + 1], yb[o + 2], yb[o + 3]]);
+        // lanes 0-3 / 4-7 = row a groups 0/1, 8-11 / 12-15 = row b groups 0/1
+        let (sa0, sa1) = (da * sc[0], da * sc[1]);
+        let (sb0, sb1) = (db * sc[0], db * sc[1]);
+        let scale = _mm512_setr_ps(sa0, sa0, sa0, sa0, sa1, sa1, sa1, sa1,
+                                   sb0, sb0, sb0, sb0, sb1, sb1, sb1, sb1);
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pi), scale, acc);
+    }
+    let hsum = |v: __m256| -> f32 {
+        let x = _mm256_hadd_ps(v, v);
+        let x = _mm256_hadd_ps(x, x);
+        _mm256_cvtss_f32(_mm256_add_ps(_mm256_permute2f128_ps(x, x, 1), x))
+    };
+    (hsum(_mm512_castps512_ps256(acc)), hsum(_mm512_extractf32x8_ps(acc, 1)))
 }
 
 /// `QFmt` from its discriminant (const-generic instantiation above).
