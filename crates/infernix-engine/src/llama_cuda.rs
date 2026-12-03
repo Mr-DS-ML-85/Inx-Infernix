@@ -54,6 +54,8 @@ static PROF_MOE_CPU_NS:  AtomicU64 = AtomicU64::new(0);  // rayon expert chains 
 static PROF_MOE_H2D_NS:  AtomicU64 = AtomicU64::new(0);  // acc H2D + gpu_add launch
 static MOE_NS: AtomicU64 = AtomicU64::new(0);
 static DEC_D2H_IDS: AtomicU64 = AtomicU64::new(0);
+static DEC_SEG: [AtomicU64; 5] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+                                  AtomicU64::new(0), AtomicU64::new(0)];
 static DEC_D2H_PRED: AtomicU64 = AtomicU64::new(0);
 static HCMIX_NS: AtomicU64 = AtomicU64::new(0);
 static PROF_MOE_GATE_NS: AtomicU64 = AtomicU64::new(0);  // gate GEMV (Q4_K)
@@ -16758,6 +16760,9 @@ impl LlamaGpuModel {
             let di = DEC_D2H_IDS.swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
             let dp = DEC_D2H_PRED.swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
             let _ = DEC_HOST[3].swap(0, Ordering::Relaxed);
+            let sg: Vec<f64> = (0..5).map(|i| DEC_SEG[i].swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3).collect();
+            eprintln!("[decode-seg] slot_ready {:.1} | q8+expert-launch {:.1} | prefetch+overlap {:.1} | acc-h2d+add {:.1} us",
+                      sg[1], sg[3], sg[4] - sg[3], sg[0]);
             eprintln!("[decode-host] per MoE layer: launches-before-sync {pre:.1} us, sync+ids {sync:.1} us, \
                        resolve {res:.1} us, ids D2H {di:.1} us, pred D2H {dp:.1} us, \
                        total host {tot:.1} us (rest {:.1} us) | host-task wait {hj:.1} us",
@@ -17255,6 +17260,7 @@ impl LlamaGpuModel {
             streamed.push((kx, e));
         }
         let t_host_spawn = dbg_decode_host().then(std::time::Instant::now);
+        if let Some(t) = t_host_spawn { DEC_SEG[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         let host_w: Vec<f32> = host_kx.iter().map(|&kx| w_h[kx]).collect();
         let xq_stride = (cols / QK_K) * Q8_K_BYTES;
         let mut xq = vec![0u8; xq_stride];
@@ -17276,15 +17282,24 @@ impl LlamaGpuModel {
             };
             cache.slot_host[kx] = slot;
         }
+        let t_ready = dbg_decode_host().then(std::time::Instant::now);
         for kx in 0..n_used {
             let s = cache.slot_host[kx];
             // Scratch slots were filled on the compute stream itself, so they
             // are ordered already and have no prefetch sequence number.
             if s > 0 && (s as usize) < cache.n_slots { cache.slot_ready(&self.ctx, s)?; }
         }
+        if let Some(t) = t_ready { DEC_SEG[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids).map_err(|e| be("slot h2d", e))?;
         cache.flush_table(&self.ctx)?;
+        if dbg_decode_host() {
+            // SEG[1] = promote/ready/table/slot h2d, SEG[2] = quantize
+            let t = std::time::Instant::now();
+            self.gpu_quantize_q8_1(x, cols)?;
+            DEC_SEG[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        } else {
         self.gpu_quantize_q8_1(x, cols)?;
+        }
         let tg = dbg_decode_host().then(std::time::Instant::now);
         self.gpu_moe_experts_fused(cache, ffn, cols, hd, down.fmt, n_used, w, hidden)?;
         if dbg_decode_host() {
@@ -17297,10 +17312,12 @@ impl LlamaGpuModel {
                 cache.promote_async(&self.ctx, key, e, gate, up, down, layer_idx)?;
             }
         }
+        if dbg_decode_host() { DEC_SEG[3].fetch_add(tg.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed); }
         // Next layer's predicted experts go over PCIe while the host task runs.
         if let Some(h) = cache.next_hint.take() { unsafe { cache.prefetch(&self.ctx, h)?; } }
         // So does the caller's expert-independent GPU work (shared expert).
         if let Some(f) = cache.overlap.take() { unsafe { (*f.0)()?; } }
+        if dbg_decode_host() { DEC_SEG[4].fetch_add(tg.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed); }
 
         let any_remote = remote.iter().skip(1).any(|r| !r.is_empty());
         let t_join = dbg_decode_host().then(std::time::Instant::now);
@@ -17315,10 +17332,12 @@ impl LlamaGpuModel {
                 for (a, v) in acc.iter_mut().zip(part) { *a += v; }
             }
         }
+        let t_tail = dbg_decode_host().then(std::time::Instant::now);
         if !host_exp.is_empty() || any_remote {
             self.ctx.memcpy_htod_f32(&acc, eout).map_err(|e| be("acc h2d", e))?;
             self.gpu_add_into_v(&mut hidden.as_view_mut(), &*eout, hd)?;
         }
+        if let Some(t) = t_tail { DEC_SEG[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         Ok(())
     }
 
