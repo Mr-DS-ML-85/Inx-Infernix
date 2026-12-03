@@ -3180,13 +3180,20 @@ fn maybe_init_gpu_expert_cache<'a>(
     let budget_mb = budget_mb;
     let (free, _total) = ctx.mem_get_info()
         .map_err(|e| InfernixError::BackendError(format!("gpuxpert vram query: {e}")))?;
-    // A prefill chunk wider than the default needs its grouped-expert
-    // scratch beside the pool; reserve the difference now, while it can still
-    // come out of the pool, rather than fail the allocation at the first prompt.
+    // The prefill chunk needs its grouped-expert scratch beside the pool.
+    //
+    // This used to reserve only the EXCESS over the default width, on the
+    // assumption that the default chunk's scratch fit inside the fixed 512 MB
+    // margin below. It does not on a small card: measured at -c 8192 with
+    // --kv-type=int4 the pool took 2333 MB of 3123 MB free, the margin could
+    // not cover the chunk scratch, `ensure_prefill_batch` failed with
+    // CUDA_ERROR_OUT_OF_MEMORY and every prompt fell back to per-token. So the
+    // FULL scratch is reserved now, not the delta: a slightly smaller pool that
+    // can actually run a batched prefill beats a larger one that cannot.
     let chunk = prefill_chunk_gpu();
-    let reserve = if chunk > PREFILL_SUPER_M_GPU {
-        ((chunk - PREFILL_SUPER_M_GPU) * prefill_moe_col_bytes(n_expert, n_used, g0.rows, g0.cols)) as u64
-    } else { 0 };
+    let scratch_bytes =
+        (chunk as u64) * prefill_moe_col_bytes(n_expert, n_used, g0.rows, g0.cols) as u64;
+    let reserve = scratch_bytes + (64 << 20);
     // The MTP drafter allocates its own expert pool (and its dense weights)
     // AFTER the trunk's: leave room for it, or `--mtp-expert-mb` finds nothing
     // free and drafting silently falls back to the 25 ms host proposer.
@@ -16761,8 +16768,9 @@ impl LlamaGpuModel {
             let dp = DEC_D2H_PRED.swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
             let _ = DEC_HOST[3].swap(0, Ordering::Relaxed);
             let sg: Vec<f64> = (0..5).map(|i| DEC_SEG[i].swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3).collect();
-            eprintln!("[decode-seg] slot_ready {:.1} | q8+expert-launch {:.1} | prefetch+overlap {:.1} | acc-h2d+add {:.1} us",
-                      sg[1], sg[3], sg[4] - sg[3], sg[0]);
+            let q8 = DEC_HOST[3].swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
+            eprintln!("[decode-seg] acc-h2d+add {:.1} | prep-before-spawn {:.1} | slot_ready(waits) {:.1} | spawn {:.1} | q8 {:.1} | to-end {:.1} us",
+                      sg[0], sg[2], sg[1], sg[3], q8, sg[4]);
             eprintln!("[decode-host] per MoE layer: launches-before-sync {pre:.1} us, sync+ids {sync:.1} us, \
                        resolve {res:.1} us, ids D2H {di:.1} us, pred D2H {dp:.1} us, \
                        total host {tot:.1} us (rest {:.1} us) | host-task wait {hj:.1} us",
@@ -17268,11 +17276,14 @@ impl LlamaGpuModel {
         let acol = vec![0usize; host_exp.len()];
         let mut acc = vec![0f32; hd];
 
+        if let Some(t) = t_host_spawn { DEC_SEG[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         // Host half on the pool; this thread does the PCIe + GPU half.
+        let t_spawn = dbg_decode_host().then(std::time::Instant::now);
         let task = if host_exp.is_empty() { None } else {
             Some(unsafe { HostTask::spawn(|| host_expert_sum(
                 gate, up, down, &host_exp, &acol, &host_w, &xq, xq_stride, &mut acc)) })
         };
+        if let Some(t) = t_spawn { DEC_SEG[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         let key_base = gate.data.as_ptr() as usize;
         for &(kx, e) in &promote {
             let key = (key_base, e as u32);
@@ -17293,10 +17304,9 @@ impl LlamaGpuModel {
         self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids).map_err(|e| be("slot h2d", e))?;
         cache.flush_table(&self.ctx)?;
         if dbg_decode_host() {
-            // SEG[1] = promote/ready/table/slot h2d, SEG[2] = quantize
             let t = std::time::Instant::now();
             self.gpu_quantize_q8_1(x, cols)?;
-            DEC_SEG[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            DEC_HOST[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         } else {
         self.gpu_quantize_q8_1(x, cols)?;
         }
@@ -17312,7 +17322,6 @@ impl LlamaGpuModel {
                 cache.promote_async(&self.ctx, key, e, gate, up, down, layer_idx)?;
             }
         }
-        if dbg_decode_host() { DEC_SEG[3].fetch_add(tg.unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed); }
         // Next layer's predicted experts go over PCIe while the host task runs.
         if let Some(h) = cache.next_hint.take() { unsafe { cache.prefetch(&self.ctx, h)?; } }
         // So does the caller's expert-independent GPU work (shared expert).
@@ -22689,7 +22698,29 @@ impl LlamaGpuModel {
         if let Some(d) = self.qwen35moe.as_ref() {
             // qwen35 hybrid: the chunk forward in multi-sequence mode. Its
             // attention runs the generic paged batch kernels, sized by spec.
-            return self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none()
+            //
+            // int8/int4 KV: the predicate used to demand `kv_f16`, which locked
+            // batched decode out of exactly the quantized caches that make the
+            // expert pool big enough to be worth batching. The kernel was never
+            // missing: `qwen35_prefill_chunk_impl` already routes a quantized
+            // cache to `qwen35_attn_batch_q` (batched quantize + batched store +
+            // tensor-core attention, no per-column loop) for head_dim 64/128/256.
+            // The gate now follows the kernel. Measured cost of the old gate:
+            // f16 KV left 674 pool slots against int4's ~1120, so a 2-sequence
+            // batch was CPU-bound at 62% CPU / 25% GPU for 5.7 tok/s aggregate.
+            let kv_ok = self.kv_f16
+                || ((self.kv_q8 || self.kv_q4)
+                    && matches!(d.dims.head_dim, 64 | 128 | 256)
+                    && self.ctx.has_module("prefill"));
+            // The chunk scratch must EXIST. Without this the batch is admitted
+            // on the KV type alone and the first multi-column forward reads a
+            // null buffer: measured `prefill moe sync-before-d2h: Sync failed:
+            // CUDA_ERROR_ILLEGAL_ADDRESS` when the scratch had failed to
+            // allocate (OOM at -c 8192 with a 2333 MB pool). A missing scratch
+            // must degrade to one request at a time, never to an illegal read.
+            let scratch_ok = d.scratch.as_ref().and_then(|sc| sc.batch.as_ref()).is_some()
+                || d.super_buf.is_some();
+            return kv_ok && scratch_ok && self.oe.is_none()
                 && self.paged_kv.is_some() && self.cpu_front.is_none() && self.mtp.is_none()
                 && self.qwen35_prefill_eligible()
                 && d.dims.head_dim == self.spec.head_dim && d.dims.n_head == self.spec.num_heads
