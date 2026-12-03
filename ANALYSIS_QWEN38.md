@@ -159,3 +159,54 @@ Linear in length = the tensor-core GEMM never engages for MoE. Gate to remove:
 (`prefill_gemm_capable() && m.qwen35moe.is_none()`). Documented rate with the
 GEMM live is ~2,150 tok/s: a 25x win, and it costs less VRAM than the current
 per-token path.
+
+## 9. Final measured matrix (Qwen3.8-Flash-Next-UD-IQ2_XS, 8 GB / 27 GB)
+
+All runs: same prompt, `--temp 0 --template raw --gpu-expert --defer-misses
+--pin-experts-mb 0 --kv-type int4`, `-n 96` (steady state, not 24).
+
+| config | decode | note |
+|---|---|---|
+| `-c 32768` (before) | 5.3 tok/s | pool 1586 MB, hit 57.9%, 310 MB/tok promoted |
+| `-c 8192` | 5.3 tok/s | pool 1754 MB, hit 57.9% |
+| `-c 8192 --expert-ram-mb 12000` | 4.9 tok/s | explicit RAM cache: **loss** |
+| `-c 8192 --pin-experts-mb 8000` | 4.6 tok/s | whole-layer pinning: **loss** |
+| `-c 8192 --pin-experts-mb 16000` | 4.6 tok/s | same, 57 slabs = 16.6 GB |
+| `-c 8192 --spec-type ngram-simple --spec` | 5.0 tok/s | accept_rate **2.9%** — prose has nothing to draft |
+| `-c 8192 --spec-type ngram-simple --spec --tail-skip 7` | 7.0 tok/s | |
+| **`-c 8192 --tail-skip 7`** | **11.9 tok/s** | best; lossy (7 of 10 misses contribute zero) |
+
+`--tail-skip 7` is worth **2.25x** here (5.3 -> 11.9) — far more than it is on
+Ornith (+5-7%), because here *every* miss is an SSD read and skipping seven of
+ten is skipping seven of ten disk touches. That is the honest trade the box
+demands.
+
+### Why 25 tok/s is not reachable for THIS pack
+
+`routed RAM 42.28 GB` on a 27 GB box, 1.75 GB pool. Decode touches 460 expert
+slabs/token (48 layers x top-10) at 2.18 MB each; at 57.9% hit that is ~420 MB
+of misses per token, and with a 42 GB set on a 27 GB box most of them land on
+**SSD, not RAM** (~1.5 GB/s -> 280 ms). Measured 190-215 ms/token matches
+SSD-bound, not DRAM-bound.
+
+Full-VRAM residency would be 460 x 2.18 MB at 272 GB/s = 3.7 ms/token, so the
+kernels are not the limit — bytes are. 25 tok/s needs <= 40 ms/token, i.e.
+<= ~250 MB of misses at DRAM speed, which needs the routed set under ~20 GB.
+It is 42.28 GB. The only paths there are a smaller quant pack (gate/up are
+IQ2_S, 21.5 GB of the 42) or more VRAM.
+
+For reference llama.cpp measures 9.5-10.3 tok/s on this box and pack; the
+11.9 tok/s above is with `--tail-skip`.
+
+### What would actually fix it (ranked, measured costs known)
+
+1. Grouped-GEMM prefill — 84-89 tok/s now vs ~2,150 documented (25x), and it
+   needs *less* VRAM than the per-token path. Gate: `prefill_batch_reject_reason`
+   returns `"qwen35moe owns its own forward"`.
+2. Per-EXPERT RAM pinning. `pin_expert_slabs` pins whole layer tensors in layer
+   order, so a budget locks cold layers first and evicts the hot set from the
+   page cache — which is why both pin runs above are losses. Pinning the
+   profile's hottest slabs instead (rank-major across layers, like the pool
+   seed already does) would put the working set in RAM at DRAM speed.
+3. Requant gate/up out of IQ2_S (21.5 GB). `requant` cannot re-encode IQ2_S
+   today; that is the blocker on the largest single byte reduction.
