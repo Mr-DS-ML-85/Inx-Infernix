@@ -574,9 +574,19 @@ pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpPropos
 
     let eps = gguf.get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
         .unwrap_or(1e-6);
+    // Default 4, not 1. Each extra draft chains the module on its own
+    // post-norm output and one verify pass checks all of them, so the drafts
+    // are nearly free while the pass cost is unchanged. Measured on Ornith-35B
+    // (RTX 4060, tg64, -c 8192, --temp 0):
+    //   depth 1 -> 37.8 tok/s (p99 80.3 ms)
+    //   depth 3 -> 44.0 tok/s (p99 36.8 ms)
+    //   depth 4 -> 54.5 tok/s (p99 27.9 ms)   <-- +44% over depth 1
+    // Shipping 1 left the single largest decode lever at its worst setting,
+    // and the p99 collapse matters as much as the mean: per-token latency
+    // stops spiking, so the stream is smooth rather than bursty.
     let depth = std::env::var("INFERNIX_MTP_DEPTH")
         .ok().and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1).clamp(1, 4);
+        .unwrap_or(4).clamp(1, 4);
 
     let mut proposer = MtpProposer::new(weights, eps, depth)?;
     proposer.set_rope_scaling(&crate::rope_scaling::RopeScaling::from_gguf(gguf));

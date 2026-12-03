@@ -680,7 +680,7 @@ engine_tunables!(MtpFlags, "MTP / NextN drafter", {
 });
 
 engine_tunables!(MtpArgs, "MTP / NextN drafter", {
-    "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4). Each extra draft chains the module on its own post-norm output; measured on Ornith-35B: 0.63-0.79 / 0.71-0.84 / 0.84-0.94 accepted per round at depth 1 / 2 / 3.";
+    "mtp-depth" => mtp_depth = "INFERNIX_MTP_DEPTH" : usize => "Drafts per round (1..4, default 4). Each extra draft chains the module on its own post-norm output and one verify pass checks them all, so drafts are nearly free. Measured Ornith-35B, tg64: depth 1 = 37.8 tok/s (p99 80.3 ms), depth 3 = 44.0, depth 4 = 54.5 tok/s (p99 27.9 ms). Acceptance per round 0.63-0.79 / 0.71-0.84 / 0.84-0.94 at depth 1 / 2 / 3.";
     "spec-draft-n-max" => spec_draft_n_max = "INFERNIX_SPEC_DRAFT_N_MAX" : usize => "Max drafts per n-gram chain verify.";
 });
 #[derive(Args, Clone, Debug, Default)]
