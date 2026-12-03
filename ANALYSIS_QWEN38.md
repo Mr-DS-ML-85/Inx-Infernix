@@ -115,3 +115,47 @@ inx run <pack> --temp 0 \
 plus `--spec-type ngram-simple --spec` if the pack has no NextN head.
 Leave `--pin-experts-mb 0`, `--expert-ram-mb 0`, `--stream-share` off — all
 three measured as losses on this box.
+
+## 8. Measured on the real pack (Ornith + Qwen3.8-Flash-Next, 8 GB / 27 GB)
+
+`--gpu-expert --defer-misses --pin-experts-mb 0 --kv-type int4 --temp 0`,
+`-n 24`, same prompt, one variable:
+
+| config | decode | pool | slots | expert hit |
+|---|---|---|---|---|
+| `-c 32768` | **4.9 tok/s** | 1586 MB | 729 | 51.6 % |
+| `-c 8192` | **7.9 tok/s** | 1754 MB | 806 | 53.1 % |
+| `-c 32768 --tail-skip 7` (lossy) | 9.9 tok/s | 1586 MB | 729 | 55.9 % |
+
+**Context size is a decode lever, not just a memory knob.** At `-c 32768` the
+int4 KV costs 239 MB that the pool cannot use; `-c 8192` drops it to 60 MB and
+the pool grows by 168 MB — worth **+61 %** here. Any launch that does not need
+32k of context should not ask for it.
+
+The profile at `-c 8192`: `total=165 ms | moe=23.7 ms (sync+d2h) |
+gpu_attn+shexp+other=141.8 ms`, with `access=11040` (460/token, 48 layers x
+top-10), `hit=53.1 %`, `promoted=9574 MB` over the run — i.e. **~399 MB/token
+crosses PCIe**. `lm_head_persistent` is on the GPU, so the head is not the cost.
+
+That is the whole story of the number: `routed RAM 42.28 GB` against a 27 GB
+box and a 1.75 GB VRAM cache. The hit rate is the only lever with room left, and
+it is bounded by the pool, which is bounded by 8 GB minus 4.4 GB of weights.
+`--tail-skip 7` is the only thing that reaches ~10 tok/s, and it is lossy.
+
+For reference, llama.cpp measures 9.5-10.3 tok/s on this exact box and pack, so
+`-c 8192` puts us within ~25 % of it; 25 tok/s is not reachable for a 42 GB
+routed set at 8 GB VRAM.
+
+### Prefill is still the biggest open win
+
+```
+bench -p 256  -> 3,046 ms  (84 tok/s)
+bench -p 2048 -> 23,060 ms (89 tok/s)
+```
+
+Linear in length = the tensor-core GEMM never engages for MoE. Gate to remove:
+`prefill_batch_reject_reason` returns `"qwen35moe owns its own forward"`, so
+`from_gguf` never builds the grouped scratch for any MoE
+(`prefill_gemm_capable() && m.qwen35moe.is_none()`). Documented rate with the
+GEMM live is ~2,150 tok/s: a 25x win, and it costs less VRAM than the current
+per-token path.
