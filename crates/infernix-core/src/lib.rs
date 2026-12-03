@@ -3,6 +3,7 @@
 pub mod types;
 pub mod config;
 pub mod error;
+pub mod suffix_draft;
 
 pub use types::*;
 pub use config::InfernixConfig;

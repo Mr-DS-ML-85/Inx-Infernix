@@ -528,6 +528,12 @@ struct SpeculativeArgs {
     /// [llama-server --spec-type]
     #[arg(long = "spec-type", value_delimiter = ',', default_value = "none")]
     spec_type: Vec<String>,
+    /// Enable the speculative decode loop in `run` (sets INFERNIX_SPEC).
+    /// Implied by any `--spec-type ngram-*`; kept as its own flag so the loop
+    /// can also be turned on with the built-in 1/2-gram caches when no
+    /// drafter is requested. MTP (`--spec-type draft-mtp`) does NOT need it.
+    #[arg(long = "spec", default_value_t = false)]
+    spec: bool,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -610,6 +616,7 @@ engine_tunables!(ExpertFlags, "Expert cache (MoE)", {
     "defer-misses" => defer_misses = "INX_DEFER_MISSES" : bool => "Expert Deferral: compute cache-missing experts on the host from RAM instead of promoting 2 MB over PCIe (PCIe is ~10x slower than DDR5).";
     "expert-q4k" => expert_q4k = "INX_EXPERT_Q4K" : bool => "LOSSY: requantize Q6_K routed experts to Q4_K at load. ~13% less expert traffic and ~15% more resident experts in the same VRAM. Off by default - costs accuracy.";
     "gpu-expert" => gpu_expert = "INX_GPUEXPERT" : bool => "Enable routed-expert offload: stage the top-k experts in VRAM instead of host RAM. Off by default - only helps when the model does not fit in VRAM (measured 1.8x on an 8 GB card with a 35B MoE). Size it with --n-hot-expert.";
+    "head-cpu" => head_cpu = "INX_HEAD_CPU" : bool => "Keep the LM head (`output.weight`, ~0.55 GB on a 248k-vocab model) in HOST RAM instead of VRAM. On a card where the trunk only just fits, that 0.55 GB is the difference between every layer on the GPU and a partial offload that runs the trunk at RAM bandwidth (measured on a 27B IQ2_XS over an 8 GB 4060: 2.4 tok/s with 40%% of the layers on the CPU). Decode pays one host pass over the head per token; the logits still land in the device buffer, so sampling, batched decode and speculative verify are unchanged. Auto-on when the head does not fit beside the trunk — `--head-cpu=false` (or INX_HEAD_GPU=1) keeps it in VRAM.";
     "repack" => repack = "INX_REPACK" : bool => "Rewrite Q4_K expert slabs into the x8 CPU layout at load (host path only).";
     "prefetch" => prefetch = "INX_PF" : bool => "Router look-ahead prefetch (ON by default, `--prefetch=false` disables): warm the slabs the next layer's router predicted while this layer computes. Measured Flash-Next: 9.5 -> 10.6 tok/s and TTFT 8.95 -> 4.81 s.";
     "populate" => populate = "INX_POPULATE" : bool => "Fault prefetched slabs with MADV_POPULATE_READ instead of MADV_WILLNEED (ON by default, `--populate=false` disables): one syscall per slab inside the kernel rather than ~320 trap-per-page faults. Measured on Flash-Next: cpu_experts 116 -> 82 ms of a 143 ms token.";
@@ -642,6 +649,7 @@ engine_tunables!(ExpertArgs, "Expert cache (MoE)", {
     "ple-cache-mb" => ple_cache_mb = "INX_PLE_CACHE_MB" : usize => "RAM (MB) for the n-gram table row cache above; default 256 (2.9M rows of 90 B). The rows recur heavily within a generation, so this converts most gathers into memcpys; 0 = no cache, every row a device read. Sized against free RAM, not the 28.8 GB table.";
     "moe-hot-profile" => moe_hot_profile = "INX_MOE_HOT" : String => "Seed the VRAM expert pool before the first token from a hot-expert profile (Betelgeuse's `--moe-profile`). `qwen4exp` ships the 48x72 table from Betelgeuse's `moe_hot_profile.h` (built-in, the default); this flag takes a path to their binary `profile-*.bin` (u32 n_layer, u32 n_per, u16[n_layer*n_per]) or a text file of `id id id ...` per line, or `off`. Seeding is round-robin over layers, so a budget too small for the whole table still covers every layer; seeded entries are a prior (heat 1), so real traffic evicts them first.";
     "moe-hot-rounds" => moe_hot_rounds = "INX_MOE_HOT_ROUNDS" : usize => "Cap how many hot experts per layer the seed installs (default: as many as the pool holds, i.e. slots / layers). 0 disables the seed. Measured Flash-Next on an 8 GB card: 1214 slots = 25 per layer, and the seed is worth the read time only on a cold start.";
+    "linear-layout" => linear_layout = "INX_LINEAR_LAYOUT" : String => "How to read the DeltaNet linear-attention projections on a qwen35 / qwen35moe / qwen4exp model. auto (default): use the split `attn_qkv`+`attn_gate` and `ssm_beta`+`ssm_alpha` tensors when both exist, otherwise slice the merged `attn_qkv_gate` (10240+6144) and `ssm_beta_alpha` (48+48) that bartowski / Unsloth UD quants emit. split: require the split tensors (error if absent). merged: require the merged tensors (error if absent). Rows are self-contained byte runs for every quant format, so slicing is byte-identical and never changes numerics.";
     "gpu-expert-mb" => gpu_expert_mb = "INX_GPUEXPERT_MB" : u64 => "VRAM budget (MB) for the hot-expert pool; 0/absent = auto (free VRAM after weights and KV, minus 512 MB). Clamped to what actually fits, and the clamp is logged. Measured on Flash-Next: pool size is NOT a lever (2126 vs 2524 MB moved decode 10.0 -> 10.1 tok/s), so leave it auto.";
     "hc-parallel" => hc_parallel = "INX_HC_PARALLEL" : bool => "Batched multi-sequence decode on a hyper-connection model (`qwen4exp`) is ON by default; `--hc-parallel=false` opts out (INX_HC_PARALLEL=0). Every slot keeps its own GDN recurrence AND its own PLE state (conv row + token history), so concurrent prompts cannot bleed — verified at 2 and 4 slots (Paris/Berlin/Rome/Madrid). It is concurrency, not speed, on a bandwidth-bound box: per-stream decode 11.3 -> 5.0/3.3 tok/s at 2 slots.";
     "stream-share" => stream_share = "INX_STREAM_SHARE" : f32 => "Fraction of VRAM-miss experts copied into scratch slots and computed on the GPU instead of the host (0 = off, default). Measured on Flash-Next IQ packs: a loss, because the slabs are pageable so the copy stages through a pinned buffer AND still pays the page faults. Only pays when the slabs are page-locked.";
@@ -2932,10 +2940,14 @@ async fn main() -> Result<()> {
                                         let mut stop_here = false;
                                         let mut took = 0usize;
                                         for t in out {
-                                            // Context budget: never push past
-                                            // the loop's own `target_end`.
+                                            // Context budget: never push past the loop's
+                                            // own `target_end`. Stop DRAFTING here, but do
+                                            // not end the turn — the loop still owes the
+                                            // final token. Ending it here dropped exactly
+                                            // one token whenever the cap landed on a
+                                            // carried position (measured: -n 32 -> 31
+                                            // tokens, text a strict prefix of baseline).
                                             if pos + 1 + took >= target_end {
-                                                stop_here = true;
                                                 break;
                                             }
                                             if hit_eos(&tokens, t) {
@@ -2968,11 +2980,14 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                         pos += took;
-                                        // Carry: the last token pushed is the
-                                        // un-forwarded bonus, so the next
-                                        // iteration drafts straight from it
-                                        // instead of spending a decode step.
-                                        mtp_carry = true;
+                                        // Carry ONLY when the round actually advanced:
+                                        // the last token pushed is the un-forwarded
+                                        // bonus, so the next iteration drafts straight
+                                        // from it instead of spending a decode step. A
+                                        // round that pushed nothing must NOT carry — it
+                                        // would re-draft the same position forever and
+                                        // never let the plain step emit the last token.
+                                        mtp_carry = took > 0;
                                         if stop_here {
                                             break;
                                         }
@@ -4771,6 +4786,14 @@ fn export_speculative_env(s: &SpeculativeArgs) {
     }
     if !s.spec_type.is_empty() {
         std::env::set_var("INFERNIX_SPEC_TYPE", s.spec_type.join(","));
+    }
+    // The REPL decode loop gates every n-gram draft path on INFERNIX_SPEC,
+    // but nothing else in the CLI ever set it — `--spec-type ngram-*` exported
+    // INFERNIX_SPEC_TYPE (which only the drafter reads) while `use_spec` stayed
+    // false, so the flag silently did nothing in `run`. One flag, one effect:
+    // an ngram-* spec type IS the request for the spec loop.
+    if s.spec_type.iter().any(|t| t.trim().starts_with("ngram-")) || s.spec {
+        std::env::set_var("INFERNIX_SPEC", "1");
     }
 }
 

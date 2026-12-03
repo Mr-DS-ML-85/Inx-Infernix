@@ -30,6 +30,10 @@ CPU in place, instead of streaming them over PCIe every token (which would cap a
 ~1.4 tok/s on PCIe 4.0 x8). Then add speculation (§4): every pass over the weights yields
 several tokens.
 
+Both DeltaNet layouts load: the split `attn_qkv` + `attn_gate` / `ssm_beta` + `ssm_alpha`
+tensors and the merged `attn_qkv_gate` / `ssm_beta_alpha` that bartowski / Unsloth UD quants
+ship. `--linear-layout split|merged` forces one form if a file carries both.
+
 | Qwen3.8-27B Q4_K_M | tok/s |
 |---|---:|
 | `--pof auto` | 3.9 |

@@ -359,7 +359,14 @@ fn check_kv_fits(ctx: &CudaContextWrapper, alloc_positions: usize, bytes_per_pos
                  kv_name: &str) -> Result<()> {
     let need = alloc_positions.saturating_mul(bytes_per_pos);
     let Ok((free, _)) = ctx.mem_get_info() else { return Ok(()) };
-    let slack = 256usize << 20;
+    // Headroom for the scratch allocated after the KV cache (batch buffers,
+    // logits, split-K, graphs). A flat 256 MB is right on a roomy card, but on
+    // an 8 GB card holding a model that only just fits it is the difference
+    // between a working full offload and a refusal — measured on a 27B IQ2_XS:
+    // 180 MB free, 10 MB of KV needed, refused. Scale the reserve down with
+    // what is actually left so a tight fit is attempted; a genuinely short
+    // pool still fails, in the allocator, with the kernel that asked.
+    let slack = (256usize << 20).min(free * 3 / 4);
     if need + slack <= free { return Ok(()); }
     let fit = free.saturating_sub(slack) / bytes_per_pos.max(1);
     Err(InfernixError::ModelLoadError(format!(
@@ -1147,8 +1154,18 @@ pub struct Qwen35MoeData {
     pub tok_row_bytes: usize,
     /// Final output RMSNorm. Shape: [n_embd].
     pub output_norm: CudaSlice<f32>,
-    /// LM head (quantized) on device. None = tied embeddings (dequant from tok).
+    /// LM head (quantized) on device. None when the head lives in host RAM
+    /// (`head_host`) instead.
     pub output_head: Option<QWeight>,
+    /// LM head kept in HOST RAM. On a card sized so the trunk only just fits,
+    /// the head's ~0.5 GB is the difference between a working full offload and
+    /// a partial one that runs the trunk at RAM bandwidth (measured on a 27B
+    /// IQ2_XS over 8 GB: 2.4 tok/s with 40% of the layers on the CPU). Decode
+    /// then reads the head once per token with the CPU quantized kernels, which
+    /// is `vocab * n_embd` bytes of DRAM against the `n_layer` times larger
+    /// trunk on the GPU — a small tax for keeping the rest on the card.
+    /// Logits still land in `logits_buf`, so every consumer is unchanged.
+    pub head_host: Option<Box<crate::llama::Mat>>,
     /// Per-layer trunk weights (linear-attn + standard-attn interleaved).
     pub layers: Vec<Qwen35MoeLayer>,
     /// Per-layer routed experts on the host. Parallel to `layers` (empty until
@@ -1820,12 +1837,26 @@ fn expert_q4k_enabled() -> bool {
 }
 
 /// `INX_GPUEXPERT` gate. Read once.
+///
+/// A cache miss on the GPU-expert pool has two ways out: promote the slab over
+/// PCIe into a slot, or compute it on the host from RAM (`INX_DEFER_MISSES`,
+/// KTransformers' deferral). PCIe ~10x slower than DDR5 makes promotion the
+/// wrong default whenever the host has the slab mapped — measured on Ornith-35B
+/// with a zero-copy-able pool: 18 tok/s promoted against 45 deferred. So turning
+/// the pool on turns deferral on with it unless the user said otherwise (the
+/// zero-copy path keeps its own explicit opt-in).
 #[cfg(feature = "cuda")]
 fn gpu_expert_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(
-        std::env::var("INX_GPUEXPERT").as_deref(),
-        Ok("1") | Ok("on") | Ok("yes") | Ok("true")))
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("INX_GPUEXPERT").as_deref(),
+            Ok("1") | Ok("on") | Ok("yes") | Ok("true"));
+        if on && std::env::var_os("INX_DEFER_MISSES").is_none() {
+            std::env::set_var("INX_DEFER_MISSES", "1");
+        }
+        on
+    })
 }
 
 /// Is env var `name` explicitly off? Accepts what the CLI writes for a bool
@@ -4712,7 +4743,8 @@ pub(crate) fn dense_graph_blockers(
                 | "ffn_gate_inp.weight" | "ffn_gate_exps.weight" | "ffn_up_exps.weight"
                 | "ffn_down_exps.weight" | "ssm_in.weight" | "ssm_out.weight"
                 | "ssm_x.weight" | "ssm_dt.weight" | "ssm_dt.bias" | "ssm_conv1d.weight"
-                | "ssm_conv1d.bias" | "ssm_a" | "ssm_d" | "ssm_norm.weight")
+                | "ssm_conv1d.bias" | "ssm_a" | "ssm_d" | "ssm_norm.weight"
+                | "attn_qkv_gate.weight" | "ssm_beta_alpha.weight")
             || (affine && matches!(suffix,
                 "attn_norm.bias" | "ffn_norm.bias" | "attn_output.bias"
                 | "ffn_up.bias" | "ffn_down.bias"))
@@ -5369,6 +5401,30 @@ impl ArchVariant {
             }
         };
 
+        // bartowski / Unsloth UD quants may fuse the two DeltaNet projections
+        // into one tensor (`attn_qkv_gate`, `ssm_beta_alpha`). Accept either
+        // the split pair or the merged form so the inventory does not report a
+        // healthy merged file as MISSING tensors.
+        let check_pair = |a: &str, b: &str, merged: &str, a_shape: &[usize], b_shape: &[usize],
+                          anomalies: &mut Vec<String>, bytes_bucket: &mut usize| {
+            match gguf.tensors.get(merged) {
+                Some(info) => {
+                    let expect = vec![a_shape[0], a_shape[1] + b_shape[1]];
+                    if info.shape != expect[..] {
+                        anomalies.push(format!("{merged} shape={:?} expected={expect:?}", info.shape));
+                    }
+                    match gguf.tensor_bytes(merged) {
+                        Ok(b) => *bytes_bucket += b.len(),
+                        Err(e) => anomalies.push(format!("{merged} unreadable: {e}")),
+                    }
+                }
+                None => {
+                    check(a, a_shape, anomalies, bytes_bucket);
+                    check(b, b_shape, anomalies, bytes_bucket);
+                }
+            }
+        };
+
         // Top-level tensors always present. For token_embd we only check the
         // first dim (n_embd) because vocab_size comes from the tokenizer not
         // from arch hparams.
@@ -5398,13 +5454,17 @@ impl ArchVariant {
             if is_recr {
                 n_linear += 1;
                 // qwen35moe.cpp:86-94 — linear-attn (DeltaNet) tensors
-                check(&format!("{p}.attn_qkv.weight"),    &[n_embd, key_dim * 2 + value_dim], &mut anomalies, &mut bytes_attn_linear);
-                check(&format!("{p}.attn_gate.weight"),   &[n_embd, value_dim], &mut anomalies, &mut bytes_attn_linear);
+                check_pair(&format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"),
+                           &format!("{p}.attn_qkv_gate.weight"),
+                           &[n_embd, key_dim * 2 + value_dim], &[n_embd, value_dim],
+                           &mut anomalies, &mut bytes_attn_linear);
                 check(&format!("{p}.ssm_conv1d.weight"),  &[self.ssm_d_conv as usize, conv_dim], &mut anomalies, &mut bytes_attn_linear);
                 check(&format!("{p}.ssm_dt.bias"),        &[self.ssm_dt_rank as usize], &mut anomalies, &mut bytes_attn_linear);
                 check(&format!("{p}.ssm_a"),              &[self.ssm_dt_rank as usize], &mut anomalies, &mut bytes_attn_linear);
-                check(&format!("{p}.ssm_beta.weight"),    &[n_embd, n_v_heads], &mut anomalies, &mut bytes_attn_linear);
-                check(&format!("{p}.ssm_alpha.weight"),   &[n_embd, n_v_heads], &mut anomalies, &mut bytes_attn_linear);
+                check_pair(&format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"),
+                           &format!("{p}.ssm_beta_alpha.weight"),
+                           &[n_embd, n_v_heads], &[n_embd, n_v_heads],
+                           &mut anomalies, &mut bytes_attn_linear);
                 check(&format!("{p}.ssm_norm.weight"),    &[head_v_dim], &mut anomalies, &mut bytes_attn_linear);
                 check(&format!("{p}.ssm_out.weight"),     &[value_dim, n_embd], &mut anomalies, &mut bytes_attn_linear);
             } else {
@@ -5588,6 +5648,16 @@ impl ArchVariant {
             .map_err(|e| format!("token_embd.weight: {e}"))?.to_vec();
         let tok_fmt  = detect_ffn_format(gguf, "token_embd.weight");
         let dims_probe = Qwen35Dims::from_gguf(gguf);
+        let lin_layout = std::env::var("INX_LINEAR_LAYOUT").unwrap_or_default();
+        let force_merged = lin_layout == "merged";
+        let load_pair = |split_a: &str, split_b: &str, merged: &str, a_rows: usize|
+            -> std::result::Result<(QWeight, QWeight), String> {
+            LlamaGpuModel::load_quant_split_or_fused(gguf, ctx, split_a, split_b, merged, a_rows, force_merged)
+                .map_err(|e| format!("{merged}: {e}"))
+        };
+        let n_qkv_rows = dims_probe.key_dim * 2 + dims_probe.value_dim;
+        let n_v_rows = dims_probe.n_v_heads;
+
         let tok_row_bytes = if tok_host.is_empty() || dims_probe.vocab == 0 {
             0
         } else { tok_host.len() / dims_probe.vocab };
@@ -5646,14 +5716,18 @@ impl ArchVariant {
             };
 
             let variant = if is_recr {
+                let (wqkv, wqkv_gate) = load_pair(
+                    &format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"),
+                    &format!("{p}.attn_qkv_gate.weight"), n_qkv_rows)?;
+                let (ssm_beta, ssm_alpha) = load_pair(
+                    &format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"),
+                    &format!("{p}.ssm_beta_alpha.weight"), n_v_rows)?;
                 Qwen35MoeAttnVariant::LinearGdn {
-                    wqkv:        load_q(&format!("{p}.attn_qkv.weight"))?,
-                    wqkv_gate:   load_q(&format!("{p}.attn_gate.weight"))?,
+                    wqkv, wqkv_gate,
                     ssm_conv1d:  load_f(&format!("{p}.ssm_conv1d.weight"))?,
                     ssm_dt_bias: load_f(&format!("{p}.ssm_dt.bias"))?,
                     ssm_a:       load_f(&format!("{p}.ssm_a"))?,
-                    ssm_beta:    load_q(&format!("{p}.ssm_beta.weight"))?,
-                    ssm_alpha:   load_q(&format!("{p}.ssm_alpha.weight"))?,
+                    ssm_beta, ssm_alpha,
                     ssm_norm:    load_f(&format!("{p}.ssm_norm.weight"))?,
                     ssm_out:     load_q(&format!("{p}.ssm_out.weight"))?,
                 }
@@ -5681,6 +5755,7 @@ impl ArchVariant {
             tok_row_bytes,
             output_norm,
             output_head,
+            head_host: None,
             layers,
             routed: Vec::new(),  // probe skips routed experts (CPU-MoE offload)
             dims: dims_probe,
@@ -6541,6 +6616,29 @@ fn embed_tok(ctx: &CudaContextWrapper, table: &CudaSlice<half::f16>, front: Opti
             ctx.memcpy_htod_f32(&row, out).map_err(InfernixError::BackendError)
         }
     }
+}
+
+/// LM head over `rows` normed hidden rows, computed in HOST RAM, staged into
+/// the device logits buffer (`out`, row-major `[rows, vocab]`).
+///
+/// One GPU→host copy of the normed rows, one pass over the head with the CPU
+/// quantized kernels (the weights are read once for all `rows`, so a batched
+/// verify or a multi-sequence step costs the same DRAM as a single token), then
+/// one host→device copy of the logits. Every consumer downstream still reads
+/// `logits_buf`, so a host-resident head changes no other code path.
+#[cfg(feature = "cuda")]
+fn head_host_logits(ctx: &CudaContextWrapper, head: &crate::llama::Mat,
+                    normed: &CudaSlice<f32>, rows: usize, hidden: usize, vocab: usize,
+                    out: &mut CudaSlice<f32>) -> Result<()> {
+    let mut x = vec![0f32; rows * hidden];
+    ctx.memcpy_dtoh_f32_view(&normed.slice(0..rows * hidden), &mut x)
+        .map_err(|e| InfernixError::BackendError(format!("host LM head D2H: {e}")))?;
+    let logits = head.mm(&x, rows, hidden, vocab);
+    let src = logits.as_slice();
+    let mut dst = out.slice_mut(0..rows * vocab);
+    ctx.stream.memcpy_htod(&src[..rows * vocab], &mut dst)
+        .map_err(|e| InfernixError::BackendError(format!("host LM head H2D: {e}")))?;
+    Ok(())
 }
 
 /// GPU embedding lookup — standalone function to avoid borrow checker conflicts.
@@ -9085,6 +9183,18 @@ impl LlamaGpuModel {
             ctx.stream.clone_htod(&floats)
                 .map_err(|e| InfernixError::BackendError(format!("{name} memcpy: {e}")))
         };
+        // bartowski / Unsloth UD quants may store the two DeltaNet projections
+        // MERGED into one tensor (`attn_qkv_gate`, `ssm_beta_alpha`). Resolve
+        // per layer: prefer split, slice merged, unless INX_LINEAR_LAYOUT forces
+        // one side (auto | split | merged).
+        let lin_layout = std::env::var("INX_LINEAR_LAYOUT").unwrap_or_default();
+        let force_merged = lin_layout == "merged";
+        let load_pair = |split_a: &str, split_b: &str, merged: &str, a_rows: usize|
+            -> Result<(QWeight, QWeight)> {
+            Self::load_quant_split_or_fused(gguf, &ctx, split_a, split_b, merged, a_rows, force_merged)
+        };
+        let n_qkv_rows = dims.key_dim * 2 + dims.value_dim;
+        let n_v_rows = dims.n_v_heads;
         // `load_f` assumes the tensor is genuinely F32 (a zero-copy raw read).
         // qwen4exp ships a few vectors as BF16 (`hc_*_inject`, the PLE
         // projections), where that assumption would read half-width garbage.
@@ -9108,11 +9218,17 @@ impl LlamaGpuModel {
         // lives on the host here, so uploading it once as the quantized head
         // duplicates nothing in VRAM, and every head consumer (decode, batched
         // verify, MTP draft) keeps reading `output_head` unchanged.
-        let output_head = if gguf.tensors.contains_key("output.weight") {
-            Some(load_q("output.weight")?)
+        //
+        // WHICH tensor it is, and how big, decided here; whether it is uploaded
+        // or kept in RAM is decided AFTER the trunk is resident (`head_bytes`
+        // against the free VRAM left over), because that is the only place the
+        // answer is known.
+        let head_name = if gguf.tensors.contains_key("output.weight") {
+            "output.weight"
         } else {
-            Some(load_q("token_embd.weight")?)
+            "token_embd.weight"
         };
+        let head_bytes = gguf.tensors.get(head_name).map(|t| t.n_bytes as u64).unwrap_or(0);
 
         let n_layer_nextn = arch_variant.n_layer_nextn as usize;
         let mut n_layer_trunk = dims.n_layer.saturating_sub(n_layer_nextn);
@@ -9183,9 +9299,23 @@ impl LlamaGpuModel {
         let mut layers: Vec<Qwen35MoeLayer> = Vec::with_capacity(n_layer_trunk);
         let mut routed: Vec<Qwen35RoutedExperts> = Vec::with_capacity(n_layer_trunk);
         let mut host_bytes: usize = 0;
+        // `INX_DBG_VRAM=1`: free VRAM per layer. The only way to see which
+        // tensor actually crossed the card's budget when a full offload dies in
+        // the allocator — the loader's own accounting is GGUF bytes, and any
+        // widening (F16→F32) or scratch allocation is invisible in it.
+        let vram_dbg = std::env::var_os("INX_DBG_VRAM").is_some();
+        let vram_tag = |tag: &str| {
+            if let Ok((free, total)) = ctx.mem_get_info() {
+                eprintln!("[vram] {tag:<12} free {:.3} / {:.3} GB",
+                    free as f64 / 1e9, total as f64 / 1e9);
+            }
+        };
+        if vram_dbg { vram_tag("trunk start"); }
+
         for il in 0..n_layer_trunk {
             let is_recr = arch_variant.is_recr_per_layer.get(il).copied().unwrap_or(true);
             let p = format!("blk.{}", il + lay_off);
+            if vram_dbg { vram_tag(&format!("after blk.{}", (il + lay_off).saturating_sub(1))); }
 
             // qwen4exp replaces both layer norms with hyper-connection mixers;
             // their gammas occupy these two slots so load order stays uniform.
@@ -9211,14 +9341,18 @@ impl LlamaGpuModel {
             };
 
             let variant = if is_recr {
+                let (wqkv, wqkv_gate) = load_pair(
+                    &format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"),
+                    &format!("{p}.attn_qkv_gate.weight"), n_qkv_rows)?;
+                let (ssm_beta, ssm_alpha) = load_pair(
+                    &format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"),
+                    &format!("{p}.ssm_beta_alpha.weight"), n_v_rows)?;
                 Qwen35MoeAttnVariant::LinearGdn {
-                    wqkv:        load_q(&format!("{p}.attn_qkv.weight"))?,
-                    wqkv_gate:   load_q(&format!("{p}.attn_gate.weight"))?,
+                    wqkv, wqkv_gate,
                     ssm_conv1d:  load_f(&format!("{p}.ssm_conv1d.weight"))?,
                     ssm_dt_bias: load_f(&format!("{p}.ssm_dt.bias"))?,
                     ssm_a:       load_f(&format!("{p}.ssm_a"))?,
-                    ssm_beta:    load_q(&format!("{p}.ssm_beta.weight"))?,
-                    ssm_alpha:   load_q(&format!("{p}.ssm_alpha.weight"))?,
+                    ssm_beta, ssm_alpha,
                     ssm_norm:    load_f(&format!("{p}.ssm_norm.weight"))?,
                     ssm_out:     load_q(&format!("{p}.ssm_out.weight"))?,
                 }
@@ -9341,6 +9475,7 @@ impl LlamaGpuModel {
             }
         }
         ctx.sync().map_err(|e| InfernixError::BackendError(format!("load sync: {e}")))?;
+        if vram_dbg { vram_tag("trunk done"); }
         // `--expert-peers`: hand the other nodes their share of the routed experts.
         if crate::dist::expert_peers::requested() {
             let moe: Vec<usize> = (0..n_layer_trunk)
@@ -9348,9 +9483,45 @@ impl LlamaGpuModel {
             crate::dist::expert_peers::init(&gguf.path, &moe, n_layer_trunk, dims.n_expert)?;
         }
 
+        // ── LM head: VRAM if it fits beside the trunk, host RAM if not ──
+        //
+        // The trunk is resident by now, so this is the one place where "does the
+        // head fit" has an exact answer. Order matters: uploading first and
+        // failing afterwards is what left a full offload at 0.13 GB free and
+        // dead in the allocator.
+        let (output_head, head_host) = {
+            let (free, _) = ctx.mem_get_info().unwrap_or((usize::MAX, usize::MAX));
+            if vram_dbg { vram_tag("head decide"); }
+            let head_bytes = head_bytes as usize;
+            // Keep a working reserve for KV, recurrent state, scratch and the
+            // prefill batch — the allocations that follow this line.
+            const RESERVE: usize = 640 << 20;
+            let want_host = infernix_core::env_on("INX_HEAD_CPU");
+            let force_gpu = infernix_core::env_on("INX_HEAD_GPU");
+            // Partial offload already sized VRAM to the layers it kept, so the
+            // head stays on the card unless the user says otherwise.
+            let auto_host = lay_off == 0 && free < head_bytes + RESERVE;
+            let on_host = !force_gpu && (want_host || auto_host);
+            if on_host {
+                let m = crate::llama::load_mat(gguf, head_name, true)?;
+                if !quiet {
+                    eprintln!("[head] LM head {:.2} GB stays in HOST RAM — {:.2} GB of VRAM left \
+                               after the trunk, {:.2} GB needed for it + a {:.2} GB working reserve. \
+                               Running it on the CPU keeps every layer on the GPU; logits still \
+                               land in the GPU buffer. (INX_HEAD_GPU=1 forces it back into VRAM.)",
+                        head_bytes as f64 / 1e9, free as f64 / 1e9,
+                        head_bytes as f64 / 1e9, RESERVE as f64 / 1e9);
+                }
+                (None, Some(Box::new(m)))
+            } else {
+                (Some(load_q(head_name)?), None)
+            }
+        };
+        if vram_dbg { vram_tag("head loaded"); }
+
         let mut data = Qwen35MoeData {
             tok_host, tok_fmt, tok_row_bytes,
-            output_norm, output_head, layers, routed, dims,
+            output_norm, output_head, head_host, layers, routed, dims,
             n_layer_trunk, n_layer_nextn,
             scratch: None,
             super_buf: None,
@@ -9884,6 +10055,16 @@ impl LlamaGpuModel {
             // would add 126 MB — enough to lose the expert pool it exists to feed.
             // 256 columns still amortize a weight sweep over 256 tokens.
             let n = if q4_hc > 0 { n.min(256) } else { n };
+            // Full offload on a card the weights only just fit leaves ~0.1 GB
+            // free here (measured: 0.13 GB on a 27B IQ2_XS over an 8 GB 4060).
+            // The 160 MB prefill budget assumed more headroom, so a 512-column
+            // chunk OOM'd after the weights and KV were already resident. Cap
+            // the chunk at half of what is actually free: only the prefill
+            // width changes (a few more chunks), never the decode path.
+            let n = match ctx.mem_get_info() {
+                Ok((free, _)) => n.min(((free as usize / 2).saturating_sub(16 << 20)) / col_bytes.max(1)),
+                Err(_) => n,
+            }.max(64);
             let af = |k: usize| ctx.alloc_f32(n * k).map_err(InfernixError::BackendError);
             let batch = Qwen35Batch {
                 max_n: n,
@@ -10409,6 +10590,10 @@ impl LlamaGpuModel {
     pub fn qwen35_verify_eligible(&self) -> bool {
         let Some(ref d) = self.qwen35moe else { return false };
         if !self.qwen35_prefill_eligible() { return false; }
+        // A host-resident head runs the CPU GEMM over all `m` normed rows, so
+        // it is always capable — and it reads the head once for the whole
+        // verify, which is the property this check exists to protect.
+        if d.head_host.is_some() { return true; }
         match d.output_head.as_ref() {
             Some(h) => ncols_capable(h.fmt, h.cols),
             None => false,
@@ -10441,8 +10626,8 @@ impl LlamaGpuModel {
                 "forward_qwen35_verify: {n} columns outside 1..={PREFILL_MAX_N}")));
         }
         let vocab = self.qwen35moe.as_ref()
-            .and_then(|d| d.output_head.as_ref())
-            .map(|h| h.rows)
+            .map(|d| d.dims.vocab)
+            .filter(|&v| v > 0)
             .ok_or_else(|| InfernixError::BackendError("verify: no lm_head".into()))?;
 
         // Strata's verify window: the whole forward as one captured graph.
@@ -10457,8 +10642,13 @@ impl LlamaGpuModel {
         // Snapshots for columns 0..n-1. Column n-1 needs none: if every draft is
         // accepted the live state is already the right one.
         self.verify_snap_alloc(n.saturating_sub(1).max(1))?;
+        // Size to the width in use, not to PREFILL_MAX_N: the full-size buffer
+        // is `512 x vocab x 4` = 508 MB at vocab 248320, which on a card whose
+        // trunk only just fits is the whole margin (and it is allocated before
+        // the verify that needs ~4 columns of it).
         if self.verify_logits.as_ref().map(|b| b.len()).unwrap_or(0) < n * vocab {
-            self.verify_logits = Some(self.ctx.alloc_f32(PREFILL_MAX_N * vocab)
+            let cap = n.next_power_of_two().max(8).min(PREFILL_MAX_N);
+            self.verify_logits = Some(self.ctx.alloc_f32(cap * vocab)
                 .map_err(InfernixError::BackendError)?);
         }
 
@@ -10503,6 +10693,17 @@ impl LlamaGpuModel {
             d.layers.iter().all(|l| !matches!(l.ffn, Qwen35Ffn::Moe { .. })));
         !self.vg_off && (dense || crate::mtp::mtp_shared() && self.gpu_expert_cache.is_some())
             && self.paged_kv.is_none() && self.oe.is_none() && self.qwen35moe.is_some()
+            // A CPU front (`--pof`) owns the hidden state the GPU trunk starts
+            // from, and the captured window stages raw embedding rows instead.
+            // Running the graph there verifies against the wrong activations:
+            // every draft is rejected, silently (measured: `--pof 30
+            // --spec-type draft-mtp` accepted 0 of 12 at depth 3). The eager
+            // path drives the front correctly, so take it.
+            && self.cpu_front.is_none()
+            // A host-resident LM head is a sync + CPU GEMM inside the window:
+            // the same reason decode capture is skipped for it. Take the eager
+            // path, which runs the head on the host after the window.
+            && !self.qwen35moe.as_ref().is_some_and(|d| d.head_host.is_some())
             && self.ctx.has_module("prefill")
             && std::env::var("INFERNIX_NO_VERIFY_GRAPH").is_err()
             && std::env::var("INFERNIX_VERIFY_LEGACY").is_err()
@@ -10518,8 +10719,9 @@ impl LlamaGpuModel {
         // Snapshot slots for this width (GDN state is ~2 MB per layer per slot;
         // a wider window that grows them changes the fingerprint and recaptures).
         self.verify_snap_alloc(m - 1)?;
-        if self.verify_logits.as_ref().map(|b| b.len()).unwrap_or(0) < PREFILL_MAX_N * vocab {
-            self.verify_logits = Some(self.ctx.alloc_f32(PREFILL_MAX_N * vocab)
+        if self.verify_logits.as_ref().map(|b| b.len()).unwrap_or(0) < m * vocab {
+            let cap = m.next_power_of_two().max(8).min(PREFILL_MAX_N);
+            self.verify_logits = Some(self.ctx.alloc_f32(cap * vocab)
                 .map_err(InfernixError::BackendError)?);
         }
         let mut data = match self.qwen35moe.take() { Some(d) => d, None => return Ok(None) };
@@ -12852,14 +13054,20 @@ impl LlamaGpuModel {
             // for output nothing reads. Once per SUPER-chunk rather than once per
             // 8 columns, which on a 1814-token prompt is 2 passes instead of 227.
             let sc = &mut *sc_ptr;
-            let head = (*dptr).output_head.as_ref().ok_or_else(|| InfernixError::BackendError(
-                "qwen35: output.weight (lm_head) missing".into()))?;
+            let head = (*dptr).output_head.as_ref();
+            let head_ram = (*dptr).head_host.as_deref();
+            let vocab = (*dptr).dims.vocab;
+            if head.is_none() && head_ram.is_none() {
+                return Err(InfernixError::BackendError(
+                    "qwen35: output.weight (lm_head) missing".into()));
+            }
             if self.verify_all_logits {
                 // Speculative verify needs logits at EVERY drafted position, not
                 // just the last — that is what lets one weight sweep decide up to
                 // `m` tokens. `ncols_gemm` reads the ~570 MB head ONCE for all m
                 // columns; without it the verify would pay m head passes and give
-                // most of the win straight back.
+                // most of the win straight back. A host-resident head has the
+                // same property: `mm` reads it once for all `m` rows.
                 let vbuf = self.verify_logits.as_mut().ok_or_else(|| InfernixError::BackendError(
                     "verify: logits buffer missing".into()))? as *mut CudaSlice<f32>;
                 // `hc > 0` already left the head-mixed rows in `sup.norm`.
@@ -12869,14 +13077,22 @@ impl LlamaGpuModel {
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
                 }
-                self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
-                self.ncols_gemm(&head.buf, &mut *vbuf, head.rows, head.cols,
-                                head.fmt, m, qstride(n_embd), 0, "lm_head_verify")?;
+                match (head, head_ram) {
+                    (Some(head), _) => {
+                        self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
+                        self.ncols_gemm(&head.buf, &mut *vbuf, head.rows, head.cols,
+                                        head.fmt, m, qstride(n_embd), 0, "lm_head_verify")?;
+                    }
+                    (None, Some(h)) => head_host_logits(&self.ctx, h,
+                        &(*(sup_ptr as *const Qwen35Super)).norm, m, n_embd, vocab,
+                        &mut *vbuf)?,
+                    (None, None) => unreachable!(),
+                }
                 // Keep `logits_buf` holding the LAST column, so callers that only
                 // look there behave identically to the non-verify path.
                 self.ctx.stream.memcpy_dtod(
-                    &(*(vbuf as *const CudaSlice<f32>)).slice((m - 1) * head.rows..m * head.rows),
-                    &mut (*logits_ptr).slice_mut(0..head.rows))
+                    &(*(vbuf as *const CudaSlice<f32>)).slice((m - 1) * vocab..m * vocab),
+                    &mut (*logits_ptr).slice_mut(0..vocab))
                     .map_err(|e| InfernixError::BackendError(format!("verify logits tail: {e}")))?;
             } else if multi_pos.is_some() {
                 // One logits row per sequence, into `logits_buf` row c.
@@ -12886,18 +13102,25 @@ impl LlamaGpuModel {
                     &(*dptr).output_norm,
                     &mut (*sup_ptr).norm.slice_mut(0..m * n_embd), m, n_embd)?;
                 }
-                if m > batch_gemv_max_or(6) {
-                    // Past the N-column GEMV range: the int8 GEMM, rows of
-                    // logits_buf as its output columns.
-                    let bq = (&mut *b_ptr).xq.as_mut().ok_or_else(|| InfernixError::BackendError(
-                        "qwen35 decode batch: GEMM activations missing".into()))?;
-                    self.prefill_quantize(&(*(sup_ptr as *const Qwen35Super)).norm, bq, m, n_embd)?;
-                    self.prefill_gemm_q8(&head.buf, head.rows, head.cols, head.fmt,
-                        &*(bq as *const CudaSlice<u8>), &mut *logits_ptr, m, head.rows, false, "lm_head_batch")?;
-                } else {
-                    self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
-                    self.ncols_gemm(&head.buf, &mut *logits_ptr, head.rows, head.cols,
-                                    head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
+                match (head, head_ram) {
+                    (Some(head), _) if m > batch_gemv_max_or(6) => {
+                        // Past the N-column GEMV range: the int8 GEMM, rows of
+                        // logits_buf as its output columns.
+                        let bq = (&mut *b_ptr).xq.as_mut().ok_or_else(|| InfernixError::BackendError(
+                            "qwen35 decode batch: GEMM activations missing".into()))?;
+                        self.prefill_quantize(&(*(sup_ptr as *const Qwen35Super)).norm, bq, m, n_embd)?;
+                        self.prefill_gemm_q8(&head.buf, head.rows, head.cols, head.fmt,
+                            &*(bq as *const CudaSlice<u8>), &mut *logits_ptr, m, head.rows, false, "lm_head_batch")?;
+                    }
+                    (Some(head), _) => {
+                        self.gpu_quantize_q8_1(&(*(sup_ptr as *const Qwen35Super)).norm, m * n_embd)?;
+                        self.ncols_gemm(&head.buf, &mut *logits_ptr, head.rows, head.cols,
+                                        head.fmt, m, qstride(n_embd), 0, "lm_head_batch")?;
+                    }
+                    (None, Some(h)) => head_host_logits(&self.ctx, h,
+                        &(*(sup_ptr as *const Qwen35Super)).norm, m, n_embd, vocab,
+                        &mut *logits_ptr)?,
+                    (None, None) => unreachable!(),
                 }
             } else if !self.prefill_skip_head {
                 if hc > 0 {
@@ -12913,8 +13136,13 @@ impl LlamaGpuModel {
                 self.gpu_rms_norm_rows_v(&last, &(*dptr).output_norm,
                     &mut sc.s_normed.as_view_mut(), 1, n_embd)?;
                 }
-                self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
-                    head.rows, head.cols, head.blocks, head.fmt)?;
+                match (head, head_ram) {
+                    (Some(head), _) => self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
+                        head.rows, head.cols, head.blocks, head.fmt)?,
+                    (None, Some(h)) => head_host_logits(&self.ctx, h, &sc.s_normed,
+                        1, n_embd, vocab, &mut *logits_ptr)?,
+                    (None, None) => unreachable!(),
+                }
             }
 
             // MTP warm capture: when an MTP drafter is loaded, snapshot the
@@ -13005,6 +13233,13 @@ impl LlamaGpuModel {
         // harness: tools never called, repeated calls), while the same path run
         // live was correct. It runs live until that is understood.
         if !dense_ok { return false; }
+        // A host-resident LM head (`--head-cpu`, or auto on a card the trunk
+        // only just fits) makes the token end in a blocking D2H → CPU GEMM →
+        // H2D: host work that capture cannot record. Reported as a successful
+        // capture and then corrupts the driver's graph bookkeeping — the
+        // process aborted in `cuGraphExecDestroy` with "free(): invalid next
+        // size" at exit (27B IQ2_XS over an 8 GB 4060). Live body instead.
+        if d.head_host.is_some() { return false; }
         if crate::mitm::dump_enabled() || crate::mitm::enabled() { return false; }
         if std::env::var("INX_PROF").is_ok() { return false; }
         if infernix_core::env_on("INFERNIX_NO_QWEN_GRAPH") { return false; }
@@ -13767,11 +14002,20 @@ impl LlamaGpuModel {
                 self.gpu_rms_norm_into(&*hidden_ptr, &(*dptr).output_norm, &mut sc.s_normed)?;
             }
             if mitm { self.qmitm("final_norm", &sc.s_normed, n_embd, pos); }
-            let head = (*dptr).output_head.as_ref().ok_or_else(|| InfernixError::BackendError(
-                "qwen35moe: output.weight (lm_head) missing — tied embeddings not yet supported".into()))?;
-            self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
-                head.rows, head.cols, head.blocks, head.fmt)?;
-            if mitm { self.qmitm("logits", &*logits_ptr, head.rows, pos); }
+            // Head: on the card, or in host RAM (`--pof`/small-card fallback).
+            // Either way the logits end up in `logits_buf`, row 0.
+            let head_dev = (*dptr).output_head.as_ref();
+            let head_ram = (*dptr).head_host.as_deref();
+            let vocab = (*dptr).dims.vocab;
+            match (head_dev, head_ram) {
+                (Some(head), _) => self.gpu_gemv(&sc.s_normed, &head.buf, &mut *logits_ptr,
+                    head.rows, head.cols, head.blocks, head.fmt)?,
+                (None, Some(h)) => head_host_logits(&self.ctx, h, &sc.s_normed, 1,
+                    n_embd, vocab, &mut *logits_ptr)?,
+                (None, None) => return Err(InfernixError::BackendError(
+                    "qwen35moe: no LM head (neither output_head nor head_host)".into())),
+            }
+            if mitm { self.qmitm("logits", &*logits_ptr, vocab, pos); }
         }
         if let Some(t_tok) = t_tok {
             // The lm_head GEMV above is async; sync so total reflects real work.
@@ -14103,6 +14347,94 @@ impl LlamaGpuModel {
                 (gate_dev, half, cols, 1, FfnFormat::F32),
                 (up_dev,   half, cols, 1, FfnFormat::F32),
             ))
+        }
+    }
+
+    /// Load two projections that a bartowski / Unsloth UD GGUF stores MERGED
+    /// into one row-major tensor instead of as `split_a` + `split_b`:
+    ///   - `attn_qkv` (10240 rows) + `attn_gate` (6144) -> `attn_qkv_gate` (16384)
+    ///   - `ssm_beta` (48) + `ssm_alpha` (48) -> `ssm_beta_alpha` (96)
+    /// Prefer the split tensors when both exist (mirrors llama.cpp's
+    /// `create_merged`, which reads the fused form when present and the split
+    /// form otherwise). Quant blocks run along the input dim, so every output
+    /// row is a self-contained byte run and slicing the WEIGHT by row is
+    /// numerically identical to slicing the activation output — no dequant, no
+    /// loss, and the existing split-tensor kernels run unchanged.
+    fn load_quant_split_or_fused(
+        gguf: &GgufReader, ctx: &CudaContextWrapper,
+        split_a: &str, split_b: &str, merged: &str, a_rows: usize,
+        force_merged: bool,
+    ) -> Result<(QWeight, QWeight)> {
+        let has_split = gguf.tensors.contains_key(split_a) && gguf.tensors.contains_key(split_b);
+        let has_merged = gguf.tensors.contains_key(merged);
+        let use_merged = if force_merged { has_merged } else { !has_split && has_merged };
+        if has_split && !force_merged {
+            let a = Self::load_quant(gguf, ctx, split_a)?;
+            let b = Self::load_quant(gguf, ctx, split_b)?;
+            return Ok((
+                QWeight { buf: a.0, rows: a.1, cols: a.2, blocks: a.3, fmt: a.4 },
+                QWeight { buf: b.0, rows: b.1, cols: b.2, blocks: b.3, fmt: b.4 },
+            ));
+        }
+        if use_merged {
+            let shape = gguf.tensors.get(merged).map(|t| t.shape.clone()).unwrap_or_default();
+            let total = if shape.len() >= 2 { shape[1] } else { 0 };
+            let a = Self::load_quant_merged_part(gguf, ctx, merged, 0, a_rows)?;
+            let b = Self::load_quant_merged_part(gguf, ctx, merged, a_rows, total)?;
+            return Ok((
+                QWeight { buf: a.0, rows: a.1, cols: a.2, blocks: a.3, fmt: a.4 },
+                QWeight { buf: b.0, rows: b.1, cols: b.2, blocks: b.3, fmt: b.4 },
+            ));
+        }
+        Err(InfernixError::ModelLoadError(format!(
+            "neither split ({split_a}, {split_b}) nor merged ({merged}) tensor present")))
+    }
+
+    /// Load rows `[row_lo, row_hi)` of a row-major quantized GGUF tensor as a
+    /// standalone device buffer (see [`Self::load_quant_split_or_fused`]).
+    fn load_quant_merged_part(
+        gguf: &GgufReader, ctx: &CudaContextWrapper,
+        name: &str, row_lo: usize, row_hi: usize,
+    ) -> Result<(CudaSlice<u8>, usize, usize, usize, FfnFormat)> {
+        let fmt = dense_fmt(detect_ffn_format(gguf, name));
+        let shape = gguf.tensors.get(name).map(|t| t.shape.clone()).unwrap_or_default();
+        let (rows, cols) = if shape.len() >= 2 {
+            (shape[1], shape[0])
+        } else {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: merged slice needs a 2D shape, got {shape:?}")));
+        };
+        if row_lo >= row_hi || row_hi > rows {
+            return Err(InfernixError::ModelLoadError(format!(
+                "{name}: slice [{row_lo},{row_hi}) outside {rows} rows")));
+        }
+        let n = row_hi - row_lo;
+        let bytes = gguf.tensor_bytes(name)?;
+        let wpb = weights_per_block(fmt);
+        let blocks = if wpb > 0 { cols / wpb } else { 1 };
+        let compatible = match fmt {
+            FfnFormat::Q4_K | FfnFormat::Q6_K => cols % 256 == 0,
+            FfnFormat::Q8_0 | FfnFormat::Q5_0 => cols % 32 == 0,
+            FfnFormat::F32 => true,
+            FfnFormat::Gq(q) => cols % q.block_weights() == 0 && cols % 32 == 0,
+            _ => false,
+        };
+        if compatible {
+            let row_bytes = blocks * ffn_block_bytes(fmt);
+            if bytes.len() != rows * row_bytes {
+                return Err(InfernixError::ModelLoadError(format!(
+                    "{name}: size {} != {rows} rows x {row_bytes} B/row ({fmt:?})",
+                    bytes.len())));
+            }
+            let dev = ctx.host_to_device_u8(&bytes[row_lo * row_bytes..row_hi * row_bytes])
+                .map_err(InfernixError::BackendError)?;
+            Ok((dev, n, cols, blocks, fmt))
+        } else {
+            let f32_data = Self::dequant_to_f32(&bytes, rows * cols, fmt);
+            let raw: Vec<u8> = f32_data[row_lo * cols..row_hi * cols]
+                .iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dev = ctx.host_to_device_u8(&raw).map_err(InfernixError::BackendError)?;
+            Ok((dev, n, cols, 1, FfnFormat::F32))
         }
     }
 
@@ -22225,7 +22557,8 @@ impl LlamaGpuModel {
                 && self.qwen35_prefill_eligible()
                 && d.dims.head_dim == self.spec.head_dim && d.dims.n_head == self.spec.num_heads
                 && d.dims.n_head_kv == self.spec.num_kv_heads
-                && d.output_head.as_ref().is_some_and(|h| ncols_capable(h.fmt, h.cols));
+                && (d.head_host.is_some()
+                    || d.output_head.as_ref().is_some_and(|h| ncols_capable(h.fmt, h.cols)));
         }
         self.qwen35moe.is_none() && self.kv_f16 && !self.kv_q8 && !self.kv_q4 && self.oe.is_none()
             && self.paged_kv.is_some() && self.prefill_batch_reject_reason().is_none()
@@ -26300,11 +26633,19 @@ impl LlamaGpuModel {
         // becomes a no-op and the live forward runs every step instead.
         let any_cpu_moe = self.layers.iter().any(|l| matches!(l.ffn,
             FfnKind::MoeCpuFused(_) | FfnKind::MoeCpuPerExpert(_)));
+        // A host-resident LM head (`--head-cpu`, auto on a card the trunk only
+        // just fits) does a synchronous D2H of the normed row, a CPU GEMM and an
+        // H2D of the logits — host work and a blocking sync, which capture
+        // cannot represent. Capturing anyway "succeeds" and then corrupts the
+        // driver's graph state: the process died in `cuGraphExecDestroy` with
+        // "free(): invalid next size" at exit (measured on a 27B IQ2_XS over
+        // 8 GB). Run the live forward instead.
+        let host_head = self.qwen35moe.as_ref().is_some_and(|d| d.head_host.is_some());
         // Batch slots: the graph bakes in the active slot's table row, and
         // set_active_slot drops it whenever that slot changes. With slots but
         // no active one there is no single row to bake in.
         let slots = self.paged_kv.as_ref().map_or(false, |pk| !pk.slots.is_empty());
-        if any_cpu_moe || (slots && self.active_slot.is_none()) {
+        if any_cpu_moe || host_head || (slots && self.active_slot.is_none()) {
             self.graph_captured = true;
             self.decode_graph = None;
             tracing::debug!("[GRAPH] skipped — CPU MoE active, host compute incompatible with capture");
@@ -27137,7 +27478,6 @@ impl LlamaGpuModel {
             }
         };
         let mut all_tokens = tokens.to_vec();
-
         // NEW-039 fix: `max_tokens: 0` must return zero completion tokens. The
         // first token used to be drawn from the prefill logits unconditionally,
         // so even a 0 budget produced one token (contract violation).
@@ -27997,9 +28337,14 @@ impl LlamaGpuModel {
         // Accept every spelling a boolean can arrive as: the CLI flag publishes
         // "true", the env var is traditionally "1". Gating on "1" alone made
         // `--mtp-gpu` silently do nothing.
-        if crate::mtp::mtp_shared() || matches!(
+        //
+        // A host-resident LM head rules the device drafter out: it scores every
+        // draft through the head, which is exactly the tensor that is no longer
+        // on the card. The host proposer does the same work on the CPU.
+        let head_on_host = self.qwen35moe.as_ref().is_some_and(|d| d.head_host.is_some());
+        if !head_on_host && (crate::mtp::mtp_shared() || matches!(
             std::env::var("INFERNIX_MTP_GPU").as_deref(),
-            Ok("1") | Ok("true") | Ok("on") | Ok("yes")) {
+            Ok("1") | Ok("true") | Ok("on") | Ok("yes"))) {
             let arch = gguf.architecture().to_string();
             let mut sections = [0i32; 4];
             if let Some(s) = gguf.get_array_i32(&format!("{arch}.rope.dimension_sections")) {
@@ -28022,6 +28367,15 @@ impl LlamaGpuModel {
         if h.len() != self.spec.hidden_size {
             return Err(InfernixError::BackendError(format!(
                 "MTP: h' len {} != hidden {}", h.len(), self.spec.hidden_size)));
+        }
+        // Host-resident head: score it right here. No device round trip at all —
+        // one pass over the head in RAM is the drafter's entire per-draft cost.
+        if let Some(head) = self.qwen35moe.as_ref().and_then(|d| d.head_host.as_deref()) {
+            let vocab = self.spec.vocab_size;
+            let logits = head.mm(h, 1, self.spec.hidden_size, vocab);
+            return Ok(logits.as_slice().iter().enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32).unwrap_or(0));
         }
         // qwen35moe installs a 1-element STUB in self.lm_head (lm_head_rows=0);
         // the real head is Qwen35MoeData::output_head (quantized, read through
@@ -28692,7 +29046,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         }
         // clen == pos: the slot we must push. h_{pos-1}: prefer the seeded
         // pair, fall back to the capture row (both are post-final-norm).
-        let (h, h_missing) = match self.mtp_slot_h.as_ref() {
+        let (mut h, mut h_missing) = match self.mtp_slot_h.as_ref() {
             Some((p, hh)) if p + 1 == pos => (hh.clone(), false),
             _ => {
                 let mwp0 = self.mtp_warm_pos0;
@@ -28730,6 +29084,39 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 }
             }
             return;
+        }
+        // CPU drafter (the default path — `--mtp-gpu` is opt-in): same repair,
+        // but the module consumes a HOST row via `push_slot`, so norm the trunk
+        // hidden on the device and copy the single row down. Before this the
+        // CPU path had no repair at all and fell straight through to the zero
+        // slot below — measured: "no hidden row for pos=6", the drafter then
+        // attended a ZERO row for every position past the warm capture, and the
+        // turn ended a token early (31 vs 32 greedy tokens on Qwen3.5-0.8B-MTP).
+        if h_missing && !gpu_active && pos > 0 && prev_plain == Some(pos - 1) {
+            let r = (|| -> Result<Vec<f32>> {
+                let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, qwen35moe, .. } = self;
+                let weight: &CudaSlice<f32> = qwen35moe.as_ref().map(|d| &d.output_norm).unwrap_or(norm);
+                Self::gpu_rms_norm_into_ref(ctx, hidden_buf, weight, scratch, spec.hidden_size, spec.rms_norm_eps)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP fill norm: {e}")))?;
+                let hs = spec.hidden_size;
+                ctx.stream.clone_dtoh(&scratch.slice(0..hs))
+                    .map_err(|e| InfernixError::BackendError(format!("MTP fill d2h: {e}")))
+            })();
+            match r {
+                Ok(v) if v.len() == self.spec.hidden_size => { h = v; h_missing = false; }
+                Ok(v) => {
+                    if !self.mtp_hook_warned {
+                        tracing::warn!("MTP fill: normed row len {} != hidden {}", v.len(), self.spec.hidden_size);
+                        self.mtp_hook_warned = true;
+                    }
+                }
+                Err(e) => {
+                    if !self.mtp_hook_warned {
+                        tracing::warn!("MTP fill: trunk-row norm failed at pos={pos}: {e}");
+                        self.mtp_hook_warned = true;
+                    }
+                }
+            }
         }
         if h_missing && !self.mtp_hook_warned {
             // No h available (e.g. warm early-returned, pos==0). Push zeros

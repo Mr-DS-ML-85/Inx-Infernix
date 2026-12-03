@@ -61,6 +61,20 @@ impl WBytes {
             Ok(WBytes::owned(gguf.tensor_bytes_owned_release(name)?))
         }
     }
+
+    /// A sub-range of these bytes (a row block of a merged tensor: rows are
+    /// self-contained for every GGUF quant format, so the slice is the
+    /// weight rows and nothing else).
+    fn slice(&self, off: usize, len: usize) -> Self {
+        match self {
+            WBytes::Mapped { map, start, end } => {
+                let s = (*start + off).min(*end);
+                let e = (s + len).min(*end);
+                WBytes::Mapped { map: map.clone(), start: s, end: e }
+            }
+            WBytes::Owned(v) => WBytes::owned(v[off..(off + len).min(v.len())].to_vec()),
+        }
+    }
 }
 
 /// 8-lane dot product (separate accumulators so it vectorizes).
@@ -411,6 +425,70 @@ pub(crate) fn load_mat(gguf: &GgufReader, name: &str, quant: bool) -> Result<Mat
         }
     }
     Ok(Mat::F32(gguf.load_tensor_f32(name)?))
+}
+
+/// Load rows `[row_lo, row_hi)` of a 2D tensor as a `Mat` of their own.
+///
+/// bartowski / Unsloth UD quants fuse the DeltaNet projections into single
+/// tensors (`attn_qkv_gate` = qkv|gate, `ssm_beta_alpha` = beta|alpha). A row
+/// is a self-contained byte run in every GGUF block format, so slicing rows is
+/// byte-identical to the split tensors and nothing is dequantized.
+pub(crate) fn load_mat_rows(gguf: &GgufReader, name: &str, row_lo: usize, row_hi: usize,
+                            quant: bool) -> Result<Mat> {
+    let info = gguf.tensors.get(name).ok_or_else(|| {
+        infernix_core::InfernixError::ModelLoadError(format!("Tensor not found: {name}"))
+    })?;
+    if info.shape.len() != 2 {
+        return Err(infernix_core::InfernixError::ModelLoadError(format!(
+            "{name}: a row slice needs a 2D shape, got {:?}", info.shape)));
+    }
+    let (cols, rows) = (info.shape[0], info.shape[1]);
+    if row_lo >= row_hi || row_hi > rows {
+        return Err(infernix_core::InfernixError::ModelLoadError(format!(
+            "{name}: slice [{row_lo},{row_hi}) outside {rows} rows")));
+    }
+    let nrows = row_hi - row_lo;
+    let dtype = info.dtype;
+
+    if quant {
+        // Q4_K / Q6_K keep their own kernels (multiple-of-256 columns).
+        if cols % QK_K == 0 {
+            if let Some(fmt @ (CpuQuantFormat::Q4K | CpuQuantFormat::Q6K)) = crate::dist::experts::cpu_fmt(dtype) {
+                let full = WBytes::tensor(gguf, name)?;
+                let rb = full.len() / rows;
+                return Ok(Mat::Q { fmt, rows: nrows, cols, data: full.slice(row_lo * rb, nrows * rb) });
+            }
+        }
+        // Native kernels for the remaining common formats, as stored.
+        if let Some(q) = infernix_tensor::ggml_quant::QFmt::from_dtype(dtype) {
+            if crate::cpu_kq::supported_k(q) && cols % QK_K == 0 {
+                let full = WBytes::tensor(gguf, name)?;
+                let rb = full.len() / rows;
+                return Ok(Mat::Q { fmt: CpuQuantFormat::Gq(q), rows: nrows, cols,
+                                   data: full.slice(row_lo * rb, nrows * rb) });
+            }
+            if crate::cpu_kq::supported_32(q) && cols % 32 == 0 {
+                let full = WBytes::tensor(gguf, name)?;
+                let rb = full.len() / rows;
+                return Ok(Mat::B32 { q, rows: nrows, cols, data: full.slice(row_lo * rb, nrows * rb) });
+            }
+        }
+        // Everything else quantized or half precision: Q8_0 — taken as stored
+        // or requantized from the f32 copy, then sliced.
+        if cols % 32 == 0 && dtype != infernix_core::DType::F32 {
+            if dtype == infernix_core::DType::Q8_0 {
+                let full = WBytes::tensor(gguf, name)?;
+                let rb = full.len() / rows;
+                return Ok(Mat::Q8 { rows: nrows, cols, data: full.slice(row_lo * rb, nrows * rb) });
+            }
+            let data = crate::cpu_q8::quantize_weights(&gguf.load_tensor_f32(name)?);
+            let rb = data.len() / rows;
+            return Ok(Mat::Q8 { rows: nrows, cols, data: WBytes::owned(data).slice(row_lo * rb, nrows * rb) });
+        }
+    }
+    // F32 (or a format no kernel takes): decode, then keep the rows asked for.
+    let w = gguf.load_tensor_f32(name)?;
+    Ok(Mat::F32(w[row_lo * cols..row_hi * cols].to_vec()))
 }
 
 /// A single transformer layer's weights.
@@ -1386,7 +1464,7 @@ impl LlamaModel {
 /// `post_attention_norm`. Same math as the CUDA qwen35 path and llama.cpp's
 /// `qwen35.cpp` / `delta-net-base.cpp` (algorithm only).
 mod q35 {
-    use super::{load_mat, Mat};
+    use super::{load_mat, load_mat_rows, Mat};
     use infernix_core::Result;
     use infernix_model::GgufReader;
 
@@ -1739,17 +1817,39 @@ mod q35 {
             let interval = u("full_attention_interval", 4);
             let ffn = u("feed_forward_length", 4 * hidden);
             let f = |n: String| g.load_tensor_f32(&n);
+            // bartowski / Unsloth UD quants fuse the DeltaNet projections into
+            // one tensor (`attn_qkv_gate` = qkv|gate, `ssm_beta_alpha` =
+            // beta|alpha). Same rule as the CUDA loader: use the split pair
+            // when it exists, else slice the merged rows (`INX_LINEAR_LAYOUT`,
+            // `--linear-layout`, forces one form). Rows are self-contained
+            // byte runs, so the slice is byte-identical to the split tensors.
+            let layout = std::env::var("INX_LINEAR_LAYOUT").unwrap_or_default();
+            let pair = |a: &str, b: &str, merged: &str, a_rows: usize| -> Result<(Mat, Mat)> {
+                let has_split = g.tensors.contains_key(a) && g.tensors.contains_key(b);
+                let has_merged = g.tensors.contains_key(merged);
+                if has_split && layout != "merged" {
+                    return Ok((load_mat(g, a, quant)?, load_mat(g, b, quant)?));
+                }
+                if has_merged {
+                    let total = g.tensors.get(merged).map(|t| t.shape[1]).unwrap_or(0);
+                    return Ok((load_mat_rows(g, merged, 0, a_rows, quant)?,
+                               load_mat_rows(g, merged, a_rows, total, quant)?));
+                }
+                Err(infernix_core::InfernixError::ModelLoadError(format!(
+                    "neither split ({a}, {b}) nor merged ({merged}) tensor present")))
+            };
             let mut layers = Vec::new();
             for i in lo..hi {
                 let p = format!("blk.{i}");
                 let recurrent = (i + 1) % interval != 0;
                 let mixer = if recurrent {
                     let conv_dim = 2 * h_k * s_k + h_v * s_k;
+                    let (wqkv, wz) = pair(&format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"),
+                                          &format!("{p}.attn_qkv_gate.weight"), conv_dim)?;
+                    let (wbeta, walpha) = pair(&format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"),
+                                               &format!("{p}.ssm_beta_alpha.weight"), h_v)?;
                     Mixer::Gdn {
-                        wqkv: load_mat(g, &format!("{p}.attn_qkv.weight"), quant)?,
-                        wz: load_mat(g, &format!("{p}.attn_gate.weight"), quant)?,
-                        wbeta: load_mat(g, &format!("{p}.ssm_beta.weight"), quant)?,
-                        walpha: load_mat(g, &format!("{p}.ssm_alpha.weight"), quant)?,
+                        wqkv, wz, wbeta, walpha,
                         wout: load_mat(g, &format!("{p}.ssm_out.weight"), quant)?,
                         conv_w: f(format!("{p}.ssm_conv1d.weight"))?,
                         dt_bias: f(format!("{p}.ssm_dt.bias"))?,
