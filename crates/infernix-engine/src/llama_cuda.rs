@@ -53,6 +53,8 @@ fn dbg_decode_host() -> bool {
 static PROF_MOE_CPU_NS:  AtomicU64 = AtomicU64::new(0);  // rayon expert chains + accumulate
 static PROF_MOE_H2D_NS:  AtomicU64 = AtomicU64::new(0);  // acc H2D + gpu_add launch
 static MOE_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_D2H_IDS: AtomicU64 = AtomicU64::new(0);
+static DEC_D2H_PRED: AtomicU64 = AtomicU64::new(0);
 static HCMIX_NS: AtomicU64 = AtomicU64::new(0);
 static PROF_MOE_GATE_NS: AtomicU64 = AtomicU64::new(0);  // gate GEMV (Q4_K)
 static PROF_MOE_UP_NS:   AtomicU64 = AtomicU64::new(0);  // up GEMV (Q4_K)
@@ -16753,8 +16755,12 @@ impl LlamaGpuModel {
             let us2 = us;
             let (pre, sync, res, tot) = (us(0), us(1), us(2), us(4));
             let hj = us2(6);
+            let di = DEC_D2H_IDS.swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
+            let dp = DEC_D2H_PRED.swap(0, Ordering::Relaxed) as f64 / 4000.0 / 1e3;
+            let _ = DEC_HOST[3].swap(0, Ordering::Relaxed);
             eprintln!("[decode-host] per MoE layer: launches-before-sync {pre:.1} us, sync+ids {sync:.1} us, \
-                       resolve {res:.1} us, total host {tot:.1} us (rest {:.1} us) | host-task wait {hj:.1} us",
+                       resolve {res:.1} us, ids D2H {di:.1} us, pred D2H {dp:.1} us, \
+                       total host {tot:.1} us (rest {:.1} us) | host-task wait {hj:.1} us",
                       tot - pre - sync - res);
         }
         r
@@ -16839,14 +16845,18 @@ impl LlamaGpuModel {
             if let (Some(td), Some(te)) = (td, t_entry) { DEC_HOST[0].fetch_add((td - te).as_nanos() as u64, Ordering::Relaxed); }
             self.ctx.sync()
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
+            let t_ids = dbg_decode_host().then(std::time::Instant::now);
             self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert ids d2h: {e}")))?;
+            if let Some(t) = t_ids { DEC_D2H_IDS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
             if hint.is_some() {
                 let c = cache as *mut GpuExpertCache;
+                let t_pred = dbg_decode_host().then(std::time::Instant::now);
                 unsafe {
                     self.ctx.memcpy_dtoh_i32(&(*c).pred_ids, &mut (*c).pred_host)
                         .map_err(|e| InfernixError::BackendError(format!("gpuxpert pred d2h: {e}")))?;
                 }
+                if let Some(t) = t_pred { DEC_D2H_PRED.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
             }
             cache.next_hint = hint; // consumed after the GPU launch below
             if let Some(t0) = t0 {
@@ -17275,7 +17285,11 @@ impl LlamaGpuModel {
         self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids).map_err(|e| be("slot h2d", e))?;
         cache.flush_table(&self.ctx)?;
         self.gpu_quantize_q8_1(x, cols)?;
+        let tg = dbg_decode_host().then(std::time::Instant::now);
         self.gpu_moe_experts_fused(cache, ffn, cols, hd, down.fmt, n_used, w, hidden)?;
+        if dbg_decode_host() {
+            if let Some(t) = tg { DEC_HOST[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+        }
         for e in later {
             let key = (key_base, e as u32);
             if !cache.resident.contains_key(&key) {
