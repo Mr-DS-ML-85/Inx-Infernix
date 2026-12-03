@@ -2321,7 +2321,17 @@ impl Drop for Prefetcher {
 #[cfg(feature = "cuda")]
 const PREFETCH_K: usize = 8;
 #[cfg(feature = "cuda")]
-const PREFETCH_BUDGET: usize = 2;
+/// Slabs the prefetcher issues per layer per token. Was a hard 2, which
+/// covered only ~22 of the ~207 slab misses a qwen4exp token actually takes:
+/// the O_DIRECT fetch stayed on the critical path (GPU sync -> fetch ->
+/// host compute -> H2D), so the card measured ~25% utilisation. The number
+/// the design wants is "every non-resident expert the router predicted",
+/// i.e. up to top-k; `INX_PF_BUDGET` tunes it.
+fn prefetch_budget() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("INX_PF_BUDGET").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).clamp(1, 256))
+}
 
 /// The layer after the one being computed, for next-layer prefetch. Raw
 /// pointers because the caller holds the model data behind its own raw
@@ -2400,7 +2410,7 @@ impl GpuExpertCache {
         Ok(())
     }
 
-    /// Copy up to `PREFETCH_BUDGET` of the predicted, non-resident experts of
+    /// Copy up to `prefetch_budget()` of the predicted, non-resident experts of
     /// `hint.layer` into the pool on the copy stream. The copy stream first
     /// waits for everything already queued on the compute stream, so a slot
     /// being evicted is never overwritten while a queued kernel still reads it.
@@ -2454,12 +2464,12 @@ impl GpuExpertCache {
         let (gate, up, down) = (&*hint.gate, &*hint.up, &*hint.down);
         let key_base = gate.data.as_ptr() as usize;
         let n_expert = self.n_expert;
-        let mut todo: Vec<usize> = Vec::with_capacity(PREFETCH_BUDGET);
+        let mut todo: Vec<usize> = Vec::with_capacity(prefetch_budget());
         for &e in &self.pred_host {
             if e < 0 || e as usize >= n_expert { continue; }
             if self.resident.contains_key(&(key_base, e as u32)) { continue; }
             todo.push(e as usize);
-            if todo.len() == PREFETCH_BUDGET { break; }
+            if todo.len() == prefetch_budget() { break; }
         }
         if todo.is_empty() { return Ok(()); }
         let be = |e: cudarc::driver::DriverError| InfernixError::BackendError(format!("prefetch: {e}"));
