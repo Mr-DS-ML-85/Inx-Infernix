@@ -2736,8 +2736,16 @@ impl GpuExpertCache {
         // promotion per miss — measured 434 MB/token promoted, which is the
         // whole token budget at 6 GB/s. Admission is the wrong trade once the
         // page cache already holds the expert.
-        if matches!(std::env::var("INX_GPUEXPERT_ADMISSION").as_deref(), Ok("never") | Ok("0")) {
-            return false;
+        // DEFAULT = never. The forks all converge on the same rule (Strata,
+        // Strata-HotRod, XeStrata, extended-strata-moe, tandem.cpp): on a pack
+        // larger than RAM, a miss is COMPUTED on the host from pinned RAM, never
+        // copied to VRAM, so generation puts zero bytes on PCIe. Measured on
+        // this box: promotion 323 MB/token -> 12 MB/token and decode
+        // 5.7 -> 11.4 tok/s (2.0x). Opt back in with `lfu` (or `always`).
+        match std::env::var("INX_GPUEXPERT_ADMISSION").as_deref() {
+            Ok("always") => return true,
+            Ok("lfu") | Ok("1") | Ok("true") | Ok("on") => {}
+            _ => return false,
         }
         self.key_freq[idx] >= self.slot_freq[victim]
     }
