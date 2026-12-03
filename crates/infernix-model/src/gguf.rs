@@ -536,15 +536,57 @@ impl GgufReader {
         let prefix = &name[..dash];
         let dir = path.parent().unwrap_or(Path::new("."));
         let shard_path = |i: usize| dir.join(format!("{prefix}-{:05}-of-{:05}.gguf", i, count));
-        let mut main = if first.get_usize("split.no").unwrap_or(0) == 0 { first } else { Self::open_single(shard_path(1))? };
-        for i in 2..=count {
-            let p = shard_path(i);
-            if !p.exists() {
-                return Err(InfernixError::GgufParseError(format!(
-                    "split GGUF: shard {i} of {count} missing ({})", p.display())));
+        // Fast path: the canonical llama.cpp name. Only taken when EVERY
+        // sibling of the strict pattern exists, so a half-matching set (see
+        // below) cannot half-load and then look like a corrupt model.
+        let strict: Vec<std::path::PathBuf> = (1..=count).map(shard_path).collect();
+        let strict_ok = strict.iter().all(|p| p.exists());
+        let mut parts: Vec<(usize, Self)> = Vec::with_capacity(count);
+        // `split.no` is 0-based (gguf-split writes 0..count-1); `parts` keys on
+        // it so the assembly order is the file order regardless of names.
+        let first_no = first.get_usize("split.no").unwrap_or(0);
+        if strict_ok {
+            for (i, p) in strict.iter().enumerate() {
+                let no = i;
+                if no == first_no { continue; }
+                let m = Self::open_single(p)?;
+                parts.push((no, m));
             }
-            main.add_file(Self::open_single(&p)?, true);
+        } else {
+            // Fallback: the shard's own `split.no` is the identity, the FILE
+            // NAME is not. `gguf-split` is the common writer but re-quants and
+            // re-uploads do not always keep its naming, and a set can be right
+            // in every byte and still fail to load because shard 1 carries a
+            // stray `-Fast` (measured: `…-UD-IQ2_XS-Fast-00001-of-00003.gguf`
+            // beside `…-UD-IQ2_XS-00002-of-00003.gguf`, so the derived prefix
+            // asked for a `…-Fast-00002` that never existed and the model
+            // "could not be opened"). Scan the directory and key on the
+            // metadata: same split.count, no already seen, none missing.
+            let mut found = vec![false; count];
+            for entry in std::fs::read_dir(dir).map_err(|e| InfernixError::GgufParseError(
+                format!("split GGUF: cannot scan {}: {e}", dir.display())))? {
+                let ep = entry.map_err(|e| InfernixError::GgufParseError(format!(
+                    "{name}: directory entry: {e}")))?.path();
+                if !ep.is_file() || ep.extension().and_then(|e| e.to_str()) != Some("gguf") { continue; }
+                // mmap-only open: the metadata is read, the weights are not.
+                let Ok(m) = Self::open_single(&ep) else { continue };
+                if m.get_usize("split.count").unwrap_or(1) != count { continue; }
+                let no = match m.get_usize("split.no") { Some(n) if n < count => n, _ => continue };
+                if found[no] { continue; }
+                found[no] = true;
+                if no == first_no { continue; }
+                parts.push((no, m));
+            }
+            if let Some(missing) = (0..count).find(|&i| !found[i]) {
+                return Err(InfernixError::GgufParseError(format!(
+                    "split GGUF: shard {} of {count} (split.no={missing}) not found in {} \
+                     (matched {} files by split.no, not by file name)",
+                    missing + 1, dir.display(), found.iter().filter(|&&f| f).count())));
+            }
         }
+        parts.sort_by_key(|(no, _)| *no);
+        let mut main = first;
+        for (_, m) in parts { main.add_file(m, true); }
         let want = main.get_usize("split.tensors.count").unwrap_or(main.tensors.len());
         if main.tensors.len() != want {
             return Err(InfernixError::GgufParseError(format!(
