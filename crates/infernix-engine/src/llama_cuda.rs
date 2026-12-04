@@ -3211,7 +3211,20 @@ fn maybe_init_gpu_expert_cache<'a>(
         let mb = std::env::var("INX_MTP_EXPERT_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
         (mb + 160) << 20
     } else { 0 };
-    let budget = (budget_mb << 20).min((free as u64).saturating_sub((512 << 20) + reserve + mtp_reserve));
+    // Serve-side buffers, which `run` never allocates and the pool must leave room
+    // for. `batch_prepare` takes `logits_one` (vocab) and `logits_buf`
+    // (n_slots x vocab) at the FIRST REQUEST, after the pool has taken its share,
+    // and a 1.25 MB alloc then fails outright on a full card:
+    //     GPU alloc failed (alloc_f32 327680 elem = 1 MiB): CUDA_ERROR_OUT_OF_MEMORY
+    // `run` reaches 19.7 with the identical flags because it never asks for these.
+    // Reserve one buffer per possible slot (up to 16) plus the single-token one.
+    // Sized to the observed failure with margin: `logits_one` (vocab) and
+    // `logits_buf` (n_slots x vocab) failed at 1.25 MB and 3 MB, so 64 MB covers
+    // every slot up to 16 with room to spare. It costs 29 pool slots at a 2.18 MB
+    // bundle - the price of serve working at all, since `run` never allocates these.
+    let serve_reserve: u64 = 64 << 20;
+    let budget = (budget_mb << 20).min((free as u64)
+        .saturating_sub((512 << 20) + reserve + mtp_reserve + serve_reserve));
     if budget < budget_mb << 20 {
         eprintln!("[gpuxpert{label}] expert pool clamped: asked {budget_mb} MB, {} MB fits \
                    (free VRAM after weights and KV, minus 512 MB)", budget >> 20);
