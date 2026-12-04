@@ -623,11 +623,13 @@ pub unsafe fn iq_dot32_2r_vnni(q: QFmt, nb: usize, w: &[u8], ya: &[u8], yb: &[u8
         let o = i * A_BLOCK;
         let da = f32::from_le_bytes([ya[o], ya[o + 1], ya[o + 2], ya[o + 3]]);
         let db = f32::from_le_bytes([yb[o], yb[o + 1], yb[o + 2], yb[o + 3]]);
-        // lanes 0-3 / 4-7 = row a groups 0/1, 8-11 / 12-15 = row b groups 0/1
-        let (sa0, sa1) = (da * sc[0], da * sc[1]);
-        let (sb0, sb1) = (db * sc[0], db * sc[1]);
-        let scale = _mm512_setr_ps(sa0, sa0, sa0, sa0, sa1, sa1, sa1, sa1,
-                                   sb0, sb0, sb0, sb0, sb1, sb1, sb1, sb1);
+        // lanes 0-3 / 4-7 = row a groups 0/1, 8-11 / 12-15 = row b groups 0/1.
+        // Built from four broadcasts and three constant-mask blends: the first
+        // cut of this used `setr_ps` with 16 scalars, which lowers to a chain of
+        // inserts and cost more than the `dpbusd` it fed.
+        let ga = _mm512_mask_blend_ps(0xF0F0, _mm512_set1_ps(da * sc[0]), _mm512_set1_ps(da * sc[1]));
+        let gb = _mm512_mask_blend_ps(0xF0F0, _mm512_set1_ps(db * sc[0]), _mm512_set1_ps(db * sc[1]));
+        let scale = _mm512_mask_blend_ps(0xFF00, ga, gb);
         acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pi), scale, acc);
     }
     let hsum = |v: __m256| -> f32 {
