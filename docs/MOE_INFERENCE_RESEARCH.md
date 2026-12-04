@@ -74,6 +74,66 @@ config fails outright with `CUDA_ERROR_OUT_OF_MEMORY`.
 That is the same trade the phase-split knobs lost, and it is the honest reason the
 papers' numbers do not transfer: **they spend VRAM we do not have.**
 
+## Why 1.46 tokens/verify did not give 28 tok/s — worked out
+
+This is the arithmetic the idea has to clear, and it is why the measured result was
+5.6 tok/s and not 28.
+
+A speculative verify is not one step. On a host-offloaded MoE it costs:
+
+```
+verify_cost = n_rows x host_share + gpu_share
+```
+
+because each extra draft row is a *different token at a different position*, so it
+routes to a **different expert set**. On the GPU those extra rows are nearly free —
+the slab is read once and amortised across rows, which is the whole grouped-GEMM
+argument. **On the host they are not free: the CPU GEMV does one full expert chain
+per row.** So every draft row adds a whole host expert set, and the host is the 93 %.
+
+Measured, same pack, same pool (`--gpu-expert-mb 1200`), same prompt:
+
+```
+no spec:  11.6 tok/s    = 86 ms/token
+spec:      6.4 tok/s    = 1.46 tokens/verify  ->  verify = 228 ms = 2.65x a plain step
+```
+
+and `1.46 / 2.65 = 0.55`, `6.4 / 11.6 = 0.55`. The model predicts it to the digit.
+
+| config | host share of layer time | verify cost, N=4 | break-even tokens/verify |
+| --- | ---: | ---: | ---: |
+| Ornith, RAM-resident | 0.02 | **1.06x** | 1.06 |
+| qwen4exp, 686 slots | 0.50 | **2.50x** | 2.50 |
+| qwen4exp, 578 slots | 0.60 | **2.80x** | 2.80 |
+
+Measured 2.65x sits between the last two rows as the shares say it should.
+
+**So the code comment's "N=4 buys 4 tokens for 1.5x the time" is right for Ornith and
+wrong here**, and the difference is not a bug: Ornith's experts are GPU-resident
+(`host_share 0.02`), so its verify is 1.06x and 1.46 tokens/verify is a 1.38x win.
+Ours is 2.65x, so 1.46 tokens/verify is a 0.55x loss.
+
+To reach 28 tok/s from 19.7 at this host share you would need **3.8 tokens/verify**,
+i.e. a 79 % accept rate. The n-gram cache delivers 15.2 %. No drafter ships with a
+79 % hit rate on open-ended text.
+
+**The idea only pays as `host_share` falls.** At `host_share 0.02` the same 1.46
+tokens/verify is 1.38x = 27 tok/s, which is the number I quoted — and it is Basalt's
+configuration (46 GiB of expert RAM, experts resident), not ours.
+
+### The variant that survives the arithmetic
+
+`host_share` for a *verify* can be lowered without a bigger pool: **verify only the
+draft rows whose entire expert set is pool-resident, and drop the rest back to a
+plain decode step.** Then the verify costs `gpu_share` alone (~1.05x) instead of
+`n_rows x host_share + gpu_share`, so break-even is ~1.05 tokens/verify and the
+measured 1.46 clears it — but the accept rate falls to the fraction of drafts that
+are fully resident (roughly `hit^10` per layer, which is small at 68 %).
+
+So the honest reading of the arithmetic is: on this card the two effects fight, and
+the second-order gain does not obviously beat the first-order loss. It is a one-turn
+experiment with a measurement at the end, not a promised 28.
+
 ## The brilliant idea, stated honestly
 
 The literature's biggest single lever is the one our own profile says is 93 % of the
