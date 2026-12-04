@@ -289,6 +289,19 @@ read as ±2 tok/s — which is why 19.7 is quoted as a median and never as a pea
 | `--gpu-expert-mb` 1200/1600/1800/2200 with `--head-cpu=false` | 18.4 / 19.7 / **19.8** / 19.7 — tops out at 686 slots |
 | `INX_PREFETCH_K` 8/10/12/16 | **19.8** / 17.1 / 16.4 / 9.2 — 8 is right, more thrashes the copy stream |
 | `INX_NO_HINT=1` | 17.2 against 19.7, hit collapses 67.8 % → 13.6 % — the next-layer prediction is essential, do not cut it |
+| `--stream-share` 0 / 0.1 / 0.2 / 0.4 | 19.7 / 19.8 / 19.7 / 19.7 flat — the host path is not PCIe-limited, so handing misses back to the GPU buys nothing |
+
+### Why the last 0.3 is not a kernel away
+
+The remaining idea was to restructure the IQ dot to 4 rows x 16 weights per `dpbusd`
+so one block needs a single `set1_ps` instead of a 4-way scale vector. It does not
+work out: each row carries its own activation scale `da`, so the scale vector needs
+four distinct floats however the rows are packed — four broadcasts plus blends, or
+four broadcasts plus four `fmadd`s. AVX2 pays the same one `mul` + one `fmadd` per
+row per block, which is why the 512-bit kernel measured parity and not a win. The
+cost is in the IQ2_XS data layout (two code scales per 32 weights, no `sign_epi8` in
+AVX-512), not in how the loop is arranged. Further work on this axis is expected to
+tie, and should not be started without a measurement that says otherwise.
 
 `PREFETCH_K` is now `INX_PREFETCH_K` (clamped 1..=16, default 8) instead of a hard
 constant, and the hint path has `INX_NO_HINT` to disable it, so both are tunable
