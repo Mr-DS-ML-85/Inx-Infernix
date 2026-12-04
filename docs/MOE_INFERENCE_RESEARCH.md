@@ -205,6 +205,7 @@ prefix (`verify_commit`). That is the next session, and it is worth a full turn.
 | `--spec-type=ngram-simple` | 5.6 tok/s — works at 1.46 tok/verify, but costs pool slots |
 | grouped GEMM for decode | Strata measured a regression (770 vs 790) — not attempted |
 | per-layer quota eviction | 5.9 vs 9.0 — loss, shipped off behind `INX_GPUEXPERT_QUOTA` |
+| **`--mlock`** | **DO NOT USE — froze the host, had to be killed at the box.** It pins the expert slabs resident, and this pack is 42.28 GB routed against 27 GB of RAM: the kernel has no room to reclaim, so the machine stops rather than slows. Not a negative measurement, a hazard. Excluded, not tuned. |
 
 ## Where the box actually stands
 

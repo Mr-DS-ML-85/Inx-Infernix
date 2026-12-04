@@ -238,7 +238,11 @@ struct ModelLoadArgs {
     load_mode: String,
 
     /// Lock the model in RAM (= --load-mode mmap+mlock). [llama.cpp --mlock]
-    #[arg(long = "mlock")]
+    // HAZARD. `--mlock` pins the expert slabs resident and this pack (42.28 GB routed)
+// is larger than system RAM (27 GB), so the kernel has no room to reclaim and the
+// host freezes rather than slowing down. Measured: froze the box, killed at the
+// machine. Do not pass it on any pack whose routed set exceeds RAM.
+#[arg(long = "mlock")]
     mlock: bool,
 
     // ── RoPE context extension (llama.cpp names) ───────────────────────
@@ -904,7 +908,7 @@ impl ModelLoadArgs {
         match mode.as_str() {
             "auto" | "mmap" => {}
             "none" | "dio" => std::env::set_var("INFERNIX_MMAP", "0"),
-            "mlock" | "mmap+mlock" => std::env::set_var("INX_MLOCK", "1"),
+            "mlock" | "mmap+mlock" => std::env::set_var("INX_MLOCK", "1"),   // HAZARD on an over-RAM pack: see below
             o => refuse(format!("--load-mode {o}: expected auto, none, mmap, mlock, mmap+mlock or dio")),
         }
         // RoPE / YaRN overrides, read by `rope_scaling::RopeScaling::from_gguf`.

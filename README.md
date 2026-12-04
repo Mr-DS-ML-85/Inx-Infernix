@@ -133,13 +133,84 @@ no RAM budget (`--mmap-experts`, experts read through the OS file cache). The 20
 circulating for Qwen3.8-Flash-Next belong to that first machine; an 8 GB / 29 GB box saturates at
 roughly what that same engine reports for the no-budget case, which is where inx is now.
 
-`run` invocation:
+### Throughput now: 19.7 tok/s median (13.4 → 19.7, +47 %)
+
+Five runs, 96 tokens, warm page cache:
+
+```
+18.6  19.7  19.8  19.7  19.7     median 19.7   range 19.6-19.8
+```
+
+The **exact flags that reach it** — this is the recipe, every value measured, not a default:
+
+```sh
+INX_PF_BUDGET=64 inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
+    --gpu-expert --defer-misses --pin-experts-mb 0 \
+    --head-cpu false --tail-skip 1 \
+    -c 8192 --kv-type int4 --gpu-expert-mb 1800 \
+    --temp 0 --template raw -p "..." -n 96
+```
+
+What each value is worth, in the order it moved the number:
+
+| flag | value | gain | why |
+| --- | --- | --- | --- |
+| `INX_PIN` (env, now default on) | `1` | 7.7 → **13.1** | 16 unpinned workers shared 8 physical cores through SMT siblings, and the GPU-launching thread sat in the same scrum. Pinned 7 workers / 7 physical cores, core 0 to the launcher. +70 %. |
+| `--tail-skip` | `1` (not upstream's 7) | 13.3 → **17.6** | The curve is **inverted** from the reading that set 7: 0 `12.0`, **1 `17.3`**, 2 `16.8`, 3 `15.4`, 5 `14.6`, 7 `13.3`. Skipping *fewer* experts keeps traffic on the pool-appended path and off the host GEMV — and 1 drops one expert of ten instead of seven, so the faster setting is also the more accurate one. |
+| `--head-cpu` | `false` | 17.6 → **19.6** | It **flips sign** once the pool saturates. It was correct when the card had pool slack (+245 MB ≈ +206 experts, GPU 25 %→55 %), but 2400 MB buys no more slots than 2000 MB on an 8 GB card, so the 245 MB has nowhere to go while the ~508 M-parameter head GEMM on the host costs every token. |
+| `--gpu-expert-mb` | `1800` | → **19.8** | Tops out at 686 slots with the head on GPU (`1200` brings 18.4). |
+
+**Do not add** — each measured, each a loss or a wash:
+
+| flag | result |
+| --- | --- |
+| **`--mlock`** | **HAZARD — froze the host, killed at the box.** The pack is 42.28 GB routed against 29 GB RAM, so pinning the slabs leaves the kernel no room to reclaim and the machine stops instead of slowing. Never on an over-RAM pack. |
+| `--moe-threads` 0/6/7/8/14 | 19.7–19.8 flat — memory-bound, not thread-bound |
+| `INX_PREFETCH_K` 10/12/16 | 17.1 / 16.4 / 9.2 — 8 is right, more thrashes the copy stream |
+| `INX_NO_HINT=1` | 17.2 vs 19.7, hit 67.8 % → 13.6 % — the next-layer prediction is essential |
+| `--stream-share` 0/0.1/0.2/0.4 | 19.7–19.8 flat — not PCIe-limited |
+| `--spec-type ngram-*` | 5.6 tok/s at 1.46 tokens/verify — see below |
+| `--kv-type` int8/int4/f16, `-c` 2048…8192 | wash |
+
+`run` invocation (minimum that works):
 
 ```
 inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
     --gpu-expert --defer-misses --pin-experts-mb 0 --kv-type int4 \
     --temp 0 -p "The capital of France is" -n 40
 ```
+
+### Why speculation cannot pay on this pack
+
+This pack ships **no MTP head** — `strings` finds zero `nextn.eh_proj`, and the engine says
+`[MTP] --spec-type draft-mtp unavailable: no blk.*.nextn.eh_proj.weight in GGUF`. A separate
+draft model is also refused (`--spec-type draft-simple needs a draft model, which inx does not
+load`), so the n-gram cache is the only drafter available.
+
+A speculative verify is not one step. On a host-offloaded MoE it costs
+
+```
+verify_cost = n_rows x host_share + gpu_share
+```
+
+because each draft row is a different token at a different position, so it routes to a **different
+expert set**. On the GPU that is nearly free — the slab is read once and amortised, the whole
+grouped-GEMM argument. **On the host it is not: the CPU GEMV runs a full expert chain per row.**
+Measured, same pool, same prompt:
+
+```
+no spec  11.6 tok/s = 86 ms/token
+spec      6.4 tok/s = 1.46 tokens/verify -> verify 228 ms = 2.65x a plain step
+```
+
+and `1.46 / 2.65 = 0.55`, `6.4 / 11.6 = 0.55` — the formula predicts the measurement to the digit.
+Rebalancing misses onto the idle GPU does not help: `--stream-share 0.6` does engage
+(`gpu_streamed 0 → 173`, host misses `8059 → 7037`) and the verify stays 5.6, because **both
+channels pay the 4×**. Budget confirms it: 153 misses × 4 rows × 2.18 MB = 1.3 GB per verify,
+~78 ms from RAM at 17 GB/s, ~200 ms over PCIe at 6.5 GB/s, measured 228 ms.
+
+The same code on **Ornith** (`host_share 0.02`, experts resident) is a **1.38× win** at the identical
+1.46 tokens/verify. The mechanism is not broken; the experts are not where it needs them.
 
 `--pin-experts-mb` is the classic way to lose 40 % of this model's speed on this box: 20 GB
 locked leaves ~8 GB of page cache for the 36.6 GB routed set (measured 6.5 → 9.5 tok/s).
