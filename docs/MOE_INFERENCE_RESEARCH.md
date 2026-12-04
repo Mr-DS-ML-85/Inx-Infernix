@@ -216,3 +216,43 @@ The remaining distance to 20–39 is not algorithmic. It is that 42.28 GB of rou
 experts have to cross 27 GB of RAM and 686 expert slots. Basalt gets 372 tok/s at
 46 GiB of expert RAM and 64 GB of VRAM. The one lever left that does not pay in pool
 slots is the speculative window through the existing prefill scratch, above.
+
+
+## Open bug: `serve` OOMs at request time where `run` reaches 19.7
+
+Not a tuning difference. Same pack, same flags, same machine:
+
+```
+inx run   ... --gpu-expert-mb 1800   -> 686 slots, decode 19.7 tok/s median
+inx serve ... --gpu-expert-mb 1800   -> 605 slots, every request fails:
+     Backend error: GPU alloc failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY)
+     [req] failed: GPU alloc failed
+```
+
+and `run` does not. It is the same class as the batch-scratch bug fixed in
+`0f1992d`-era work: an allocation made at REQUEST time that is not reserved at load.
+On the `run` path the fix reserves the full prefill chunk scratch out of the pool
+budget; on the `serve` path that reserve evidently does not cover whatever the
+request allocates, so the pool takes 1316 MB, 2602 MB is still free, and the
+request still fails.
+
+Reproduced at `--gpu-expert-mb` 1800 (605 slots) and 1200 (578 slots) — the pool
+size does not change the outcome, which is what says the missing allocation is not
+the pool.
+
+The "zero GPU and zero CPU utilisation" that shows up while this is happening is a
+second, separate trap worth knowing: a serve that failed at CUDA INIT still holds
+VRAM, so the NEXT start dies with
+
+```
+CUDA INIT FAILED: DriverError(CUDA_ERROR_OUT_OF_MEMORY)
+error: the GPU is out of memory before the model even loaded.
+Another process holds it - often a previous `inx serve`.
+```
+
+An idle card at ~493 MiB is the clean baseline; anything above it before a start is
+a stale holder and must be killed by PID first, or every subsequent measurement is
+against a zombie.
+
+**Status: open.** `run` is the path that reaches 19.7; `serve` does not yet serve a
+token on this configuration.
