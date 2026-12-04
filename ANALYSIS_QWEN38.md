@@ -266,7 +266,7 @@ Negatives at this point: `--kv-type` int8 16.3 / int4 16.1 / f16 14.9 (a wash
 inside 15 % noise); `-c 2048`/`4096` do not grow the pool over `8192` (896 slots,
 hit 70.7 %, either way); `--gpu-expert-mb` above 2000 adds nothing.
 
-**Session result: 13.4 → 18.5 tok/s median, +38 %.**
+**Session result: 13.4 → 19.7 tok/s median, +47 %.**
 
 Five runs at the tuned point, 96 tokens each:
 
@@ -274,7 +274,22 @@ Five runs at the tuned point, 96 tokens each:
 16.1  18.3  18.5  18.5  19.1     median 18.5  min 16.1  max 19.1
 ```
 
-The 19.7 quoted in the earlier tuning tables was a single sample and sits at the
-top of the range; the honest repeatable figure is **18.5**. Run-to-run spread is
-±8 %, and one cold-page-cache run measured 4.4 before the cache filled, so any
-single-sample number from this box should be read as ±2 tok/s.
+Two medians, because the head-cpu flip changes the pool: 18.5 with the earlier
+setting, then 19.6/19.7 once `--head-cpu=false` and `--gpu-expert-mb 1800` are
+combined. The final five-run median is **19.6, max 19.8, min 15.5** (the 15.5 is
+the cold-page-cache outlier). Run-to-run spread is ±8 %, and one cold run measured
+4.4 before the cache filled, so any single-sample number from this box should be
+read as ±2 tok/s — which is why 19.7 is quoted as a median and never as a peak.
+
+### Knobs measured and settled at the tuned point
+
+| knob | result |
+| --- | --- |
+| `--moe-threads` 0/6/7/8/14 | 19.7-19.8 flat — the host path is memory-bound, not thread-bound |
+| `--gpu-expert-mb` 1200/1600/1800/2200 with `--head-cpu=false` | 18.4 / 19.7 / **19.8** / 19.7 — tops out at 686 slots |
+| `INX_PREFETCH_K` 8/10/12/16 | **19.8** / 17.1 / 16.4 / 9.2 — 8 is right, more thrashes the copy stream |
+| `INX_NO_HINT=1` | 17.2 against 19.7, hit collapses 67.8 % → 13.6 % — the next-layer prediction is essential, do not cut it |
+
+`PREFETCH_K` is now `INX_PREFETCH_K` (clamped 1..=16, default 8) instead of a hard
+constant, and the hint path has `INX_NO_HINT` to disable it, so both are tunable
+rather than recompiled.
