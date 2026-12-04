@@ -3241,7 +3241,7 @@ fn maybe_init_gpu_expert_cache<'a>(
     // the clamp was deciding on a stale number). 768 MB costs ~118 slots and is the
     // difference between serve answering and not. Set it per path.
     let margin_mb: u64 = std::env::var("INX_GPUEXPERT_MARGIN_MB").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(512).clamp(64, 4096);
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(768).clamp(64, 4096);
     let budget = (budget_mb << 20).min((free as u64)
         .saturating_sub((margin_mb << 20) + reserve + mtp_reserve + serve_reserve));
     if budget < budget_mb << 20 {
