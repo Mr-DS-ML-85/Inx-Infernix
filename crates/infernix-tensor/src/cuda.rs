@@ -742,20 +742,26 @@ impl CudaContextWrapper {
     }
 
     pub fn alloc_f32(&self, len: usize) -> Result<CudaSlice<f32>, String> {
+        // Name the buffer and its size: "GPU alloc failed" alone left a serve-only
+        // OOM unattributable, because all three allocators printed the same line.
         self.stream.alloc_zeros::<f32>(len)
-            .map_err(|e| format!("GPU alloc failed: {}", e))
+            .map_err(|e| format!("GPU alloc failed (alloc_f32 {len} elem = {} MiB): {e}", (len * core::mem::size_of::<f32>()) >> 20))
     }
 
     pub fn alloc_i32(&self, len: usize) -> Result<CudaSlice<i32>, String> {
+        // Name the buffer and its size: "GPU alloc failed" alone left a serve-only
+        // OOM unattributable, because all three allocators printed the same line.
         self.stream.alloc_zeros::<i32>(len)
-            .map_err(|e| format!("GPU alloc failed: {}", e))
+            .map_err(|e| format!("GPU alloc failed (alloc_i32 {len} elem = {} MiB): {e}", (len * core::mem::size_of::<i32>()) >> 20))
     }
 
     /// Zeroed `len`-byte device buffer. Used for Q8_1 activation scratch and
     /// any other raw byte-stream device storage.
     pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, String> {
+        // Name the buffer and its size: "GPU alloc failed" alone left a serve-only
+        // OOM unattributable, because all three allocators printed the same line.
         self.stream.alloc_zeros::<u8>(len)
-            .map_err(|e| format!("GPU alloc failed: {}", e))
+            .map_err(|e| format!("GPU alloc failed (alloc_u8 {len} elem = {} MiB): {e}", (len * core::mem::size_of::<u8>()) >> 20))
     }
 
     /// Zeroed signed-byte buffer — INT8 KV cache quants.

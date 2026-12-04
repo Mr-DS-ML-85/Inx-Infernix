@@ -256,3 +256,35 @@ against a zombie.
 
 **Status: open.** `run` is the path that reaches 19.7; `serve` does not yet serve a
 token on this configuration.
+
+
+### Root cause of the serve OOM, narrowed
+
+The failing allocation now names itself, because all three allocators used to print the
+same line:
+
+```
+GPU alloc failed (alloc_f32 327680 elem = 1.25 MiB): CUDA_ERROR_OUT_OF_MEMORY
+GPU alloc failed (alloc_f32 786432 elem = 3.00 MiB):   CUDA_ERROR_OUT_OF_MEMORY
+```
+
+Those are `batch_prepare`'s `logits_one` (`vocab`) and `logits_buf` (`n_slots x vocab`),
+taken at the FIRST REQUEST — after the pool has already taken its share. `run` never
+allocates them, which is the whole difference between the two paths.
+
+**A 64 MB serve reserve did not fix it.** With the reserve the pool dropped 628 -> 597
+slots, and the 3 MB alloc still failed — while the pool's own startup line read
+
+```
+[gpuxpert] ON - 597 slots = 1299 MB VRAM (budget 1800 MB, free 2649 MB)
+```
+
+**2,649 MB "free" and a 3 MB allocation failing is the actual bug.** That number is
+measured BEFORE the pool takes its 1,299 MB and before the weights and KV land, so the
+clamp is deciding on a stale reading and over-commits the card. The fix is not a bigger
+reserve constant: it is to clamp against free VRAM measured AFTER the pool, weights and
+KV arena are allocated, or to make the request-time buffers part of the load-time
+allocation that the clamp already sees. Until then `--gpu-expert-mb` does not bound the
+pool honestly and any serve-side allocation can fail on a card that reports free space.
+
+Status: open. Diagnostic landed (named allocations); the clamp itself is not yet fixed.
