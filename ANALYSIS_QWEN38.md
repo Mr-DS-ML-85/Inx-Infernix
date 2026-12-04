@@ -266,4 +266,15 @@ Negatives at this point: `--kv-type` int8 16.3 / int4 16.1 / f16 14.9 (a wash
 inside 15 % noise); `-c 2048`/`4096` do not grow the pool over `8192` (896 slots,
 hit 70.7 %, either way); `--gpu-expert-mb` above 2000 adds nothing.
 
-**Session result: 13.4 → 19.7 tok/s, +47 %.**
+**Session result: 13.4 → 18.5 tok/s median, +38 %.**
+
+Five runs at the tuned point, 96 tokens each:
+
+```
+16.1  18.3  18.5  18.5  19.1     median 18.5  min 16.1  max 19.1
+```
+
+The 19.7 quoted in the earlier tuning tables was a single sample and sits at the
+top of the range; the honest repeatable figure is **18.5**. Run-to-run spread is
+±8 %, and one cold-page-cache run measured 4.4 before the cache filled, so any
+single-sample number from this box should be read as ±2 tok/s.
