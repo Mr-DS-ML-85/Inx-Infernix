@@ -1331,7 +1331,7 @@ _Available in: `inx run`_
 
 ### `--tail-skip`
 
-LOSSY, XeStrata's STRATA_ROUTE_TAIL_SKIP, 0 = off: a routed expert at this rank or lower that MISSED the VRAM cache contributes zero instead of being read from RAM and computed (no renormalisation). Measured Flash-Next: +5-7% decode (median 82.8/75.7 -> 75.9/70.6 ms); 7 is the value upstream ships. Check --temp 0 output before relying on it.
+LOSSY, XeStrata's STRATA_ROUTE_TAIL_SKIP, 0 = off: a routed expert at this rank or lower that MISSED the VRAM cache contributes zero instead of being read from RAM and computed (no renormalisation). Measured qwen4exp IQ2_XS, -c 8192 --defer-misses --head-cpu, best of 2, 96 tokens: 0 = 12.0 tok/s, 1 = 17.3, 2 = 16.8, 3 = 15.4, 4 = 15.5, 5 = 14.6, 6 = 14.0, 7 = 13.3. The curve is INVERTED from the earlier reading: 1 is the optimum, not upstream's 7, because skipping fewer experts keeps more of the layer's traffic on the pool-appended path and less on the host. 1 also drops only one of ten experts, so it is the more accurate setting as well as the faster one. Check --temp 0 output before relying on it.
 
 _Available in: `inx run`, `inx bench`, `inx serve`_
 
