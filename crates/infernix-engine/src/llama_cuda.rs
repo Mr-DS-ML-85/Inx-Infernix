@@ -2334,7 +2334,17 @@ impl Drop for Prefetcher {
 /// noise, while 3-4 copies or K 12-16 LOSE 3-15 tok/s: every copy that is not
 /// used still costs PCIe and DDR bandwidth the misses need.
 #[cfg(feature = "cuda")]
-const PREFETCH_K: usize = 8;
+/// Experts the next-layer router predicts and the prefetcher issues.
+///
+/// Was a hard `8` while routing is top-10, so 2 of every 10 experts a layer
+/// actually needs were outside the predicted set by construction. `INX_PREFETCH_K`
+/// overrides it (clamped 1..=16). Measured qwen4exp at the tuned point: 8 gives
+/// hit 67.8%, 10 gives the routing's full fan-out.
+fn prefetch_k() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("INX_PREFETCH_K").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 16))
+}
 #[cfg(feature = "cuda")]
 /// Slabs the prefetcher issues per layer per token. Was a hard 2, which
 /// covered only ~22 of the ~207 slab misses a qwen4exp token actually takes:
@@ -2591,9 +2601,9 @@ impl GpuExpertCache {
             slot_seq: vec![0; n_slots],
             window: None,
             pred_logits: ctx.alloc_f32(n_expert).map_err(InfernixError::BackendError)?,
-            pred_ids: ctx.alloc_i32(PREFETCH_K).map_err(InfernixError::BackendError)?,
-            pred_w: ctx.alloc_f32(PREFETCH_K).map_err(InfernixError::BackendError)?,
-            pred_host: vec![0; PREFETCH_K],
+            pred_ids: ctx.alloc_i32(prefetch_k()).map_err(InfernixError::BackendError)?,
+            pred_w: ctx.alloc_f32(prefetch_k()).map_err(InfernixError::BackendError)?,
+            pred_host: vec![0; prefetch_k()],
             prefetched: 0,
             mx_inter: ctx.alloc_f32(n_used * gate.rows).map_err(InfernixError::BackendError)?,
             mx_q8: ctx.alloc_u8(n_used * (gate.rows / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
@@ -14006,14 +14016,20 @@ impl LlamaGpuModel {
                             // Name the next routed layer so its experts can be
                             // prefetched while this one computes.
                             let layers = &(*dptr).layers;
-                            (*cp).next_hint = match layers.get(il + 1).map(|l| &l.ffn) {
+                            // `INX_NO_HINT=1` skips the next-layer prediction.
+                            // It costs a router GEMV + a 256-way top-k + a 5 us
+                            // D2H every layer (48x per token) and only feeds the
+                            // prefetcher; worth keeping only while it beats what
+                            // that traffic costs once the pool is warm.
+                            if std::env::var_os("INX_NO_HINT").is_some() { (*cp).next_hint = None; }
+                            else { (*cp).next_hint = match layers.get(il + 1).map(|l| &l.ffn) {
                                 Some(Qwen35Ffn::Moe { ffn_gate_inp: ngi, .. }) => {
                                     let r = &(&(*dptr).routed)[il + 1];
                                     Some(NextLayerHint { gate_inp: ngi, gate: &r.gate, up: &r.up,
                                                          down: &r.down, layer: il + 1 })
                                 }
                                 _ => None,
-                            };
+                            }; }
                             // Shared expert rides the hybrid path's host wait. One
                             // in-order stream, so reusing s_ff_gate/s_ff_up after
                             // the routed chain is safe.
@@ -16847,7 +16863,7 @@ impl LlamaGpuModel {
                 unsafe {
                     self.gpu_gemv_f32(x, gi, &mut (*c).pred_logits, n_expert, cols)?;
                     self.gpu_moe_topk(&(*c).pred_logits, &mut (*c).pred_ids, &mut (*c).pred_w,
-                                      n_expert, PREFETCH_K)?;
+                                      n_expert, prefetch_k())?;
                 }
             }
             // [2] One sync, then pull ONLY the top-k ids (n_used × 4 B). x and w
