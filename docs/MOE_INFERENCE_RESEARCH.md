@@ -121,6 +121,33 @@ i.e. a 79 % accept rate. The n-gram cache delivers 15.2 %. No drafter ships with
 tokens/verify is 1.38x = 27 tok/s, which is the number I quoted — and it is Basalt's
 configuration (46 GiB of expert RAM, experts resident), not ours.
 
+### The rebalance hypothesis, tested and refuted
+
+The natural objection: at 90 % CPU / 25 % GPU the two engines are lopsided, so move
+misses to the idle GPU and the verify gets cheaper. Implemented and measured —
+`verify_window()` no longer forces `cpu_all_misses: true`, and `INX_STREAM_SHARE`
+drives the GPU half. 4-row verify, `--gpu-expert-mb 1200`:
+
+```
+stream_share 0.0  gpu_streamed=0    host=8059  1.46 tok/verify  5.1 tok/s
+stream_share 0.3  gpu_streamed=0    host=8059  1.46 tok/verify  6.7 tok/s
+stream_share 0.6  gpu_streamed=173  host=7037  1.50 tok/verify  5.6 tok/s
+stream_share 0.9  gpu_streamed=173  host=7037  1.50 tok/verify  5.5 tok/s
+```
+
+The split engages (`gpu_streamed 0 -> 173`, host misses 8059 -> 7037) and the
+verify does **not** get cheaper. That refutes the hypothesis, and the reason is
+the same one that made the verify 2.65x: **both channels pay the 4x.** A draft row
+is a different token at a different position, so it needs a different expert set
+whether that set is read from RAM by the CPU or over PCIe by the GPU. Rebalancing
+moves the same 4x of expert traffic between two pipes that can both already take
+it; it does not remove a byte.
+
+Budget check, and it holds: 153 misses/token x 4 rows x 2.18 MB = 1.3 GB per
+verify. From RAM at ~17 GB/s that is ~78 ms of pure transfer before any GEMV, from
+PCIe at ~6.5 GB/s ~200 ms. Measured verify 228 ms. Consistent with the measured
+number and with the model.
+
 ### The variant that survives the arithmetic
 
 `host_share` for a *verify* can be lowered without a bigger pool: **verify only the

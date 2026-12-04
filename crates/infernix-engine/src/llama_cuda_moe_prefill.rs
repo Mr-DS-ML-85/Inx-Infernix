@@ -89,13 +89,24 @@ fn ring_bytes() -> usize {
 }
 
 impl MoeRing {
-    /// State for a speculative verify window: no ring slots, all misses on
-    /// the host (Strata's verify: GPU hits + the CPU's union of misses).
+    /// State for a speculative verify window: no ring slots, and the CPU/GPU
+    /// split ENABLED.
+    ///
+    /// It used to force `cpu_all_misses: true` — Strata's verify, GPU hits plus
+    /// the CPU's union of misses. That is right for a model whose experts are
+    /// resident (Ornith: the GPU reads the slab once and the extra draft rows
+    /// amortise, so a 4-row verify costs 1.06x a plain step) and wrong for a
+    /// host-offloaded one, where each draft row is a different token at a
+    /// different position and so a DIFFERENT expert set: the CPU GEMV runs a
+    /// full expert chain per row, 4 rows = 4x the host work, while the GPU sits
+    /// at 25% utilisation. Measured on qwen4exp that made a 4-row verify cost
+    /// 2.65x a plain step and speculation a 0.55x loss. With the split on, the
+    /// idle GPU takes its share and the host stops being the wall.
     pub(crate) fn verify_window() -> Self {
         MoeRing {
             base: 0, n: 1, entries: Vec::new(), seqs: Vec::new(),
             layer_range: std::collections::HashMap::new(), issued: 0, consumed: 0,
-            stream_all: false, share_on: false, cpu_all_misses: true,
+            stream_all: false, share_on: true, cpu_all_misses: false,
             norm_h: Vec::new(), w_h: Vec::new(), ids_h: Vec::new(), ids_cpu: Vec::new(),
             acc_h: Vec::new(), acc_dev: None, gs: MoeGroupScratch::default(), dev_tabs: None,
         }
