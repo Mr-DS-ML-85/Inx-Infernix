@@ -210,3 +210,60 @@ For reference llama.cpp measures 9.5-10.3 tok/s on this box and pack; the
    seed already does) would put the working set in RAM at DRAM speed.
 3. Requant gate/up out of IQ2_S (21.5 GB). `requant` cannot re-encode IQ2_S
    today; that is the blocker on the largest single byte reduction.
+
+## 9. Where the token actually goes (INX_PROF, tuned point)
+
+Measured with `--gpu-expert=true --defer-misses=true --pin-experts-mb=0
+--kv-type=int4 -c 8192 --gpu-expert-mb=2000 --tail-skip=1 --head-cpu=false
+--temp 0 --template raw`, 32 tokens, warm page cache:
+
+```
+[prof phases tok=38] attn=3.92ms ffn=43.40ms
+[prof ffn tok=38]    moe_call=0.00ms hc_mix=0.96ms of 43.40ms
+```
+
+| phase | per token | share |
+| --- | ---: | ---: |
+| attention + DeltaNet + mixers (`attn`) | **4.27 ms** | **8 %** |
+| FFN / MoE (`ffn`) | **50.48 ms** | **93 %** |
+| of which GPU MoE kernel (`moe_call`) | **0.00 ms** | 0 % |
+| of which hc mix | 0.93 ms | 2 % |
+
+The FFN is 93 % of the token and the GPU MoE kernel contributes **nothing** to
+it. The cost is the host expert path.
+
+**Correction worth keeping.** The per-segment probe (`INFERNIX_DBG_DECODE_HOST`)
+reports 609 µs/layer as `ctx.sync` and it is tempting to read that as GPU
+attention at 60 % of the layer. It is not. The phase profiler splits `attn` from
+`ffn` explicitly, and it puts attention at 8 %. Both probes agree on the total
+(1015 µs × 48 = 49 ms/token); they disagree on the owner, and the phase split
+wins.
+
+Consequence for the plan: optimising the attention kernels is worth ~4 ms/token.
+The host IQ2_XS GEMV is worth ~50 ms/token. That is where the remaining
+`13.4 → 20+` lives, and it is why the AVX-512 VNNI IQ kernel — currently at
+parity, shipped off behind `INX_IQ_VNNI=1` — is the right place to keep looking
+rather than the attention path.
+
+## 10. Measured tuning curve
+
+`--tail-skip`, best of 2–3, 96 tokens:
+
+| tail-skip | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tok/s | 12.0 | **19.7** | 16.8 | 15.4 | 15.5 | 14.6 | 14.0 | 13.3 |
+
+The curve is **inverted** from the reading that set 7: skipping fewer experts
+keeps the layer's traffic on the pool-appended path and off the host GEMV. 1 is
+both the fastest and the most accurate (one expert of ten dropped, not seven).
+
+`--head-cpu` at the tuned point: **false 19.6/19.7, true 16.6**. It flips sign
+once the pool saturates — 2400 MB buys no more slots than 2000 MB on an 8 GB
+card, so the 245 MB of pool it buys has nowhere to go, while the ~508 M-parameter
+head GEMM on the host costs real time every token.
+
+Negatives at this point: `--kv-type` int8 16.3 / int4 16.1 / f16 14.9 (a wash
+inside 15 % noise); `-c 2048`/`4096` do not grow the pool over `8192` (896 slots,
+hit 70.7 %, either way); `--gpu-expert-mb` above 2000 adds nothing.
+
+**Session result: 13.4 → 19.7 tok/s, +47 %.**
