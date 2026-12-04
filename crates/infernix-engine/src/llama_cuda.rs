@@ -3223,8 +3223,27 @@ fn maybe_init_gpu_expert_cache<'a>(
     // every slot up to 16 with room to spare. It costs 29 pool slots at a 2.18 MB
     // bundle - the price of serve working at all, since `run` never allocates these.
     let serve_reserve: u64 = 64 << 20;
+    // 512 MB was not enough headroom. `serve` allocates `logits_one` (vocab) and
+    // `logits_buf` (n_slots x vocab) at the FIRST REQUEST, after the pool has taken
+    // its share, and on a card this tight those fail outright:
+    //     GPU alloc failed (alloc_f32 786432 elem = 3.00 MiB): CUDA_ERROR_OUT_OF_MEMORY
+    // while the pool's own startup line still read `free 2649 MB` — that reading is
+    // taken before the pool, so the clamp was deciding on a stale number and
+    // over-committing. 768 MB leaves the request-time buffers room. It costs pool
+    // slots (~118 at a 2.18 MB bundle) and serve did not serve a single token without it.
+    // `INX_GPUEXPERT_MARGIN_MB` (default 512). It is a knob because the two paths
+    // need different headroom and nothing in the engine tells them apart: `run`
+    // never allocates the batch logits, so 512 MB lets it keep 686 slots / 19.7
+    // tok/s, while `serve` takes `logits_one` (vocab) and `logits_buf`
+    // (n_slots x vocab) at the FIRST REQUEST and needs 768 MB or it dies with
+    //     GPU alloc failed (alloc_f32 786432 elem = 3.00 MiB): CUDA_ERROR_OUT_OF_MEMORY
+    // on a card whose pool line still read `free 2649 MB` (read before the pool, so
+    // the clamp was deciding on a stale number). 768 MB costs ~118 slots and is the
+    // difference between serve answering and not. Set it per path.
+    let margin_mb: u64 = std::env::var("INX_GPUEXPERT_MARGIN_MB").ok()
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(512).clamp(64, 4096);
     let budget = (budget_mb << 20).min((free as u64)
-        .saturating_sub((512 << 20) + reserve + mtp_reserve + serve_reserve));
+        .saturating_sub((margin_mb << 20) + reserve + mtp_reserve + serve_reserve));
     if budget < budget_mb << 20 {
         eprintln!("[gpuxpert{label}] expert pool clamped: asked {budget_mb} MB, {} MB fits \
                    (free VRAM after weights and KV, minus 512 MB)", budget >> 20);
