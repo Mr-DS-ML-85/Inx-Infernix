@@ -16,6 +16,9 @@ cargo build --release --features cuda        # or: cargo build --release
 ./target/release/inx run -m model.gguf -p "The capital of France is" -n 64
 ```
 
+> **[Landing page](https://mr-ds-ml-85.github.io/Inx-Infernix/)** — the measurements
+> and the correction, on one page.
+
 ## What it is, and what it is not
 
 It reads every GGML weight format directly — all 25 types, Unsloth Dynamic
