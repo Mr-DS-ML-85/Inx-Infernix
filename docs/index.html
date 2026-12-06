@@ -45,7 +45,7 @@
     --serif: "IBM Plex Serif", "Iowan Old Style", Charter, Georgia, serif;
     --sans: "IBM Plex Sans", -apple-system, "Segoe UI", Helvetica, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
-    --measure: 64ch;
+    --measure: 66ch;
   }
 
   @media (prefers-color-scheme: dark) {
@@ -221,7 +221,7 @@
     list-style: none;
     font-size: 0.88rem;
   }
-  .legend b { font-family: var(--mono); font-weight: 600; }
+  .legend b { font-family: var(--mono); font-weight: 600; color: var(--ink); }
   .legend i { font-style: normal; color: var(--muted); white-space: nowrap; display: block; }
   @media (max-width: 44rem) { .legend { grid-template-columns: 1fr; row-gap: 14px; } }
 
@@ -342,6 +342,12 @@
     <p style="font-family:var(--mono);font-size:.7rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 8px">one token, 78&nbsp;ms</p>
     <div class="budget" role="img" aria-label="Token budget: host expert GEMV 48 percent, per-layer synchronisation 27 percent, GPU 22 percent, unattributed 3 percent.">
       <div class="fill"></div><div class="fill"></div><div class="fill"></div><div class="hollow" title="3 % unattributed"></div>
+    </div>
+    <div aria-hidden="true" style="display:grid;grid-template-columns:48fr 27fr 22fr 3fr;height:6px">
+      <span style="border-left:1px solid var(--muted)"></span>
+      <span style="border-left:1px solid var(--muted)"></span>
+      <span style="border-left:1px solid var(--muted)"></span>
+      <span style="border-left:1px solid var(--muted)"></span>
     </div>
     <ul class="legend">
       <li><b>48&nbsp;%</b> host expert GEMV <i>36–40&nbsp;ms</i></li>
