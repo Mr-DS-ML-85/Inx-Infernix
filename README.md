@@ -133,7 +133,20 @@ no RAM budget (`--mmap-experts`, experts read through the OS file cache). The 20
 circulating for Qwen3.8-Flash-Next belong to that first machine; an 8 GB / 29 GB box saturates at
 roughly what that same engine reports for the no-budget case, which is where inx is now.
 
-### Throughput now: 19.7 tok/s median (13.4 → 19.7, +47 %)
+### Throughput now: 12.7 tok/s at full routing (11-13 across runs)
+
+> **Correction (2026-12-06).** The 19.7 tok/s figure below was measured with
+> `--tail-skip 1`, and `--tail-skip` had an inverted test (`kx >= tail` instead
+> of `kx >= n_used - tail`): N=1 discarded **nine of ten** experts, not one. So
+> 19.7 was bought by throwing away 90 % of the routed FFN, and the "inverted
+> curve" below is monotone in how much routing it skipped — "1 is the fastest
+> and the most accurate" was backwards. With the test fixed, `--tail-skip 1`
+> drops one expert and the honest number at full routing is **12.7 tok/s**
+> (medians of 2 runs x 4 configs; single runs span 6-17 tok/s because a 42 GB
+> routed set on 29 GB of RAM makes page-cache residency dominate). See
+> [ANALYSIS_ADA_VS_BASALT.md](ANALYSIS_ADA_VS_BASALT.md) for the nsys breakdown:
+> 48 stream drains and 836 pageable expert-slab H2D copies per token, host GEMV
+> 48 % of the token, GPU 22 %.
 
 Five runs, 96 tokens, warm page cache:
 
@@ -156,7 +169,7 @@ What each value is worth, in the order it moved the number:
 | flag | value | gain | why |
 | --- | --- | --- | --- |
 | `INX_PIN` (env, now default on) | `1` | 7.7 → **13.1** | 16 unpinned workers shared 8 physical cores through SMT siblings, and the GPU-launching thread sat in the same scrum. Pinned 7 workers / 7 physical cores, core 0 to the launcher. +70 %. |
-| `--tail-skip` | `1` (not upstream's 7) | 13.3 → **17.6** | The curve is **inverted** from the reading that set 7: 0 `12.0`, **1 `17.3`**, 2 `16.8`, 3 `15.4`, 5 `14.6`, 7 `13.3`. Skipping *fewer* experts keeps traffic on the pool-appended path and off the host GEMV — and 1 drops one expert of ten instead of seven, so the faster setting is also the more accurate one. |
+| `--tail-skip` | `0` (full routing) | 12.7 tok/s | Skipping the last N ranks drops their contribution. `--tail-skip 1` used to zero ranks 1..9 (a bug, now fixed); at full routing the host GEMV is 48 % of the token and skipping is the only thing that reached ~17, at the cost of the model's maths. |
 | `--head-cpu` | `false` | 17.6 → **19.6** | It **flips sign** once the pool saturates. It was correct when the card had pool slack (+245 MB ≈ +206 experts, GPU 25 %→55 %), but 2400 MB buys no more slots than 2000 MB on an 8 GB card, so the 245 MB has nowhere to go while the ~508 M-parameter head GEMM on the host costs every token. |
 | `--gpu-expert-mb` | `1800` | → **19.8** | Tops out at 686 slots with the head on GPU (`1200` brings 18.4). |
 
@@ -180,12 +193,27 @@ inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
     --temp 0 -p "The capital of France is" -n 40
 ```
 
-### Why speculation cannot pay on this pack
+### NextN/MTP status on this pack
 
-This pack ships **no MTP head** — `strings` finds zero `nextn.eh_proj`, and the engine says
-`[MTP] --spec-type draft-mtp unavailable: no blk.*.nextn.eh_proj.weight in GGUF`. A separate
-draft model is also refused (`--spec-type draft-simple needs a draft model, which inx does not
-load`), so the n-gram cache is the only drafter available.
+The base IQ2_XS pack has no inline NextN tensors, but a matching Qwen4exp head is available as
+`MTP/draft-Q4_K_M.gguf`. Attach it explicitly:
+
+```sh
+inx run -m Qwen3.8-Flash-Next-UD-IQ2_XS-Fast-00001-of-00003.gguf \
+  --mtp-model /path/to/MTP/draft-Q4_K_M.gguf --spec-type draft-mtp --mtp-depth 1 \
+  --temp 0 -p "The capital of France is" -n 16
+```
+
+The HC-aware host NextN path is correctness-tested: on the RTX 4060 it matched the target's first
+greedy prediction and accepted 5 of 6 drafts in the short test. It is **not a speed win yet**:
+that Qwen4exp MTP block has 512 routed experts and currently runs on the host, measuring about
+1.2 tok/s end to end on that test. The HC NextN GPU kernel path is still needed before recommending
+this sidecar for throughput.
+
+The Qwen3.5-0.8B MTP GGUF also passes its own NextN self-test and shares the 248,320-token
+vocabulary, but its hidden width is 1,024 versus Qwen3.8's 2,560. Its NextN head cannot be attached
+to Qwen3.8; using the full 0.8B model as a separate draft model requires a separate draft/verify
+backend, which `draft-simple` does not currently provide.
 
 A speculative verify is not one step. On a host-offloaded MoE it costs
 
@@ -263,6 +291,41 @@ forces one form; `auto` (the default) prefers split when both are present.
 
 Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENCE.md).
 
+### Two mechanisms measured on the host-MoE path (both opt-in)
+
+**`INX_DOORBELL=1` — the mapped handshake instead of a stream drain.** A routed
+layer needs the activation, the router's ids and the routing weights on the
+host. The default path gets them with `cuStreamSynchronize` plus three
+`cuMemcpyDtoHAsync` calls, 48 times per token; nsys bills the syncs at 33 % of
+the wall clock. With the doorbell a single kernel copies them into page-locked
+host memory the device address space already contains and rings one `u32`, and
+the host spins on that word with a plain load — Basalt's
+`dm_mix_publish_kernel` protocol. `moe_add_mapped_spin` is the reverse
+direction, for the pipelined loop.
+
+| path | default | `INX_DOORBELL=1` | output |
+|---|---:|---:|---|
+| all experts resident (`--defer-misses false`) | 13.6 tok/s | **14.8 (+9 %)** | bit-identical |
+| host pool active (`--defer-misses true`) | 12.8–13.0 tok/s | 10.5 — a loss | — |
+
+It pays only where the host has nothing to hide the round trip behind: with
+~35 ms of host GEMV per token the publish kernel and the spin are added cost.
+Gate it on residency, not on the user knowing the flag.
+
+**`INX_IQ_GROUPED=1` — one launch per projection for IQ packs.** The fused
+expert chain required `Q4_K`/`Q6_K`, so an IQ2_XS pack ran five launches PER
+EXPERT (5,331 launches/token). `gemv_dq8_gid_f32_<fmt>` puts the routing rank in
+`grid.y` of the same `gemv_dq8_body`, giving grouped gate → up → SwiGLU →
+quantize → down → one weighted sum, in zero extra VRAM (it reuses the existing
+`moe_mx` / `moe_eout_buf` scratch) and composing with `--defer-misses`, which
+the Q4_K path cannot do. Measured: 353,696 → 334,650 launches over 64 tokens
+(−5.4 %), output byte-identical. Launches were never the bottleneck — 5,331 of
+them is ~11 ms of a 75 ms token — so read this as headroom, not as a win.
+
+The launch-count and residency findings, the megakernel/persistent-kernel
+literature and why PDL does not apply to `sm_89`:
+[docs/ENGINE_SURVEY_ADA_PORT.md](docs/ENGINE_SURVEY_ADA_PORT.md).
+
 ## 🔧 Environment variables
 
 The **complete flag list for both branches** (199 on `master`, 217 here, with the
@@ -305,6 +368,8 @@ they helped, because several are counter-intuitive.
 | `INX_PIN_EXPERTS_MB` | `--pin-experts-mb` | `0` | Page-lock routed-expert slabs so H2D promotion is DMA. Keep **0** when the routed set does not fit: the lock is taken by layer order and locked cold slabs evict the hot ones (Flash-Next, 42 GB of experts on 29 GB RAM: 6.5 tok/s at 20000 vs 9.5 at 0). |
 | `INX_GPUEXPERT` | `--gpu-expert` | off | Stage the top-k routed experts in VRAM instead of host RAM. Only wins when the model does not fit VRAM (1.8× on an 8 GB card with a 35B MoE). |
 | `INX_GPUEXPERT_MB` | `--gpu-expert-mb` | auto | VRAM budget for that cache. |
+| `INX_DOORBELL` | — | off | Mapped handshake for a routed layer: one kernel copies activation/ids/weights into page-locked mapped host memory and rings a `u32` the host spins on, instead of `cuStreamSynchronize` + 3 D2H. **+9 % all-resident, −18 % with the host pool active** — gate on residency. |
+| `INX_IQ_GROUPED` | — | off | Grouped IQ expert chain: routing rank in `grid.y` (`gemv_dq8_gid_f32_*`), 4 launches per layer instead of ~30 for non-Q4_K packs. −5.4 % launches/token, output byte-identical. |
 | `INX_GPUEXPERT_ADMISSION` | — | auto | Admission policy for the VRAM expert cache (`lfu` = least-frequently-used victim). TinyLFU admission is what keeps the pool useful; on an IQ pack it used to be discarded entirely — see the CHANGELOG. |
 | `INX_STREAM_SHARE` | `--stream-share` | `0` | Decode CPU/GPU miss split: fraction of each layer's VRAM misses streamed to scratch slots and computed on the GPU while the host computes the rest. `0` keeps every miss on the host (measured better on a 2-bit pack: the H2D source is pageable, so the copy stages through a pinned buffer *and* pays the same page faults). |
 | `INX_STREAM_SLOTS` | — | `n_used + 2` | SCRATCH slots reserved beside the expert pool for that split (13 MB). |

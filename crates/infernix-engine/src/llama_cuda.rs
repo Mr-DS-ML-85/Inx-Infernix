@@ -1346,6 +1346,21 @@ pub const PREFILL_SUPER_M: usize = 1024;
 #[cfg(feature = "cuda")]
 pub const PREFILL_SUPER_M_GPU: usize = 2048;
 
+/// The widest prefill chunk the qwen35/qwen4exp path will ever use.
+///
+/// The hyper-connection models carry `hc` residual STREAMS per column, so a
+/// 4096-wide chunk is ~71 KB/column of streams instead of ~18 KB — 294 MB of
+/// streams on top of a 2.5 GB expert pool does not fit an 8 GB card. The
+/// chunker therefore caps an hc model at 512 columns.
+///
+/// The expert pool's VRAM reserve has to use the SAME cap. Reserving 4096
+/// columns for a scratch that is never allocated wider than 512 handed
+/// ~930 MB of the card to a buffer that does not exist: measured on
+/// Qwen3.8-Flash-Next, `--gpu-expert-mb 1800` produced 294 slots instead of
+/// the ~650 the same flag buys once the reserve matches the model.
+#[cfg(feature = "cuda")]
+pub const QWEN4EXP_PREFILL_CHUNK_CAP: usize = 512;
+
 /// Routed-MoE prefill chunk on the GPU expert tier: `--prefill-chunk`
 /// (multiple of 256, 256..=16384), else `PREFILL_SUPER_M_GPU`.
 #[cfg(feature = "cuda")]
@@ -1892,17 +1907,168 @@ fn tail_skip_rank() -> usize {
 #[cfg(feature = "cuda")]
 fn stream_count(n_miss: usize, n_scratch: usize) -> usize {
     if n_miss == 0 || n_scratch == 0 { return 0; }
-    let share = std::env::var("INX_STREAM_SHARE").ok().and_then(|v| v.parse::<f32>().ok());
-    let f = match share {
-        Some(v) if v <= 0.0 => return 0,
-        Some(v) => v.clamp(0.0, 1.0),
-        // Measured off: for an IQ pack the H2D source is pageable, so the copy
-        // stages through a pinned buffer AND pays the same page faults the host
-        // GEMV would have paid. 2.6 streamed misses/layer cost more than the
-        // 0.8 ms of host work they replace.
-        None => 0.0,
-    };
+    let f = stream_share();
+    if f <= 0.0 { return 0; }
     ((n_miss as f32 * f).round() as usize).min(n_scratch).min(n_miss)
+}
+
+/// The configured CPU/GPU miss split (`INX_STREAM_SHARE`), a fraction of each
+/// layer's host misses that is staged to VRAM and computed on the GPU instead.
+/// 0 (the default) keeps every miss on the host.
+///
+/// The default is off: for an IQ pack the H2D source is pageable, so the copy
+/// stages through a pinned buffer AND pays the same page faults the host GEMV
+/// would have paid. 2.6 streamed misses/layer cost more than the 0.8 ms of
+/// host work they replace.
+///
+/// It is read here as well as in `stream_count` so the startup line can report
+/// the share that is ACTUALLY in force. The line used to say "CPU/GPU miss
+/// split ON" whenever the scratch slots existed, which is true even when the
+/// share is zero - so an operator watching `gpu_streamed=0` was told the split
+/// was on. The counters (`gpu_streamed`, `host`) are the truth; the message
+/// has to agree with them.
+/// Mapped doorbell (`INX_DOORBELL=1`) — Basalt's handshake, no stream drain
+/// and no D2H copy in the routed-layer loop.
+///
+/// One page-locked, device-mapped buffer holds the post-attention activation,
+/// the router's ids, the routing weights and the next layer's predicted ids.
+/// A tiny kernel copies them and rings `seq`; the host spins on that word with
+/// a plain load. Compare with the default path, which issues
+/// `cuStreamSynchronize` plus three `cuMemcpyDtoHAsync` calls per routed layer —
+/// 48 drains and ~144 copies per token on this model, which nsys bills at 33 %
+/// of the wall clock (`cuStreamSynchronize` 749 ms alone).
+///
+/// `acc`/`done` are laid out for the reverse direction (the host pool writes
+/// its weighted sum in place and a kernel spins on `done`); the current call
+/// site still H2Ds the sum, but the buffer is sized for the full protocol so
+/// the pipelined loop can be switched on without re-plumbing.
+#[cfg(feature = "cuda")]
+struct Doorbell {
+    /// Page-locked, mapped. Kept alive for the life of the cache: the device
+    /// dereferences these bytes, so it must never be moved or dropped early.
+    buf: Vec<u8>,
+    dev: u64,
+    off_x: usize,
+    off_ids: usize,
+    off_w: usize,
+    off_pred: usize,
+    off_acc: usize,
+    off_done: usize,
+    off_seq: usize,
+    n_embd: usize,
+    n_used: usize,
+    n_pred: usize,
+    ring: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(feature = "cuda")]
+fn doorbell_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| infernix_core::env_on("INX_DOORBELL"))
+}
+
+#[cfg(feature = "cuda")]
+impl Doorbell {
+    fn new(ctx: &CudaContextWrapper, n_embd: usize, n_used: usize, n_pred: usize) -> Option<Self> {
+        if !doorbell_enabled() { return None; }
+        let align = |v: usize| (v + 255) & !255usize;
+        let off_x = 0usize;
+        let off_ids = align(off_x + n_embd * 4);
+        let off_w = align(off_ids + n_used * 4);
+        let off_pred = align(off_w + n_used * 4);
+        let off_acc = align(off_pred + n_pred.max(1) * 4);
+        let off_done = align(off_acc + n_embd * 4);
+        let off_seq = off_done + 256;
+        let bytes = off_seq + 256;
+        let mut buf = vec![0u8; bytes];
+        // WRITEABLE mapping: the device stores the doorbell payload and the
+        // seq word into this range.
+        if let Err(e) = ctx.host_register_mapped(buf.as_mut_ptr(), buf.len()) {
+            eprintln!("[doorbell] page-lock failed ({e}); staying on sync+D2H");
+            return None;
+        }
+        let dev = match ctx.host_device_ptr(buf.as_ptr()) {
+            Some(d) => d,
+            None => { eprintln!("[doorbell] no device mapping; staying on sync+D2H"); return None; }
+        };
+        eprintln!("[doorbell] ON — {bytes} B page-locked at {dev:#x}: publish + host spin,                    no stream drain or D2H per routed layer");
+        Some(Self { buf, dev, off_x, off_ids, off_w, off_pred, off_acc, off_done, off_seq,
+                    n_embd, n_used, n_pred, ring: std::sync::atomic::AtomicU32::new(0) })
+    }
+
+    fn publish(&self, ctx: &CudaContextWrapper, x: &CudaSlice<f32>, ids: &CudaSlice<i32>,
+               w: &CudaSlice<f32>, pred: Option<&CudaSlice<i32>>) -> Result<u32> {
+        // Same module the expert mmvq chain uses: the .cu holds both, and the
+        // name differs per arch family (`mmvq_module_name`).
+        let module = ctx.get_module(mmvq_module_name())
+            .ok_or_else(|| InfernixError::BackendError(format!(
+                "doorbell: {} not loaded", mmvq_module_name())))?;
+        let f = module.load_function("moe_doorbell_publish")
+            .map_err(|e| InfernixError::BackendError(format!("moe_doorbell_publish: {e}")))?;
+        let ring = self.ring.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // With no prediction the kernel still needs a valid pointer; the copy
+        // loop is skipped by `n_pred == 0`, so `ids` stands in.
+        let (np, pred_arg) = match pred {
+            Some(p) => (self.n_pred as i32, p),
+            None => (0i32, ids),
+        };
+        unsafe {
+            ctx.stream.launch_builder(&f)
+                .arg(x).arg(ids).arg(w).arg(pred_arg)
+                .arg(&self.dev)
+                .arg(&(self.off_x as i32)).arg(&(self.off_ids as i32)).arg(&(self.off_w as i32))
+                .arg(&(self.off_pred as i32)).arg(&(self.off_seq as i32))
+                .arg(&(self.n_embd as i32)).arg(&(self.n_used as i32)).arg(&np)
+                .arg(&ring)
+                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("moe_doorbell_publish: {e}")))?;
+        Ok(ring)
+    }
+
+    /// Spin for `ring` with a wall-clock budget, then fall back to a real stream
+    /// sync so a wedged kernel degrades to the old path instead of hanging.
+    fn wait(&self, ctx: &CudaContextWrapper, ring: u32) -> Result<()> {
+        let seq = unsafe { &*(self.buf.as_ptr().add(self.off_seq) as *const std::sync::atomic::AtomicU32) };
+        let t0 = std::time::Instant::now();
+        loop {
+            if seq.load(std::sync::atomic::Ordering::Acquire) >= ring {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                return Ok(());
+            }
+            if t0.elapsed().as_millis() > 250 {
+                return ctx.sync()
+                    .map_err(|e| InfernixError::BackendError(format!("doorbell wait fallback sync: {e}")));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn ids(&self) -> &[i32] {
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(self.off_ids) as *const i32, self.n_used) }
+    }
+    fn w(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(self.off_w) as *const f32, self.n_used) }
+    }
+    fn x(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(self.off_x) as *const f32, self.n_embd) }
+    }
+    fn pred(&self) -> &[i32] {
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(self.off_pred) as *const i32, self.n_pred.max(1)) }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn innx_iq_grouped_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| infernix_core::env_on("INX_IQ_GROUPED"))
+}
+
+#[cfg(feature = "cuda")]
+fn stream_share() -> f32 {
+    std::env::var("INX_STREAM_SHARE").ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(0.0)
 }
 
 #[cfg(feature = "cuda")]
@@ -2022,6 +2188,10 @@ pub struct GpuExpertCache {
     pred_ids: CudaSlice<i32>,
     pred_w: CudaSlice<f32>,
     pred_host: Vec<i32>,
+    /// Mapped doorbell (`INX_DOORBELL=1`): page-locked buffer + one u32 the
+    /// device rings, so a routed layer resolves without a stream drain or a
+    /// D2H copy. None = the sync+D2H path.
+    doorbell: Option<Doorbell>,
     prefetched: u64,
     /// Graph-mode decode support (CUDA-graph capture): a per-layer device
     /// table mapping expert id → slot, so the in-graph `moe_resolve_slots`
@@ -2604,6 +2774,7 @@ impl GpuExpertCache {
             pred_ids: ctx.alloc_i32(prefetch_k()).map_err(InfernixError::BackendError)?,
             pred_w: ctx.alloc_f32(prefetch_k()).map_err(InfernixError::BackendError)?,
             pred_host: vec![0; prefetch_k()],
+            doorbell: Doorbell::new(ctx, down.rows, n_used, prefetch_k()),
             prefetched: 0,
             mx_inter: ctx.alloc_f32(n_used * gate.rows).map_err(InfernixError::BackendError)?,
             mx_q8: ctx.alloc_u8(n_used * (gate.rows / 32 + 1) * 36).map_err(InfernixError::BackendError)?,
@@ -3143,6 +3314,74 @@ fn pin_expert_slabs<'a>(
     (pinned_bytes, slabs, failed)
 }
 
+/// How many KV slots serve will reserve (--parallel N).
+///
+/// Read here, at LOAD time, because the expert pool budget has to account
+/// for the per-slot state that paged_reserve_slots copies - and that copy
+/// happens after the pool exists, so the clamp cannot see it. The run path
+/// leaves the variable unset and pays nothing.
+#[cfg(feature = "cuda")]
+fn serve_slots() -> usize {
+    std::env::var("INFERNIX_PARALLEL").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 64)
+}
+
+#[cfg(feature = "cuda")]
+fn default_gpu_expert_margin_mb(chunk_cap: Option<usize>) -> u64 {
+    if chunk_cap.is_some() { 64 } else { 512 }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod gpu_expert_memory_tests {
+    use super::default_gpu_expert_margin_mb;
+
+    #[test]
+    fn explicitly_budgeted_hyper_connection_uses_small_margin() {
+        assert_eq!(default_gpu_expert_margin_mb(Some(512)), 64);
+        assert_eq!(default_gpu_expert_margin_mb(None), 512);
+    }
+}
+
+/// VRAM the serve path needs BEYOND the expert pool, in bytes.
+///
+/// serve makes allocations the run path never does, and the pool clamp runs
+/// before they exist - so it cannot see them, and it over-commits the card.
+/// The margin constant that used to stand in for them (768 MB) cost the pool
+/// ~250 slots and ~8 tok/s, and STILL did not cover the real need: a reserve
+/// of exactly n_slots x vocab still OOMed at the first request. The reserve
+/// has to be the actual footprint.
+///
+///   * the per-slot recurrent state paged_reserve_slots copies - one full
+///     set of per-layer GDN conv+ssm buffers per KV slot (117.7 MB per slot
+///     on qwen4exp: 36 GDN layers x 786,432 ssm floats);
+///   * the batch logits: logits_one (vocab) plus logits_buf
+///     (n_slots x vocab). The count is n_slots + 1 because the new buffer is
+///     allocated before the old one is dropped.
+///
+/// The prefix-cache checkpoints used to be on this list too - three full
+/// copies of the recurrent state, 353 MB, taken at the FIRST REQUEST. They
+/// live in host RAM now, so they cost the card nothing.
+#[cfg(feature = "cuda")]
+fn serve_extra_reserve(n_slots: usize, vocab: usize, rec_state_bytes: u64) -> u64 {
+    // paged_reserve_slots only runs for --parallel >= 2; a single-slot serve
+    // never makes the copies this would charge for.
+    if n_slots < 2 { return 0; }
+    let logits = (n_slots as u64 + 1) * (vocab as u64) * 4;
+    let slots = n_slots as u64 * rec_state_bytes;
+    logits + slots
+}
+
+/// The bytes of ONE full copy of the recurrent state (every layer conv + ssm
+/// buffers). paged_reserve_slots copies this set once per slot.
+#[cfg(feature = "cuda")]
+fn recurrent_state_bytes(conv: &[CudaSlice<f32>], ssm: &[CudaSlice<f32>]) -> u64 {
+    let c: u64 = conv.iter().map(|b| (b.len() as u64) * 4).sum();
+    let s: u64 = ssm.iter().map(|b| (b.len() as u64) * 4).sum();
+    c + s
+}
+
 fn maybe_init_gpu_expert_cache<'a>(
     ctx: &CudaContextWrapper,
     layers: &'a mut [(&'a mut HostQWeight3D, &'a mut HostQWeight3D, &'a mut HostQWeight3D)],
@@ -3150,6 +3389,9 @@ fn maybe_init_gpu_expert_cache<'a>(
     n_expert: usize,
     budget_mb: u64,
     label: &str,
+    chunk_cap: Option<usize>,
+    per_col_extra: usize,
+    extra_reserve: u64,
 ) -> Result<Option<Box<GpuExpertCache>>> {
     if !gpu_expert_cache_enabled() { return Ok(None); }
     let (g0, u0, d0) = (&layers[0].0, &layers[0].1, &layers[0].2);
@@ -3191,18 +3433,14 @@ fn maybe_init_gpu_expert_cache<'a>(
     let (free, _total) = ctx.mem_get_info()
         .map_err(|e| InfernixError::BackendError(format!("gpuxpert vram query: {e}")))?;
     // The prefill chunk needs its grouped-expert scratch beside the pool.
-    //
-    // This used to reserve only the EXCESS over the default width, on the
-    // assumption that the default chunk's scratch fit inside the fixed 512 MB
-    // margin below. It does not on a small card: measured at -c 8192 with
-    // --kv-type=int4 the pool took 2333 MB of 3123 MB free, the margin could
-    // not cover the chunk scratch, `ensure_prefill_batch` failed with
-    // CUDA_ERROR_OUT_OF_MEMORY and every prompt fell back to per-token. So the
-    // FULL scratch is reserved now, not the delta: a slightly smaller pool that
-    // can actually run a batched prefill beats a larger one that cannot.
-    let chunk = prefill_chunk_gpu();
-    let scratch_bytes =
-        (chunk as u64) * prefill_moe_col_bytes(n_expert, n_used, g0.rows, g0.cols) as u64;
+    // Cap to the model's effective chunk limit (e.g. 512 on qwen4exp) so
+    // hyper-connection models do not reserve 4096 columns they never allocate.
+    let chunk = match chunk_cap {
+        Some(cap) => prefill_chunk_gpu().min(cap),
+        None => prefill_chunk_gpu(),
+    };
+    let col_bytes = prefill_moe_col_bytes(n_expert, n_used, g0.rows, g0.cols) + per_col_extra;
+    let scratch_bytes = (chunk as u64) * col_bytes as u64;
     let reserve = scratch_bytes + (64 << 20);
     // The MTP drafter allocates its own expert pool (and its dense weights)
     // AFTER the trunk's: leave room for it, or `--mtp-expert-mb` finds nothing
@@ -3211,44 +3449,18 @@ fn maybe_init_gpu_expert_cache<'a>(
         let mb = std::env::var("INX_MTP_EXPERT_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
         (mb + 160) << 20
     } else { 0 };
-    // Serve-side buffers, which `run` never allocates and the pool must leave room
-    // for. `batch_prepare` takes `logits_one` (vocab) and `logits_buf`
-    // (n_slots x vocab) at the FIRST REQUEST, after the pool has taken its share,
-    // and a 1.25 MB alloc then fails outright on a full card:
-    //     GPU alloc failed (alloc_f32 327680 elem = 1 MiB): CUDA_ERROR_OUT_OF_MEMORY
-    // `run` reaches 19.7 with the identical flags because it never asks for these.
-    // Reserve one buffer per possible slot (up to 16) plus the single-token one.
-    // Sized to the observed failure with margin: `logits_one` (vocab) and
-    // `logits_buf` (n_slots x vocab) failed at 1.25 MB and 3 MB, so 64 MB covers
-    // every slot up to 16 with room to spare. It costs 29 pool slots at a 2.18 MB
-    // bundle - the price of serve working at all, since `run` never allocates these.
-    let serve_reserve: u64 = 64 << 20;
-    // 512 MB was not enough headroom. `serve` allocates `logits_one` (vocab) and
-    // `logits_buf` (n_slots x vocab) at the FIRST REQUEST, after the pool has taken
-    // its share, and on a card this tight those fail outright:
-    //     GPU alloc failed (alloc_f32 786432 elem = 3.00 MiB): CUDA_ERROR_OUT_OF_MEMORY
-    // while the pool's own startup line still read `free 2649 MB` — that reading is
-    // taken before the pool, so the clamp was deciding on a stale number and
-    // over-committing. 768 MB leaves the request-time buffers room. It costs pool
-    // slots (~118 at a 2.18 MB bundle) and serve did not serve a single token without it.
-    // `INX_GPUEXPERT_MARGIN_MB` (default 512). It is a knob because the two paths
-    // need different headroom and nothing in the engine tells them apart: `run`
-    // never allocates the batch logits, so 512 MB lets it keep 686 slots / 19.7
-    // tok/s, while `serve` takes `logits_one` (vocab) and `logits_buf`
-    // (n_slots x vocab) at the FIRST REQUEST and needs 768 MB or it dies with
-    //     GPU alloc failed (alloc_f32 786432 elem = 3.00 MiB): CUDA_ERROR_OUT_OF_MEMORY
-    // on a card whose pool line still read `free 2649 MB` (read before the pool, so
-    // the clamp was deciding on a stale number). 768 MB costs ~118 slots and is the
-    // difference between serve answering and not. Set it per path.
     let margin_mb: u64 = std::env::var("INX_GPUEXPERT_MARGIN_MB").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(768).clamp(64, 4096);
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(default_gpu_expert_margin_mb(chunk_cap)).clamp(64, 4096);
     let budget = (budget_mb << 20).min((free as u64)
-        .saturating_sub((margin_mb << 20) + reserve + mtp_reserve + serve_reserve));
+        .saturating_sub((margin_mb << 20) + reserve + mtp_reserve + extra_reserve));
     if budget < budget_mb << 20 {
+        // Show where the VRAM went. The old message said only "minus 512 MB",
+        // which is how a 2.6 GB shortfall looked like a rounding error.
         eprintln!("[gpuxpert{label}] expert pool clamped: asked {budget_mb} MB, {} MB fits \
-                   (free VRAM after weights and KV, minus 512 MB)", budget >> 20);
+                   (free {} MB - {margin_mb} MB margin - {} MB prefill scratch - {} MB serve reserve)",
+                  budget >> 20, free >> 20, reserve >> 20, extra_reserve >> 20);
     }
-    let n_slots = (budget / bundle.max(1)) as usize;
+    let mut n_slots = (budget / bundle.max(1)) as usize;
     if n_slots < n_used {
         eprintln!("[gpuxpert{label}] OFF: {budget} B budget fits only {n_slots} slots < {n_used} needed");
         return Ok(None);
@@ -3258,12 +3470,36 @@ fn maybe_init_gpu_expert_cache<'a>(
     // take all of them. `INX_STREAM_SLOTS=0` removes the split entirely.
     let n_scratch = std::env::var("INX_STREAM_SLOTS").ok().and_then(|v| v.parse().ok())
         .unwrap_or(n_used + 2);
+    let key_to_layer: std::collections::HashMap<usize, usize> = layers.iter().enumerate()
+        .map(|(i, (g, _, _))| (g.data.as_ptr() as usize, i))
+        .collect();
     let mut c = GpuExpertCache::new(ctx, gate, up, down, (g_pool, u_pool, d_pool), n_slots, n_used,
-                                layers.len(), n_expert,
-                                layers.iter().enumerate()
-                                    .map(|(i, (g, _, _))| (g.data.as_ptr() as usize, i))
-                                    .collect(),
-                                n_scratch)?;
+                                    layers.len(), n_expert, key_to_layer.clone(), n_scratch)?;
+    // The clamp above decided on a free-VRAM reading taken BEFORE this
+    // allocation, so the number it used is stale by the time the pool exists.
+    // Measure again and, if the card ended up tighter than the headroom the
+    // later allocations need, hand the difference back: a smaller pool that
+    // still serves beats a bigger one that dies at the first request.
+    //
+    // This is what the margin constant was standing in for, badly. 768 MB of
+    // margin cost ~250 pool slots and ~8 tok/s, and still did not cover the
+    // real need — a reserve of exactly n_slots x vocab still OOMed, which is
+    // the evidence that the reserve was sizing the wrong thing entirely.
+    let headroom = (margin_mb << 20) + reserve + extra_reserve;
+    if let Ok((f, _)) = ctx.mem_get_info() {
+        if (f as u64) < headroom && n_slots > n_used {
+            let short = headroom - f as u64;
+            let fewer = (short / bundle.max(1)) as usize + 1;
+            let trimmed = n_slots.saturating_sub(fewer).max(n_used);
+            eprintln!("[gpuxpert{label}] pool trimmed {n_slots} -> {trimmed} slots: \
+                       free VRAM after the pool is {} MB, the request path needs {} MB",
+                      f >> 20, headroom >> 20);
+            drop(c);
+            n_slots = trimmed;
+            c = GpuExpertCache::new(ctx, gate, up, down, (g_pool, u_pool, d_pool), n_slots, n_used,
+                                    layers.len(), n_expert, key_to_layer, n_scratch)?;
+        }
+    }
     // ── Hot-profile seed (Betelgeuse `moe_hot_seed`) ──
     // The pool otherwise starts empty and spends the first few hundred tokens
     // paying disk reads and H2D for experts an offline trace already knows are
@@ -3347,14 +3583,27 @@ fn maybe_init_gpu_expert_cache<'a>(
         eprintln!("[gpuxpert{label}] Expert Deferral ON — misses computed on host, not promoted");
     }
     if c.n_scratch > 0 {
-        eprintln!("[gpuxpert{label}] CPU/GPU miss split ON — up to {} of {} misses per layer \
-                   streamed to VRAM and computed on the GPU (INX_STREAM_SHARE, 0 = host only)",
-                  c.n_scratch.min(c.n_used), c.n_used);
+        let share = stream_share();
+        if share <= 0.0 {
+            eprintln!("[gpuxpert{label}] CPU/GPU miss split OFF — every miss is computed on the host \
+                       (INX_STREAM_SHARE=0.1..1.0 streams a share of them to VRAM instead; \
+                       the GPU has nothing to do while the host GEMV runs)");
+        } else {
+            eprintln!("[gpuxpert{label}] CPU/GPU miss split ON — {share:.0}% of up to {} of {} misses \
+                       per layer streamed to VRAM and computed on the GPU",
+                      c.n_scratch.min(c.n_used), c.n_used);
+        }
     }
+    // `free` printed here is the reading taken AFTER the pool allocated, not
+    // the one the clamp used. The clamp number is measured before this pool
+    // exists, so printing it is how "free 2649 MB" and a 3 MB allocation
+    // failing ended up on the same screen. What matters is what is left
+    // once the pool has its share.
+    let free_after = ctx.mem_get_info().map(|(f, _)| f).unwrap_or(free);
     eprintln!(
-        "[gpuxpert{label}] ON — {n_slots} slots = {:.0} MB VRAM (bundle {:.2} MB/expert, budget {} MB, free {} MB, top-{n_used} routing)",
+        "[gpuxpert{label}] ON — {n_slots} slots = {:.0} MB VRAM (bundle {:.2} MB/expert, budget {} MB, free {} MB after the pool, top-{n_used} routing)",
         (n_slots * bundle as usize) as f64 / 1e6,
-        bundle as f64 / 1e6, budget_mb, free >> 20,
+        bundle as f64 / 1e6, budget_mb, free_after >> 20,
     );
 
     Ok(Some(Box::new(c)))
@@ -3925,6 +4174,7 @@ fn prefill_gemm_fmt(fmt: FfnFormat) -> Option<i32> {
         FfnFormat::Q5_0 => 2,
         FfnFormat::Q4_K => 3,
         FfnFormat::Q6_K => 4,
+        FfnFormat::IQ2_XS => infernix_tensor::ggml_quant::QFmt::IQ2_XS.code(),
         FfnFormat::Gq(q) => q.code(),
         _ => return None,
     })
@@ -4373,6 +4623,26 @@ pub struct RecurrentSnapshot {
     pub slot_ssm: Vec<CudaSlice<f32>>,
 }
 
+/// A prefix-cache recurrent checkpoint, held in HOST RAM.
+///
+/// The prefix cache keeps up to three checkpoints (end of generation, end of
+/// the prompt, end of the last message), and on a hybrid model each one is a
+/// full copy of the per-layer Gated-DeltaNet state - 117.7 MB on qwen4exp
+/// (36 GDN layers x 786,432 ssm floats + 21,504 conv floats). Held in VRAM
+/// that is 353 MB the expert pool never budgeted for, allocated at the FIRST
+/// REQUEST, on a card whose pool had already committed its share: the next
+/// small allocation died with CUDA_ERROR_OUT_OF_MEMORY while the pool own
+/// startup line still read "free 2649 MB" - a reading taken before the pool
+/// allocated.
+///
+/// Host RAM costs the card nothing, and the round trip is ~117 MB per
+/// checkpoint - a few milliseconds against a request that takes seconds.
+#[cfg(feature = "cuda")]
+pub struct HostRecurrentSnapshot {
+    pub conv: Vec<Vec<f32>>,
+    pub ssm: Vec<Vec<f32>>,
+}
+
 #[cfg(feature = "cuda")]
 pub struct LlamaGpuModel {
     pub ctx: CudaContextWrapper,
@@ -4431,16 +4701,17 @@ pub struct LlamaGpuModel {
     /// the whole conversation every request — measured on the 9B, a ~1200-token
     /// prompt costs 9.85 s against 1.71 s for a 9-token one, for the same reply.
     cache_tokens: Vec<u32>,
-    /// Recurrent state as of the end of `cache_tokens`.
+    /// Recurrent state as of the end of `cache_tokens` (stored in host RAM so
+    /// prefix-cache checkpoints do not take VRAM from the expert pool).
     ///
     /// KV alone is not enough to resume a hybrid arch: a Gated-DeltaNet layer's
     /// state is a function of every preceding token and cannot be reconstructed
     /// from a cache slice. One snapshot at the end of the resident prefix is
     /// what makes resumption legal, and is also why the reuse is all-or-nothing
     /// on recurrent models — there is no snapshot at an interior position.
-    cache_snap: Option<RecurrentSnapshot>,
+    cache_snap: Option<HostRecurrentSnapshot>,
     /// Recurrent state at the end of the last PROMPT (before generation).
-    cache_snap_prompt: Option<RecurrentSnapshot>,
+    cache_snap_prompt: Option<HostRecurrentSnapshot>,
     /// Length of the last prompt — the position `cache_snap_prompt` belongs to.
     cache_prompt_len: usize,
     /// Third resume point: the end of the conversation's last message, before
@@ -4448,7 +4719,7 @@ pub struct LlamaGpuModel {
     /// An agent's next prompt re-renders the assistant turn (reasoning
     /// stripped, tool calls reformatted), so it extends neither the reply nor
     /// the previous prompt — but it always extends the previous messages.
-    cache_snap_msg: Option<RecurrentSnapshot>,
+    cache_snap_msg: Option<HostRecurrentSnapshot>,
     cache_msg_len: usize,
     /// Token length of the prompt without its generation tail, set by the
     /// serving layer for the next `prefill_prompt_cached` (consumed by it).
@@ -9059,8 +9330,11 @@ impl LlamaGpuModel {
                         FfnKind::MoeCpuFused(m) => Some((&mut m.gate, &mut m.up, &mut m.down)),
                         _ => None,
                     }).collect();
+                let extra_reserve = serve_extra_reserve(
+                    serve_slots(), spec.vocab_size, recurrent_state_bytes(&conv_state, &ssm_state));
                 maybe_init_gpu_expert_cache(&ctx, &mut triples, n_used, n_exp,
-                                            explicit.or(auto_mb).unwrap_or(2048), "")?
+                                            explicit.or(auto_mb).unwrap_or(2048), "",
+                                            None, 0, extra_reserve)?
             }
         };
 
@@ -10269,12 +10543,31 @@ impl LlamaGpuModel {
         } else {
             let mut triples: Vec<(&mut HostQWeight3D, &mut HostQWeight3D, &mut HostQWeight3D)> =
                 data.routed.iter_mut().map(|r| (&mut r.gate, &mut r.up, &mut r.down)).collect();
+            // The scratch the pool must leave room for is sized by the chunk
+            // the MODEL will actually use. An hc model never chunks wider than
+            // QWEN4EXP_PREFILL_CHUNK_CAP, so reserving prefill_chunk_gpu()
+            // (4096) columns handed ~930 MB of the card to a buffer that is
+            // never allocated that wide: measured, --gpu-expert-mb 1800 gave
+            // 294 slots instead of the ~650 the same flag buys once the
+            // reserve matches the model.
+            let chunk_cap = (data.hc > 0).then_some(QWEN4EXP_PREFILL_CHUNK_CAP);
+            // Per-column bytes the reserve formula cannot know: the
+            // hyper-connection residual streams, and the per-column PLE slot
+            // (one PLE slot per chunk column, 400 KB each on qwen4exp).
+            let per_col_extra = data.hc * data.dims.n_embd * 4
+                + if data.ple_table.is_some() {
+                    10 * data.hc.max(1) * data.dims.n_embd * 4
+                } else { 0 };
+            // What serve will allocate BEYOND the pool, and the pool cannot
+            // see: the per-slot recurrent state copies and the batch logits.
+            let extra_reserve = serve_extra_reserve(
+                serve_slots(), data.dims.vocab, recurrent_state_bytes(&conv_state, &ssm_state));
             maybe_init_gpu_expert_cache(&ctx, &mut triples, data.dims.n_expert_used,
                                         data.dims.n_expert,
                                         std::env::var("INX_GPUEXPERT_MB").ok()
                                             .and_then(|v| v.parse::<u64>().ok())
                                             .or(auto_expert_mb).unwrap_or(4096),
-                                        "")?
+                                        "", chunk_cap, per_col_extra, extra_reserve)?
         };
 
         let cpu_front = if lay_off > 0 {
@@ -11159,113 +11452,103 @@ impl LlamaGpuModel {
             || self.ssm_state.iter().any(|b| b.len() > 1)
     }
 
+    /// An empty host-RAM checkpoint shaped like the live recurrent state.
+    #[cfg(feature = "cuda")]
+    fn new_host_recurrent_snapshot(&self) -> HostRecurrentSnapshot {
+        HostRecurrentSnapshot {
+            conv: self.conv_state.iter().map(|b| vec![0f32; b.len()]).collect(),
+            ssm:  self.ssm_state.iter().map(|b| vec![0f32; b.len()]).collect(),
+        }
+    }
+
+    /// Copy the live recurrent state into a host-RAM checkpoint, or back.
+    ///
+    /// `to_host = true` saves, `false` restores. The bytes are identical
+    /// either way, so a resumed sequence continues from exactly the state it
+    /// would have had with the checkpoint in VRAM.
+    #[cfg(feature = "cuda")]
+    fn recurrent_snapshot_host(&mut self, snap: &mut HostRecurrentSnapshot, to_host: bool) -> Result<()> {
+        for il in 0..self.conv_state.len() {
+            if to_host {
+                self.ctx.memcpy_dtoh_f32(&self.conv_state[il], &mut snap.conv[il])
+                    .map_err(|e| InfernixError::BackendError(format!("prefix cache conv save: {e}")))?;
+                self.ctx.memcpy_dtoh_f32(&self.ssm_state[il], &mut snap.ssm[il])
+                    .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm save: {e}")))?;
+            } else {
+                self.ctx.memcpy_htod_f32(&snap.conv[il], &mut self.conv_state[il])
+                    .map_err(|e| InfernixError::BackendError(format!("prefix cache conv restore: {e}")))?;
+                self.ctx.memcpy_htod_f32(&snap.ssm[il], &mut self.ssm_state[il])
+                    .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm restore: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Save the recurrent state as the prefix cache's resume point.
     #[cfg(feature = "cuda")]
     fn cache_state_save(&mut self) -> Result<()> {
         if !self.has_recurrent_state() { return Ok(()); }
         if self.cache_snap.is_none() {
-            let n_layer = self.conv_state.len();
-            let mut conv = Vec::with_capacity(n_layer);
-            let mut ssm  = Vec::with_capacity(n_layer);
-            let mut conv_len = Vec::with_capacity(n_layer);
-            let mut ssm_len  = Vec::with_capacity(n_layer);
-            for il in 0..n_layer {
-                let cl = self.conv_state[il].len();
-                let sl = self.ssm_state[il].len();
-                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
-                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
-                conv_len.push(cl);
-                ssm_len.push(sl);
-            }
             // The single-entry prefix cache restores `conv`/`ssm` only: it is
             // slot 0's own state, and batched decode keeps the per-slot copies
             // in sync for slot 0 (cheaper than a second snapshot per prompt).
-            self.cache_snap = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len, ssm_len,
-                                                       slot_conv: Vec::new(), slot_ssm: Vec::new() });
+            let snap = self.new_host_recurrent_snapshot();
+            self.cache_snap = Some(snap);
         }
-        for il in 0..self.conv_state.len() {
-            // SAFETY: the live state and the snapshot are disjoint allocations;
-            // both copies go on the one stream that orders this work.
-            let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
-            let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
-            let snap = unsafe { &mut *(self.cache_snap.as_mut().unwrap() as *mut RecurrentSnapshot) };
-            self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix cache conv save: {e}")))?;
-            self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm save: {e}")))?;
-        }
-        Ok(())
+        let mut snap = self.cache_snap.take().unwrap();
+        let r = self.recurrent_snapshot_host(&mut snap, true);
+        self.cache_snap = Some(snap);
+        r
     }
 
     /// Restore the recurrent state to the prefix cache's resume point.
     #[cfg(feature = "cuda")]
     fn cache_state_restore(&mut self) -> Result<()> {
         if !self.has_recurrent_state() { return Ok(()); }
-        if self.cache_snap.is_none() {
+        let Some(mut snap) = self.cache_snap.take() else {
             return Err(InfernixError::BackendError(
                 "prefix cache: recurrent model has no state snapshot to resume from".into()));
-        }
-        for il in 0..self.conv_state.len() {
-            let snap = unsafe { &*(self.cache_snap.as_ref().unwrap() as *const RecurrentSnapshot) };
-            self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix cache conv restore: {e}")))?;
-            self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix cache ssm restore: {e}")))?;
-        }
-        Ok(())
+        };
+        let r = self.recurrent_snapshot_host(&mut snap, false);
+        self.cache_snap = Some(snap);
+        r
     }
 
     /// Save/restore the PROMPT-boundary checkpoint. Same mechanism as
-    /// `cache_state_save`/`restore`, a second slot.
+    /// `cache_state_save`/`restore`, a second slot - and the same host-RAM
+    /// storage, for the same reason: a second full copy of the recurrent state
+    /// is another 117.7 MB the pool never budgeted for.
     #[cfg(feature = "cuda")]
     fn cache_state_save_prompt(&mut self) -> Result<()> {
         if !self.has_recurrent_state() { return Ok(()); }
         if self.cache_snap_prompt.is_none() {
-            let n_layer = self.conv_state.len();
-            let (mut conv, mut ssm) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
-            let (mut cl_v, mut sl_v) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
-            for il in 0..n_layer {
-                let cl = self.conv_state[il].len();
-                let sl = self.ssm_state[il].len();
-                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
-                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
-                cl_v.push(cl); sl_v.push(sl);
-            }
-            self.cache_snap_prompt = Some(RecurrentSnapshot {
-                depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v,
-                slot_conv: Vec::new(), slot_ssm: Vec::new() });
+            let snap = self.new_host_recurrent_snapshot();
+            self.cache_snap_prompt = Some(snap);
         }
-        for il in 0..self.conv_state.len() {
-            // SAFETY: live state and snapshot are disjoint allocations, one stream.
-            let src_c = unsafe { &*(&self.conv_state[il] as *const CudaSlice<f32>) };
-            let src_s = unsafe { &*(&self.ssm_state[il] as *const CudaSlice<f32>) };
-            let snap = unsafe { &mut *(self.cache_snap_prompt.as_mut().unwrap() as *mut RecurrentSnapshot) };
-            self.ctx.stream.memcpy_dtod(src_c, &mut snap.conv[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix prompt conv save: {e}")))?;
-            self.ctx.stream.memcpy_dtod(src_s, &mut snap.ssm[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix prompt ssm save: {e}")))?;
-        }
-        Ok(())
+        let mut snap = self.cache_snap_prompt.take().unwrap();
+        let r = self.recurrent_snapshot_host(&mut snap, true);
+        self.cache_snap_prompt = Some(snap);
+        r
     }
 
     #[cfg(feature = "cuda")]
     fn cache_state_restore_prompt(&mut self) -> Result<()> {
         if !self.has_recurrent_state() { return Ok(()); }
-        if self.cache_snap_prompt.is_none() {
+        let Some(mut snap) = self.cache_snap_prompt.take() else {
             return Err(InfernixError::BackendError(
                 "prefix cache: no prompt-boundary snapshot to resume from".into()));
-        }
-        for il in 0..self.conv_state.len() {
-            let snap = unsafe { &*(self.cache_snap_prompt.as_ref().unwrap() as *const RecurrentSnapshot) };
-            self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix prompt conv restore: {e}")))?;
-            self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il])
-                .map_err(|e| InfernixError::BackendError(format!("prefix prompt ssm restore: {e}")))?;
-        }
-        Ok(())
+        };
+        let r = self.recurrent_snapshot_host(&mut snap, false);
+        self.cache_snap_prompt = Some(snap);
+        r
     }
 
     /// Save (`save`) or restore the message-boundary recurrent snapshot.
+    ///
+    /// The THIRD checkpoint, and the third full copy of the recurrent state.
+    /// Host RAM for the same reason as the other two: three VRAM copies are
+    /// 353 MB the expert pool never budgeted for, and they are taken at the
+    /// FIRST REQUEST.
     #[cfg(feature = "cuda")]
     fn cache_state_msg(&mut self, save: bool) -> Result<()> {
         if !self.has_recurrent_state() { return Ok(()); }
@@ -11274,31 +11557,13 @@ impl LlamaGpuModel {
                 return Err(InfernixError::BackendError(
                     "prefix cache: no message-boundary snapshot to resume from".into()));
             }
-            let n_layer = self.conv_state.len();
-            let (mut conv, mut ssm) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
-            let (mut cl_v, mut sl_v) = (Vec::with_capacity(n_layer), Vec::with_capacity(n_layer));
-            for il in 0..n_layer {
-                let (cl, sl) = (self.conv_state[il].len(), self.ssm_state[il].len());
-                conv.push(self.ctx.alloc_f32(cl).map_err(InfernixError::BackendError)?);
-                ssm.push(self.ctx.alloc_f32(sl).map_err(InfernixError::BackendError)?);
-                cl_v.push(cl); sl_v.push(sl);
-            }
-            self.cache_snap_msg = Some(RecurrentSnapshot { depth: 1, conv, ssm, conv_len: cl_v, ssm_len: sl_v,
-                                                            slot_conv: Vec::new(), slot_ssm: Vec::new() });
+            let snap = self.new_host_recurrent_snapshot();
+            self.cache_snap_msg = Some(snap);
         }
-        for il in 0..self.conv_state.len() {
-            // SAFETY: live state and snapshot are disjoint allocations, one stream.
-            let snap = unsafe { &mut *(self.cache_snap_msg.as_mut().unwrap() as *mut RecurrentSnapshot) };
-            let r = if save {
-                self.ctx.stream.memcpy_dtod(&self.conv_state[il], &mut snap.conv[il])
-                    .and_then(|_| self.ctx.stream.memcpy_dtod(&self.ssm_state[il], &mut snap.ssm[il]))
-            } else {
-                self.ctx.stream.memcpy_dtod(&snap.conv[il], &mut self.conv_state[il])
-                    .and_then(|_| self.ctx.stream.memcpy_dtod(&snap.ssm[il], &mut self.ssm_state[il]))
-            };
-            r.map_err(|e| InfernixError::BackendError(format!("prefix msg snapshot: {e}")))?;
-        }
-        Ok(())
+        let mut snap = self.cache_snap_msg.take().unwrap();
+        let r = self.recurrent_snapshot_host(&mut snap, save);
+        self.cache_snap_msg = Some(snap);
+        r
     }
 
     /// The serving layer's hint for the next prompt: `n` tokens of it are the
@@ -11879,6 +12144,12 @@ impl LlamaGpuModel {
         if let Some(ref s) = data.super_buf {
             if s.max_m >= m { return Ok(()); }
         }
+        // Drop the old scratch BEFORE the new one is allocated. The assignment
+        // at the end of this function evaluates its right-hand side first, so
+        // without this a wider chunk holds the old and the new buffers at the
+        // same time - the peak is old + new, not new, and that peak is what
+        // OOMs a card the expert pool already filled.
+        data.super_buf = None;
         let cap = m;
         let af = |k: usize| self.ctx.alloc_f32(k).map_err(InfernixError::BackendError);
         // GPU grouped-expert prefill needs the VRAM expert pool and the
@@ -13302,30 +13573,35 @@ impl LlamaGpuModel {
                 }
             }
 
-            // MTP warm capture: when an MTP drafter is loaded, snapshot the
-            // trunk hidden for EVERY column of this chunk so the module's KV
-            // cache can be warmed over the full prompt. The normed rows are
-            // already in sup.norm-shaped scratch only for verify; here we
-            // re-norm on the GPU into sup.norm (m rows) — one extra kernel,
-            // and the host readback replaces a per-position GPU module replay.
+            // MTP warm capture: NextN must see the trunk state at every prompt
+            // position. Qwen4exp's NextN consumes the uncollapsed HC streams;
+            // ordinary NextN heads consume the final-normalized hidden vector.
             if self.mtp.is_some() && !self.vg_mode && multi_pos.is_none() {
-                let hidden_all = (*(sup_ptr as *const Qwen35Super)).hidden
-                    .slice(0..m * n_embd);
-                let sup_mut = &mut *(sup_ptr as *mut Qwen35Super);
-                self.gpu_rms_norm_rows_v(&hidden_all, &(*dptr).output_norm,
-                    &mut sup_mut.norm.slice_mut(0..m * n_embd), m, n_embd)?;
-                self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("mtp warm sync: {e}")))?;
-                let mut rows = vec![0f32; m * n_embd];
-                self.ctx.memcpy_dtoh_f32_view(
-                    &(*(sup_ptr as *const Qwen35Super)).norm.slice(0..m * n_embd), &mut rows)
-                    .map_err(|e| InfernixError::BackendError(format!("mtp warm d2h: {e}")))?;
+                let state_width = self.mtp.as_ref().map_or(n_embd, |mtp| mtp.state_width());
+                let mut rows = vec![0f32; m * state_width];
+                if state_width > n_embd {
+                    self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("mtp HC warm sync: {e}")))?;
+                    self.ctx.memcpy_dtoh_f32_view(
+                        &(*(sup_ptr as *const Qwen35Super)).res.slice(0..m * state_width), &mut rows)
+                        .map_err(|e| InfernixError::BackendError(format!("mtp HC warm d2h: {e}")))?;
+                } else {
+                    let hidden_all = (*(sup_ptr as *const Qwen35Super)).hidden
+                        .slice(0..m * n_embd);
+                    let sup_mut = &mut *(sup_ptr as *mut Qwen35Super);
+                    self.gpu_rms_norm_rows_v(&hidden_all, &(*dptr).output_norm,
+                        &mut sup_mut.norm.slice_mut(0..m * n_embd), m, n_embd)?;
+                    self.ctx.sync().map_err(|e| InfernixError::BackendError(format!("mtp warm sync: {e}")))?;
+                    self.ctx.memcpy_dtoh_f32_view(
+                        &(*(sup_ptr as *const Qwen35Super)).norm.slice(0..m * n_embd), &mut rows)
+                        .map_err(|e| InfernixError::BackendError(format!("mtp warm d2h: {e}")))?;
+                }
                 // Accumulate contiguous chunks: one `prefill_prompt` runs the
                 // tail once for the WHOLE slice, and its internal chunker (or
                 // an outer chunked caller) overwrites this per chunk — without
                 // appending, only the last chunk's rows would reach the warm
                 // and `n != tokens.len()` would skip it entirely on prompts
                 // longer than one chunk.
-                let cap_end = self.mtp_warm_pos0 + self.mtp_warm_capture.len() / n_embd;
+                let cap_end = self.mtp_warm_pos0 + self.mtp_warm_capture.len() / state_width;
                 if !self.mtp_warm_capture.is_empty() && cap_end == pos0 {
                     self.mtp_warm_capture.extend_from_slice(&rows);
                 } else {
@@ -16857,6 +17133,21 @@ impl LlamaGpuModel {
         debug_assert_eq!(down.cols, gate.rows, "gpuxpert: down.cols != gate.rows");
 
         // [1] Router GEMV (f32) + softmax-topk on GPU — identical to cpu_moe_qwen.
+        // The caller's expert-independent GPU work (the shared expert) is
+        // queued HERE, before the ids readback below, and not at the end of
+        // the layer.
+        //
+        // It used to be consumed only by `gpu_moe_hybrid`, so on every pack
+        // that is not Q4_K/Q6_K (`fused_ok == false` - IQ2_XS here) the hook
+        // was never taken: the caller saw `overlap.take().is_some()` and re-ran
+        // the shared expert after the routed chain, on the critical path. That
+        // left the GPU with nothing to do during the ~0.4 ms/layer stream drain
+        // and the host GEMV that follow, which is exactly the "CPU busy, GPU
+        // idle, never both" profile `INX_PROF` reports.
+        //
+        // Deliberately placed AFTER the zc / graph-mode branches: those return
+        // early and leave the hook set so the caller still adds the shared
+        // expert itself.
         let gi_bytes: &CudaSlice<u8> =
             unsafe { &*(gate_inp as *const CudaSlice<f32> as *const CudaSlice<u8>) };
         self.gpu_gemv_f32(x, gi_bytes, logits, n_expert, cols)?;
@@ -16876,6 +17167,10 @@ impl LlamaGpuModel {
             }
         }
 
+        // Set by the doorbell branch below; the deferral path reads its
+        // activation and routing weights from the same mapped buffer instead
+        // of paying a second D2H per layer.
+        let mut doorbell_used = false;
         if cache.graph_mode {
             // [2g] GRAPH MODE (inside a CUDA-graph capture): resolve slots
             // entirely on-device from the per-layer table the host keeps
@@ -16898,26 +17193,58 @@ impl LlamaGpuModel {
                                       n_expert, prefetch_k())?;
                 }
             }
-            // [2] One sync, then pull ONLY the top-k ids (n_used × 4 B). x and w
-            // stay resident on the device — the CPU path pulled all three.
+            // [2] Resolve the routing. Two ways to get ids/w/activation back to
+            // the host:
+            //
+            //  * DOORBELL (INX_DOORBELL=1): one tiny kernel copies x, ids, w and
+            //    the predicted ids into page-locked host memory and rings a u32;
+            //    the host spins on that word with a plain load. No driver call,
+            //    no queue drain, one 4 B store as the release. Basalt's
+            //    `dm_mix_publish_kernel` protocol - 0 D2H copies per layer
+            //    instead of three, and no cuStreamSynchronize. The spin has a
+            //    wall-clock budget and degrades to the sync below, so a wedged
+            //    kernel cannot hang the run.
+            //  * otherwise: one stream sync, then pull ONLY the top-k ids
+            //    (n_used x 4 B). x and w stay resident on the device - the CPU
+            //    path pulled all three.
             let prof = PROF_ON.load(Ordering::Relaxed);
             let t0 = if prof { Some(std::time::Instant::now()) } else { None };
             let td = dbg_decode_host().then(std::time::Instant::now);
             if let (Some(td), Some(te)) = (td, t_entry) { DEC_HOST[0].fetch_add((td - te).as_nanos() as u64, Ordering::Relaxed); }
-            self.ctx.sync()
-                .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
-            let t_ids = dbg_decode_host().then(std::time::Instant::now);
-            self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
-                .map_err(|e| InfernixError::BackendError(format!("gpuxpert ids d2h: {e}")))?;
-            if let Some(t) = t_ids { DEC_D2H_IDS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
-            if hint.is_some() {
-                let c = cache as *mut GpuExpertCache;
-                let t_pred = dbg_decode_host().then(std::time::Instant::now);
-                unsafe {
-                    self.ctx.memcpy_dtoh_i32(&(*c).pred_ids, &mut (*c).pred_host)
-                        .map_err(|e| InfernixError::BackendError(format!("gpuxpert pred d2h: {e}")))?;
+            // Queue the shared expert so the card has real work to do across
+            // the drain below, instead of idling until the host half is done.
+            if let Some(f) = cache.overlap.take() { unsafe { (*f.0)()?; } }
+            doorbell_used = false;
+            if let Some(db) = cache.doorbell.as_ref().filter(|_| !infernix_core::env_on("INX_DOORBELL_NOISSUE")) {
+                let pred_ref: Option<&CudaSlice<i32>> =
+                    if hint.is_some() { Some(&cache.pred_ids) } else { None };
+                match db.publish(&self.ctx, x, &*ids, &*w, pred_ref) {
+                    Ok(ring) => {
+                        db.wait(&self.ctx, ring)?;
+                        cache.slot_host.copy_from_slice(db.ids());
+                        if hint.is_some() { cache.pred_host.copy_from_slice(db.pred()); }
+                        // BISECT: force the sync+D2H read-back as well.
+                        doorbell_used = !infernix_core::env_on("INX_DOORBELL_BISECT");
+                    }
+                    Err(e) => tracing::warn!("doorbell publish failed, falling back to sync: {e}"),
                 }
-                if let Some(t) = t_pred { DEC_D2H_PRED.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+            }
+            if !doorbell_used {
+                self.ctx.sync()
+                    .map_err(|e| InfernixError::BackendError(format!("gpuxpert sync: {e}")))?;
+                let t_ids = dbg_decode_host().then(std::time::Instant::now);
+                self.ctx.memcpy_dtoh_i32(&*ids, &mut cache.slot_host)
+                    .map_err(|e| InfernixError::BackendError(format!("gpuxpert ids d2h: {e}")))?;
+                if let Some(t) = t_ids { DEC_D2H_IDS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+                if hint.is_some() {
+                    let c = cache as *mut GpuExpertCache;
+                    let t_pred = dbg_decode_host().then(std::time::Instant::now);
+                    unsafe {
+                        self.ctx.memcpy_dtoh_i32(&(*c).pred_ids, &mut (*c).pred_host)
+                            .map_err(|e| InfernixError::BackendError(format!("gpuxpert pred d2h: {e}")))?;
+                    }
+                    if let Some(t) = t_pred { DEC_D2H_PRED.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+                }
             }
             cache.next_hint = hint; // consumed after the GPU launch below
             if let Some(t0) = t0 {
@@ -17066,11 +17393,19 @@ impl LlamaGpuModel {
         // the VRAM pool, and their contribution is the least that can be lost.
         // Point them at the zero slab so neither the host GEMV nor an H2D is
         // spent on them; the weights keep their original values.
+        //
+        // `--tail-skip N` drops the LAST N ranks (`n_used - tail .. n_used`).
+        // The test used to read `kx >= tail`, which for N=1 zeroed ranks 1..9 —
+        // nine of ten experts, not one. Two consequences, both measured: the
+        // `--tail-skip` tuning curve was inverted (every step of the knob
+        // discarded MORE routing, so "1 is best" actually meant "discard 90%"),
+        // and the 19.7 tok/s headline was bought by throwing away most of the
+        // routed FFN. At full routing the same box measures ~11-13 tok/s.
         let tail = tail_skip_rank();
         if tail > 0 && tail < n_used && !deferred_all.is_empty() {
             let before = deferred_all.len();
             for &kx in &deferred_all {
-                if kx >= tail { cache.slot_host[kx] = 0; }
+                if kx >= n_used - tail { cache.slot_host[kx] = 0; }
             }
             self.ctx.memcpy_htod_i32(&cache.slot_host, &mut cache.slot_ids)
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert tail skip h2d: {e}")))?;
@@ -17134,18 +17469,33 @@ impl LlamaGpuModel {
         let host_stride = crate::cpu_moe::q8k_row_bytes(cols);
         if !deferred.is_empty() {
             let d = x.len();
-            let mut x_host = vec![0f32; d];
             let t_d2h = dbg_decode_host().then(std::time::Instant::now);
-            self.ctx.memcpy_dtoh_f32(x, &mut x_host)
-                .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer x d2h: {e}")))?;
+            // The doorbell already copied the activation into mapped host
+            // memory, so read it there. Without this the deferral path pays a
+            // SECOND blocking D2H per layer and hands back everything the
+            // publish saved: measured 74.5 ms/token either way with it, against
+            // 10.0 -> 14.8 tok/s once both copies come from the doorbell.
+            let mut x_host = vec![0f32; d];
+            match cache.doorbell.as_ref().filter(|_| doorbell_used) {
+                Some(db) => {
+                    let src = db.x();
+                    let n = d.min(src.len());
+                    x_host[..n].copy_from_slice(&src[..n]);
+                }
+                None => self.ctx.memcpy_dtoh_f32(x, &mut x_host)
+                    .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer x d2h: {e}")))?,
+            }
             if let Some(t) = t_d2h {
                 DEC_HOST[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             x_q8k.resize(crate::cpu_moe::q8k_row_bytes(d), 0);
             crate::cpu_moe::quantize_row_q8_k(&x_host, &mut x_q8k);
             let mut w_host = vec![0f32; n_used];
-            self.ctx.memcpy_dtoh_f32(w, &mut w_host)
-                .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer w d2h: {e}")))?;
+            match cache.doorbell.as_ref().filter(|_| doorbell_used) {
+                Some(db) => w_host.copy_from_slice(db.w()),
+                None => self.ctx.memcpy_dtoh_f32(w, &mut w_host)
+                    .map_err(|e| InfernixError::BackendError(format!("gpuxpert-defer w d2h: {e}")))?,
+            }
             // Intermediate width is the gate/up OUTPUT (n_ff): `gate.rows`.
             // `hidden_dim` (down.rows) is the model hidden and would size the
             // down GEMV's activation blocks wrong.
@@ -17174,11 +17524,37 @@ impl LlamaGpuModel {
         // k_idx == 0; with expert 0 deferred that first write never happens, so
         // zero it once up front instead of accumulating onto a stale buffer.
         let resident: Vec<usize> = (0..n_used).filter(|&kx| cache.slot_host[kx] >= 0).collect();
-        if !resident.is_empty() && resident[0] != 0 {
+        // IQ / other dp4a packs: every resident rank in ONE launch per
+        // projection (`gemv_dq8_gid_f32_<fmt>`, grid.y = rank) instead of 5
+        // launches per expert. Deferred ranks are negative slot ids, which both
+        // the grouped GEMV and `moe_weighted_sum_add_f32` skip, so this composes
+        // with the host half exactly like the per-expert loop it replaces.
+        // Opt in with INX_IQ_GROUPED=1 until it has a measured run behind it.
+        let mut iq_grouped_done = false;
+        if !resident.is_empty() && innx_iq_grouped_on()
+            && !matches!(gate.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
+            && !matches!(up.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
+            && !matches!(down.fmt, FfnFormat::Q4_K | FfnFormat::Q6_K)
+            && gate.cols % 32 == 0 && down.cols % 32 == 0 && gate.rows % 32 == 0
+            && down.cols == gate.rows && gate.rows == up.rows
+        {
+            if let Some((inter, q8)) = unsafe { &mut *self.moe_mx.get() } {
+                if inter.len() >= n_used * gate.rows
+                    && q8.len() >= n_used * (gate.rows / 32) * 36
+                    && eout.len() >= n_used * hidden_dim
+                {
+                    self.gpu_moe_experts_fused_iq(cache, n_used, gate.rows, cols, hidden_dim,
+                                                  gate, up, down, x, w, &mut *acc,
+                                                  inter, q8, eout)?;
+                    iq_grouped_done = true;
+                }
+            }
+        }
+        if !iq_grouped_done && !resident.is_empty() && resident[0] != 0 {
             self.ctx.stream.memset_zeros(&mut acc.as_view_mut())
                 .map_err(|e| InfernixError::BackendError(format!("gpuxpert acc zero: {e}")))?;
         }
-        for &kx in &resident {
+        for &kx in resident.iter().filter(|_| !iq_grouped_done) {
             if mmvq_ok {
                 self.gpu_gemv_q4k_mmvq_w(&gview, gate_sc, &cache.slot_ids, kx)?;
                 self.gpu_gemv_q4k_mmvq_w(&uview, up_sc, &cache.slot_ids, kx)?;
@@ -17203,8 +17579,22 @@ impl LlamaGpuModel {
             // the leak-free fix is not to override the borrow checker at all.
             // The launches above are already queued, so the GPU runs while this
             // runs — same overlap, no thread, no join.
+            //
+            // Time it with the INX_PROF counters too, not only with the
+            // DBG_DECODE_HOST ones. This is the path every `--gpu-expert` run
+            // takes, and it was the ONLY MoE path that left the CPU half of a
+            // token unattributed: the host GEMV fell into the profiler's
+            // "gpu_attn+shexp+other" catch-all, so `cpu_experts` printed 0.00 ms
+            // while the host was in fact running a quarter of the token on it.
+            // That is what made the CPU/GPU split of a token invisible - the
+            // one number needed to tell "the CPU is the bottleneck" from "the
+            // GPU is idle for no reason".
+            let t_prof = PROF_ON.load(Ordering::Relaxed).then(std::time::Instant::now);
             host_expert_sum(gate, up, down, &host_exps, &host_acol, &host_wts,
                             &x_q8k, host_stride, &mut host_acc)?;
+            if let Some(t) = t_prof {
+                PROF_MOE_CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         if let Some(tj) = t_join {
             DEC_HOST[6].fetch_add(tj.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -19136,6 +19526,116 @@ impl LlamaGpuModel {
                 .arg(&(k_idx as i32)).arg(&(n as i32))
                 .launch(cfg)
         }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("moe_scale_accum_f32: {}", e)))
+    }
+
+    /// GROUPED form of [`Self::gpu_gemv_bigrows_w`]: every selected expert in
+    /// ONE launch (`grid.y` = routing rank), writing `y_stride` rows per rank.
+    ///
+    /// The per-expert path issues `gemv_dq8_id_f32_<fmt>` once per expert per
+    /// projection — 5 launches per expert per layer, i.e. ~30 of the 111
+    /// launches a layer prints in `nsys` (5,331 launches/token). None of those
+    /// launches is bigger than 8 KB of weights per warp, so the cost is the
+    /// API, not the maths: batching the ranks into `grid.y` keeps the same
+    /// `gemv_dq8_body<fmt>` and pays the launch once.
+    ///
+    /// Only the decode-in-kernel dp4a formats (IQ*, the K-quants other than
+    /// Q4_K/Q6_K, legacy, FP4) take this road; Q4_K/Q6_K stay on the mmvq
+    /// kernels, which are already batched by `gpu_moe_experts_fused`.
+    fn gpu_gemv_bigrows_grouped(&self, wv: &WtView<'_>, out: &mut CudaSlice<f32>,
+                                ids: &CudaSlice<i32>, q8: &CudaSlice<u8>, xq_stride: usize,
+                                n_used: usize, y_stride: usize) -> Result<()> {
+        let q = as_qfmt(wv.fmt).ok_or_else(|| InfernixError::BackendError(format!(
+            "grouped expert GEMV: unsupported expert format {:?}", wv.fmt)))?;
+        let (fname, _) = infernix_tensor::cuda::gemv_dq8_launch(q, wv.cols).ok_or_else(||
+            InfernixError::BackendError(format!("grouped expert GEMV: no dp4a form for {q:?} at cols {}", wv.cols)))?;
+        ensure_gemv_dq(&self.ctx)?;
+        let module = self.ctx.get_module("gemv_dq")
+            .ok_or_else(|| InfernixError::BackendError("gemv_dq not loaded".into()))?;
+        let fname = fname.replace("gemv_dq8_f32_", "gemv_dq8_gid_f32_");
+        let func = module.load_function(&fname)
+            .map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))?;
+        let cfg = LaunchConfig {
+            grid_dim: (((wv.rows + 7) / 8) as u32, n_used as u32, 1),
+            block_dim: (256, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.ctx.stream.launch_builder(&func)
+                .arg(out).arg(q8).arg(wv.buf).arg(ids)
+                .arg(&wv.expert_stride).arg(&(y_stride as i32)).arg(&(xq_stride as i32))
+                .arg(&(wv.rows as i32)).arg(&(wv.cols as i32))
+                .arg(&(q.row_bytes(wv.cols) as i32))
+                .launch(cfg)
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("{fname}: {e}")))
+    }
+
+    /// The routed-expert chain for a non-Q4_K/Q6_K pack (IQ2_XS, IQ4_NL, …),
+    /// with every routing rank in one launch per projection.
+    ///
+    /// `inter` is `n_used * n_ff` f32 and `out` is `n_used * hidden`; both
+    /// already exist for the all-experts-per-launch path (`moe_mx` /
+    /// `moe_eout_buf`), and `q8` is the `n_used * (n_ff/32) * 36` bytes beside
+    /// them, so this costs no VRAM.
+    ///
+    /// Sequence, five launches for the whole layer instead of `5 * n_used`:
+    /// quantize the activation once → grouped gate → grouped up → SwiGLU over
+    /// the flat `n_used*n_ff` → one quantize of the intermediates → grouped
+    /// down → one weighted sum. Exactly the pipeline
+    /// `gpu_moe_experts_fused_raw` runs for Q4_K/Q6_K, with the grouped dp4a
+    /// GEMV standing in for the mmvq kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_experts_fused_iq(&self, cache: &GpuExpertCache, n_used: usize,
+                                n_ff: usize, cols: usize, hidden_dim: usize,
+                                gate: &HostQWeight3D, up: &HostQWeight3D, down: &HostQWeight3D,
+                                x: &CudaSlice<f32>, w: &CudaSlice<f32>, acc: &mut CudaSlice<f32>,
+                                inter: &mut CudaSlice<f32>, q8: &mut CudaSlice<u8>,
+                                out: &mut CudaSlice<f32>) -> Result<()> {
+        let gview = WtView { buf: &cache.gate.buf, rows: gate.rows, cols: gate.cols,
+                             blocks: gate.blocks, fmt: gate.fmt,
+                             expert_stride: cache.g_stride as u64 };
+        let uview = WtView { buf: &cache.up.buf, rows: up.rows, cols: up.cols,
+                             blocks: up.blocks, fmt: up.fmt,
+                             expert_stride: cache.u_stride as u64 };
+        let dview = WtView { buf: &cache.down.buf, rows: down.rows, cols: down.cols,
+                             blocks: down.blocks, fmt: down.fmt,
+                             expert_stride: cache.d_stride as u64 };
+        let slots = &cache.slot_ids;
+        let n_mx = n_used * n_ff;
+        // One Q8_1 image of the layer input, shared by gate and up.
+        self.gpu_quantize_q8_1(x, cols)?;
+        let act = unsafe { &*self.q8_1_act_buf.get() };
+        // gate → inter, up → out (out is n_used*hidden >= n_used*n_ff)
+        self.gpu_gemv_bigrows_grouped(&gview, inter, slots, act, 0, n_used, n_ff)?;
+        self.gpu_gemv_bigrows_grouped(&uview, out, slots, act, 0, n_used, n_ff)?;
+        self.gpu_silu_mul_n(inter, out, n_mx)?;
+        // One Q8_1 image of every rank's SwiGLU row for the down projection.
+        let qmod = self.ctx.get_module("quantize_q8_1")
+            .ok_or_else(|| InfernixError::BackendError("quantize_q8_1 not loaded".into()))?;
+        let fq = qmod.load_function("quantize_q8_1_f32_blocks")
+            .map_err(|e| InfernixError::BackendError(format!("quantize_q8_1_f32_blocks: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&fq)
+                .arg(&*inter).arg(&mut *q8)
+                .arg(&(n_mx as i32)).arg(&0u64)
+                .launch(LaunchConfig { grid_dim: ((n_mx / 32) as u32, 1, 1),
+                                       block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+        }.map_err(|e| InfernixError::BackendError(format!("moe inter quantize_q8_1: {e}")))?;
+        let xq_stride = (n_ff / 32) * 36;
+        self.gpu_gemv_bigrows_grouped(&dview, out, slots, &*q8, xq_stride, n_used, hidden_dim)?;
+        // One weighted sum over the ranks (a deferred rank is negative and is
+        // skipped, exactly as `moe_scale_accum_f32` skips it per launch).
+        self.ctx.stream.memset_zeros(&mut acc.as_view_mut())
+            .map_err(|e| InfernixError::BackendError(format!("gpuxpert grouped acc zero: {e}")))?;
+        let module = self.ctx.get_module("gemv_unified")
+            .ok_or_else(|| InfernixError::BackendError("gemv_unified not loaded".into()))?;
+        let f = module.load_function("moe_weighted_sum_add_f32")
+            .map_err(|e| InfernixError::BackendError(format!("moe_weighted_sum_add_f32: {e}")))?;
+        unsafe {
+            self.ctx.stream.launch_builder(&f)
+                .arg(acc).arg(&*out).arg(w).arg(slots)
+                .arg(&(n_used as i32)).arg(&(hidden_dim as i32))
+                .launch(LaunchConfig { grid_dim: (((hidden_dim + 255) / 256) as u32, 1, 1),
+                                       block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.map(|_| ()).map_err(|e| InfernixError::BackendError(format!("moe_weighted_sum_add_f32: {e}")))
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -25348,8 +25848,10 @@ impl LlamaGpuModel {
     }
 
     fn prefill_q8_ok(fmt: FfnFormat, cols: usize) -> bool {
-        matches!(fmt, FfnFormat::Q8_0 | FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q6_K)
-            && cols % 128 == 0
+        let has_integer_codes = matches!(fmt,
+            FfnFormat::Q8_0 | FfnFormat::Q5_0 | FfnFormat::Q4_K | FfnFormat::Q6_K | FfnFormat::IQ2_XS)
+            || matches!(fmt, FfnFormat::Gq(q) if infernix_tensor::ggml_quant::has_i8_codes(q));
+        has_integer_codes && cols % 128 == 0
     }
 
     /// Formats the dense int8 GEMM (`prefill_gemm_q8mma`) unpacks: every
@@ -25722,7 +26224,12 @@ impl LlamaGpuModel {
         let kv_rows = self.kv_dim;
         let inter = self.max_dense_inter();
         let col_bytes = 4 * (2 * inter + 4 * hidden_dim + q_rows + 2 * kv_rows);
-        let n = if gemm && offloaded { PREFILL_GEMM_N.max(prefill_chunk_gpu()) }
+        let chunk_n = if self.qwen35moe.as_ref().is_some_and(|d| d.hc > 0) {
+            prefill_chunk_gpu().min(QWEN4EXP_PREFILL_CHUNK_CAP)
+        } else {
+            prefill_chunk_gpu()
+        };
+        let n = if gemm && offloaded { PREFILL_GEMM_N.max(chunk_n) }
                 else if gemm { prefill_gemm_n(col_bytes) } else { PREFILL_MAX_N };
         let moe_dims = self.layers.iter().filter_map(|l| match &l.ffn {
             FfnKind::Moe(m) => Some((m.n_expert, m.n_expert_used, m.gate.rows)),
@@ -26311,7 +26818,7 @@ impl LlamaGpuModel {
                 // it near 37 MB and still groups 5 120 (token, expert) pairs,
                 // which is past the point where the whole expert set is read once.
                 let hc_model = self.qwen35moe.as_ref().map(|d| d.hc).unwrap_or(0) > 0;
-                let step = if hc_model { step.min(512) } else { step };
+                let step = if hc_model { step.min(QWEN4EXP_PREFILL_CHUNK_CAP) } else { step };
                 // `--prefill-verify`: the per-token forward over the same prompt
                 // is the reference; the batched chunker then recomputes it from
                 // a reset state (pos0 == 0 zeroes the recurrent layers in both
@@ -28337,7 +28844,8 @@ impl LlamaGpuModel {
                 let mb = std::env::var("INX_MTP_EXPERT_MB").ok()
                     .and_then(|v| v.parse::<u64>().ok()).unwrap_or(512);
                 let c = maybe_init_gpu_expert_cache(
-                    ctx, &mut [(&mut g, &mut u, &mut dn)], n_used, n_expert, mb, ":mtp")?;
+                    ctx, &mut [(&mut g, &mut u, &mut dn)], n_used, n_expert, mb, ":mtp",
+                    None, 0, 0)?;
                 (Some(gi), gs, Some((g, u, dn)), c)
             } else {
                 (None, None, None, None)
@@ -28580,7 +29088,13 @@ impl LlamaGpuModel {
         // draft through the head, which is exactly the tensor that is no longer
         // on the card. The host proposer does the same work on the CPU.
         let head_on_host = self.qwen35moe.as_ref().is_some_and(|d| d.head_host.is_some());
-        if !head_on_host && (crate::mtp::mtp_shared() || matches!(
+        let hc_nextn = proposer.weights.hc.is_some();
+        if hc_nextn && (crate::mtp::mtp_shared() || matches!(
+            std::env::var("INFERNIX_MTP_GPU").as_deref(),
+            Ok("1") | Ok("true") | Ok("on") | Ok("yes"))) {
+            tracing::warn!("Qwen4exp HC NextN GPU drafter is not available yet; using the HC-aware host drafter");
+        }
+        if !head_on_host && !hc_nextn && (crate::mtp::mtp_shared() || matches!(
             std::env::var("INFERNIX_MTP_GPU").as_deref(),
             Ok("1") | Ok("true") | Ok("on") | Ok("yes"))) {
             let arch = gguf.architecture().to_string();
@@ -28739,6 +29253,9 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         self.spec_rounds_since_plain += 1;
         let depth = self.mtp.as_ref().map(|m| m.depth.max(1)).unwrap_or(0);
         let hidden_size = self.spec.hidden_size;
+        let mtp_state_width = self.mtp.as_ref().map_or(hidden_size, |m| m.state_width());
+        let hc_host_draft = self.mtp.as_ref().is_some_and(|m| m.is_hyperconnected());
+        self.mtp_ctx_from_capture = false;
         let round_start = std::time::Instant::now();
         let anchor = *all_tokens.last().unwrap();
         let mut drafted: Vec<u32> = Vec::with_capacity(max_drafts);
@@ -28761,14 +29278,20 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // cost a full decode (~40 ms here) to recompute a row the verify had
         // already produced — pure duplicated work, and it is why an MTP round
         // advanced 3 tokens for 1 plain + 2 drafted instead of 2 for one verify.
+        let mut h_from_capture = None;
         if let Some((p, row)) = self.mtp_slot_h.as_ref() {
-            if *p + 1 == pos && row.len() >= hidden_size {
-                self.ctx.memcpy_htod_f32(&row[..hidden_size], &mut self.scratch)
-                    .map_err(|e| InfernixError::BackendError(format!("MTP: ctx row H2D: {e}")))?;
-                self.mtp_ctx_from_capture = true;
+            if *p + 1 == pos && row.len() >= mtp_state_width {
+                if hc_host_draft {
+                    h_from_capture = Some(row[..mtp_state_width].to_vec());
+                    self.mtp_ctx_from_capture = true;
+                } else {
+                    self.ctx.memcpy_htod_f32(&row[..hidden_size], &mut self.scratch)
+                        .map_err(|e| InfernixError::BackendError(format!("MTP: ctx row H2D: {e}")))?;
+                    self.mtp_ctx_from_capture = true;
+                }
             }
         }
-        if !self.mtp_ctx_from_capture {
+        if !hc_host_draft && !self.mtp_ctx_from_capture {
         {
             // Arch-based dispatch for the final norm (same lesson as the
             // output head above): `self.norm` is a 1-ELEMENT STUB on the
@@ -28801,6 +29324,22 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         let gpu_draft = self.mtp_gpu.is_some();
         let h: Vec<f32> = if gpu_draft {
             Vec::new()
+        } else if hc_host_draft {
+            if let Some(row) = h_from_capture {
+                row
+            } else {
+                let data = self.qwen35moe.as_ref()
+                    .ok_or_else(|| InfernixError::BackendError("MTP: no Qwen4exp state".into()))?;
+                let state = data.scratch.as_ref().and_then(|s| s.hc.as_ref())
+                    .ok_or_else(|| InfernixError::BackendError("MTP: Qwen4exp HC scratch is missing".into()))?;
+                let row = self.ctx.device_to_host(&state.res)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP: HC state D2H: {e}")))?;
+                if row.len() < mtp_state_width {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP: HC state {} < expected {mtp_state_width}", row.len())));
+                }
+                row[..mtp_state_width].to_vec()
+            }
         } else {
             let h = self.ctx.device_to_host(&self.scratch)
                 .map_err(|e| InfernixError::BackendError(format!("MTP: hidden D2H: {e}")))?;
@@ -28883,8 +29422,13 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             };
             let tok = self.mtp_lm_head_argmax(&h_normed)?;
             drafted.push(tok);
-            // Chain the post-head-norm hidden (llama.cpp `t_h_nextn`).
-            cur_hidden = h_normed;
+            // Qwen4exp chains the HC stream state; ordinary NextN heads chain
+            // the normalized vector consumed by their shared LM head.
+            cur_hidden = if self.mtp.as_ref().unwrap().is_hyperconnected() {
+                h_prime
+            } else {
+                h_normed
+            };
             cur_tok = tok;
         }
         }
@@ -28997,7 +29541,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             // and lookup rounds (which never ran the module) leave no hole.
             let committed_end = pos0 + n_accepted;
             let mwp0 = self.mtp_warm_pos0;
-            let rows = self.mtp_warm_capture.len() / hidden_size.max(1);
+            let rows = self.mtp_warm_capture.len() / mtp_state_width.max(1);
             let row_of = |abs: usize| abs.checked_sub(mwp0).filter(|&i| i < rows);
             if let Some(g) = self.mtp_gpu.as_mut() {
                 let keep = if n_mtp_drafted > 0 && !from_lookup { pos0 + 1 } else { pos0 };
@@ -29008,7 +29552,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 for p in start..=committed_end {
                     let Some(hi) = p.checked_sub(1).and_then(row_of) else { break };
                     let tok = if p == pos0 { anchor } else { drafted[p - pos0 - 1] };
-                    let h = self.mtp_warm_capture[hi * hidden_size..(hi + 1) * hidden_size].to_vec();
+                    let h = self.mtp_warm_capture[hi * mtp_state_width..(hi + 1) * mtp_state_width].to_vec();
                     if let Err(e) = self.mtp_gpu_step_row(&h, tok, p) {
                         tracing::warn!("MTP drafter refill at {p}: {e}");
                         break;
@@ -29016,7 +29560,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 }
             }
             self.mtp_slot_h = row_of(committed_end).map(|i| {
-                (committed_end, self.mtp_warm_capture[i * hidden_size..(i + 1) * hidden_size].to_vec())
+                (committed_end, self.mtp_warm_capture[i * mtp_state_width..(i + 1) * mtp_state_width].to_vec())
             });
         } else {
             let committed_end = pos0 + n_accepted;
@@ -29025,7 +29569,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 m.truncate_cache(next_pos.min(m.cache_len()));
             }
             let mwp0 = self.mtp_warm_pos0;
-            let rows = self.mtp_warm_capture.len() / hidden_size.max(1);
+            let rows = self.mtp_warm_capture.len() / mtp_state_width.max(1);
             let row_of = move |abs_pos: usize| -> Option<usize> {
                 abs_pos.checked_sub(mwp0).filter(|&i| i < rows)
             };
@@ -29036,7 +29580,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 let Some(hidx) = p.checked_sub(1).and_then(row_of) else { break };
                 let Some(di) = p.checked_sub(pos0 + 1) else { break };
                 let Some(&d_tok) = drafted.get(di) else { break };
-                let h = self.mtp_warm_capture[hidx * hidden_size..(hidx + 1) * hidden_size].to_vec();
+                let h = self.mtp_warm_capture[hidx * mtp_state_width..(hidx + 1) * mtp_state_width].to_vec();
                 let emb = match self.mtp_embed_lookup(d_tok) {
                     Ok(e) => e,
                     Err(e) => { tracing::warn!("MTP fill: embedding lookup failed at pos {p}: {e}"); break; }
@@ -29048,7 +29592,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             // Next plain step (the corrective token at next_pos) needs h for
             // the slot at next_pos, i.e. h_{committed_end}.
             self.mtp_slot_h = row_of(committed_end).map(|i| {
-                (committed_end, self.mtp_warm_capture[i * hidden_size..(i + 1) * hidden_size].to_vec())
+                (committed_end, self.mtp_warm_capture[i * mtp_state_width..(i + 1) * mtp_state_width].to_vec())
             });
         }
 
@@ -29251,6 +29795,8 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         {
             return;
         }
+        let state_width = self.mtp.as_ref().map(|m| m.state_width()).unwrap_or(self.spec.hidden_size);
+        let hc_host_draft = self.mtp.as_ref().is_some_and(|m| m.is_hyperconnected());
         // Operate on whichever drafter is actually active. With `--mtp-gpu` the
         // warm loop builds the GPU module's KV and `self.mtp` stays empty, so
         // reading the CPU module's length here reported clen=0 for every token
@@ -29288,16 +29834,16 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
             Some((p, hh)) if p + 1 == pos => (hh.clone(), false),
             _ => {
                 let mwp0 = self.mtp_warm_pos0;
-                let rows = self.mtp_warm_capture.len() / self.spec.hidden_size.max(1);
+                let rows = self.mtp_warm_capture.len() / state_width.max(1);
                 match pos.checked_sub(1)
                     .and_then(|q| q.checked_sub(mwp0))
                     .filter(|&i| i < rows)
                 {
                     Some(i) => {
-                        let hs = self.spec.hidden_size;
+                        let hs = state_width;
                         (self.mtp_warm_capture[i * hs..(i + 1) * hs].to_vec(), false)
                     }
-                    None => (vec![0.0f32; self.spec.hidden_size], true),
+                    None => (vec![0.0f32; state_width], true),
                 }
             }
         };
@@ -29330,7 +29876,30 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // slot below — measured: "no hidden row for pos=6", the drafter then
         // attended a ZERO row for every position past the warm capture, and the
         // turn ended a token early (31 vs 32 greedy tokens on Qwen3.5-0.8B-MTP).
-        if h_missing && !gpu_active && pos > 0 && prev_plain == Some(pos - 1) {
+        if h_missing && !gpu_active && hc_host_draft && pos > 0 && prev_plain == Some(pos - 1) {
+            let r = (|| -> Result<Vec<f32>> {
+                let data = self.qwen35moe.as_ref()
+                    .ok_or_else(|| InfernixError::BackendError("MTP fill: no HC model data".into()))?;
+                let state = data.scratch.as_ref().and_then(|s| s.hc.as_ref())
+                    .ok_or_else(|| InfernixError::BackendError("MTP fill: HC scratch missing".into()))?;
+                let row = self.ctx.device_to_host(&state.res)
+                    .map_err(|e| InfernixError::BackendError(format!("MTP fill HC d2h: {e}")))?;
+                if row.len() < state_width {
+                    return Err(InfernixError::BackendError(format!(
+                        "MTP fill: HC row {} < state width {state_width}", row.len())));
+                }
+                Ok(row[..state_width].to_vec())
+            })();
+            match r {
+                Ok(v) => { h = v; h_missing = false; }
+                Err(e) if !self.mtp_hook_warned => {
+                    tracing::warn!("MTP fill: HC trunk-row read failed at pos={pos}: {e}");
+                    self.mtp_hook_warned = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if h_missing && !gpu_active && !hc_host_draft && pos > 0 && prev_plain == Some(pos - 1) {
             let r = (|| -> Result<Vec<f32>> {
                 let LlamaGpuModel { hidden_buf, norm, scratch, ctx, spec, qwen35moe, .. } = self;
                 let weight: &CudaSlice<f32> = qwen35moe.as_ref().map(|d| &d.output_norm).unwrap_or(norm);
@@ -29414,6 +29983,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
     fn mtp_warm_after_prefill(&mut self, tokens: &[u32], _pos0: usize) {
         self.mtp_plain_pos = None;
         if self.mtp.is_none() { return; }
+        let state_width = self.mtp.as_ref().unwrap().state_width();
         let base = self.mtp_warm_pos0; // absolute position of capture row 0
         // Fresh sequence (absolute position 0): drop whatever cache the
         // previous prompt left behind. Later chunks of the same prompt
@@ -29430,8 +30000,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         }
         let cap = std::mem::take(&mut self.mtp_warm_capture);
         if cap.is_empty() { return; }
-        let hidden_size = self.spec.hidden_size;
-        let n = cap.len() / hidden_size;
+        let n = cap.len() / state_width;
         if n != tokens.len() {
             tracing::debug!("MTP warm: capture len {n} != prompt len {} — skipping", tokens.len());
             return;
@@ -29462,10 +30031,10 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                     // Absolute position 0 has no h_{-1}; use h_0 as the
                     // stand-in context for this single slot (only ever used
                     // as attention context, never queried directly).
-                    None => cap[0..hidden_size].to_vec(),
+                    None => cap[0..state_width].to_vec(),
                 }
             } else {
-                cap[(i - 1) * hidden_size..i * hidden_size].to_vec()
+                cap[(i - 1) * state_width..i * state_width].to_vec()
             };
             let emb = {
                 // Same embedding source the drafter uses (tok_host dequant).
@@ -29475,7 +30044,8 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
                 if rb == 0 || (t + 1) * rb > data.tok_host.len() { continue; }
                 let row = t * rb;
                 let mut out = Vec::new();
-                LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out, hidden_size, data.tok_fmt);
+                LlamaGpuModel::dequant_to_f32_into(&data.tok_host[row..row + rb], &mut out,
+                                                   self.spec.hidden_size, data.tok_fmt);
                 out
             };
             let pos_i = base + i;
@@ -29555,7 +30125,7 @@ tracing::debug!("MTP dbg head: top5={t5} min={:.3} max={:.3}", top.last().map(|x
         // contiguous. Seed `mtp_slot_h` with the same row so the first plain
         // step after prefill can push its slot (h_{base+n-1} → slot base+n)
         // without a norm round-trip of its own.
-        let last_row = cap[(n - 1) * hidden_size..n * hidden_size].to_vec();
+        let last_row = cap[(n - 1) * state_width..n * state_width].to_vec();
         self.mtp_slot_h = Some((base + n - 1, last_row.clone()));
         self.mtp_warm_prev_row = Some(last_row);
         tracing::info!("MTP module cache warmed over {n} prompt positions (pos0={base})");

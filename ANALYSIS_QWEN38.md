@@ -306,3 +306,32 @@ tie, and should not be started without a measurement that says otherwise.
 `PREFETCH_K` is now `INX_PREFETCH_K` (clamped 1..=16, default 8) instead of a hard
 constant, and the hint path has `INX_NO_HINT` to disable it, so both are tunable
 rather than recompiled.
+
+## 11. Correction (2026-12-06): the tail-skip curve, and what a token costs
+
+`--tail-skip N` was implemented as `kx >= tail`, which zeroes every rank from N
+upward — for N=1 that is **nine of ten experts**. The "inverted curve" in §10
+(0 `12.0`, 1 `17.3` … 7 `13.3`) is therefore monotone in how much routing the
+knob discarded, and "1 is both fastest and most accurate" was backwards. Fixed
+to `kx >= n_used - tail`; `--tail-skip 1` now drops one expert (tail_skipped
+11,010 → 1,612 over 64 tokens).
+
+Measured after the fix, full routing, `-c 8192 --kv-type int4 --gpu-expert-mb
+2600` (944 slots, hit 67 %): **12.7 tok/s, 78 ms/token**, split as
+
+| term | ms/token |
+| --- | ---: |
+| host expert GEMV | 36–40 (48 %) |
+| `ctx.sync` + D2H, 48 layers | 21 (27 %) |
+| GPU attention + shared expert + routed chain | 17 (22 %) |
+
+nsys over 40 tokens: `cuStreamSynchronize` 749 ms (33 % of wall, 1,922 calls =
+48/token), pageable expert-slab `cuMemcpyHtoDAsync` 556 ms (33,425 calls),
+`cuLaunchKernel` 431 ms (**213,225 launches = 5,331/token**), D2H 178 ms; GPU
+kernels 1,310 ms vs 1,530 ms of H2D DMA, near-serialised. `INX_NO_HINT=1`
+(no prefetch) collapses the run to 3.8 tok/s, so the prefetcher's PCIe traffic
+is load-bearing even though it is ~40 % larger than the misses it covers.
+
+The next win is not a kernel: it is removing the 48 stream drains and letting
+the 36 ms host GEMV run *under* the 17 ms GPU chain (Basalt's mapped doorbell),
+bound `max(36,17)` ≈ 40 ms/token ≈ 22–25 tok/s at full accuracy.

@@ -2003,3 +2003,64 @@ extern "C" __global__ void moe_down_q6k_ptrs(
     for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
     if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
 }
+
+// ─── Mapped doorbell (Basalt's non-sync, non-D2H handshake) ─────────────
+//
+// The host expert pool needs three things from the device: the post-attention
+// activation, the router's top-k ids, and the routing weights. Today that is
+// `cuStreamSynchronize` + three `cuMemcpyDtoHAsync` calls per routed layer -
+// 48 drains and ~144 D2H copies per token on qwen4exp, which nsys bills at 33%
+// of the wall clock.
+//
+// Basalt (`native_moe.cu:dm_mix_publish_kernel`) instead copies them into
+// PAGE-LOCKED HOST MEMORY that the device address space already contains, and
+// then rings one u32 word. The host spins on that word with a plain load - no
+// driver call, no queue drain, no copy API - and the same protocol runs the
+// other way (`dm_combine4_kernel` spins on `cpu_done`, reads the pool's rows
+// in place).
+//
+// `base` is the device address of one page-locked host buffer; every region is
+// an offset into it. One block publishes, then thread 0 fences to system scope
+// and stores the ring, which is what makes the word the release that orders the
+// copies before it.
+extern "C" __global__ void moe_doorbell_publish(
+    const float* __restrict__ x, const int* __restrict__ ids, const float* __restrict__ w,
+    const int* __restrict__ pred, unsigned long long base,
+    int off_x, int off_ids, int off_w, int off_pred, int off_seq,
+    int n_embd, int n_used, int n_pred, unsigned int ring
+) {
+    float*       hx   = (float*)       (base + (unsigned)off_x);
+    int*         hids = (int*)         (base + (unsigned)off_ids);
+    float*       hw   = (float*)       (base + (unsigned)off_w);
+    int*         hpre = (int*)         (base + (unsigned)off_pred);
+    volatile unsigned* hseq = (volatile unsigned*)(base + (unsigned)off_seq);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) hx[i] = x[i];
+    for (int i = threadIdx.x; i < n_used; i += blockDim.x) { hids[i] = ids[i]; hw[i] = w[i]; }
+    if (pred != nullptr)
+        for (int i = threadIdx.x; i < n_pred; i += blockDim.x) hpre[i] = pred[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *hseq = ring;
+    }
+}
+
+// The other direction: `hidden[i] += acc_m[i]` where `acc_m` is the weighted
+// sum the host pool wrote IN PLACE into the same page-locked buffer, after
+// spinning on the host's `done` word. One thread of the launch waits and the
+// rest of the block reads once it has, so the wait costs one word per grid and
+// not one per thread (Basalt's `dm_combine4_kernel` shape).
+extern "C" __global__ void moe_add_mapped_spin(
+    float* __restrict__ hidden, unsigned long long base, int off_acc, int off_done,
+    unsigned int ring, int n
+) {
+    const float* acc_m = (const float*)(base + (unsigned)off_acc);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        volatile unsigned* hdone = (volatile unsigned*)(base + (unsigned)off_done);
+        while (*hdone < ring) __nanosleep(64);
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) hidden[i] += acc_m[i];
+}

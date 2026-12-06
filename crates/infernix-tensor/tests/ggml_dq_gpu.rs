@@ -237,3 +237,89 @@ fn gemv_dq8_matches_cpu_decoder() {
         eprintln!("{:?}: dp4a ok", r.fmt);
     }
 }
+
+#[test]
+fn prefill_grouped_iqmma_matches_cpu_decoder() {
+    if !is_cuda_available() { eprintln!("skip: no CUDA"); return; }
+    let ctx = CudaContextWrapper::new(0).expect("cuda ctx");
+    ctx.load_ptx("prefill_grouped_iq", &prefill_kernel_source()).expect("compile prefill");
+    let f = ctx.get_module("prefill_grouped_iq").unwrap()
+        .load_function("prefill_gemm_q8mma_grouped").unwrap();
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    const N_INPUTS: usize = 4;
+    const N_PAIRS: usize = 4;
+    const ROWS: usize = 64;
+    let x_index = [2i32, 0, 3, 1];
+    let tile_slot = [0i32];
+    let tile_p0 = [0i32];
+    let tile_np = [N_PAIRS as i32];
+    let x_index_d = ctx.host_to_device_i32(&x_index).unwrap();
+    let tile_slot_d = ctx.host_to_device_i32(&tile_slot).unwrap();
+    let tile_p0_d = ctx.host_to_device_i32(&tile_p0).unwrap();
+    let tile_np_d = ctx.host_to_device_i32(&tile_np).unwrap();
+    let null_range = 0u64;
+
+    for rec in records().into_iter().filter(|r| infernix_tensor::ggml_quant::has_i8_codes(r.fmt)) {
+        let cols = rec.fmt.block_weights().max(128);
+        assert_eq!(cols % 128, 0, "{:?} columns {cols}", rec.fmt);
+        let row_bytes = rec.fmt.row_bytes(cols);
+        let block_bytes = rec.fmt.block_bytes();
+        let block = &rec.data[..block_bytes];
+        let mut row = Vec::with_capacity(row_bytes);
+        for _ in 0..cols / rec.fmt.block_weights() { row.extend_from_slice(block); }
+        let mut weights_bytes = Vec::with_capacity(ROWS * row_bytes);
+        for _ in 0..ROWS { weights_bytes.extend_from_slice(&row); }
+        let weights = decode(rec.fmt, &weights_bytes, ROWS * cols);
+
+        let x: Vec<f32> = (0..N_INPUTS * cols).map(|_| lcg(&mut seed)).collect();
+        let xq = q8_1(&x);
+        let xq_stride = cols / 32 * 36;
+        let x_dequant: Vec<f32> = (0..N_INPUTS * cols).map(|i| {
+            let token = i / cols;
+            let k = i % cols;
+            let base = token * xq_stride + (k / 32) * 36;
+            let q = xq[base + k % 32] as i8 as f32;
+            let bits = u16::from_le_bytes(xq[base + 32..base + 34].try_into().unwrap());
+            q * half::f16::from_bits(bits).to_f32()
+        }).collect();
+
+        let mut want = vec![0f64; N_PAIRS * ROWS];
+        let mut magnitude = vec![0f64; N_PAIRS * ROWS];
+        for pair in 0..N_PAIRS {
+            let xrow = x_index[pair] as usize;
+            for r in 0..ROWS {
+                for k in 0..cols {
+                    let p = weights[r * cols + k] as f64 * x_dequant[xrow * cols + k] as f64;
+                    want[pair * ROWS + r] += p;
+                    magnitude[pair * ROWS + r] += p.abs();
+                }
+            }
+        }
+
+        let pool = ctx.host_to_device_u8(&weights_bytes).unwrap();
+        let xq_d = ctx.host_to_device_u8(&xq).unwrap();
+        let mut y = ctx.alloc_f32(N_PAIRS * ROWS).unwrap();
+        ctx.memcpy_htod_f32(&vec![0.0; N_PAIRS * ROWS], &mut y).unwrap();
+        let expert_stride = weights_bytes.len() as u64;
+        let (rows_i, cols_i, row_bytes_i, fmt_i, stride_i, accumulate) =
+            (ROWS as i32, cols as i32, row_bytes as i32, rec.fmt.code(), ROWS as i32, 0i32);
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe {
+            ctx.stream.launch_builder(&f)
+                .arg(&mut y).arg(&xq_d).arg(&pool).arg(&x_index_d)
+                .arg(&tile_slot_d).arg(&tile_p0_d).arg(&tile_np_d).arg(&expert_stride)
+                .arg(&rows_i).arg(&cols_i).arg(&row_bytes_i).arg(&fmt_i)
+                .arg(&stride_i).arg(&accumulate).arg(&null_range)
+                .launch(cfg).unwrap();
+        }
+        let got = ctx.device_to_host(&y).unwrap();
+        for i in 0..N_PAIRS * ROWS {
+            let err = (got[i] as f64 - want[i]).abs();
+            assert!(err <= 2e-3 * magnitude[i] + 1e-4,
+                    "grouped prefill {:?} output {i}: got {}, want {}", rec.fmt, got[i], want[i]);
+        }
+        eprintln!("{:?}: grouped prefill ok", rec.fmt);
+    }
+}

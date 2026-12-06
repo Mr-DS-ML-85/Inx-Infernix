@@ -113,3 +113,102 @@ Every claim above is checked with `INX_PROF=1 inx run …`, which prints
 `total | moe (sync+d2h / cpu_experts / h2d+add) | gpu_attn+shexp+other`.
 Success for item 1 is `sync+d2h` and `h2d+add` collapsing toward zero while
 `cpu_experts` stays flat.
+
+---
+
+# Verified against Basalt `c1de4a28` + measured on this box (2026-12-06)
+
+Basalt pulled to `c1de4a28` first; everything below is read from that tree and
+measured with `INX_PROF=1` / `nsys` on the 4060.
+
+## The claim in item 1 holds — Basalt really has no per-layer stream drain
+
+`dm_combine4_kernel` (`src/models/qwen4exp/kernels/native_moe.cu:196`) has one
+thread wait on a mapped `cpu_done` word while the rest of the grid waits on
+`cpu_seen`, then every thread reads the CPU rows **in place** out of pinned host
+memory (`__ldcv`) and forms the weighted sum on the device. No D2H of the expert
+result, no `cudaStreamSynchronize` in the loop.
+
+The activation goes the other way over mapped memory too:
+`dm_mix_publish_kernel` copies `xq`/`x` into host-mapped buffers and rings
+`seq_m`; the CPU pool polls `seq_m` (`dec_moe_host.cuh`). So the handshake is
+two mapped words in both directions.
+
+infernix still does, per routed layer (`gpu_moe_cached_inner` + `cpu_moe_qwen`):
+`ctx.sync()` → `ids` D2H → slot resolve → `x` D2H → host GEMV → `acc` H2D.
+48 layers × 1 stream drain = 48 drains per token. That is the structural gap,
+and it is confirmed, not assumed.
+
+## Where a token actually goes now (accurate routing, no tail-skip)
+
+`INX_PROF=1`, `--gpu-expert 2600 --defer-misses`, `-c 8192 --kv-type int4`,
+n=64, warm: **12.7 tok/s, 78 ms/token**
+
+| term | ms/token | share |
+| --- | ---: | ---: |
+| host expert GEMV (`cpu_experts`) | 36–40 | **48 %** |
+| `ctx.sync` + D2H (`sync+d2h`) | 21 | **27 %** |
+| GPU attention + shexp + routed chain | 16–18 | **22 %** |
+
+The GPU is *never* the long pole. The host half reads ~130 expert bundles
+(2.18 MB each ≈ 285 MB) per token at ~7.6 GB/s — page-cache/DRAM speed — and the
+card idles for it.
+
+## nsys: half the wall clock is the driver thread, not the GPU
+
+`nsys profile --stats=true`, 40 tokens:
+
+| CUDA API | calls | total | per token |
+| --- | ---: | ---: | ---: |
+| `cuStreamSynchronize` | 1,922 | **749 ms (33 %)** | 48 syncs |
+| `cuMemcpyHtoDAsync` (pageable expert slabs) | 33,425 | 556 ms | 836 copies |
+| `cuLaunchKernel` | 213,225 | 431 ms | **5,331 launches** |
+| `cuMemcpyDtoHAsync` | 7,391 | 178 ms | 185 copies |
+
+GPU kernel time 1,310 ms; H2D DMA 1,530 ms (19.8 GB); D2H 9.6 ms. Kernels and
+copies are near-serialised, so neither the SMs nor the copy engine ever
+saturates — which is exactly the "CPU busy, GPU idle, never both" profile.
+
+`gemv_q8_0_mmvq_q8_1_f32` 454 ms / 16,710 launches is the routed-per-expert
+chain: 4 launches per expert per layer because `gpu_moe_experts_fused` is gated
+on Q4_K/Q6_K (`fused_ok`), so an IQ2_XS pack never gets the grouped launch.
+
+## The 19.7 headline was partly a routing bug (now fixed)
+
+`--tail-skip N` zeroed ranks with `kx >= tail` instead of `kx >= n_used - tail`,
+so **N=1 discarded ranks 1..9 — nine of ten experts**, not one. The published
+"inverted curve" (0 `12.0` … 1 `17.3` … 7 `13.3`) is monotone in *how much
+routing was thrown away*, and "1 is both the fastest and the most accurate" was
+backwards. Fixed; `--tail-skip 1` now drops one expert (tail_skipped 11,010 → 25
+per token over 64 tokens).
+
+Honest numbers on this box, this pack, `-c 8192 --kv-type int4`:
+
+| config | decode |
+| --- | ---: |
+| full routing, pool 2054 MB (944 slots), hit 67 % | **12.7–12.9 tok/s** |
+| full routing, pool 2074 MB (953 slots), hit 70 % | 12.8–12.9 |
+| full routing, pool 1887 MB (867 slots), hit 63 % | 11.1–13.6 |
+| `--tail-skip 1` (before the fix, 9/10 dropped) | 15.7–17.1 |
+| `INX_NO_HINT=1` (no prefetch) | 3.8 |
+
+Run-to-run spread on identical flags is 6.0 → 12.5 tok/s: the routed set is
+42 GB against 29 GB of RAM, so whether the hot slabs survived in the page cache
+dominates every other effect. Any single sample is ±5 tok/s.
+
+## Ranked fixes that remain (measured or bounded)
+
+1. **Mapped-doorbell CPU pool** (Basalt item 1) — removes the 21 ms of
+   per-layer drain and, more importantly, lets the 36 ms host GEMV overlap the
+   17 ms GPU chain instead of alternating with it. Bound: `max(36,17)` ≈ 40 ms
+   → ~22–25 tok/s. This is the only change that reaches the old headline at
+   full accuracy.
+2. **One pinned H2D per pool per layer.** 33,425 pageable copies per 40 tokens
+   block the driver thread (556 ms) and stage through a bounce buffer. Gather a
+   layer's missed slabs into the prefetcher's pinned ring, issue 3 copies, and
+   the host thread stops blocking.
+3. **Grouped expert GEMM for IQ formats** — `fused_ok` only accepts Q4_K/Q6_K,
+   so this pack runs 4 launches/expert. 5,331 launches/token is ~11 ms of pure
+   API time before any kernel runs.
+4. **Pool size is still the cheapest tok/s**: 867 slots 11.1, 944 12.7,
+   953 12.8–12.9. It tops out at 2074 MB on an 8 GB card at `-c 8192 int4`.
