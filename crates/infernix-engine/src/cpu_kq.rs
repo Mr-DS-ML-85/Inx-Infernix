@@ -1063,24 +1063,35 @@ pub unsafe fn iq_row_dot(q: QFmt, n: usize, w: &[u8], x: &[u8]) -> f32 {
 /// AVX-512 VBMI (byte permute + multishift), needed by the Q2_0 kernel.
 #[cfg(target_arch = "x86_64")]
 pub fn iq512_vbmi_ok() -> bool {
-    std::sync::OnceLock::new().get_or_init(|| {
-        is_x86_feature_detected!("avx512f")
+    // `is_x86_feature_detected!` only compiles for x86 targets: on ARM this is
+    // a hard error, not a runtime false, so it has to be cfg'd out or the
+    // aarch64/armv7 release builds fail outright.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        return is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
-            && is_x86_feature_detected!("avx512vbmi")
-    }).to_owned()
+            && is_x86_feature_detected!("avx512vbmi");
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    false
 }
 
 pub fn iq512_ok() -> bool {
     use std::sync::OnceLock;
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vl")
-            && is_x86_feature_detected!("avx512dq")
-            && is_x86_feature_detected!("avx512vnni")
-            && is_x86_feature_detected!("avx512vpopcntdq")
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            return is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512dq")
+                && is_x86_feature_detected!("avx512vnni")
+                && is_x86_feature_detected!("avx512vpopcntdq");
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        false
     })
 }
 

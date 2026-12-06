@@ -4,6 +4,48 @@ All notable changes to `inx`. Release notes for tagged versions live in
 [`docs/releases/`](docs/releases/). Numbers are measured on an RTX 4060 8 GB + Ryzen 7 7700
 (DDR5) unless stated otherwise.
 
+## [0.2.6-beta.1] — Qwen3.8-Flash-Next
+
+Full notes: [`docs/releases/v0.2.6-beta.1.md`](docs/releases/v0.2.6-beta.1.md).
+73 commits since `v0.2.5-beta.1`.
+
+- **`--tail-skip` was inverted — the 19.7 tok/s figure was a bug.** It tested
+  `kx >= tail`, so N=1 zeroed ranks 1..9: nine of ten experts, not one. Fixed to
+  `kx >= n_used - tail`. Full-routing decode on the reference box is
+  **12.7 tok/s / 78 ms per token** (host expert GEMV 48 %, per-layer sync+D2H
+  27 %, GPU 22 %); identical flags span 6–13 tok/s because the 42 GB routed set
+  does not fit 29 GB of RAM.
+- **`INX_DOORBELL=1`**: Basalt's mapped handshake in place of the per-layer
+  stream drain — one kernel publishes activation/ids/weights into page-locked
+  device-mapped host memory and rings a `u32` the host spins on, plus
+  `moe_add_mapped_spin` for the reverse direction. All-resident **13.6 → 14.8
+  tok/s (+9 %), output bit-identical**; a loss when the host pool is the pole
+  (12.8 → 10.5). Adds `host_register_mapped` (read-write pin).
+- **`INX_IQ_GROUPED=1`**: grouped expert chain for non-Q4_K packs
+  (`gemv_dq8_gid_f32_<fmt>`, routing rank in `grid.y`) — five launches per layer
+  instead of five per expert, no new VRAM, composes with `--defer-misses`.
+  353,696 → 334,650 launches per 64 tokens, output byte-identical.
+- Shared-expert overlap hook is consumed on IQ packs too (it was wired only into
+  the Q4_K fused path, leaving the card idle across each layer's drain).
+- Batched prefill for the `qwen4exp` trunk (hyper-connection kernels over
+  `ncols_gemm`, bit-exact vs batch-1); per-slot PLE state; batched decode
+  verified at `--parallel 2/4`.
+- MTP: default draft depth 4, zero-hidden-slot and truncation fixes.
+- Route-tail skip, Q2_0 AVX-512 row kernel + `requant` overlay,
+  `MADV_POPULATE_READ` on prefetched slabs: 6.1 → 9.6 tok/s on the unmodified
+  pack. LFU RAM cache, per-layer quota eviction and the O_DIRECT slab cache all
+  measured negative on this box and ship off.
+- `requant` IQ2_XXS E8 encoder (CPU + CUDA), IQ4_NL → Q2_0/Q2_K on the GPU,
+  `--list` census; MAQ v2 (superblocks, solid streams, zstd, `.maq` model file).
+- Every env var is a CLI flag, plus `--set`; `docs/flags.md` regenerated.
+- `serve` and `run` converge on one margin (420 slots) and the pool clamp no
+  longer under-reserves by 256 MB.
+- Fixes: Q8_K stride truncation panicked every token (`inter` 640 is 2.5 blocks);
+  ARM/Android builds failed on an unguarded `is_x86_feature_detected!`.
+- CI: GitHub Actions mirroring the Gitea pipeline (`test`, `arm`) without the
+  GPU job, and a GitHub-native release publisher. `memory/` and `.claude/` are
+  no longer tracked.
+
 ## [Unreleased]
 
 - **Merged (UD) DeltaNet tensors, including `--pof`** (`--linear-layout` / `INX_LINEAR_LAYOUT`).
