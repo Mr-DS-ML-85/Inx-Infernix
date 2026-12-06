@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inx — a GGUF inference engine in Rust</title>
+<meta name="description" content="inx is a GGUF inference engine written in Rust: one binary for CUDA, CPU, ARM and Android, with its own kernels. A 125B MoE runs on an 8 GB card.">
+<!--
+  Design system. Committed before the first pixel, per the anti-slop rules:
+  "a tell is evidence of a default nobody chose".
+
+  Concept      A measurement record, not a product page. The engine's argument is
+               numbers and one published correction, so the page is set like a
+               lab notebook: one column, hairline rules, figures in mono.
+  Type         IBM Plex Serif (headings) / Plex Sans (body) / Plex Mono (every
+               figure, version, flag). One family, three optical roles - Plex was
+               drawn for technical documentation, which is what this is.
+  Palette      paper #f6f4ef, ink #17160f, muted #56524a, rule #d8d3c6,
+               oxide #8a2f1d. Exactly two backgrounds: paper, and ink for the
+               install block. No gradients anywhere.
+  Rhythm       1px rules between sections, 96px of silence between them at
+               desktop, 56px on phones. No cards, no shadows, no radii.
+  Signature    The 78 ms token bar, drawn from measured values, with an honestly
+               hatched "unattributed" remainder. Used once.
+  Accent use   Two places only: the correction rule and the one benchmark row
+               where inx loses. If it appears a third time, delete it.
+  Motion       Underline transitions on hover/focus, 120ms, and nothing else -
+               so prefers-reduced-motion has almost nothing to turn off.
+  No           emoji, icons, badges, fake logos, invented statistics, stat
+               cards, three-column feature grid, scroll fade-ins.
+-->
+<style>
+  :root {
+    --paper: #f6f4ef;
+    --paper-ink: #17160f;
+    --ink: #17160f;
+    --muted: #56524a;
+    --rule: #d8d3c6;
+    --oxide: #8a2f1d;
+    --serif: "IBM Plex Serif", "Iowan Old Style", Charter, Georgia, serif;
+    --sans: "IBM Plex Sans", -apple-system, "Segoe UI", Helvetica, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+    --measure: 64ch;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #14130f;
+      --ink: #f2efe7;
+      --muted: #a49e90;
+      --rule: #35322a;
+      --oxide: #e0765a;
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 17px/1.6 var(--sans);
+    font-feature-settings: "kern" 1;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection { background: var(--ink); color: var(--paper); }
+
+  .band {
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  section { border-top: 1px solid var(--rule); padding: 56px 0; }
+  @media (min-width: 44rem) { section { padding: 88px 0; } }
+
+  h1, h2, h3 {
+    font-family: var(--serif);
+    font-weight: 600;
+    line-height: 1.14;
+    letter-spacing: -0.011em;
+    text-wrap: balance;
+    margin: 0;
+  }
+
+  h1 { font-size: clamp(3.1rem, 11vw, 6.2rem); letter-spacing: -0.035em; }
+  h2 { font-size: clamp(1.6rem, 3.4vw, 2.2rem); }
+  h3 { font-size: 1.05rem; letter-spacing: 0; }
+
+  p { margin: 0 0 1.05em; max-width: var(--measure); text-wrap: pretty; }
+  p:last-child { margin-bottom: 0; }
+
+  a { color: inherit; text-decoration: none; border-bottom: 1px solid var(--rule); }
+  a:hover, a:focus-visible { border-bottom-color: currentColor; }
+  a { transition: border-color 120ms linear; }
+
+  :focus-visible {
+    outline: 2px solid var(--oxide);
+    outline-offset: 3px;
+    border-radius: 1px;
+  }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 0.9em;
+  }
+
+  code, .num {
+    font-family: var(--mono);
+    font-size: 0.92em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── masthead ─────────────────────────────────────────────── */
+  header { padding: 40px 0 0; }
+  @media (min-width: 44rem) { header { padding-top: 64px; } }
+
+  .headline { margin: 0 0 0.35em; }
+
+  .standfirst {
+    font-family: var(--serif);
+    font-size: clamp(1.12rem, 2.1vw, 1.42rem);
+    line-height: 1.42;
+    max-width: 30ch;
+    color: var(--ink);
+    margin: 0.5em 0 1.6em;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4em 1.6em;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    padding: 0 0 40px;
+    margin: 0;
+    list-style: none;
+  }
+  .meta li { display: flex; gap: 0.55em; }
+  .meta span:first-child { color: var(--ink); }
+
+  /* ── the correction: the one place a margin mark is allowed ─ */
+  .revision {
+    border-left: 2px solid var(--oxide);
+    padding: 0 0 0 20px;
+    margin: 0;
+    max-width: calc(var(--measure) + 22px);
+  }
+  .revision p { font-size: 0.95rem; color: var(--muted); }
+  .revision strong { color: var(--ink); font-weight: 600; }
+
+  /* ── figures ──────────────────────────────────────────────── */
+  figure { margin: 0; }
+  figcaption {
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    padding-top: 14px;
+    max-width: 58ch;
+  }
+
+  .budget {
+    display: grid;
+    grid-template-columns: 48fr 27fr 22fr 3fr;
+    gap: 2px;
+    height: 54px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .budget div {
+    position: relative;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+    display: flex;
+    align-items: flex-end;
+    padding-bottom: 6px;
+  }
+  .budget .fill { background: var(--ink); }
+  .budget .fill + div { color: var(--ink); }
+  .budget .hollow { background: repeating-linear-gradient(135deg, var(--rule) 0 1px, transparent 1px 5px); }
+
+  .legend {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+    gap: 2px 28px;
+    padding: 18px 0 0;
+    margin: 0;
+    list-style: none;
+    font-size: 0.88rem;
+  }
+  .legend b { font-family: var(--mono); font-weight: 600; }
+  .legend i { font-style: normal; color: var(--muted); }
+
+  /* ── tables ───────────────────────────────────────────────── */
+  .table-wrap { overflow-x: auto; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 34rem;
+    font-size: 0.94rem;
+  }
+  caption {
+    text-align: left;
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    padding-bottom: 14px;
+  }
+  th, td { text-align: left; padding: 10px 18px 10px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+  thead th {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    font-weight: 500;
+    color: var(--muted);
+    border-bottom-color: var(--ink);
+    padding-bottom: 8px;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.n, th.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; padding-right: 28px; }
+  .loss td { color: var(--muted); }
+  .tag {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--oxide);
+    border-bottom: 1px solid var(--oxide);
+    padding-bottom: 1px;
+    margin-left: 0.6em;
+    white-space: nowrap;
+  }
+
+  /* ── install ──────────────────────────────────────────────── */
+  .install {
+    background: var(--paper-ink);
+    color: #f6f4ef;
+    padding: 26px 28px;
+    margin: 0;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 0.86rem;
+    line-height: 1.85;
+    white-space: pre;
+  }
+  .install .c { color: #9d9789; }
+  .install-block { border-top: 1px solid var(--rule); }
+  .install-block h3 { margin-bottom: 0.7em; }
+
+  /* ── two-up text, no cards ────────────────────────────────── */
+  .pair { display: grid; gap: 32px; margin: 0; }
+  @media (min-width: 44rem) { .pair { grid-template-columns: 1fr 1fr; gap: 56px; } }
+  .pair h3 { margin-bottom: 0.5em; }
+  .pair p { font-size: 0.97rem; }
+
+  footer {
+    border-top: 1px solid var(--rule);
+    padding: 40px 0 72px;
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  footer .band { display: flex; flex-wrap: wrap; gap: 0.5em 2em; }
+  footer a { border-bottom-color: var(--rule); }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+
+<header class="band">
+  <h1 class="headline">inx</h1>
+  <p class="standfirst">A GGUF inference engine written in Rust. One binary for a GPU, a CPU, a phone — with its own kernels.</p>
+  <ul class="meta">
+    <li><span>version</span>0.2.6-beta.1</li>
+    <li><span>license</span>MIT</li>
+    <li><span>build</span>cargo, no C++</li>
+    <li><span>source</span><a href="https://github.com/Mr-DS-ML-85/Inx-Infernix">github.com/Mr-DS-ML-85/Inx-Infernix</a></li>
+  </ul>
+</header>
+
+<section class="band" id="claim">
+  <p class="eyebrow">The claim</p>
+  <h2>A 125B mixture-of-experts model runs on an 8&nbsp;GB card at 12.7&nbsp;tok/s.</h2>
+  <p style="margin-top:1.4em">Qwen3.8-Flash-Next: 48 trunk layers, 512 routed experts, top-10 plus one shared, a 51B-parameter n-gram embedding table in host memory, 262,144-token context. Nothing here is a projection. The weights stream from RAM and NVMe because they do not fit, and the number is what the box actually produces.</p>
+  <div class="revision" style="margin-top:2.2em">
+    <p><strong>This page used to say 19.7&nbsp;tok/s.</strong> That figure was measured with <code>--tail-skip 1</code>, and the test behind it was inverted: it discarded the last <em>nine</em> of ten experts, not one. Fixed on 2026-12-06. The honest rate at full routing is 12.7&nbsp;tok/s, and identical flags still span 6–13&nbsp;tok/s between runs, because a 42&nbsp;GB routed set does not fit in 29&nbsp;GB of RAM.</p>
+  </div>
+</section>
+
+<section class="band" id="budget">
+  <p class="eyebrow">Where a token goes</p>
+  <h2>78&nbsp;ms, split three ways</h2>
+  <p style="margin:1.2em 0 1.8em">Measured with the engine's own phase profiler on the reference box, 64 tokens, warm cache. The card is never the long pole: the host reads ~285&nbsp;MB of expert weights per token at RAM speed and the GPU waits for it.</p>
+  <figure>
+    <div class="budget" role="img" aria-label="Token budget: host expert GEMV 48 percent, per-layer synchronisation 27 percent, GPU 22 percent, unattributed 3 percent.">
+      <div class="fill"></div><div class="fill"></div><div class="fill"></div><div class="hollow"></div>
+    </div>
+    <ul class="legend">
+      <li><b>48&nbsp;%</b> host expert GEMV <i>36–40&nbsp;ms</i></li>
+      <li><b>27&nbsp;%</b> per-layer sync + D2H <i>21&nbsp;ms</i></li>
+      <li><b>22&nbsp;%</b> attention, shared expert, routed chain <i>17&nbsp;ms</i></li>
+      <li><b>3&nbsp;%</b> unattributed <i>measurement slack</i></li>
+    </ul>
+    <figcaption>RTX 4060 8&nbsp;GB, Ryzen 7 7700, 29&nbsp;GB DDR5 · <code>-c 8192 --kv-type int4 --gpu-expert 2600 --defer-misses</code> · per-token medians.</figcaption>
+  </figure>
+</section>
+
+<section class="band" id="benchmarks">
+  <p class="eyebrow">Measurements</p>
+  <h2>Against llama.cpp, on one machine</h2>
+  <p style="margin:1.2em 0 1.8em">RTX 4060 8&nbsp;GB (PCIe 4.0&nbsp;×8), Ryzen 7 7700, 29&nbsp;GB DDR5. Baseline is llama.cpp CUDA build 1574, same GGUF files, same flags, greedy, 128 tokens per request. The row that loses is in the table.</p>
+  <div class="table-wrap">
+    <table>
+      <caption>Generated tokens ÷ wall time</caption>
+      <thead>
+        <tr><th scope="col">Workload</th><th scope="col">Model</th><th scope="col" class="n">inx</th><th scope="col" class="n">llama.cpp</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Serving, 64 users (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">2,453 tok/s</td><td class="n">1,108</td></tr>
+        <tr><td>Single-stream decode (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">326 tok/s</td><td class="n">276</td></tr>
+        <tr><td>Prompt, ~800 tokens (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">11,341 tok/s</td><td class="n">9,679</td></tr>
+        <tr><td>35B MoE decode on 8 GB</td><td>Ornith-1.5-35B Q4_K_M</td><td class="n">56–59 tok/s</td><td class="n">54.2</td></tr>
+        <tr><td>Serving, 8 users (CPU only)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">257 tok/s</td><td class="n">201</td></tr>
+        <tr class="loss"><td>Dense CPU decode<span class="tag">loss</span></td><td>Qwen2.5-0.5B Q2_K</td><td class="n">120 tok/s</td><td class="n">142</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p style="margin-top:1.6em;font-size:0.95rem;color:var(--muted)">Also not ahead: dense GPU prompts on the 0.5B model (~0.84–1.03×) and dense CPU batches of 4–8 (~0.6×). These are the open work items, not footnotes.</p>
+</section>
+
+<section class="band" id="what">
+  <p class="eyebrow">Scope</p>
+  <h2>What it is, and what it is not</h2>
+  <div class="pair" style="margin-top:1.8em">
+    <div>
+      <h3>It reads what you already have</h3>
+      <p>Every GGML weight format — all 25 types, Unsloth Dynamic packs with 15 types mixed inside one tensor, split files, separate MTP heads, vision projectors. The same file runs on a GPU, a CPU, or a GPU with the layers that do not fit left on the host. The flags are llama.cpp's (<code>-ngl</code>, <code>-c</code>, <code>-ub</code>, <code>-ctk</code>, <code>-ot</code>, <code>--grammar</code>), and the server speaks the OpenAI API with tools, streaming and structured output.</p>
+    </div>
+    <div>
+      <h3>It is not</h3>
+      <p>A training stack. It needs no Python environment and no cuBLAS: every CUDA kernel is compiled at runtime by the binary itself. It is also not faster than llama.cpp everywhere, as the table above says. And this branch is a beta: the batched tensor-core prompt path still refuses the 125B model, so prompt processing on it runs one token at a time.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band install-block" id="install">
+  <p class="eyebrow">Install</p>
+  <h2>Two commands</h2>
+  <p style="margin:1.2em 0 1.6em">Prebuilt binaries for x86-64 (glibc and static musl), arm64, armv7 and Android are attached to every release with SHA256SUMS; or build it, which is the whole toolchain.</p>
+  <pre class="install"><span class="c"># build</span>
+cargo build --release --features cuda    <span class="c"># or without --features cuda for CPU</span>
+
+<span class="c"># run</span>
+./target/release/inx run -m model.gguf -p "The capital of France is" -n 64</pre>
+</section>
+
+<section class="band" id="more">
+  <p class="eyebrow">Further reading</p>
+  <h2>The numbers, with their workings</h2>
+  <p style="margin-top:1.4em">The token-budget split comes from a phase profiler and an nsys trace, written up together with the design of a mapped handshake that removes the per-layer drain:
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/blob/qwen3.8_flash_exp/ANALYSIS_ADA_VS_BASALT.md">ANALYSIS_ADA_VS_BASALT.md</a>.
+  The survey of 40 inference engines behind the kernel choices — persistent kernels, int4 tensor cores, FP8, grouped expert GEMM — is
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/blob/qwen3.8_flash_exp/docs/ENGINE_SURVEY_ADA_PORT.md">docs/ENGINE_SURVEY_ADA_PORT.md</a>.
+  Per-format tables live in <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/blob/master/docs/PERFORMANCE.md">docs/PERFORMANCE.md</a>, and every flag in <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/blob/master/docs/flags.md">docs/flags.md</a>.</p>
+</section>
+
+<footer>
+  <div class="band">
+    <span>inx 0.2.6-beta.1 · MIT</span>
+    <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix">source</a>
+    <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/releases">releases</a>
+    <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/blob/master/CHANGELOG.md">changelog</a>
+    <span>GGUF format by llama.cpp</span>
+  </div>
+</footer>
+
+</body>
+</html>

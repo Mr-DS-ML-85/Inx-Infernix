@@ -18,6 +18,9 @@ and is a beta: 12.7 tok/s decode at full routing, the chunked tensor-core prompt
 path still refuses that model, and its flags differ from this README. Everything
 below describes `master`.
 
+> **[Landing page](https://mr-ds-ml-85.github.io/Inx-Infernix/)** — the measurements
+> and the correction, on one page.
+
 ## What it is, and what it is not
 
 It reads every GGML weight format directly — all 25 types, Unsloth Dynamic
