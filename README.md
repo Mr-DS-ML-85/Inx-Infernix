@@ -1,104 +1,85 @@
-<p align="center">
-  <img src="docs/assets/banner.svg" alt="inx — pure-Rust LLM inference engine" width="100%">
-</p>
+# inx
 
-<p align="center">
-  <b>One binary. Every GGUF. GPU, CPU, ARM, phones and a LAN of them.</b><br>
-  A drop-in for <code>llama.cpp</code> and <code>vLLM</code> — written in Rust, with its own CUDA kernels.
-</p>
+A GGUF inference engine written in Rust: one binary for an NVIDIA card, a
+CPU-only server, a Raspberry Pi or an Android phone, with its own CUDA kernels
+compiled at runtime — no C++, no Python, no cuBLAS.
 
-<p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-CE422B?logo=rust&logoColor=white">
-  <img alt="CUDA" src="https://img.shields.io/badge/CUDA-own%20kernels-76B900?logo=nvidia&logoColor=white">
-  <img alt="GGUF" src="https://img.shields.io/badge/GGUF-all%2025%20types%20%2B%20Unsloth%20UD-yellow">
-  <img alt="OpenAI API" src="https://img.shields.io/badge/API-OpenAI%20compatible-412991">
-  <img alt="Platforms" src="https://img.shields.io/badge/runs%20on-GPU%20%C2%B7%20CPU%20%C2%B7%20ARM%20%C2%B7%20Android-blue">
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
-</p>
+`cargo build` is the whole toolchain.
 
-<p align="center">
-  <a href="#-why-inx">Why inx</a> ·
-  <a href="#-where-inx-wins-and-where-it-does-not-yet">Benchmarks</a> ·
-  <a href="#-make-your-inference-faster">Go faster</a> ·
-  <a href="#-quick-start">Quick start</a> ·
-  <a href="#-feature-matrix-inx-vs-llamacpp-vs-vllm">Feature matrix</a> ·
-  <a href="#-documentation">Docs</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="#-roadmap">Roadmap</a>
-</p>
+```
+cargo build --release --features cuda        # or: cargo build --release
+./target/release/inx run -m model.gguf -p "The capital of France is" -n 64
+```
 
----
+**This is the stable branch.** The Qwen3.8-Flash-Next work — a 125B MoE on an
+8 GB card — lives on
+[`qwen3.8_flash_exp`](https://github.com/Mr-DS-ML-85/Inx-Infernix/tree/qwen3.8_flash_exp)
+and is a beta: 12.7 tok/s decode at full routing, the chunked tensor-core prompt
+path still refuses that model, and its flags differ from this README. Everything
+below describes `master`.
 
----
+## What it is, and what it is not
 
-> ### 🧪 Experimental branch: Qwen3.8-Flash-Next
->
-> [Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (GGUF `arch = qwen4exp`,
-> 125B MoE, 512 experts top-10, Qwen Sparse Attention + Gated DeltaNet, 51B n-gram embedding table)
-> **runs today on branch [`qwen3.8_flash_exp`](https://git.furylogic.com/Mr-DS-ML-85/Infernix/src/branch/qwen3.8_flash_exp)**
-> on an 8 GB card with 29 GB of RAM: **~10 tok/s decode** (best 11.8), **~5 s** to first token at a
-> 57-token prompt, and **262,144 tokens of context** with an int4 KV cache. Beta: slower than the
-> 20–30 tok/s a 16 GB card reaches, the chunked prefill path still refuses this model, and the flags
-> differ from this README. Everything below describes `master`.
+It reads every GGML weight format directly — all 25 types, Unsloth Dynamic
+packs with 15 types mixed inside one tensor, split files, separate MTP heads,
+vision projectors — and runs the same file on a GPU, a CPU, or a GPU with the
+layers that do not fit left on the host. It speaks the llama.cpp flags (`-ngl`,
+`-c`, `-ub`, `-ctk`, `-ot`, `--grammar`) and serves an OpenAI-compatible API
+with tools, streaming and structured output.
 
----
+It is **not** a training stack, it does not need a Python environment, and it
+does not beat llama.cpp everywhere: dense GPU prompts on the 0.5B model and
+dense CPU batches of 4–8 are still losses, listed with numbers below.
 
-## 💡 Why inx
+## Measurements, and where they come from
 
-- **Faster where it counts.** Up to **2.2× llama-server** throughput serving many users, faster
-  MoE prompts and decode on a small GPU, and a prompt cache that answers a returning 2.3k-token
-  prompt in 28 ms on a CPU. Numbers below, with the machine and models.
-- **Runs what you have.** One binary for an NVIDIA card, a CPU-only server, a laptop, a
-  Raspberry Pi or an Android phone, and a LAN of them (`inx worker`). 35B MoE models on an 8 GB
-  card; 27B dense models split between GPU and CPU.
-- **Runs every GGUF.** All 25 GGML weight types, Unsloth Dynamic quants (15 types mixed per
-  tensor), split files, separate MTP heads, vision projectors (`--mmproj`).
-- **Drop-in.** llama.cpp flags (`-ngl`, `-c`, `-ub`, `-ctk`, `-ot`, `--grammar` …) and an
-  OpenAI-compatible server (tools, streaming, structured output, images) that agents such as
-  opencode and Cline talk to without changes.
-- **Pure Rust.** No C++, no Python, no cuBLAS: every CUDA kernel is ours, compiled at runtime.
-  `cargo build` is the whole toolchain.
-
-## 🏁 Where inx wins (and where it does not yet)
-
-**Machine:** RTX 4060 8 GB (PCIe 4.0 x8) · AMD Ryzen 7 7700 (8 cores, AVX-512 VNNI) · DDR5 ·
-Linux. **Baseline:** llama.cpp `llama-server` / `llama-bench` CUDA build 1574 (`6afa9a31`), measured
-2026-11-03/04 on the same box, same GGUF files, same flags (`-np`, `-c`, `-ngl 99`, `-fa on`);
+Every number in this file is one machine unless it says otherwise: **RTX 4060
+8 GB (PCIe 4.0 ×8), Ryzen 7 7700, 29 GB DDR5, Linux**. Baseline is llama.cpp
+`llama-server` / `llama-bench` CUDA build 1574 (`6afa9a31`), measured 2026-11-03/04
+on the same box, same GGUF files, same flags (`-np`, `-c`, `-ngl 99`, `-fa on`);
 throughput = generated tokens ÷ wall time, 128 tokens per request, greedy.
 
-| Workload | Model (GGUF) | inx | llama.cpp | |
+| Workload | Model | inx | llama.cpp | |
 |---|---|---:|---:|---:|
-| Serving, 64 users (GPU) | Qwen3.5-0.8B Q4_K_M | **2,453 tok/s** | 1,108 | **2.21×** |
-| Serving, 32 users (GPU) | Qwen3.5-0.8B Q4_K_M | **2,330 tok/s** | 1,071 | **2.18×** |
-| Serving, 64 users (GPU) | Qwen2.5-0.5B Q2_K | **5,866 tok/s** | 3,608 | **1.63×** |
-| Serving, 8 users (GPU) | Qwen3.5-0.8B Q4_K_M | **1,137 tok/s** | 847 | **1.34×** |
-| Single stream decode (GPU) | Qwen3.5-0.8B Q4_K_M | **326 tok/s** | 276 | **1.18×** |
-| Single stream decode (GPU) | Qwen2.5-0.5B Q2_K | **473 tok/s** | 399 | **1.18×** |
-| Prompt, ~800 tokens (GPU) | Qwen3.5-0.8B Q4_K_M | **11,341 tok/s** | 9,679 | **1.17×** |
-| 35B MoE decode on 8 GB (GPU+RAM) | Ornith-1.5-35B Q4_K_M | **56–59 tok/s** | 54.2 (best `-ncmoe`) | **1.05×** |
-| 35B MoE prompt, 6.9k tokens | Ornith-1.5-35B Q4_K_M | **2.7 s** | 3.9 s | **1.44×** |
-| Serving, 8 users (CPU only) | Qwen3.5-0.8B Q4_K_M | **257 tok/s** | 201 | **1.28×** |
-| Returning 2.3k-token prompt (CPU) | Qwen2.5-0.5B Q2_K | **28 ms** (`--cache-ram`) | re-prefill | — |
+| Serving, 64 users (GPU) | Qwen3.5-0.8B Q4_K_M | 2,453 tok/s | 1,108 | 2.21× |
+| Serving, 32 users (GPU) | Qwen3.5-0.8B Q4_K_M | 2,330 tok/s | 1,071 | 2.18× |
+| Serving, 64 users (GPU) | Qwen2.5-0.5B Q2_K | 5,866 tok/s | 3,608 | 1.63× |
+| Serving, 8 users (GPU) | Qwen3.5-0.8B Q4_K_M | 1,137 tok/s | 847 | 1.34× |
+| Single-stream decode (GPU) | Qwen3.5-0.8B Q4_K_M | 326 tok/s | 276 | 1.18× |
+| Single-stream decode (GPU) | Qwen2.5-0.5B Q2_K | 473 tok/s | 399 | 1.18× |
+| Prompt, ~800 tokens (GPU) | Qwen3.5-0.8B Q4_K_M | 11,341 tok/s | 9,679 | 1.17× |
+| 35B MoE decode on 8 GB | Ornith-1.5-35B Q4_K_M | 56–59 tok/s | 54.2 (best `-ncmoe`) | 1.05× |
+| 35B MoE prompt, 6.9k tokens | Ornith-1.5-35B Q4_K_M | 2.7 s | 3.9 s | 1.44× |
+| Serving, 8 users (CPU only) | Qwen3.5-0.8B Q4_K_M | 257 tok/s | 201 | 1.28× |
+| Returning 2.3k-token prompt (CPU) | Qwen2.5-0.5B Q2_K | 28 ms (`--cache-ram`) | re-prefill | — |
+| **Dense CPU decode** | Qwen2.5-0.5B Q2_K | **120 tok/s** | **142** | **0.85×** |
 
-**Not yet ahead:** dense GPU prompts on the 0.5B model (~0.84–1.03×), dense CPU decode
-(Qwen2.5-0.5B: 120 vs 142 tok/s) and dense CPU batches of 4–8 (~0.6×). These are the current
-work items.
+The last row is a loss, and it stays in the table. So do these: dense GPU prompts
+on the 0.5B model (~0.84–1.03×) and dense CPU batches of 4–8 (~0.6×). They are
+the current work items, not footnotes.
 
-**Why it is faster:**
-- **Batched decode for every model type**, including Gated-DeltaNet hybrids (Qwen3.5) that
-  llama.cpp serves one sequence at a time: one pass over the weights for up to 64 requests,
-  on int8 tensor cores, with a CUDA graph per batch width.
-- **Hand-written kernels for this hardware**: dp4a / int8-MMA GEMMs that read every GGUF
-  format directly, FlashAttention-2-style prompt attention, a WY-form DeltaNet chunk scan.
-- **MoE on a small card**: a VRAM hot-expert cache with next-layer prefetch, missing experts
-  computed on the CPU from RAM at the same time (`--defer-misses`), MTP drafting split
-  between GPU and CPU (`--mtp-shared`), prompts streamed through the expert pool in 4–8k chunks.
-- **Less repeated work**: prefix caches (radix in VRAM, host RAM on the CPU, recurrent-state
-  checkpoints for hybrids) and speculative decoding (MTP + five n-gram drafters).
+## How it gets those numbers
 
-Full tables, per-format numbers and the KV-cache study: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Batched decode for every model type**, including Gated-DeltaNet hybrids
+  (Qwen3.5) that llama.cpp serves one sequence at a time: one pass over the
+  weights for up to 64 requests, on int8 tensor cores, with a CUDA graph per
+  batch width. On a bandwidth-bound box that trades per-stream tokens for
+  aggregate wall time — throughput where the GPU is compute-bound, not latency.
+- **Hand-written kernels** that read every GGUF format directly: dp4a and
+  int8-MMA GEMMs, FlashAttention-2-shaped prompt attention, a WY-form DeltaNet
+  chunk scan.
+- **MoE on a small card**: a VRAM hot-expert cache with next-layer prefetch,
+  misses computed on the CPU from RAM at the same time (`--defer-misses`), MTP
+  drafting split between GPU and CPU, prompts streamed through the pool in 4–8k
+  chunks.
+- **Less repeated work**: radix prefix caches in VRAM and host RAM, recurrent
+  state checkpoints for hybrid models, speculative decoding (MTP plus five
+  n-gram drafters).
 
-## ⚡ Make your inference faster
+Per-format numbers, the KV-cache study and the full tables:
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## Make your inference faster
 
 | Your situation | Use | Effect (measured) |
 |---|---|---|
@@ -112,7 +93,7 @@ Full tables, per-format numbers and the KV-cache study: [docs/PERFORMANCE.md](do
 
 Step-by-step guide per hardware: [docs/FASTER_INFERENCE.md](docs/FASTER_INFERENCE.md).
 
-## 🚀 Quick Start
+## Quick Start
 
 Ornith-35B / Qwen3.5-MoE on an 8 GB card, as an agent backend (prefix cache on, tools,
 262K context with a 1.6 GB int4 KV cache, experts shared between VRAM and RAM):
@@ -164,7 +145,7 @@ inx run Qwen3.8-27B-UD-Q2_K_XL.gguf --mmproj mmproj-F16.gguf --image photo.jpg -
 inx serve Qwen3.8-27B-UD-Q2_K_XL.gguf --mmproj mmproj-F16.gguf
 ```
 
-## ✨ What's new
+## What's new
 
 Full list: [CHANGELOG.md](CHANGELOG.md).
 
@@ -187,7 +168,7 @@ Full list: [CHANGELOG.md](CHANGELOG.md).
 - 🧠 **Long context on small machines** — `--context-shift`, OpusEdge KV eviction with an int4
   ghost tier (90 % of the KV evicted at +8 % perplexity), quantized KV everywhere.
 
-## 🧭 Feature matrix: inx vs llama.cpp vs vLLM
+## Feature matrix: inx vs llama.cpp vs vLLM
 
 ✅ = available · 🟡 = partial · ❌ = not yet
 
@@ -212,7 +193,7 @@ Full list: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## 📦 Install
+## Install
 
 Prebuilt binaries for **v0.2.4** are on the
 [releases page](https://git.furylogic.com/Mr-DS-ML-85/Infernix/releases) (with `SHA256SUMS`):
@@ -244,7 +225,7 @@ compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes
 | macOS (Apple Silicon / Intel), build from source | — | ✅ | ✅ |
 | Windows x86-64, build from source | ✅ | ✅ | ✅ |
 
-## 📚 Documentation
+## Documentation
 
 | Topic | Doc |
 |---|---|
@@ -260,9 +241,9 @@ compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes
 | UAIA — the inference spec inx implements | [docs/UAIA.md](docs/UAIA.md) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
 
-## 🧪 Roadmap
+## Roadmap
 
-### ✅ New in v0.2.4
+### Shipped in v0.2.4
 - [x] Image input: `--mmproj` / `--image` and `serve` `image_url`, Qwen3-VL merger, M-RoPE image positions (GPU + CPU)
 - [x] Unsloth GGUFs: split files, MTP sidecar, `general.sampling.*`, `-ot`, native IQ1–IQ4 on CPU
 - [x] GBNF, full JSON Schema and regex constrained decoding (GPU + CPU)
@@ -271,7 +252,7 @@ compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes
 - [x] OpusEdge ghost tier / EB-AR / CAL on the CPU; stream perplexity with a KV policy
 - [x] `--api-key` enforced; flag audit harness; ~70 boolean flags fixed
 
-### 🔜 Next
+### Next
 - [ ] EAGLE-3 drafter (sidecar GGUF), DFlash / DFlash2, DSpark, EAGLE-4 (from the paper)
 - [ ] TurboQuant KV cache
 - [ ] GPU context shift and GPU host-RAM prompt cache
@@ -282,11 +263,11 @@ compute capability and pre-Pascal GPUs load a dp4a-free Q4_K kernel; setup notes
 Earlier phases (mmvq port, batched forward, KV quantization, arch coverage, distributed) and
 the design rules: [docs/ROADMAP_PHASES.md](docs/ROADMAP_PHASES.md).
 
-## 📜 License
+## License
 
 MIT — see [LICENSE](LICENSE).
 
-## 🙏 Built On
+## Built On
 
 Algorithms are ported, not code copied. References:
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) — kernel patterns, mmvq template, GGUF, tokenizer tables, RPC
