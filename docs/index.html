@@ -331,17 +331,17 @@
   <p style="margin:1.2em 0 1.8em">RTX 4060 8&nbsp;GB (PCIe 4.0&nbsp;×8), Ryzen 7 7700, 29&nbsp;GB DDR5. Baseline is llama.cpp CUDA build 1574, same GGUF files, same flags, greedy, 128 tokens per request. The row that loses is in the table.</p>
   <div class="table-wrap">
     <table>
-      <caption>Generated tokens ÷ wall time · both columns in tok/s unless stated</caption>
+      <caption>Generated tokens ÷ wall time · tok/s, higher is better</caption>
       <thead>
         <tr><th scope="col">Workload</th><th scope="col">Model</th><th scope="col" class="n">inx</th><th scope="col" class="n">llama.cpp</th></tr>
       </thead>
       <tbody>
-        <tr><td>Serving, 64 users (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">2,453 tok/s</td><td class="n">1,108</td></tr>
-        <tr><td>Single-stream decode (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">326 tok/s</td><td class="n">276</td></tr>
-        <tr><td>Prompt, ~800 tokens (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">11,341 tok/s</td><td class="n">9,679</td></tr>
-        <tr><td>35B MoE decode on 8 GB</td><td>Ornith-1.5-35B Q4_K_M</td><td class="n">56–59 tok/s</td><td class="n">54.2</td></tr>
-        <tr><td>Serving, 8 users (CPU only)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">257 tok/s</td><td class="n">201</td></tr>
-        <tr class="loss"><td>Dense CPU decode<span class="tag">loss</span></td><td>Qwen2.5-0.5B Q2_K</td><td class="n">120 tok/s</td><td class="n">142</td></tr>
+        <tr><td>Serving, 64 users (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">2,453 tok/s</td><td class="n">1,108 tok/s</td></tr>
+        <tr><td>Single-stream decode (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">326 tok/s</td><td class="n">276 tok/s</td></tr>
+        <tr><td>Prompt, ~800 tokens (GPU)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">11,341 tok/s</td><td class="n">9,679 tok/s</td></tr>
+        <tr><td>35B MoE decode on 8 GB</td><td>Ornith-1.5-35B Q4_K_M</td><td class="n">56–59 tok/s</td><td class="n">54.2 tok/s</td></tr>
+        <tr><td>Serving, 8 users (CPU only)</td><td>Qwen3.5-0.8B Q4_K_M</td><td class="n">257 tok/s</td><td class="n">201 tok/s</td></tr>
+        <tr class="loss"><td>Dense CPU decode<span class="tag">loss</span></td><td>Qwen2.5-0.5B Q2_K</td><td class="n">120 tok/s</td><td class="n">142 tok/s</td></tr>
       </tbody>
     </table>
   </div>
