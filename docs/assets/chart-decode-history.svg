@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 230" role="img" aria-labelledby="t d" font-family="IBM Plex Mono, ui-monospace, Menlo, monospace">
+  <title id="t">Measured decode rate for Qwen3.8-Flash-Next as each bottleneck was removed</title>
+  <desc id="d">6.1 tok/s at branch defaults, 7.3 after routing Q2_0 experts to their row kernel, 8.4 after the ffn_down Q2_0 overlay, 9.6 after MADV_POPULATE_READ on prefetched slabs, 12.7 at full routing once the tail-skip test was fixed. The 19.7 figure is crossed out: it came from discarding nine of ten experts.</desc>
+
+  <!-- plot: x 60..700 for 5 points, y: 0 tok/s at 180, 14 at 40 -->
+  <line x1="60" y1="180" x2="700" y2="180" stroke="#8b8b8b" stroke-width=".8"/>
+  <line x1="60" y1="40" x2="60" y2="180" stroke="#8b8b8b" stroke-width=".8"/>
+
+  <g font-size="9" fill="#8b8b8b" text-anchor="end">
+    <text x="54" y="183">0</text><text x="54" y="143">4</text>
+    <text x="54" y="103">8</text><text x="54" y="63">12</text>
+    <text x="54" y="44">14</text>
+  </g>
+  <g stroke="#8b8b8b" stroke-width=".5" opacity=".4">
+    <line x1="60" y1="140" x2="700" y2="140"/><line x1="60" y1="100" x2="700" y2="100"/>
+    <line x1="60" y1="60" x2="700" y2="60"/>
+  </g>
+
+  <!-- the removed claim, at 19.7, off-scale: drawn as a crossed measurement -->
+  <g stroke="#8b8b8b" stroke-width="1" opacity=".9">
+    <line x1="560" y1="22" x2="700" y2="22" stroke-dasharray="3 3"/>
+  </g>
+  <text x="556" y="26" font-size="10" fill="#8b8b8b" text-anchor="end">19.7 tok/s — not a measurement</text>
+  <text x="556" y="38" font-size="9" fill="#8b8b8b" text-anchor="end">nine of ten experts discarded</text>
+
+  <!-- measured series -->
+  <polyline points="60,118 205,107 350,96 495,84 640,53"
+            fill="none" stroke="#b5471f" stroke-width="2"/>
+  <g fill="#b5471f">
+    <circle cx="60"  cy="118" r="3"/><circle cx="205" cy="107" r="3"/>
+    <circle cx="350" cy="96"  r="3"/><circle cx="495" cy="84"  r="3"/>
+    <circle cx="640" cy="53"  r="4"/>
+  </g>
+
+  <g font-size="10.5" fill="#b5471f">
+    <text x="60"  y="110" text-anchor="start">6.1</text>
+    <text x="205" y="99"  text-anchor="middle">7.3</text>
+    <text x="350" y="88"  text-anchor="middle">8.4</text>
+    <text x="495" y="76"  text-anchor="middle">9.6</text>
+    <text x="640" y="45"  text-anchor="middle" font-size="12">12.7</text>
+  </g>
+
+  <g font-size="9.5" fill="#8b8b8b">
+    <text x="60"  y="196" text-anchor="middle">defaults</text>
+    <text x="205" y="196" text-anchor="middle">Q2_0 rows</text>
+    <text x="350" y="196" text-anchor="middle">down overlay</text>
+    <text x="495" y="196" text-anchor="middle">populate</text>
+    <text x="640" y="196" text-anchor="middle">full routing</text>
+    <text x="60"  y="212">RTX 4060 8 GB · 29 GB DDR5 · UD-IQ2_XS · greedy · 96 tokens</text>
+    <text x="700" y="212" text-anchor="end">a 42 GB routed set does not fit 29 GB of RAM: ±5 tok/s between runs</text>
+  </g>
+</svg>

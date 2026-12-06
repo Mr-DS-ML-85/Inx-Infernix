@@ -1,23 +1,46 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="inx — a GGUF inference engine in Rust" width="100%">
+</p>
+
+<p align="center">
+  <b>One binary. Every GGUF. GPU, CPU, ARM, phones and a LAN of them.</b><br>
+  A drop-in for <code>llama.cpp</code> and <code>vLLM</code> — written in Rust, with its own CUDA kernels.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/releases"><img alt="version" src="https://img.shields.io/badge/version-0.2.6--beta.1-8a2f1d"></a>
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Mr-DS-ML-85/Inx-Infernix/ci.yml?branch=qwen3.8_flash_exp&label=tests"></a>
+  <img alt="GGUF" src="https://img.shields.io/badge/GGUF-all%2025%20types%20%2B%20Unsloth%20UD-4b5563">
+  <img alt="platforms" src="https://img.shields.io/badge/runs%20on-GPU%20%C2%B7%20CPU%20%C2%B7%20ARM%20%C2%B7%20Android-4b5563">
+  <img alt="licence" src="https://img.shields.io/badge/licence-MIT-4b5563">
+</p>
+
+<p align="center">
+  <a href="https://mr-ds-ml-85.github.io/Inx-Infernix/">Measurements</a> ·
+  <a href="#where-a-token-goes">Token budget</a> ·
+  <a href="#qwen38-flash-next-experimental">Qwen3.8-Flash-Next</a> ·
+  <a href="#make-your-inference-faster">Go faster</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/flags.md">Flags</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
 # inx
 
 A GGUF inference engine written in Rust: one binary for an NVIDIA card, a
 CPU-only server, a Raspberry Pi or an Android phone, with its own CUDA kernels
-compiled at runtime — no C++, no Python, no cuBLAS.
-
-`cargo build` is the whole toolchain.
-
-**Status:** beta. This branch (`qwen3.8_flash_exp`) is the Qwen3.8-Flash-Next
-work — a 125B MoE on an 8 GB card. The batched tensor-core prompt path still
-excludes that model, and the decode numbers below are one box, not a promise.
-For the stable feature set use `master`.
+compiled at runtime — no C++, no Python, no cuBLAS. `cargo build` is the whole
+toolchain.
 
 ```
 cargo build --release --features cuda        # or: cargo build --release
 ./target/release/inx run -m model.gguf -p "The capital of France is" -n 64
 ```
 
-> **[Landing page](https://mr-ds-ml-85.github.io/Inx-Infernix/)** — the measurements
-> and the correction, on one page.
+**Status:** beta, and this branch is the Qwen3.8-Flash-Next work — a 125B MoE on
+an 8 GB card. The batched tensor-core prompt path still refuses that model, and
+the decode numbers are one box, not a promise. For the stable feature set use
+`master`.
 
 ## What it is, and what it is not
 
@@ -68,6 +91,10 @@ bug is fixed and the honest split of a 78 ms token is 48 % host expert GEMV,
 - [Qwen3.8-Flash-Next notes](ANALYSIS_QWEN38.md) · [engine survey](docs/ENGINE_SURVEY_ADA_PORT.md) ·
   [changelog](CHANGELOG.md) · [releases](../../releases)
 
+<p align="center">
+  <img src="docs/assets/chart-benchmarks.svg" alt="inx ÷ llama.cpp per workload: 2.21x, 2.18x, 1.17x, 1.34x, 1.05x, and 0.85x on dense CPU decode" width="100%">
+</p>
+
 ## How it gets those numbers
 
 Four things, each of which the other engines in the survey skip:
@@ -92,6 +119,30 @@ Four things, each of which the other engines in the survey skip:
 
 Per-format numbers, the KV-cache study and the full tables:
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## Where a token goes
+
+<p align="center">
+  <img src="docs/assets/chart-token-budget.svg" alt="One 78 ms token: 48 percent host expert GEMV, 27 percent per-layer sync and D2H, 22 percent GPU" width="100%">
+</p>
+
+The card is never the long pole. The host reads ~285 MB of expert weights per
+token at RAM speed and the GPU waits for it; the remaining gap is 48 stream
+drains per token, one per routed layer. That is what the mapped doorbell
+(`INX_DOORBELL=1`) and the grouped IQ expert chain (`INX_IQ_GROUPED=1`) attack.
+
+## How the decode rate got here
+
+<p align="center">
+  <img src="docs/assets/chart-decode-history.svg" alt="Decode rate per fix: 6.1, 7.3, 8.4, 9.6, then 12.7 tok/s at full routing; the 19.7 figure crossed out" width="100%">
+</p>
+
+The 19.7 figure this README carried until 2026-12-06 is drawn crossed out on
+purpose. `--tail-skip N` tested `kx >= tail`, so `N=1` discarded the last **nine**
+of ten experts; the "inverted tuning curve" it produced was just a record of how
+much routing each setting threw away. Fixed to `kx >= n_used - tail`. At full
+routing the rate is 12.7 tok/s, and identical flags span 6–13 tok/s between runs
+because a 42 GB routed set does not fit in 29 GB of RAM.
 
 ## Qwen3.8-Flash-Next (experimental)
 
