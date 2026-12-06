@@ -152,10 +152,12 @@
   .revision {
     border-left: 2px solid var(--oxide);
     padding: 0 0 0 20px;
-    margin: 0;
+    margin: 0 0 8px;
     max-width: calc(var(--measure) + 22px);
   }
   .revision p { font-size: 0.95rem; color: var(--muted); }
+  #claim { padding-bottom: 104px; }
+  @media (max-width: 44rem) { #claim { padding-bottom: 64px; } }
   .revision strong { color: var(--ink); font-weight: 600; }
 
   /* ── figures ──────────────────────────────────────────────── */
@@ -190,16 +192,20 @@
   .budget .hollow { background: repeating-linear-gradient(135deg, var(--rule) 0 1px, transparent 1px 5px); }
 
   .legend {
+    /* tracks follow the bar (48 / 27 / 22), so each label sits under the
+       segment it describes; the 3 % hatched remainder is named in the caption
+       rather than given a column wider than the sliver it explains. */
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
-    gap: 2px 28px;
+    grid-template-columns: 48fr 27fr 22fr;
+    gap: 2px 24px;
     padding: 18px 0 0;
     margin: 0;
     list-style: none;
     font-size: 0.88rem;
   }
   .legend b { font-family: var(--mono); font-weight: 600; }
-  .legend i { font-style: normal; color: var(--muted); }
+  .legend i { font-style: normal; color: var(--muted); white-space: nowrap; display: block; }
+  @media (max-width: 44rem) { .legend { grid-template-columns: 1fr; row-gap: 14px; } }
 
   /* ── tables ───────────────────────────────────────────────── */
   .table-wrap { overflow-x: auto; }
@@ -229,6 +235,7 @@
     padding-bottom: 8px;
   }
   tbody tr:last-child td { border-bottom: 0; }
+  th:last-child, td:last-child { padding-right: 4px; }
   td.n, th.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; padding-right: 28px; }
   .loss td { color: var(--muted); }
   .tag {
@@ -311,11 +318,10 @@
     </div>
     <ul class="legend">
       <li><b>48&nbsp;%</b> host expert GEMV <i>36–40&nbsp;ms</i></li>
-      <li><b>27&nbsp;%</b> per-layer sync + D2H <i>21&nbsp;ms</i></li>
-      <li><b>22&nbsp;%</b> attention, shared expert, routed chain <i>17&nbsp;ms</i></li>
-      <li><b>3&nbsp;%</b> unattributed <i>measurement slack</i></li>
+      <li><b>27&nbsp;%</b> sync + D2H <i>21&nbsp;ms</i></li>
+      <li><b>22&nbsp;%</b> GPU chain <i>17&nbsp;ms</i></li>
     </ul>
-    <figcaption>RTX 4060 8&nbsp;GB, Ryzen 7 7700, 29&nbsp;GB DDR5 · <code>-c 8192 --kv-type int4 --gpu-expert 2600 --defer-misses</code> · per-token medians.</figcaption>
+    <figcaption>The hatched 3&nbsp;% is unattributed measurement slack, not a fourth component. RTX 4060 8&nbsp;GB, Ryzen 7 7700, 29&nbsp;GB DDR5 · <code>-c 8192 --kv-type int4 --gpu-expert 2600 --defer-misses</code> · per-token medians over 64 tokens.</figcaption>
   </figure>
 </section>
 
@@ -325,7 +331,7 @@
   <p style="margin:1.2em 0 1.8em">RTX 4060 8&nbsp;GB (PCIe 4.0&nbsp;×8), Ryzen 7 7700, 29&nbsp;GB DDR5. Baseline is llama.cpp CUDA build 1574, same GGUF files, same flags, greedy, 128 tokens per request. The row that loses is in the table.</p>
   <div class="table-wrap">
     <table>
-      <caption>Generated tokens ÷ wall time</caption>
+      <caption>Generated tokens ÷ wall time · both columns in tok/s unless stated</caption>
       <thead>
         <tr><th scope="col">Workload</th><th scope="col">Model</th><th scope="col" class="n">inx</th><th scope="col" class="n">llama.cpp</th></tr>
       </thead>
