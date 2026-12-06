@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-api"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-core"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "anyhow",
  "half",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-engine"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-hgcec"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "crc32fast",
  "half",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-maq"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "crc32fast",
  "infernix-core",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-model"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "anyhow",
  "half",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-py"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "infernix-core",
  "infernix-engine",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "infernix-tensor"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "cudarc",
  "half",
@@ -3162,7 +3162,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uaia"
-version = "0.2.5-beta.1"
+version = "0.2.6-beta.1"
 dependencies = [
  "serde",
 ]

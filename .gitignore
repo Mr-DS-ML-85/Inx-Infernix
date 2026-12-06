@@ -8,10 +8,6 @@
 # references: inx ports algorithms, never source text, so this tree must never
 # carry their code. Ignored explicitly rather than left to chance, because a
 # stray `git add -A` would otherwise commit all three.
-/research/llama.cpp/
-/research/sglang/
-/research/vllm/
-/research/inference-engines/
 
 # Tooling scratch — agent caches, session state, generated dumps.
 /.aider.chat.history.md
@@ -48,3 +44,6 @@ __pycache__/
 
 # Agent-local memory (not shipped; kept out of the repo on purpose)
 /memory/
+
+# Research notes / scratch (agent working files, not docs)
+/research/
