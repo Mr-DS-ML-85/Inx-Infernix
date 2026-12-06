@@ -358,7 +358,9 @@ mod tests {
         for t in 0..tokens {
             for s in 0..10u8 {
                 // 512 experts, top 10: a skewed hash, like a real router.
-                let e = ((t as u32 * 2654435761 + s as u32 * 40503) >> 3) % 512;
+                let hash = (t as u32).wrapping_mul(2654435761)
+                    .wrapping_add((s as u32).wrapping_mul(40503));
+                let e = (hash >> 3) % 512;
                 routes.push(Row { token: t, slot: s, expert: e });
             }
         }

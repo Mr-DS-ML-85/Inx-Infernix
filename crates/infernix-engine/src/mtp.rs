@@ -84,6 +84,9 @@ pub struct MtpWeights {
     pub shexp_gate: Vec<f32>,
     /// Final RMSNorm applied to h' before the shared LM head (d_model,).
     pub shared_head_norm: Vec<f32>,
+    /// Qwen4exp MTP block: the draft state remains `streams * d_model` wide
+    /// through attention and FFN, then the HC head collapses it for the LM head.
+    pub hc: Option<MtpHcWeights>,
     /// Attention geometry + RoPE.
     pub head_dim: usize,
     pub rope_dim: usize,
@@ -96,6 +99,30 @@ pub struct MtpWeights {
     /// `None` when the converter shipped no routed MTP tensors → the block
     /// falls back to the shared expert alone (old behavior).
     pub routed: Option<RoutedExperts>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MtpHcMixWeights {
+    pub norm: Vec<f32>,
+    pub down: Vec<f32>,
+    pub up: Vec<f32>,
+    pub inject: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MtpHcHeadWeights {
+    pub norm: Vec<f32>,
+    pub down: Vec<f32>,
+    pub up: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MtpHcWeights {
+    pub streams: usize,
+    pub low_rank: usize,
+    pub attn: MtpHcMixWeights,
+    pub ffn: MtpHcMixWeights,
+    pub head: MtpHcHeadWeights,
 }
 
 /// Routed experts of the MTP (NextN) block — the qwen3.5 MoE layer that
@@ -131,6 +158,7 @@ pub struct RoutedExperts {
 impl MtpWeights {
     pub fn validate(&self) -> Result<()> {
         let d = self.d_model;
+        let state_width = self.hc.as_ref().map_or(d, |hc| hc.streams * d);
         let check = |name: &str, len: usize, expect: usize| -> Result<()> {
             if len != expect {
                 return Err(InfernixError::BackendError(format!(
@@ -140,7 +168,7 @@ impl MtpWeights {
             Ok(())
         };
         check("enorm", self.enorm.len(), d)?;
-        check("hnorm", self.hnorm.len(), d)?;
+        check("hnorm", self.hnorm.len(), state_width)?;
         check("eh_proj", self.eh_proj.len(), 2 * d * d)?;
         let n_kv = if self.n_kv_dim == 0 { d } else { self.n_kv_dim };
         let n_q = if self.n_q_dim == 0 { d } else { self.n_q_dim };
@@ -153,6 +181,25 @@ impl MtpWeights {
         check("w_down", self.w_down.len(), self.d_ffn * d)?;
         check("input_layernorm", self.input_layernorm.len(), d)?;
         check("post_attn_layernorm", self.post_attn_layernorm.len(), d)?;
+        if let Some(hc) = &self.hc {
+            if hc.streams < 2 || hc.low_rank == 0 {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP HC: invalid streams={} low_rank={}", hc.streams, hc.low_rank)));
+            }
+            let mix = |name: &str, weights: &MtpHcMixWeights| -> Result<()> {
+                check(&format!("{name}.norm"), weights.norm.len(), state_width)?;
+                check(&format!("{name}.down"), weights.down.len(), hc.low_rank * state_width)?;
+                check(&format!("{name}.up"), weights.up.len(), state_width * hc.low_rank)?;
+                check(&format!("{name}.inject"), weights.inject.len(), hc.streams * state_width)
+            };
+            mix("hc_attn", &hc.attn)?;
+            mix("hc_ffn", &hc.ffn)?;
+            check("hc_head.norm", hc.head.norm.len(), state_width)?;
+            check("hc_head.down", hc.head.down.len(), hc.low_rank * state_width)?;
+            check("hc_head.up", hc.head.up.len(), state_width * hc.low_rank)?;
+        } else {
+            check("shared_head_norm", self.shared_head_norm.len(), d)?;
+        }
         if self.num_heads == 0 || n_q % self.num_heads != 0 {
             return Err(InfernixError::BackendError(format!(
                 "MTP: n_q_dim={n_q} not divisible by num_heads={}",
@@ -228,6 +275,69 @@ fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
         for (r, o) in out.iter_mut().enumerate() { *o = dot(r); }
     }
     out
+}
+
+fn hc_mix(res: &[f32], weights: &MtpHcMixWeights, d_model: usize, streams: usize,
+          low_rank: usize, eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let state_width = d_model * streams;
+    let mut normed = vec![0.0; state_width];
+    for stream in 0..streams {
+        let range = stream * d_model..(stream + 1) * d_model;
+        let normalized = rms_norm(&res[range.clone()], &weights.norm[range.clone()], eps);
+        normed[range].copy_from_slice(&normalized);
+    }
+    let mut low = matvec(&weights.down, &normed, low_rank, state_width);
+    let scale = 1.0 / streams as f32;
+    for value in &mut low {
+        *value = (*value * scale) / (1.0 + (-*value * scale).exp());
+    }
+    let gate = matvec(&weights.up, &low, state_width, low_rank);
+    let mut inject = matvec(&weights.inject, &normed, streams, state_width);
+    for value in &mut inject { *value *= scale; }
+    let mut mixed = vec![0.0; d_model];
+    for stream in 0..streams {
+        for i in 0..d_model {
+            let at = stream * d_model + i;
+            mixed[i] += normed[at] / (1.0 + (-gate[at]).exp());
+        }
+    }
+    for value in &mut mixed { *value *= scale; }
+    (mixed, inject)
+}
+
+fn hc_head_mix(res: &[f32], weights: &MtpHcHeadWeights, d_model: usize,
+               streams: usize, low_rank: usize, eps: f32) -> Vec<f32> {
+    let state_width = d_model * streams;
+    let mut normed = vec![0.0; state_width];
+    for stream in 0..streams {
+        let range = stream * d_model..(stream + 1) * d_model;
+        let normalized = rms_norm(&res[range.clone()], &weights.norm[range.clone()], eps);
+        normed[range].copy_from_slice(&normalized);
+    }
+    let mut low = matvec(&weights.down, &normed, low_rank, state_width);
+    let scale = 1.0 / streams as f32;
+    for value in &mut low {
+        *value = (*value * scale) / (1.0 + (-*value * scale).exp());
+    }
+    let gate = matvec(&weights.up, &low, state_width, low_rank);
+    let mut mixed = vec![0.0; d_model];
+    for stream in 0..streams {
+        for i in 0..d_model {
+            let at = stream * d_model + i;
+            mixed[i] += normed[at] / (1.0 + (-gate[at]).exp());
+        }
+    }
+    for value in &mut mixed { *value *= scale; }
+    mixed
+}
+
+fn hc_combine(res: &mut [f32], block: &[f32], inject: &[f32], d_model: usize, streams: usize) {
+    for stream in 0..streams {
+        let weight = 2.0 / (1.0 + (-inject[stream]).exp());
+        for i in 0..d_model {
+            res[stream * d_model + i] += block[i] * weight;
+        }
+    }
 }
 
 /// Per-head RMSNorm in place: each head's `head_dim` slice normalized by the
@@ -445,11 +555,49 @@ pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpPropos
         .unwrap_or(head_dim).min(head_dim);
     let rope_freq_base = crate::rope_scaling::RopeScaling::from_gguf(gguf)
         .base(gguf.get_f32(&format!("{arch}.rope.freq_base")).unwrap_or(10_000_000.0));
-    // shared_head_norm: the final RMSNorm applied to h' BEFORE the shared
-    // lm_head. Without it the LM head sees the module's raw residual and
-    // argmax degenerates (measured: token 0 wins every draft).
-    let shared_head_norm = tl(&[nx("shared_head_norm.weight"),
-                                 blk("output_norm.weight")], d)?;
+    let hc_streams = gguf.get_usize(&format!("{arch}.hyper_connection.count")).unwrap_or(0);
+    let hc_low_rank = gguf.get_usize(&format!("{arch}.hyper_connection.low_rank")).unwrap_or(0);
+    let hc = if hc_streams > 1 {
+        if hc_low_rank == 0 {
+            return Err(InfernixError::BackendError(
+                "MTP HC: hyper_connection.low_rank is missing or zero".into()));
+        }
+        let state_width = hc_streams * d;
+        let load_hc_mix = |kind: &str| -> Result<MtpHcMixWeights> {
+            let prefix = format!("hc_{kind}");
+            Ok(MtpHcMixWeights {
+                norm: load(&blk(&format!("{prefix}_norm.weight")), state_width)?,
+                down: load(&blk(&format!("{prefix}_down.weight")), hc_low_rank * state_width)?,
+                up: load(&blk(&format!("{prefix}_up.weight")), state_width * hc_low_rank)?,
+                inject: load(&blk(&format!("{prefix}_inject.weight")), hc_streams * state_width)?,
+            })
+        };
+        Some(MtpHcWeights {
+            streams: hc_streams,
+            low_rank: hc_low_rank,
+            attn: load_hc_mix("attn")?,
+            ffn: load_hc_mix("ffn")?,
+            head: MtpHcHeadWeights {
+                norm: load(&nx("hc_head_norm.weight"), state_width)?,
+                down: load(&nx("hc_head_down.weight"), hc_low_rank * state_width)?,
+                up: load(&nx("hc_head_up.weight"), state_width * hc_low_rank)?,
+            },
+        })
+    } else {
+        None
+    };
+    // Qwen4exp uses the final HC mixer as its output norm; other NextN heads
+    // use a conventional shared-head RMSNorm.
+    let shared_head_norm = if hc.is_some() { Vec::new() } else {
+        tl(&[nx("shared_head_norm.weight"), blk("output_norm.weight")], d)?
+    };
+    let hc_nextn = hc.is_some();
+    let input_layernorm = if hc_nextn { vec![1.0; d] }
+        else { tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)? };
+    let post_attn_layernorm = if hc_nextn { vec![1.0; d] }
+        else { tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
+                     blk("post_attention_norm.weight")], d)? };
+    let state_width = hc.as_ref().map_or(d, |h| h.streams * d);
 
     // ── Routed experts (optional) ──
     // graph_mtp (qwen35moe.cpp:677+) runs build_moe_ffn over the block's
@@ -485,17 +633,18 @@ pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpPropos
                      experts, got shape {shape:?}")));
             }
             let (cols, rows) = (shape[0], shape[1]);
-            if cols % 256 != 0 {
-                return Err(InfernixError::BackendError(format!(
-                    "MTP: {name}: cols {cols} not a multiple of 256")));
-            }
             use crate::cpu_moe::CpuQuantFormat;
             let fmt = gguf.tensors.get(name).and_then(|t| crate::dist::experts::cpu_fmt(t.dtype))
-                .filter(|f| matches!(f, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K))
+                .filter(|f| matches!(f, CpuQuantFormat::Q4K | CpuQuantFormat::Q6K
+                    | CpuQuantFormat::Gq(infernix_tensor::ggml_quant::QFmt::Q8_0)))
                 .ok_or_else(|| InfernixError::BackendError(format!(
-                    "MTP: {name}: expert format not supported (need Q4_K/Q6_K)")))?;
-            let block_bytes = fmt.bytes_per_qk();
-            let stride = rows * (cols / 256) * block_bytes;
+                    "MTP: {name}: expert format not supported")))?;
+            if cols % fmt.block_elems() != 0 {
+                return Err(InfernixError::BackendError(format!(
+                    "MTP: {name}: cols {cols} not a multiple of {:?} block width {}",
+                    fmt, fmt.block_elems())));
+            }
+            let stride = rows * fmt.row_bytes(cols);
             let bytes = gguf.tensor_bytes(name)?.to_vec();
             if bytes.len() != stride * n_expert {
                 return Err(InfernixError::BackendError(format!(
@@ -529,7 +678,7 @@ pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpPropos
 
     let weights = crate::mtp::MtpWeights {
         enorm: load(&nx("enorm.weight"), d)?,
-        hnorm: load(&nx("hnorm.weight"), d)?,
+        hnorm: load(&nx("hnorm.weight"), state_width)?,
         eh_proj: load(&nx("eh_proj.weight"), eh_elems)?,
         // qwen3.5 standard-attn packs q+gate into attn_q (rows = 2*n_attn,
         // second half = sigmoid gate). The MTP drafter uses only the q half;
@@ -558,9 +707,9 @@ pub fn proposer_from_gguf(gguf: &infernix_model::GgufReader) -> Result<MtpPropos
             tl(&[nx("ffn_gate_inp_shexp.weight"), blk("ffn_gate_inp_shexp.weight")], d)?
         } else { Vec::new() },
         shared_head_norm,
-        input_layernorm: tl(&[nx("attn_norm.weight"), blk("attn_norm.weight")], d)?,
-        post_attn_layernorm: tl(&[nx("ffn_norm.weight"), blk("ffn_norm.weight"),
-                                  blk("post_attention_norm.weight")], d)?,
+        hc,
+        input_layernorm,
+        post_attn_layernorm,
         head_dim,
         rope_dim,
         rope_freq_base,
@@ -667,6 +816,15 @@ impl MtpProposer {
         self.kv_k.len()
     }
 
+    pub fn state_width(&self) -> usize {
+        self.weights.hc.as_ref().map_or(self.weights.d_model,
+            |hc| self.weights.d_model * hc.streams)
+    }
+
+    pub fn is_hyperconnected(&self) -> bool {
+        self.weights.hc.is_some()
+    }
+
     /// Truncate the module cache to `len` entries (rollback of rejected drafts).
     pub fn truncate_cache(&mut self, len: usize) {
         self.kv_k.truncate(len);
@@ -694,7 +852,11 @@ impl MtpProposer {
     /// Apply the shared-head final norm — call before feeding h' to the LM
     /// head. The module's raw output stays the hidden for the next draft step.
     pub fn output_norm(&self, h: &[f32]) -> Vec<f32> {
-        rms_norm(h, &self.weights.shared_head_norm, self.eps)
+        match self.weights.hc.as_ref() {
+            Some(hc) => hc_head_mix(h, &hc.head, self.weights.d_model,
+                                    hc.streams, hc.low_rank, self.eps),
+            None => rms_norm(h, &self.weights.shared_head_norm, self.eps),
+        }
     }
 
     /// Common slot-pushing prelude for module entries: DeepSeek-V3 concat →
@@ -781,7 +943,69 @@ impl MtpProposer {
     /// pays for w_q_gate) because a draft queries the cache; a fill slot
     /// only needs the concat → eh_proj → KV projection + RoPE.
     pub fn push_slot(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) {
-        let _ = self.slot_prelude(hidden, next_embed, pos, false);
+        if self.weights.hc.is_some() {
+            let _ = self.hc_slot_prelude(hidden, next_embed, pos, false);
+        } else {
+            let _ = self.slot_prelude(hidden, next_embed, pos, false);
+        }
+    }
+
+    fn hc_slot_prelude(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize, with_q: bool)
+        -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)
+    {
+        let w = &self.weights;
+        let d = w.d_model;
+        let eps = self.eps;
+        let hc = w.hc.as_ref().expect("HC prelude requires HC weights");
+        let streams = hc.streams;
+        let state_width = d * streams;
+        let embed_norm = rms_norm(next_embed, &w.enorm, eps);
+        let hidden_norm = rms_norm(hidden, &w.hnorm, eps);
+        let mut state = vec![0.0f32; state_width];
+        let mut concat = vec![0.0f32; 2 * d];
+        concat[..d].copy_from_slice(&embed_norm);
+        for stream in 0..streams {
+            let range = stream * d..(stream + 1) * d;
+            concat[d..].copy_from_slice(&hidden_norm[range.clone()]);
+            let projected = matvec(&w.eh_proj, &concat, d, 2 * d);
+            state[range].copy_from_slice(&projected);
+        }
+
+        let (x, inject) = hc_mix(&state, &hc.attn, d, streams, hc.low_rank, eps);
+        let head_dim = w.head_dim.max(1);
+        let n_head = w.num_heads.max(1);
+        let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
+        let num_kv_heads = (n_kv_dim / head_dim).max(1);
+        let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
+        let mut q = Vec::new();
+        let gate;
+        if with_q {
+            let qg = matvec(&w.w_q_gate, &x, 2 * n_attn, d);
+            q = vec![0.0f32; n_attn];
+            let mut g = vec![0.0f32; n_attn];
+            for h in 0..n_head {
+                let src = h * 2 * head_dim;
+                let dst = h * head_dim;
+                q[dst..dst + head_dim].copy_from_slice(&qg[src..src + head_dim]);
+                g[dst..dst + head_dim].copy_from_slice(&qg[src + head_dim..src + 2 * head_dim]);
+            }
+            rms_norm_per_head_inplace(&mut q, &w.q_norm, eps);
+            gate = g;
+        } else {
+            gate = Vec::new();
+        }
+        let mut k = matvec(&w.w_k, &x, n_kv_dim, d);
+        rms_norm_per_head_inplace(&mut k, &w.k_norm, eps);
+        let v = matvec(&w.w_v, &x, n_kv_dim, d);
+        if with_q {
+            apply_imrope_inplace(&mut q, n_head, head_dim, w.rope_dim, pos,
+                                 w.rope_freq_base, &self.rope_mul);
+        }
+        apply_imrope_inplace(&mut k, num_kv_heads, head_dim, w.rope_dim, pos,
+                             w.rope_freq_base, &self.rope_mul);
+        self.kv_k.push(k);
+        self.kv_v.push(v);
+        (state, x, q, gate, inject)
     }
 
     /// Faithful qwen3.5 Standard-layer forward (mirrors the GPU trunk path):
@@ -791,6 +1015,9 @@ impl MtpProposer {
     /// residual → post_attention_norm → routed top-k MoE + sigmoid-gated
     /// shared expert (SwiGLU) → residual.
     fn module_forward(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
+        if self.weights.hc.is_some() {
+            return self.module_forward_hc(hidden, next_embed, pos);
+        }
         // Slot prelude pushes the KV entry (same place/order the old inline
         // code did: push, then attend over the grown cache).
         let (x, q, gate) = self.slot_prelude(hidden, next_embed, pos, true);
@@ -872,6 +1099,66 @@ impl MtpProposer {
         residual
     }
 
+    fn module_forward_hc(&mut self, hidden: &[f32], next_embed: &[f32], pos: usize) -> Vec<f32> {
+        let (mut residual, _attn_input, q, gate, attn_inject) =
+            self.hc_slot_prelude(hidden, next_embed, pos, true);
+        let w = &self.weights;
+        let d = w.d_model;
+        let hc = w.hc.as_ref().expect("HC forward requires HC weights");
+        let streams = hc.streams;
+        let head_dim = w.head_dim.max(1);
+        let n_head = w.num_heads.max(1);
+        let n_kv_dim = if w.n_kv_dim == 0 { d } else { w.n_kv_dim };
+        let num_kv_heads = (n_kv_dim / head_dim).max(1);
+        let n_attn = if w.n_q_dim == 0 { n_head * head_dim } else { w.n_q_dim };
+        let scale = self.logit_scale / (head_dim as f32).sqrt();
+
+        let mut attn_out = vec![0.0f32; n_attn];
+        for head in 0..n_head {
+            let head_start = head * head_dim;
+            let q_head = &q[head_start..head_start + head_dim];
+            let kv_head = head * num_kv_heads / n_head;
+            let kv_start = kv_head * head_dim;
+            let mut scores = vec![0.0f32; self.kv_k.len()];
+            for (slot, key) in self.kv_k.iter().enumerate() {
+                let key_head = &key[kv_start..kv_start + head_dim];
+                scores[slot] = q_head.iter().zip(key_head)
+                    .map(|(&a, &b)| a * b).sum::<f32>() * scale;
+            }
+            softmax(&mut scores);
+            for (slot, &prob) in scores.iter().enumerate() {
+                let value_head = &self.kv_v[slot][kv_start..kv_start + head_dim];
+                for (i, &value) in value_head.iter().enumerate() {
+                    attn_out[head_start + i] += prob * value;
+                }
+            }
+        }
+        for (value, g) in attn_out.iter_mut().zip(&gate) {
+            *value *= 1.0 / (1.0 + (-g).exp());
+        }
+        let attn_block = matvec(&w.w_o, &attn_out, d, n_attn);
+        hc_combine(&mut residual, &attn_block, &attn_inject, d, streams);
+
+        let (ffn_input, ffn_inject) = hc_mix(
+            &residual, &hc.ffn, d, streams, hc.low_rank, self.eps);
+        let mut ffn_out = routed_moe_out(w, &ffn_input).unwrap_or_else(|| vec![0.0; d]);
+        let gate_f = matvec(&w.w_gate, &ffn_input, w.d_ffn, d);
+        let up = matvec(&w.w_up, &ffn_input, w.d_ffn, d);
+        let mut ffn_hidden = vec![0.0f32; w.d_ffn];
+        for i in 0..w.d_ffn {
+            ffn_hidden[i] = gate_f[i] / (1.0 + (-gate_f[i]).exp()) * up[i];
+        }
+        let shared = matvec(&w.w_down, &ffn_hidden, d, w.d_ffn);
+        let shared_gate = if w.shexp_gate.is_empty() { 1.0 } else {
+            let logit = w.shexp_gate.iter().zip(&ffn_input)
+                .map(|(&a, &b)| a * b).sum::<f32>();
+            1.0 / (1.0 + (-logit).exp())
+        };
+        for i in 0..d { ffn_out[i] += shared[i] * shared_gate; }
+        hc_combine(&mut residual, &ffn_out, &ffn_inject, d, streams);
+        residual
+    }
+
     /// Draft `self.depth` future tokens autoregressively.
     ///
     /// * `hidden`      — trunk hidden state at the anchor position (d_model,)
@@ -894,14 +1181,19 @@ impl MtpProposer {
         self.reset_cache();
         let d = self.weights.d_model;
         let start_pos = 0usize; // host-only path: relative positions
-        let mut cur_hidden = hidden[..d].to_vec();
+        let mut cur_hidden = hidden[..self.state_width()].to_vec();
         let mut cur_tok = anchor_tok;
         let mut drafted = Vec::with_capacity(self.depth);
 
         for _ in 0..self.depth {
             let emb = embed(cur_tok);
             let h_prime = self.module_forward(&cur_hidden, &emb, start_pos + drafted.len());
-            let logits = matvec(lm_head, &h_prime, vocab_size, d);
+            let head_hidden = if self.is_hyperconnected() {
+                self.output_norm(&h_prime)
+            } else {
+                h_prime.clone()
+            };
+            let logits = matvec(lm_head, &head_hidden, vocab_size, d);
             let tok = if greedy {
                 logits.iter().enumerate()
                     .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
@@ -1002,6 +1294,7 @@ mod tests {
             k_norm: vec![1.0; d / 4],
             shexp_gate: vec![0.0; d],
             shared_head_norm: vec![1.0; d],
+            hc: None,
             head_dim: d / 4,
             rope_dim: d / 4,
             rope_freq_base: 10_000.0,
@@ -1032,6 +1325,48 @@ mod tests {
         // Output must be finite and non-trivial
         assert!(out.iter().all(|v| v.is_finite()));
         assert!(out.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn qwen4exp_hc_module_keeps_stream_state_and_collapses_head() {
+        let mut w = tiny_weights();
+        let d = w.d_model;
+        let streams = 2;
+        let low_rank = 4;
+        let state_width = d * streams;
+        let gen = |n: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i % 19) as f32 - 9.0) * 0.001).collect()
+        };
+        let mix = || MtpHcMixWeights {
+            norm: vec![1.0; state_width],
+            down: gen(low_rank * state_width),
+            up: gen(state_width * low_rank),
+            inject: gen(streams * state_width),
+        };
+        w.hnorm = vec![1.0; state_width];
+        w.shared_head_norm.clear();
+        w.hc = Some(MtpHcWeights {
+            streams,
+            low_rank,
+            attn: mix(),
+            ffn: mix(),
+            head: MtpHcHeadWeights {
+                norm: vec![1.0; state_width],
+                down: gen(low_rank * state_width),
+                up: gen(state_width * low_rank),
+            },
+        });
+        let mut proposer = MtpProposer::new(w, 1e-6, 2).unwrap();
+        let hidden = vec![0.1; state_width];
+        let embed = vec![0.2; d];
+        let next_state = proposer.module_forward_pub(&hidden, &embed, 0);
+        assert_eq!(next_state.len(), state_width);
+        assert!(next_state.iter().all(|v| v.is_finite()));
+        let head = proposer.output_norm(&next_state);
+        assert_eq!(head.len(), d);
+        assert!(head.iter().all(|v| v.is_finite()));
+        proposer.push_slot(&hidden, &embed, 1);
+        assert_eq!(proposer.cache_len(), 2);
     }
 
     #[test]
@@ -1138,6 +1473,7 @@ mod tests {
             input_layernorm: iln, post_attn_layernorm: pln,
             w_q_gate, q_norm, k_norm,
             shexp_gate: shg, shared_head_norm: shn,
+            hc: None,
             head_dim, rope_dim, rope_freq_base: 1e7,
             d_model: d, num_heads: n_head, n_kv_dim, n_q_dim: n_attn, d_ffn,
             routed: None,

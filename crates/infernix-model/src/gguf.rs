@@ -606,7 +606,30 @@ impl GgufReader {
                 "{}: architecture {} does not match the model's {}",
                 path.as_ref().display(), other.architecture(), self.architecture())));
         }
-        Ok(self.add_file(other, false))
+        let arch = self.architecture().to_string();
+        let block_key = format!("{arch}.block_count");
+        let nextn_key = format!("{arch}.nextn_predict_layers");
+        let has_nextn = other.tensors.keys().any(|name| name.ends_with(".nextn.eh_proj.weight"));
+        let nextn_layers = other.get_usize(&nextn_key).unwrap_or(0);
+        let sidecar_blocks = other.get_usize(&block_key).unwrap_or(0);
+        let added = self.add_file(other, false);
+        if has_nextn && nextn_layers > 0 {
+            let current_blocks = self.get_usize(&block_key).unwrap_or(0);
+            let required_blocks = self.tensors.keys().filter_map(|name| {
+                let rest = name.strip_prefix("blk.")?;
+                let (index, _) = rest.split_once('.')?;
+                index.parse::<usize>().ok().map(|i| i + 1)
+            }).max().unwrap_or(0);
+            let count = current_blocks.max(sidecar_blocks).max(required_blocks);
+            if count > current_blocks {
+                let value = match self.metadata.get(&block_key) {
+                    Some(MetadataValue::Uint64(_)) => MetadataValue::Uint64(count as u64),
+                    _ => MetadataValue::Uint32(count as u32),
+                };
+                self.metadata.insert(block_key, value);
+            }
+        }
+        Ok(added)
     }
 
     /// Merge a GGUF overlay (`INX_OVERLAY`) whose tensors **replace** the

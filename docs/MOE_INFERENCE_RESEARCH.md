@@ -54,7 +54,7 @@ Every mechanism above has a counterpart here, and most were built this session:
 | phase-split scheduling | `--tail-skip`, `INX_STREAM_SHARE` | measured flat at every value 0…0.4 |
 | load-balanced CPU/GPU split | `stream_count`, CPU share on the rayon pool | host join down to **41 µs/layer** |
 | run-ahead / batching | `forward_qwen35_decode_batch`, `--parallel` | engages on int4 now; **slower** (5.2 vs 19.7) — the pool is too small |
-| speculative verify | `forward_qwen35_verify`, MTP, n-gram lookup | MTP **absent from this pack**; n-gram measured below |
+| speculative verify | `forward_qwen35_verify`, HC NextN, n-gram lookup | matching sidecar now loads and verifies; host draft is too slow (about 1.2 tok/s) |
 | paged KV + radix cache | `PagedKv`, `RadixKv`, `--paged-kv` | running |
 
 ## Measured: the speculative window is real but unaffordable here
@@ -73,6 +73,23 @@ config fails outright with `CUDA_ERROR_OUT_OF_MEMORY`.
 
 That is the same trade the phase-split knobs lost, and it is the honest reason the
 papers' numbers do not transfer: **they spend VRAM we do not have.**
+
+### Matching NextN sidecar (correct, not faster yet)
+
+The base Qwen3.8 IQ2_XS pack has no inline `nextn.*` tensors, but
+`MTP/draft-Q4_K_M.gguf` supplies the matching `blk.48.nextn.*` tensors and HC head.
+`--mtp-model <path> --spec-type draft-mtp` merges it; the loader also accounts for
+the appended block so all 48 target layers remain in the trunk. The HC MTP self-test
+matched the target's first prefill argmax, and the short greedy run accepted 5/6 drafts.
+However, its 512-expert NextN FFN currently runs on the host: the measured test ended
+around 1.2 tok/s versus the warm plain-decode rate near 20 tok/s. Keep it opt-in until
+the HC MTP forward is moved to the GPU.
+
+The attached Qwen3.5-0.8B GGUF has the same 248,320-token vocabulary and its own
+NextN head; its self-test matched and it decoded at about 226 tok/s on its own model.
+Its 1,024-wide hidden state does not match Qwen3.8's 2,560-wide HC state, so that
+NextN head is not a compatible sidecar. Drafting Qwen3.8 with the full 0.8B model
+requires a separate full-model draft/verify interface, not the NextN sidecar path.
 
 ## Why 1.46 tokens/verify did not give 28 tok/s — worked out
 
@@ -218,7 +235,7 @@ experts have to cross 27 GB of RAM and 686 expert slots. Basalt gets 372 tok/s a
 slots is the speculative window through the existing prefill scratch, above.
 
 
-## Open bug: `serve` OOMs at request time where `run` reaches 19.7
+## Serve request-time OOM incident (fixed below)
 
 Not a tuning difference. Same pack, same flags, same machine:
 
@@ -254,11 +271,11 @@ An idle card at ~493 MiB is the clean baseline; anything above it before a start
 a stale holder and must be killed by PID first, or every subsequent measurement is
 against a zombie.
 
-**Status: open.** `run` is the path that reaches 19.7; `serve` does not yet serve a
-token on this configuration.
+**Investigation status at this point: open.** The corrected diagnosis and fix are
+recorded below.
 
 
-### Root cause of the serve OOM, narrowed
+### Initial diagnosis (superseded)
 
 The failing allocation now names itself, because all three allocators used to print the
 same line:
@@ -287,4 +304,92 @@ KV arena are allocated, or to make the request-time buffers part of the load-tim
 allocation that the clamp already sees. Until then `--gpu-expert-mb` does not bound the
 pool honestly and any serve-side allocation can fail on a card that reports free space.
 
-Status: open. Diagnostic landed (named allocations); the clamp itself is not yet fixed.
+**Superseded:** the allocation was misidentified as logits; the corrected diagnosis
+below identifies the recurrent-state checkpoints as the request-time VRAM spike.
+
+### CLOSED: the failing allocation was misattributed, and the reserve was sizing the wrong thing
+
+The line above blames `logits_one` (vocab) and `logits_buf` (n_slots x vocab). **That is
+wrong, and it is why the fix attempts kept missing.** This pack has `vocab = 248,320`, so:
+
+| buffer | elements | MiB |
+|---|---|---|
+| `logits_one` (vocab) | 248,320 | 0.95 |
+| `logits_buf` (n_slots x vocab) | 248,320 x n | 0.95 x n |
+| **one GDN layer ssm_state** | **786,432** | **3.00** |
+
+`786,432 = 128 x 128 x 48` is `head_k_dim x head_k_dim x n_v_heads` - the per-layer
+Gated-DeltaNet state (`ssm_elems = head_k_dim * head_k_dim * n_v_heads`), which on this
+model is `state_size=128` x `state_size=128` x `time_step_rank=48`. The 3.00 MiB that
+failed was a **recurrent-state copy**, not a logits buffer.
+
+**What allocates it.** Two places, both invisible to the pool clamp:
+
+1. **The three prefix-cache checkpoints** (`cache_snap`, `cache_snap_prompt`,
+   `cache_snap_msg`), each a full copy of the per-layer conv+ssm state. The engine
+   prints the size itself: `recurrent state 117.7 MB`. Three of them is **353 MB**,
+   taken at the FIRST REQUEST - `serve` goes through `prefill_prompt_cached`, `run`
+   goes through `prefill_prompt` and never takes a checkpoint. Measured on the box:
+   VRAM went **7448 -> 7712 MiB across one request** (+264 MiB = two checkpoints plus
+   the PLE slot state and the super-chunk scratch).
+2. **The per-slot recurrent state** `paged_reserve_slots` copies for `--parallel N`
+   (117.7 MB per slot), taken at LOAD time - but after the pool clamp has already
+   committed the card.
+
+That is the "second request-time allocation still unaccounted" the earlier note could
+not find. It is ~100x larger than `n_slots x vocab`, which is exactly why a reserve of
+`65 x vocab` still OOMed while the pool printed `free 2649 MB`.
+
+**And the pool was starved for a second, unrelated reason.** The reserve was computed
+at `prefill_chunk_gpu()` = 4096 columns of `prefill_moe_col_bytes`, but a hyper-
+connection model never chunks wider than 512 (`step.min(512)` in `prefill_prompt`).
+So ~930 MB of the card was reserved for a scratch that is never allocated that wide.
+Measured: `--gpu-expert-mb 1800` produced **294 slots (640 MB)** - the flag was not
+honoured - and the pool printed `free 2649 MB`, a reading taken before the pool
+allocated.
+
+#### The fix
+
+1. **The prefix-cache checkpoints live in host RAM now** (`HostRecurrentSnapshot`).
+   353 MB off the card, ~117 MB copied per checkpoint - a few milliseconds against a
+   request that takes seconds. The bytes are identical, so a resumed sequence
+   continues from exactly the state it would have had.
+2. **The reserve uses the chunk the model actually uses**
+   (`QWEN4EXP_PREFILL_CHUNK_CAP = 512`, shared with the chunker so they cannot
+   drift), and now also covers the two per-column costs the formula could not know:
+   the hyper-connection residual streams and the per-column PLE slot.
+3. **The serve-only footprint is charged to the pool** instead of guessed: the
+   per-slot recurrent state copies and the batch logits, sized from the model's own
+   dims. `run` charges zero, `serve --parallel N` charges exactly what it will take.
+4. **The clamp is honest now.** The pool re-measures free VRAM AFTER it allocates and
+   gives slots back if the card ended up tighter than the headroom the request path
+   needs; the startup line prints the post-pool reading, not the stale one. The
+   "clamped" message shows the full breakdown instead of "minus 512 MB".
+5. **The Qwen4exp default margin is now 64 MB** because its prefill scratch and
+   parallel-serving allocations are explicitly budgeted above. Other models keep
+   the 512 MB default, and `INX_GPUEXPERT_MARGIN_MB` overrides either default.
+
+#### Measured before the Qwen4exp margin retune
+
+These pool counts were measured with the previous 512 MB Qwen4exp margin. The
+64 MB default below is intended to recover expert slots, but needs a fresh
+on-model throughput measurement.
+
+| | pool | note |
+|---|---|---|
+| before | 294-296 slots (640 MB) | `--gpu-expert-mb 1800` not honoured |
+| after | **636-660 slots (1384-1436 MB)** | flag honoured; clamp shows where the VRAM went |
+
+The clamp line is now self-explaining:
+
+```
+[gpuxpert] expert pool clamped: asked 1800 MB, 1333 MB fits
+           (free 2225 MB - 512 MB margin - 380 MB prefill scratch - 0 MB serve reserve)
+[gpuxpert] pool trimmed 642 -> 636 slots: free VRAM after the pool is 881 MB,
+           the request path needs 892 MB
+[gpuxpert] ON - 636 slots = 1384 MB VRAM (..., free 881 MB after the pool, top-10 routing)
+```
+
+**Status: closed.** `run` and `serve` now size the pool identically (the serve
+reserve is zero for a single-slot server), and neither can over-commit the card.
+The 64 MB Qwen4exp margin retune is not yet runtime-verified on the model pack.

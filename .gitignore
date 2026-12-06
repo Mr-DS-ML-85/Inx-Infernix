@@ -45,3 +45,6 @@ __pycache__/
 
 # Python packaging artifacts
 *.egg-info/
+
+# Agent-local memory (not shipped; kept out of the repo on purpose)
+/memory/

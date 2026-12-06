@@ -884,6 +884,28 @@ impl CudaContextWrapper {
 
     /// Device address of a range registered with DEVICEMAP (`None` when it
     /// was pinned without the mapping, e.g. on a driver that refused the flag).
+    /// Page-lock a range that the DEVICE WILL WRITE (mapped doorbells).
+    ///
+    /// `host_register_readonly` deliberately tries `CU_MEMHOSTREGISTER_READONLY`
+    /// first, which is right for an expert slab the GPU only reads and wrong for
+    /// a handshake word or a doorbell payload: the device's stores then target a
+    /// page mapped read-only. Nothing rejects those stores at launch time — the
+    /// run continues with an undefined buffer — so the only visible symptom is a
+    /// model that degrades for no reason. That is exactly how this was found.
+    pub fn host_register_mapped(&self, ptr: *mut u8, bytes: usize) -> Result<(), String> {
+        const PORTABLE: u32 = 0x01;
+        const DEVICEMAP: u32 = 0x02;
+        let mut last = cudarc::driver::sys::CUresult::CUDA_SUCCESS;
+        for flags in [PORTABLE | DEVICEMAP, DEVICEMAP, PORTABLE, 0] {
+            last = unsafe {
+                cudarc::driver::sys::cuMemHostRegister_v2(
+                    ptr as *mut core::ffi::c_void, bytes, flags)
+            };
+            if last == cudarc::driver::sys::CUresult::CUDA_SUCCESS { return Ok(()); }
+        }
+        Err(format!("cuMemHostRegister(mapped) failed: {last:?}"))
+    }
+
     pub fn host_device_ptr(&self, ptr: *const u8) -> Option<u64> {
         let mut d: cudarc::driver::sys::CUdeviceptr = 0;
         let rc = unsafe {
@@ -1260,13 +1282,29 @@ pub fn gemv_dq_source() -> String {
          {{ const int e = ids[k_idx]; if (e < 0) return; \
             gemv_dq8_body<{c}>(y, xq, W + (size_t)e * stride, rows, cols, row_bytes, accumulate); }}\n",
         c = f.code())).collect();
+    // GROUPED variant: one launch covers every selected expert, `blockIdx.y`
+    // picking the rank. Same body, same math — only the grid changes, so a
+    // layer's whole routed chain drops from 5 launches per expert to one per
+    // projection. Output row base is `y_stride` per rank and the expert is
+    // `ids[blockIdx.y]` (a VRAM pool slot); a negative id is a deferred miss
+    // and contributes nothing, exactly like `gemv_dq8_id_f32_*`'s `e < 0`.
+    let wrappers8_gid: String = crate::ggml_quant::ALL.iter().filter(|f| **f != crate::ggml_quant::QFmt::F32).map(|f| format!(
+        "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq8_gid_f32_{c}(\
+         float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
+         const int* __restrict__ ids, unsigned long long stride, int y_stride, int xq_stride, \
+         int rows, int cols, int row_bytes) \
+         {{ const int e = ids[blockIdx.y]; if (e < 0) return; \
+            gemv_dq8_body<{c}>(y + (size_t)blockIdx.y * (size_t)y_stride, \
+                               xq + (size_t)blockIdx.y * (size_t)xq_stride, \
+                               W + (size_t)e * stride, rows, cols, row_bytes, 0); }}\n",
+        c = f.code())).collect();
     let wrappers8n: String = crate::ggml_quant::ALL.iter().filter(|f| **f != crate::ggml_quant::QFmt::F32).map(|f| format!(
         "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq8n_f32_{c}(\
          float* __restrict__ y, const unsigned char* __restrict__ xq, const unsigned char* __restrict__ W, \
          int rows, int cols, int row_bytes, int accumulate, int ncols, int x_stride, int y_stride) \
          {{ gemv_dq8n_body<{c}>(y, xq, W, rows, cols, row_bytes, accumulate, ncols, x_stride, y_stride); }}\n",
         c = f.code())).collect();
-    let wrappers: String = wrappers8 + &wrappers8n + &wrappers8_id + &crate::ggml_quant::ALL.iter().map(|f| format!(
+    let wrappers: String = wrappers8 + &wrappers8n + &wrappers8_id + &wrappers8_gid + &crate::ggml_quant::ALL.iter().map(|f| format!(
         "extern \"C\" __global__ void __launch_bounds__(256) gemv_dq_f32_{c}(\
          float* __restrict__ y, const float* __restrict__ x, const unsigned char* __restrict__ W, \
          int rows, int cols, int row_bytes, int ncols, int x_stride, int y_stride, int accumulate) \
@@ -1771,7 +1809,9 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_f16mma(
 
 // Formats whose scales cover 16 values (two per 32-wide group): Q6_K,
 // Q2_K, Q3_K. sc[0]/sc[1] (and mn[0]/mn[1]) are then the two halves'.
-__device__ __forceinline__ bool mq_split16(int fmt) { return fmt == 4 || fmt == 8 || fmt == 9; }
+__device__ __forceinline__ bool mq_split16(int fmt) {
+    return fmt == 4 || fmt == 8 || fmt == 9 || fmt == 12 || fmt == 13 || fmt == 17;
+}
 
 // 32-bit load from a 2-byte-aligned address (ggml blocks are only 2-aligned).
 __device__ __forceinline__ unsigned int mq_ld32(const unsigned char* p) {
@@ -1915,6 +1955,22 @@ __device__ __forceinline__ void mq_unpack32w(int fmt, const unsigned char* row, 
 __device__ __forceinline__ void mq_unpack32(int fmt, const unsigned char* row, int k0,
                                             signed char* q, float* sc, float* mn) {
     mn[1] = 0.0f;
+    if (fmt >= 11 && fmt <= 19) {
+        int packed[8]; float d[2], m[2];
+        if (gq_deq32_i8(fmt, row, k0, packed, d, m)) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const unsigned int v = (unsigned int)packed[i];
+                q[4 * i]     = (signed char)(v & 0xFFu);
+                q[4 * i + 1] = (signed char)((v >> 8) & 0xFFu);
+                q[4 * i + 2] = (signed char)((v >> 16) & 0xFFu);
+                q[4 * i + 3] = (signed char)((v >> 24) & 0xFFu);
+            }
+            sc[0] = d[0]; sc[1] = d[1];
+            mn[0] = -m[0]; mn[1] = -m[1];
+            return;
+        }
+    }
     if (fmt == 5 || fmt == 6) {
         const int bb = fmt == 5 ? 18 : 20;
         const unsigned char* b = row + (k0 / 32) * bb;
@@ -2666,7 +2722,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
     const unsigned char* __restrict__ W = pool + (size_t)tile_slot[tile] * expert_stride;
     const int wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
     const int xrow_bytes = (cols / 32) * 36;
-    const bool q6 = (fmt == 4);
+    const bool split16 = mq_split16(fmt);
 
     float acc[2][4][4];
     #pragma unroll
@@ -2798,7 +2854,7 @@ extern "C" __global__ void __launch_bounds__(128) prefill_gemm_q8mma_grouped(
             for (int mi = 0; mi < 2; mi++) {
                 #pragma unroll
                 for (int ni = 0; ni < 4; ni++) {
-                    if (!q6) {
+                    if (!split16) {
                         int c[4] = {0, 0, 0, 0};
                         mq_mma(c, a[mi], b[ni]);
                         #pragma unroll
@@ -12484,6 +12540,55 @@ extern "C" __global__ void moe_down_q6k_ptrs(
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffff, t, o);
     if (threadIdx.x == 0) out[(long long)kx * rows + row0] = t;
+}
+
+// ─── Mapped doorbell (Basalt's non-sync, non-D2H handshake) ─────────────
+// The host expert pool needs the activation, the router's ids and the routing
+// weights. The default path gets them with cuStreamSynchronize + three
+// cuMemcpyDtoHAsync per routed layer (48 drains, ~144 copies per token);
+// nsys bills cuStreamSynchronize at 33 % of the wall clock.
+// Basalt instead copies them into PAGE-LOCKED HOST MEMORY the device address
+// space already contains and rings one u32; the host spins on that word with a
+// plain load. `base` is the device address of one mapped buffer, every region
+// an offset into it.
+extern "C" __global__ void moe_doorbell_publish(
+    const float* __restrict__ x, const int* __restrict__ ids, const float* __restrict__ w,
+    const int* __restrict__ pred, unsigned long long base,
+    int off_x, int off_ids, int off_w, int off_pred, int off_seq,
+    int n_embd, int n_used, int n_pred, unsigned int ring
+) {
+    float*       hx   = (float*)       (base + (unsigned)off_x);
+    int*         hids = (int*)         (base + (unsigned)off_ids);
+    float*       hw   = (float*)       (base + (unsigned)off_w);
+    int*         hpre = (int*)         (base + (unsigned)off_pred);
+    volatile unsigned* hseq = (volatile unsigned*)(base + (unsigned)off_seq);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) hx[i] = x[i];
+    for (int i = threadIdx.x; i < n_used; i += blockDim.x) { hids[i] = ids[i]; hw[i] = w[i]; }
+    if (pred != nullptr && n_pred > 0)
+        for (int i = threadIdx.x; i < n_pred; i += blockDim.x) hpre[i] = pred[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *hseq = ring;
+    }
+}
+
+// The reverse direction: hidden[i] += acc_m[i], where the host pool wrote the
+// weighted sum IN PLACE into the same mapped buffer after spinning on a `done`
+// word. One thread of block 0 waits, the rest of the grid reads once it has.
+extern "C" __global__ void moe_add_mapped_spin(
+    float* __restrict__ hidden, unsigned long long base, int off_acc, int off_done,
+    unsigned int ring, int n
+) {
+    const float* acc_m = (const float*)(base + (unsigned)off_acc);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        volatile unsigned* hdone = (volatile unsigned*)(base + (unsigned)off_done);
+        while (*hdone < ring) __nanosleep(64);
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) hidden[i] += acc_m[i];
 }
 "#;
 
