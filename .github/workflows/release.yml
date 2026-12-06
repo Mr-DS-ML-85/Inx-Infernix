@@ -1,0 +1,66 @@
+# Release: pushing a tag `vX.Y.Z` runs the tests, builds the six binaries
+# (scripts/build-release.sh) and publishes them with SHA256SUMS as a GitHub
+# release for that tag. Notes: docs/releases/vX.Y.Z.md, else the tag message.
+#
+# Same as .gitea/workflows/release.yml except the publish step: Gitea releases
+# go through the Gitea API (scripts/ci/publish-release.sh), GitHub releases go
+# through `gh`, which is preinstalled on the hosted runners and already holds a
+# token with `contents: write`.
+#
+#   git tag -a v0.2.5 -m "inx v0.2.5" && git push origin v0.2.5
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain + qemu
+        run: bash scripts/ci/setup-rust.sh --qemu
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-
+      - name: Tests (x86 + ARM)
+        run: |
+          bash scripts/ci/test.sh
+          bash scripts/ci/test-arm.sh
+      - name: Build binaries
+        run: bash scripts/build-release.sh
+      - name: Publish
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -f "docs/releases/$TAG.md" ]; then
+            cp "docs/releases/$TAG.md" /tmp/notes.md
+          else
+            git tag -l --format='%(contents)' "$TAG" > /tmp/notes.md
+          fi
+          flag=""
+          case "$TAG" in *-*) flag="--prerelease";; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-running the job must not fail on an existing release.
+            gh release upload "$TAG" dist/release/* --clobber
+          else
+            # shellcheck disable=SC2086
+            gh release create "$TAG" dist/release/* $flag \
+              --title "inx $TAG" --notes-file /tmp/notes.md
+          fi
