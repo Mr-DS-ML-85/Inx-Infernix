@@ -1,10 +1,36 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="inx — a GGUF inference engine in Rust" width="100%">
+</p>
+
+<p align="center">
+  <b>One binary. Every GGUF. GPU, CPU, ARM, phones and a LAN of them.</b><br>
+  A drop-in for <code>llama.cpp</code> and <code>vLLM</code> — written in Rust, with its own CUDA kernels.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/releases"><img alt="version" src="https://img.shields.io/badge/version-0.2.6--beta.1-8a2f1d"></a>
+  <a href="https://github.com/Mr-DS-ML-85/Inx-Infernix/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Mr-DS-ML-85/Inx-Infernix/ci.yml?branch=master&label=tests"></a>
+  <img alt="GGUF" src="https://img.shields.io/badge/GGUF-all%2025%20types%20%2B%20Unsloth%20UD-4b5563">
+  <img alt="platforms" src="https://img.shields.io/badge/runs%20on-GPU%20%C2%B7%20CPU%20%C2%B7%20ARM%20%C2%B7%20Android-4b5563">
+  <img alt="licence" src="https://img.shields.io/badge/licence-MIT-4b5563">
+</p>
+
+<p align="center">
+  <a href="https://mr-ds-ml-85.github.io/Inx-Infernix/">Measurements</a> ·
+  <a href="#measurements-and-where-they-come-from">Benchmarks</a> ·
+  <a href="docs/FASTER_INFERENCE.md">Go faster</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/FEATURE_GAP.md">Feature matrix</a> ·
+  <a href="docs/flags.md">Flags</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
 # inx
 
 A GGUF inference engine written in Rust: one binary for an NVIDIA card, a
 CPU-only server, a Raspberry Pi or an Android phone, with its own CUDA kernels
-compiled at runtime — no C++, no Python, no cuBLAS.
-
-`cargo build` is the whole toolchain.
+compiled at runtime — no C++, no Python, no cuBLAS. `cargo build` is the whole
+toolchain.
 
 ```
 cargo build --release --features cuda        # or: cargo build --release
@@ -17,9 +43,6 @@ cargo build --release --features cuda        # or: cargo build --release
 and is a beta: 12.7 tok/s decode at full routing, the chunked tensor-core prompt
 path still refuses that model, and its flags differ from this README. Everything
 below describes `master`.
-
-> **[Landing page](https://mr-ds-ml-85.github.io/Inx-Infernix/)** — the measurements
-> and the correction, on one page.
 
 ## What it is, and what it is not
 
@@ -60,6 +83,10 @@ throughput = generated tokens ÷ wall time, 128 tokens per request, greedy.
 The last row is a loss, and it stays in the table. So do these: dense GPU prompts
 on the 0.5B model (~0.84–1.03×) and dense CPU batches of 4–8 (~0.6×). They are
 the current work items, not footnotes.
+
+<p align="center">
+  <img src="docs/assets/chart-benchmarks.svg" alt="inx ÷ llama.cpp per workload: 2.21x, 2.18x, 1.17x, 1.34x, 1.05x, and 0.85x on dense CPU decode" width="100%">
+</p>
 
 ## How it gets those numbers
 
