@@ -1,0 +1,57 @@
+# CI: every push to master / qwen3.8_flash_exp and every pull request.
+#   test  x86-64 unit tests + CPU and CUDA builds (no GPU needed)
+#   arm   AArch64 kernels under qemu: baseline NEON, sdot, sdot + i8mm
+#
+# Mirrors .gitea/workflows/ci.yml, minus `gpu-smoke`: the homelab GT710 runner
+# (label `gt710`) only exists on the Gitea instance, and a job whose label no
+# runner carries waits forever rather than failing, so it is not defined here.
+# Runner setup: docs/CI.md.
+name: CI
+
+on:
+  push:
+    branches: [master, qwen3.8_flash_exp]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: bash scripts/ci/setup-rust.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: x86-${{ hashFiles('Cargo.lock') }}
+          restore-keys: x86-
+      - name: Tests and builds
+        run: bash scripts/ci/test.sh
+
+  arm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain + qemu
+        run: bash scripts/ci/setup-rust.sh --qemu
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-arm
+          key: arm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arm-
+      - name: NEON tiers under qemu
+        run: bash scripts/ci/test-arm.sh
